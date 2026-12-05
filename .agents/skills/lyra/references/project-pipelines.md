@@ -47,3 +47,18 @@ Independent review follows actual final implementation; it must not write. If bl
 ## Acceptance
 
 Delegate critical-change inspection and authorized checks proportionate to risk; inspect targeted authorized project evidence or run focused verification when needed for acceptance or recovery. Direct access to Lyra remains MCP-only; do not take over implementation. Report changed files, behavior verified, checks not run and blockers. The orchestrator owns acceptance even when every worker reports success.
+
+
+## Delegate a saved image
+
+For a settled source message in the same active project, inspect `available_images` in `get_project_chats` (with chat_id), `await_chat_message`, or the latest messages of `get_chat_group`. These are original image identities and metadata, not visual observations. Explicitly attach only the needed images when calling `send_chat_message`:
+
+```json
+{
+  "image_refs": [
+    {"chat_id":"SOURCE_CHAT_ID","message_id":"SOURCE_MESSAGE_ID","image_id":"EXACT_IMAGE_ID"}
+  ]
+}
+```
+
+Include the usual destination project/chat/message/node/model and task arguments. Up to four distinct images, 32 MiB combined original size. The destination worker receives the exact saved originals through its existing `read_image_quality` tool; start at preview, request high/original or an original-pixel PNG region when needed. A text-only orchestrator can delegate visual inspection without seeing pixels. Do not copy Base64 into task prompts, claim to see metadata-only images, invent IDs, or replay a capture to improve quality. Other chats do not receive access implicitly. Archived, deleted, unsettled or cross-project source messages are not valid grants. For now, create the destination chat first and use send_chat_message for image delegation rather than the group seed arguments. External Codex attachments must first be imported into Client; they are not automatically visible through MCP.

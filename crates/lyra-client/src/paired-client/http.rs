@@ -1269,6 +1269,7 @@ fn conversation_tools()->Vec<Value>{
     let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
     send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
     send["properties"]["thinking"]=thinking;
+    send["properties"]["image_refs"]=json!({"type":"array","maxItems":4,"description":"Explicit saved images from settled messages of this same project. Discover available_images via get_project_chats/await_chat_message. Each reference identifies its source chat, message and image. No base64 or paths. Target worker may request preview/high/original using read_image_quality.","items":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["chat_id","message_id","image_id"],"additionalProperties":false}});
     let mut resolve=message.clone();
     resolve["properties"]["inspection"]=json!({"type":"string","minLength":1,"maxLength":2000,"description":"Factual summary of actual inspection of files, partial changes and any external tool effects. Do not invent evidence."});
     resolve["required"].as_array_mut().unwrap().push(json!("inspection"));
@@ -1316,13 +1317,64 @@ struct MessageScope{client_project_id:String,chat_id:String,message_id:String,ti
 struct MessageResolution{client_project_id:String,chat_id:String,message_id:String,inspection:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>}
+struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegatedImageRef{chat_id:String,message_id:String,image_id:String}
+
+/// Export only validated image manifests, never tool payloads or base64.
+/// Worker output is reusable only after its execution has settled.
+fn message_image_assets(turn:&Value)->Vec<crate::pi_runner::media_store::ImageAsset>{
+    use crate::pi_runner::media_store::ImageAsset;
+    let mut assets=Vec::new();
+    let mut seen=std::collections::BTreeSet::new();
+    let attachments=turn["image_attachments"].as_array().into_iter().flatten();
+    let captures=turn["ui_tools"].as_array().into_iter().flatten()
+        .filter(|row|matches!(row["name"].as_str(),Some("read"|"call_mcp_tool"))&&row["phase"]=="returned")
+        .flat_map(|row|row["image_assets"].as_array().into_iter().flatten());
+    for value in attachments.chain(captures){
+        if let Ok(asset)=serde_json::from_value::<ImageAsset>(value.clone()){
+            if asset.valid()&&seen.insert(asset.id().to_owned()){assets.push(asset);}
+        }
+    }
+    assets
+}
+fn settled_image_source(turn:&Value)->bool{
+    matches!(turn["status"].as_str(),Some("completed"|"failed"|"cancelled"|"incomplete"|"interrupted"|"blocked"))&&turn["summary_pending"]!=true
+}
+fn resolve_delegated_images(state:&StateData,project:&str,refs:&[DelegatedImageRef])->Result<Vec<crate::pi_runner::media_store::ImageAsset>,String>{
+    use crate::pi_runner::media_store;
+    if refs.len()>media_store::MAX_ATTACHMENTS{return Err("Too many delegated images".into())}
+    let mut assets=Vec::new();
+    for reference in refs{
+        // Resolve through exact visible conversation identities. Never accept
+        // a caller-supplied media manifest, raw path or a naked content hash.
+        let view=conversation_view(state,project,Some(&reference.chat_id)).map_err(|e|e.to_string())?;
+        ensure_active_chat(&view,&reference.chat_id).map_err(|e|e.to_string())?;
+        let source=view["turns"].as_array().into_iter().flatten()
+            .find(|t|t["request_id"]==reference.message_id&&settled_image_source(t))
+            .ok_or("Unknown or unsettled image source message")?;
+        let asset=message_image_assets(source).into_iter().find(|a|a.id()==reference.image_id)
+            .ok_or("Image not present in the specified source message")?;
+        assets.push(asset);
+    }
+    media_store::validate_delegated_images(&assets).map_err(|e|e.to_string())?;
+    for asset in &assets{
+        // Bound the complete manifest before reading any original bytes.
+        media_store::read_asset(&crate::data_directory(),project,asset.id()).map_err(|_|"Saved image unavailable or invalid")?;
+    }
+    Ok(assets)
+}
 
 fn known_project(state:&StateData,id:&str)->Result<(),String>{
     let (local,_)=state.projects.view();
     if local.as_array().into_iter().flatten().any(|p|p["id"]==id){Ok(())}else{Err("Unknown Client project".into())}
 }
 fn public_message(mut turn:Value,limit:usize)->Value{
+    if settled_image_source(&turn){
+        let assets=message_image_assets(&turn);
+        if !assets.is_empty(){turn["available_images"]=json!(assets.into_iter().take(32).collect::<Vec<_>>());}
+    }
     if let Some(row)=turn.as_object_mut(){
         if let Some(id)=row.remove("request_id"){row.insert("message_id".into(),id);}
         for key in ["task_id","batch_id","remote_project_id","remote_task_ids"]{row.remove(key);}
@@ -1342,6 +1394,22 @@ fn public_message(mut turn:Value,limit:usize)->Value{
         row.remove("summary_pending");
     }
     turn
+}
+#[test]
+fn public_message_exports_only_valid_settled_image_manifests(){
+    let id="a".repeat(64);
+    let asset=json!({"id":id,"mime_type":"image/png","byte_size":42});
+    let turn=json!({"request_id":"r","status":"completed","image_attachments":[asset.clone()],"ui_tools":[
+        {"name":"call_mcp_tool","phase":"returned","image_assets":[asset.clone(),{"id":"bad","mime_type":"image/png","byte_size":42}],"result":"private data"},
+        {"name":"read","phase":"returned","image_assets":[{"id":"b".repeat(64),"mime_type":"image/jpeg","byte_size":24}]}
+    ]});
+    let public=public_message(turn.clone(),8000);
+    assert_eq!(public["available_images"].as_array().unwrap().len(),2);
+    assert_eq!(public["available_images"][0],asset);
+    assert!(public.get("ui_tools").is_none());
+    assert!(!public.to_string().contains("private data"));
+    let mut running=turn;running["status"]=json!("running");
+    assert!(public_message(running,8000).get("available_images").is_none());
 }
 #[test]
 fn public_message_does_not_export_human_report(){
@@ -1555,7 +1623,13 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                 let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
                 let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
                 let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
-                state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
+                if send.image_refs.is_empty(){
+                    state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
+                }else{
+                    state.projects.check_approved(&send.client_project_id).map_err(|e|e.to_string())?;
+                    let assets=resolve_delegated_images(state,&send.client_project_id,&send.image_refs)?;
+                    state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
+                }
                 message_state(state,&MessageScope{client_project_id:send.client_project_id,chat_id:send.chat_id,message_id:send.message_id,timeout_seconds:None})
             },
             "await_chat_message"=>{
