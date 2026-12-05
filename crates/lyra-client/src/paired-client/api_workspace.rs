@@ -1,5 +1,5 @@
 //! Project tools are local capabilities, not server-controlled permissions.
-//! Native checks are opt-in, local Pi only, owner-approved and sandboxed.
+//! Native terminal access is provider-independent, owner-authorized and sandboxed on Client.
 use std::{collections::{BTreeMap,BTreeSet},io,path::{Component,Path,PathBuf},sync::{Arc,atomic::AtomicBool}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -47,7 +47,7 @@ impl Access{
         let (admission,root,guard)=if super::webui_session::webui_node(api){projects.webui_work_access(&scope.project_id,api)?}else{projects.api_access(&scope.project_id,api)?};
         let lease=queue.admit_assignment_workspace(task,api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
-        let permissions=projects.permissions_for(&scope.project_id,&admission)?.without_terminal();
+        let permissions=projects.permissions_for(&scope.project_id,&admission)?;
         Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),group:None})
     }
     pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,task:&str,node:&str,scope:&Scope)->io::Result<Self>{
@@ -65,11 +65,11 @@ impl Access{
     /// Called only on a blocking worker, so guarded file operations and
     /// owner MCP approval cannot block the Client's async server reactor.
     pub(super) fn run_pi(self,runtime:&lyra_workspace::pi_runtime::Runtime,handle:lyra_protocol::client_link::Handle,
-        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&Arc<AtomicBool>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
         self.run_pi_target(runtime,super::pi_broker::Target::Compute(handle),project,model,prompt,thinking,stop,publish,on_finish)
     }
     pub(super) fn run_pi_target(self,runtime:&lyra_workspace::pi_runtime::Runtime,target:super::pi_broker::Target,
-        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&AtomicBool,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
+        project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&Arc<AtomicBool>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
         use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
         let code_mode=!review&&crate::agent_settings::current()?.code_mode_enabled();
@@ -87,7 +87,8 @@ impl Access{
             Target::Api(profile)=>profile.pi_context_tokens,
             Target::Webui(reservation)=>reservation.pi_context_tokens(model),
         };
-        let permissions=if workspace_link.is_some(){self.permissions}else{self.permissions.without_terminal()};
+        // The inference link is optional; it is not the authority for local tools.
+        let permissions=self.permissions;
         let terminal_scope=TerminalScope{project:project.to_owned(),group:self.group.as_ref().map(|(_,_,group)|group.clone()),task:self.task};
         node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),permissions,terminal_scope,|workspace|{
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
@@ -111,7 +112,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete},
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete},
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;

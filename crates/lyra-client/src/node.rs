@@ -38,7 +38,7 @@ pub(super) struct Workspace<'a> {
     terminal_scope:super::workspace_policy::TerminalScope,
     terminal: Option<super::terminal_session::Terminal>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
-    disconnected: &'a std::sync::atomic::AtomicBool,
+    disconnected: &'a Arc<std::sync::atomic::AtomicBool>,
     admission: &'a super::node_access::Admission,
     mode: Option<bool>, // Some(true) = review, immutable after negotiation
     agent_context:Option<super::agent_settings::RunContext>,
@@ -90,7 +90,7 @@ impl Workspace<'_> {
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
-                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned(),workspace_writable)?);
+                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned(),self.disconnected.clone(),workspace_writable)?);
             }
             let owned=self.claims.as_ref().ok_or_else(||invalid("Workspace sealed"))?.owned_paths();
             if workspace_writable{self.versions.invalidate_reads();}
@@ -521,26 +521,25 @@ fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Resul
 /// captured with the pinned workspace grant. A peer cannot set it.
 pub(super) fn with_pi_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
-    lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
+    lease:Arc<ProjectLease>,stop:&Arc<std::sync::atomic::AtomicBool>,review:bool,
     compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,compute,if compute.is_some(){permissions}else{permissions.without_terminal()},terminal_scope,run)
+    with_local_workspace(root,pinned,admission,lease,stop,review,compute,permissions,terminal_scope,run)
 }
 fn with_local_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
-    lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
+    lease:Arc<ProjectLease>,stop:&Arc<std::sync::atomic::AtomicBool>,review:bool,
     compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
     admission.check()?;check_compute(compute)?;
     if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
-    let native_backend=if permissions.terminal.available(){
-        super::sandbox::Policy::new(root,Vec::new())?;
-        Some(super::sandbox::backend()?)
-    }else{None};
+    let native_backend=permissions.native_backend(super::sandbox::backend);
+    // Missing native isolation disables native tools, not guarded file Work.
+    // Launch still revalidates the native policy, pinned directory and grant.
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
         native_backend,permissions,terminal_scope,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};

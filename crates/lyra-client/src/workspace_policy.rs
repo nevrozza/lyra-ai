@@ -37,8 +37,11 @@ impl Permissions {
             _=>true,
         }
     }
-    pub(super) fn without_terminal(mut self)->Self {
-        self.terminal=TerminalMode::Disabled;self
+    /// The local OS backend and owner policy, not the inference provider,
+    /// determine whether the capability may be advertised. Fail closed.
+    pub(super) fn native_backend(self,probe:impl FnOnce()->std::io::Result<&'static str>)->Option<&'static str>{
+        if !self.terminal.available(){return None}
+        probe().ok()
     }
 }
 #[derive(Clone, Debug)]
@@ -72,7 +75,16 @@ mod tests {
         p.file_delete=false;assert!(!p.terminal_writable(false));p.file_delete=true;
         p.file_write=false;assert!(!p.terminal_writable(false));p.file_write=true;
         p.terminal_root_approved=false;assert!(!p.terminal_writable(false));p.terminal_root_approved=true;
-        assert!(!p.without_terminal().terminal_writable(false));
+        p.terminal=TerminalMode::Disabled;assert!(!p.terminal_writable(false));
+    }
+    #[test]fn terminal_capability_depends_on_owner_and_local_backend_only(){
+        for mode in [TerminalMode::Disabled,TerminalMode::AskUser,TerminalMode::AskOrchestrator,TerminalMode::Sandbox]{
+            let p=Permissions{terminal:mode,file_write:true,file_delete:true,terminal_root_approved:true};
+            let mut probed=false;
+            assert_eq!(p.native_backend(||{probed=true;Ok("local-sandbox")}),mode.available().then_some("local-sandbox"));
+            assert_eq!(probed,mode.available());
+            assert_eq!(p.native_backend(||Err(std::io::Error::other("no OS sandbox"))),None);
+        }
     }
     #[test]fn file_locks_are_independent_but_delete_requires_write(){
         let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true};
