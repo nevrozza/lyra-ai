@@ -227,6 +227,48 @@ impl Root {
         Err(denied("Native remote workspace checks require the Unix sandbox"))
     }
 
+    // Test-only broker primitive. Open an EXISTING regular file in a
+    // selected root, without changing its ACL or integrity label. Retain
+    // non-share-delete ancestor handles and exclude other writers/deleters
+    // while the capability is live. This is not a general shell mount.
+    #[cfg(all(windows,test))]
+    pub(crate) fn pin_existing_write_fixture(&self,relative:&Path)->io::Result<WindowsWriteFixture>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+        self.check()?;
+        let target=self.resolve(relative,false)?;
+        let parent=target.parent().ok_or_else(||denied("Missing write capability parent"))?;
+        let parent=parent.strip_prefix(&self.path).map_err(|_|denied("Write capability outside root"))?;
+        let mut path=self.path.clone();
+        let mut directories=Vec::new();
+        let pin_dir=|path:&Path|->io::Result<fs::File>{
+            let handle=fs::OpenOptions::new().read(true).share_mode(3)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+            check_handle(&handle,&self.handle)?;
+            if !handle.metadata()?.is_dir()||windows_final_path(&handle)?!=path{
+                return Err(denied("Write capability directory changed"))
+            }
+            Ok(handle)
+        };
+        let root=pin_dir(&path)?;
+        if !same_identity(&root,&self.handle)?{return Err(denied("Write capability root changed"))}
+        directories.push(root);
+        for component in parent.components(){
+            path.push(component);
+            directories.push(pin_dir(&path)?);
+        }
+        // OPEN_EXISTING only. No truncate/create, no pathname-based mutation.
+        let file=fs::OpenOptions::new().read(true).write(true).share_mode(1)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&target)?;
+        check_handle(&file,&self.handle)?;
+        if !file.metadata()?.is_file()||windows_final_path(&file)?!=target{
+            return Err(denied("Write capability target changed"))
+        }
+        self.check()?;
+        if self.resolve(relative,false)?!=target{return Err(denied("Write capability path changed"))}
+        Ok(WindowsWriteFixture{file,_directories:directories})
+    }
+
     #[cfg(windows)]
     pub(crate) fn delete_entry(&self,relative:&Path,directory:bool,expected:Option<&[u8]>,limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
@@ -276,6 +318,24 @@ impl Root {
         self.check()?;
         Ok((target, bytes))
     }
+}
+
+
+#[cfg(all(windows,test))]
+pub(crate) struct WindowsWriteFixture{
+    pub(crate) file:fs::File,
+    _directories:Vec<fs::File>,
+}
+
+#[cfg(all(windows,test))]
+fn windows_final_path(file:&fs::File)->io::Result<PathBuf>{
+    use std::{ffi::OsString,os::windows::{ffi::OsStringExt,io::AsRawHandle}};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buffer=vec![0u16;32768];
+    let length=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),buffer.as_mut_ptr(),buffer.len() as u32,0)};
+    if length==0{return Err(io::Error::last_os_error())}
+    if length as usize>=buffer.len(){return Err(denied("Write capability path too long"))}
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..length as usize])))
 }
 
 fn open_directory(path: &Path) -> io::Result<fs::File> {
