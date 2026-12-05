@@ -42,6 +42,19 @@ mod orchestrator;
 type Shared = Arc<StateData>;
 type ApiError = (StatusCode, String);
 
+/// Startup only: called before controllers, queue runner and HTTP handlers.
+pub(super) fn cleanup_media(base:&std::path::Path,queue:&task_queue::Queue,chats:&super::text_chats::Chats)->std::io::Result<crate::pi_runner::media_store::CleanupReport>{
+    use crate::pi_runner::media_store;
+    media_store::prune_at_startup(base,std::time::SystemTime::now(),|projects|{
+        let mut refs=media_store::MediaReferences::new();
+        queue.mark_media_references(projects,&mut refs)?;
+        chats.mark_media_references(projects,&mut refs)?;
+        orchestrator::mark_media_references(base,projects,&mut refs)?;
+        Ok(refs)
+    })
+}
+
+
 fn failed(error: impl ToString) -> ApiError { (StatusCode::BAD_REQUEST, error.to_string()) }
 
 mod react_assets {
