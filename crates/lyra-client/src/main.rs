@@ -418,7 +418,14 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let browser_auth = lyra_protocol::client_store::BrowserAuth::open(&data.join("auth")).map_err(|e|startup_error("Browser credential store",e))?;
     let owner = owner_http::Owner::with_browser_auth(listener.local_addr()?, browser_auth)?;
     let queue = Arc::new(task_queue::Queue::open(&data.join("projects")).map_err(|e|startup_error("Task queue",e))?);
-    let text_chats = Arc::new(text_chats::Chats::open(&data.join("projects")).map_err(|e|startup_error("Chat store",e))?);
+    let text_chats = Arc::new(text_chats::Chats::open_with_media(&data.join("projects"),&data).map_err(|e|startup_error("Chat store",e))?);
+    // The slot credential locks exclude other Client processes. No workers
+    // or HTTP handlers are running yet, so marking cannot race admission.
+    match http::cleanup_media(&data,&queue,&text_chats){
+        Ok(report) if report.removed>0=>eprintln!("Cleaned {} unused image assets ({} bytes)",report.removed,report.bytes),
+        Ok(_)=>{},
+        Err(error)=>eprintln!("Image cleanup skipped or incomplete: {error}"),
+    }
     let api_catalog = Arc::new(api_catalog::Catalog::open(&data.join("connections")).map_err(|e|startup_error("API catalog",e))?);
     let webui_session = Arc::new(webui_session::Session::open(&data.join("connections")).map_err(|e|startup_error("WebUI session store",e))?);
     let (stop, stop_rx) = watch::channel(false);
