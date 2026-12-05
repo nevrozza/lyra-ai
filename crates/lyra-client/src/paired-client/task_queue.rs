@@ -783,8 +783,17 @@ impl Queue {
         self.send_chat_with_images(input,authorized,context,role,&[],None)
     }
     pub(super) fn send_chat_with_images(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>)->io::Result<Value>{
+        let attachments=crate::pi_runner::media_store::attachment_manifest(images)?;
+        self.send_chat_with_manifest(input,authorized,context,role,attachments,images,media_base)
+    }
+    /// Called only by the orchestrator admission path after resolving exact
+    /// same-project source message references. No new bytes are uploaded.
+    pub(super) fn send_chat_with_image_refs(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>)->io::Result<Value>{
+        self.send_chat_with_manifest(input,authorized,context,role,attachments,&[],None)
+    }
+    fn send_chat_with_manifest(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>)->io::Result<Value>{
         use crate::pi_runner::media_store;
-        let attachments=media_store::attachment_manifest(images)?;
+        if attachments.len()>media_store::MAX_ATTACHMENTS{return Err(invalid("Too many Work image references"))}
         let thinking=input.thinking.clone();
         if !matches!(role,"implement"|"fix"|"review"){return Err(invalid("Invalid Work role"))}
         if !key(&input.request_id)||!chat_prompt(&input.prompt)||!node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid local chat request"))}
@@ -808,7 +817,7 @@ impl Queue {
             let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
             let mut prompt=if let Some(context)=context{context.work_prompt(&input.prompt)?}else{effective_prompt(d,c,&input.prompt)?};
             if !attachments.is_empty(){
-                prompt.push_str("\n\nOwner attached images to this message. Inspect them before responding using read_image_quality with quality preview (or high/original when necessary). These are saved originals, not paths; never claim to have seen pixels unless the tool delivers them. Attachment IDs in user order: ");
+                prompt.push_str("\n\nImages were explicitly attached to this message by the owner or orchestrator. Inspect them before responding using read_image_quality with quality preview (or high/original when necessary). These are saved originals, not paths; never claim to have seen pixels unless the tool delivers them. Attachment IDs in user order: ");
                 prompt.push_str(&attachments.iter().map(|a|a.id()).collect::<Vec<_>>().join(", "));
             }
             let batch_id=format!("{CHAT_PREFIX}{}",random_id()?);
