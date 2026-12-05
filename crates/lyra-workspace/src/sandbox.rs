@@ -98,7 +98,10 @@ pub fn publication_address_valid(address:std::net::Ipv4Addr)->bool{
     address==std::net::Ipv4Addr::LOCALHOST||address.is_private()
 }
 pub fn publication_available()->bool{
-    isolated_network_available()&&Path::new("/usr/bin/python3").is_file()
+    #[cfg(target_os="macos")]
+    {isolated_network_available()&&macos_python().is_ok()}
+    #[cfg(not(target_os="macos"))]
+    {isolated_network_available()&&Path::new("/usr/bin/python3").is_file()}
 }
 /// Tool presence alone is insufficient on distributions restricting user
 /// namespaces (e.g. Ubuntu AppArmor). Probe the actual namespace/firewall
@@ -445,7 +448,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
         .kill_on_drop(true);
     #[cfg(target_os="macos")]
     if let Some(dir)=socket_dir{
-        command.env("LYRA_LOCAL_SOCKET_DIR",dir);
+        command.env("LYRA_LOCAL_SOCKET_DIR",dir).env("LYRA_LOCAL_PYTHON",macos_python()?);
         if let Some(publication)=policy.publication{
             command.env("LYRA_LOCAL_SOCKET",dir.join(format!("port-{}.sock",publication.port)));
         }
@@ -506,6 +509,17 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     Ok(Prepared { command, #[cfg(any(target_os="linux",target_os="macos"))] bridge, #[cfg(target_os="macos")] _proxy:proxy, #[cfg(target_os="macos")] _local_sockets:local_sockets, _scratch: scratch })
 }
 
+#[cfg(target_os="macos")]
+fn macos_python()->io::Result<PathBuf>{
+    // Resolve only fixed system/toolchain locations, never project PATH.
+    for path in ["/opt/homebrew/bin/python3","/usr/bin/python3"]{
+        if let Ok(p)=Path::new(path).canonicalize(){
+            if p.is_file()&&(p.starts_with("/opt/homebrew")||p.starts_with("/usr/bin")||p.starts_with("/Library/Developer")){return Ok(p)}
+        }
+    }
+    Err(denied("No supported Python 3 for native local socket relay"))
+}
+
 // Darwin sockaddr_un has a short fixed path limit. Use a fresh private
 // directory under the canonical system temporary directory, never the
 // workspace, and never permit the workload to access its parent broadly.
@@ -529,14 +543,16 @@ fn macos_local_available()->bool{
             std::os::unix::fs::symlink(&host_path,local.path().join("alias.sock"))?;
             let scratch=tempfile::tempdir()?;
             let scratch_path=scratch.path().canonicalize()?;
-            let script=r#"/usr/bin/python3 -I -S - <<'PY'
+            let script=r#""$LYRA_PROBE_PYTHON" -I -S - <<'PY'
 import os, socket
 def denied(address, family):
-    with socket.socket(family, socket.SOCK_STREAM) as s:
-        s.settimeout(1)
-        try: s.connect(address)
-        except OSError: return
-        raise RuntimeError('outside socket was reachable')
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(address)
+    except OSError:
+        return
+    raise RuntimeError('outside socket was reachable')
 root=os.environ['LYRA_LOCAL_SOCKET_DIR']
 path=os.path.join(root,'probe.sock')
 with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
@@ -557,6 +573,7 @@ PY"#;
             let mut command=platform_command(&scratch_path,&scratch_path,script,&[],&[],false,true,None,false,None,None,Some(local.path()))?.into_std();
             command.current_dir(&scratch_path).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("HOME",&scratch_path).env("TMPDIR",&scratch_path)
+                .env("LYRA_PROBE_PYTHON",macos_python()?)
                 .env("LYRA_LOCAL_SOCKET_DIR",local.path()).env("LYRA_PROBE_HOST_SOCKET",&host_path)
                 .env("LYRA_PROBE_TCP_PORT",tcp.local_addr()?.port().to_string())
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -684,7 +701,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     }
     if let Some(publication)=publication{
         let target=socket_dir.ok_or_else(||denied("Missing local socket directory"))?.join(format!("port-{}.sock",publication.port));
-        command.args(["/usr/bin/python3","-I","-S","-c",include_str!("terminal_port_relay.py"),"unix"])
+        command.arg(macos_python()?).args(["-I","-S","-c",include_str!("terminal_port_relay.py"),"unix"])
             .arg(scratch).arg(target).arg(script);
     }else{command.args(["/bin/sh", "-c", script]);}
     Ok(command)
