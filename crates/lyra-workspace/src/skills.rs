@@ -148,6 +148,18 @@ impl Store {
     }
 
     pub fn upload(&self, files: Vec<UploadedFile>) -> Result<Skill, HttpError> {
+        self.upload_package(files, None, None)
+    }
+
+    pub fn update_upload(&self, name: &str, files: Vec<UploadedFile>) -> Result<Skill, HttpError> {
+        self.upload_package(files, Some(name), Some(name))
+    }
+
+    pub fn upload_named(&self, name: &str, files: Vec<UploadedFile>) -> Result<Skill, HttpError> {
+        self.upload_package(files, Some(name), None)
+    }
+
+    fn upload_package(&self, files: Vec<UploadedFile>, expected_name: Option<&str>, replacement: Option<&str>) -> Result<Skill, HttpError> {
         let _guard = self.lock.lock().expect("skill store lock");
         if files.is_empty() || files.len() > 2048 {
             return Err(source_error(invalid("Выберите от 1 до 2048 файлов.")));
@@ -176,6 +188,30 @@ impl Store {
         let mut skill = manifest(&package).map_err(source_error)?;
         skill.package_files = Some(count);
         skill.package_bytes = Some((UPLOAD_LIMIT - remaining) as u64);
+        if expected_name.is_some_and(|name| name != skill.name) {
+            return Err((StatusCode::BAD_REQUEST, "Skill manifest name does not match request".into()));
+        }
+        if let Some(name) = replacement {
+            if is_builtin(name) || skill.name != name {
+                return Err((StatusCode::BAD_REQUEST, "Cannot replace built-in skill or change manifest name".into()));
+            }
+            let (target, _) = self.installed_skill(name)?;
+            let state = self.state().map_err(storage_error)?;
+            let backup = staging.path().join("previous");
+            fs::rename(&target, &backup).map_err(storage_error)?;
+            if let Err(error) = fs::rename(&package, &target) {
+                if fs::rename(&backup, &target).is_err() {
+                    // Preserve the original package for manual recovery.
+                    std::mem::forget(staging);
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, "Skill update failed; original retained in staging".into()));
+                }
+                return Err(storage_error(error));
+            }
+            skill.enabled = !state.disabled.contains(name);
+            skill.role_template = false;
+            skill.builtin = false;
+            return Ok(skill);
+        }
         self.publish(&root, &package, skill)
     }
 

@@ -8,6 +8,7 @@ import { QueryState } from '../components/QueryState';
 import { Dialog } from '../components/Dialog';
 import { Switch } from '../components/Switch';
 import { McpServerForm } from '../components/McpServerForm';
+import { AgentToolRequests } from '../components/AgentToolRequests';
 const endpoint='/settings/mcp-servers';
 type Editor={base:McpConfig;etag:string;text:string;name:string;oldName?:string;raw:boolean;review?:boolean};
 type Probe={name:string;tools:{name:string;exposed:boolean}[];exposed:number;note:string};
@@ -66,6 +67,7 @@ export function McpServers(){
   const servers=Object.entries(config?.mcpServers??{});
   const filtered=servers.filter(([,server])=>filter==='all'||(server.enabled!==false)===(filter==='enabled'));
   return <CollapsiblePanel name="mcp-servers-title" title="Серверы MCP" className="tool-panel" bodyClass="mcp-servers-body" actions={<button className="unload settings-add" disabled={!writable} onClick={()=>edit()}>＋ Добавить</button>}>
+      <AgentToolRequests kind="mcp"/>
       <QueryState data={config} pending={query.isPending} error={query.error}>
         {config&&!denied&&online&&<>
           <div className="settings-summary"><span>{servers.filter(([,s])=>s.enabled!==false).length} из {servers.length} включены</span><span className="settings-summary-dot" aria-hidden="true"/></div>
