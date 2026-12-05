@@ -2020,8 +2020,52 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     }
     assert_eq!(acl_paths.each_ref().map(|path|recovery::fixture_object_snapshot(path).unwrap()),acl_before);
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
-    // Discard the copies, do not synchronize their output into originals.
-    // Every run_cmd job has already been stopped and dropped.
+    // Every run_cmd job has already been stopped and dropped. Intake
+    // output via the guarded snapshot again, not a recursive blind copy.
+    // Remove only the fixed test's known control script; all remaining
+    // output (including probe files) is part of the preview.
+    fs::remove_file(&script).unwrap();
+    let stage_roots=staged.each_ref().map(|path|Root::capture(&path.canonicalize().unwrap()).unwrap());
+    let results=stage_roots.each_ref().map(|root|root.stage_snapshot_fixture().unwrap());
+    use crate::windows_stage_plan::{plan,Entry};
+    let changes=plan(&originals,&results,&originals).unwrap();
+    let has=|root:usize,path:&str,before:Option<Entry>,after:Option<Entry>|{
+        changes.iter().any(|c|c.root==root&&c.path==Path::new(path)&&c.before==before&&c.after==after)
+    };
+    assert!(changes.iter().any(|c|c.root==0&&c.path==Path::new("nested/data.txt")
+        &&c.before==Some(Entry::File(b"first".to_vec()))
+        &&c.after.as_ref().is_some_and(|e|matches!(e,Entry::File(b) if b.starts_with(b"changed")))));
+    assert!(has(0,"empty",Some(Entry::Directory),None));
+    assert!(has(1,"nested/keep.txt",Some(Entry::File(b"keep".to_vec())),None));
+    assert!(has(0,"generated",None,Some(Entry::Directory)));
+    assert!(has(0,"generated/moved.txt",None,Some(Entry::File(b"first".to_vec()))));
+    assert!(changes.iter().any(|c|c.root==1&&c.path==Path::new("generated/result.txt")&&c.before.is_none()));
+    // A real unrelated host edit is preserved by the same plan.
+    fs::write(second.join("nested/data.txt"),b"user edit").unwrap();
+    let live=roots.each_ref().map(|root|root.stage_snapshot_fixture().unwrap());
+    assert_eq!(plan(&originals,&results,&live).unwrap(),changes);
+    // A real edit to the file changed by the command blocks the entire
+    // multi-root plan. A concurrent new child of a removed directory
+    // blocks it too; no partial apply is performed in either case.
+    fs::write(first.join("nested/data.txt"),b"conflicting user edit").unwrap();
+    let live=roots.each_ref().map(|root|root.stage_snapshot_fixture().unwrap());
+    assert!(plan(&originals,&results,&live).unwrap_err().to_string().contains("Concurrent project conflict"));
+    fs::write(first.join("nested/data.txt"),b"first").unwrap();
+    fs::write(first.join("empty/user.txt"),b"new user file").unwrap();
+    let live=roots.each_ref().map(|root|root.stage_snapshot_fixture().unwrap());
+    assert!(plan(&originals,&results,&live).unwrap_err().to_string().contains("Concurrent project conflict"));
+    assert_eq!(fs::read(first.join("empty/user.txt")).unwrap(),b"new user file");
+    assert_eq!(fs::read(second.join("nested/data.txt")).unwrap(),b"user edit");
+    assert!(!first.join("generated").exists());
+    assert_eq!(fs::read(second.join("nested/keep.txt")).unwrap(),b"keep");
+    // Reject a hostile output alias before it reaches the planner.
+    let output_alias=staged[0].join("output-alias.txt");
+    fs::hard_link(&outside,&output_alias).unwrap();
+    assert!(stage_roots[0].stage_snapshot_fixture().is_err());
+    fs::remove_file(output_alias).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(),b"outside");
+    drop(stage_roots);
+    // Discard copies; the plan never authorizes or applies a mutation.
     for root in &staged{fs::remove_dir_all(root).unwrap();}
     assert!(staged.iter().all(|root|!root.exists()));
 }
