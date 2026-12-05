@@ -102,3 +102,12 @@ test('missing resizer falls back honestly without violating the selected budget'
  assert.equal(large.length,1);
  assert.equal(metadata(large).delivery,'omitted');
 });
+
+test('text-only model receives honest omission metadata and no pixels',async()=>{
+ const result={ok:true,image:ORIGINAL,mime:'image/png',lyra_image_id:IMAGE_ID,lyra_quality:'original'};
+ const blocks=await guardedQualityContent('read_image_quality',result,()=>{throw Error('must not decode')},false);
+ assert.equal(blocks.length,1);
+ assert.equal(metadata(blocks).image_id,IMAGE_ID);
+ assert.equal(metadata(blocks).delivery,'omitted');
+ assert.match(metadata(blocks).reason,/text only/);
+});
