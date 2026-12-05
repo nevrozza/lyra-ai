@@ -23,15 +23,19 @@ import {modelLabel,thinkingModeLabel} from '../state/model-label';
 import type {Status} from './types';
 import {projectTargets,externalTargetReasons} from './project-targets';
 import {CreateProjectDialog,ProjectSettingsDialog} from './Projects';
+import {WorkImages} from '../components/WorkImages';
+import type {WorkImageAsset} from '../api/types';
+import {WorkAttachmentDraft} from './WorkAttachmentDraft';
+import {checkAttachments,encodeAttachment,type DraftImage} from './work-attachments';
 
 type Mode='chat'|'work';
 type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned'};
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{creation_order?:number;archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={creation_order?:number;id:string;name:string;parallel:boolean;archived?:boolean};
-type Turn={mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type Turn={image_attachments?:WorkImageAsset[];mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
-type Draft={text:string;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
+type Draft={text:string;images?:DraftImage[];mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
 type ThinkingInfo={options:(boolean|string)[];default?:boolean|string|null;capability?:string;residual_reasoning?:boolean};
 const modeName=(value:boolean|string)=>typeof value==='boolean'?(value?'on':'off'):value;
@@ -97,6 +101,8 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const draftKey=id+'/'+(chatId??'');
  const draft=drafts[draftKey]??empty;
  const mode=draft.mode??chat?.mode??selection?.mode??'work';
+ const images=draft.images??[];
+ const prompt=draft.text.trim()?draft.text:images.length?'Посмотри на вложенные изображения.':'';
  const patch=(change:Partial<Draft>)=>setDrafts(old=>({...old,[draftKey]:{...(old[draftKey]??empty),...change}}));
  const targets=projectTargets(status,id,mode).filter(n=>mode==='work'||n.textStream);
  const node=targets.find(n=>n.id===draft.node);
@@ -177,18 +183,31 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   }catch(e){if(e instanceof ApiError&&e.status>=400&&e.status<500)createAttempt.current=null;setError(e instanceof Error?e.message:String(e));}
   finally{lock.current=false;setPending(false);}
  }
+ function addImages(files:File[]){
+  if(!files.length||mode!=='work'||pending||busy||groupBusy||draft.request||lock.current)return;
+  // Functional update prevents rapid paste/drop events from losing files.
+  const additions=files.map(file=>({id:uuid(),file}));
+  setDrafts(old=>{
+   const current=old[draftKey]??empty;
+   if(current.request)return old;
+   const next=[...(current.images??[]),...additions];
+   const error=checkAttachments(next.map(image=>image.file));
+   return {...old,[draftKey]:error?{...current,error}:{...current,images:next,error:undefined}};
+  });
+ }
  async function send(){
-  if(!writable||!chatId||!node||!draft.text.trim()||lock.current||!thinkingReady)return;
-  const fields={project_id:id,chat_id:chatId,node_id:node.id,model,prompt:draft.text,...(thinking?{thinking}:{})};
-  const fingerprint=JSON.stringify({mode,...fields});
+  if(!writable||!chatId||!node||!prompt||lock.current||!thinkingReady||mode!=='work'&&images.length)return;
+  const fields={project_id:id,chat_id:chatId,node_id:node.id,model,prompt,...(thinking?{thinking}:{})};
+  const fingerprint=JSON.stringify({mode,...fields,images:images.map(image=>image.id)});
   if(draft.request&&draft.request.fingerprint!==fingerprint){patch({error:'Исход предыдущей отправки неизвестен. Повтори исходное сообщение с той же нодой и моделью или проверь историю.'});return;}
   lock.current=true;setPending(true);
   const request_id=draft.request?.id??uuid();
   try{
-   if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение, недавний текст диалога и глобальный AGENTS.md выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, историю, глобальные инструкции, выбранные скиллы и необходимые данные проекта внешнему API? В режиме Work нода может изменять файлы.'))return;
+   if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение, недавний текст диалога и глобальный AGENTS.md выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, историю, глобальные инструкции, выбранные скиллы и необходимые данные проекта и прикреплённые изображения внешнему API? В режиме Work нода может изменять файлы.'))return;
+   const encoded=await Promise.all(images.map(image=>encodeAttachment(image.file)));
    follow.current=true;setFollowing(true);patch({request:{id:request_id,fingerprint},error:undefined});
-   const result=await clientRequest<ChatView>('/local/project-chat',{action:mode==='chat'?'send_text':'send',input:{...fields,request_id}});
-   clientQueries.setQueryData(key,result);patch({text:'',request:undefined,error:undefined});
+   const result=encoded.length?await clientRequest<ChatView>('/local/work-send-images',{input:{...fields,request_id},images:encoded}):await clientRequest<ChatView>('/local/project-chat',{action:mode==='chat'?'send_text':'send',input:{...fields,request_id}});
+   clientQueries.setQueryData(key,result);patch({text:'',images:[],request:undefined,error:undefined});
    void clientQueries.invalidateQueries({queryKey:['client-owner','status']});
   }catch(e){const rejected=e instanceof ApiError&&e.status>=400&&e.status<500;patch({request:rejected?undefined:{id:request_id,fingerprint},error:(e instanceof Error?e.message:String(e))+(rejected?'':' · Повтор исходного сообщения использует тот же ID.')});}
   finally{lock.current=false;setPending(false);void query.refetch();}
@@ -286,6 +305,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        const liveTools=ordered?undefined:fallbackLiveTools.length?fallbackLiveTools:t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}));
        return <Fragment key={t.request_id}>
         <HistoryMessage id={t.request_id+':user'} message={{role:'user',text:t.prompt}}/>
+        {!!t.image_attachments?.length&&t.task_id&&<div className="work-user-images"><WorkImages scope={{project_id:id,task_id:t.task_id}} assets={t.image_attachments}/></div>}
         {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
         {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||(t.summary_pending?undefined:t.text)||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
          (showReportFallback||(!ordered&&!!t.reasoning))&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:reportText,thinking:t.reasoning,model:t.model}} labels={labelsForModel}/>}
@@ -305,7 +325,10 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
     </div>
      {archiveView&&chat&&<p className="compute-archive-notice secondary">Архивный чат · только чтение</p>}
-    {chat&&!archiveView&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}>
+    {chat&&!archiveView&&<form className="react-composer" onSubmit={e=>{e.preventDefault();void send();}}
+     onPaste={e=>{if(mode!=='work'||pending||busy||groupBusy||draft.request)return;const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();addImages(files);}}}
+     onDragOver={e=>{if(mode==='work'&&e.dataTransfer.types.includes('Files')){e.preventDefault();e.dataTransfer.dropEffect=pending||busy||groupBusy||draft.request?'none':'copy';}}}
+     onDrop={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();addImages(Array.from(e.dataTransfer.files));}}}>
      {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
      {execution&&!stoppingComposer?<ActiveChatInput disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.mode==='work'&&execution.status==='running'&&execution.remote_project_id!=null)}
        onStop={active?.request_id===execution.request_id?()=>void stop():execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)?()=>void resolveWork(execution):undefined}
@@ -317,7 +340,10 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
      {stoppingComposer&&<p className="secondary" role="status">Останавливаем выполнение… {executionThinking&&executionThinking+' · '}Отправка станет доступна после завершения остановки.</p>}
      {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}
      {draft.node&&!node&&targets.length>0&&<p className="secondary">Выбранная нода недоступна. Выбери другого исполнителя вручную.</p>}
-     <ChatInputBox value={draft.text} maxLength={4000} disabled={pending&&!stoppingComposer} placeholder={mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={text=>patch({text})} onSend={()=>void send()} showSend={stoppingComposer||(!busy&&!groupBusy)} canSend={writable&&thinkingReady&&!!draft.text.trim()} controls={<div className="client-composer-model"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={!status||query.isError||pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model,thinking:undefined})} onSettings={()=>setSettings(id)}/>
+     {(mode==='work'||images.length>0)&&<WorkAttachmentDraft images={images} disabled={pending||busy||groupBusy||!!draft.request} onAdd={addImages} onRemove={imageId=>patch({images:images.filter(image=>image.id!==imageId),error:undefined})}/>}
+     {mode==='chat'&&images.length>0&&<p className="secondary">Вложения пока доступны только в Work. Переключись в Work или убери изображения.</p>}
+     {mode==='work'&&images.length>0&&node&&model&&!status?.vision_models?.some(([n,m])=>n===node.id&&m===model)&&<p className="secondary">Для выбранной модели не включён Vision. Изображения сохранятся, но модель не увидит пиксели.</p>}
+     <ChatInputBox value={draft.text} maxLength={4000} disabled={pending&&!stoppingComposer} placeholder={mode==='work'?'Задача для Lyra…':'Спроси модель…'} onChange={text=>patch({text})} onSend={()=>void send()} showSend={stoppingComposer||(!busy&&!groupBusy)} canSend={writable&&thinkingReady&&!!prompt&&(mode==='work'||!images.length)} controls={<div className="client-composer-model"><ClientModelPicker targets={targets} unavailable={unavailableTargets} nodeId={node?.id} model={model} disabled={!status||query.isError||pending||busy||groupBusy||!!draft.request} onChange={(node,model)=>patch({node,model,thinking:undefined})} onSettings={()=>setSettings(id)}/>
        {!!thinkingOptions.length&&<CompactPopover label="Thinking" width={240} disabled={pending||busy||groupBusy||!!draft.request} button={<span>Thinking · {thinking?thinkingLabel(thinking):'Выбрать'}</span>}>{close=><div className="terminal-options">{residualThinking&&<p className="secondary">Даже none не отключает размышления полностью. Модель может сохранять короткий thinking при вызове инструментов.</p>}{thinkingOptions.map(value=><button type="button" key={value} aria-pressed={value===thinking} onClick={()=>{patch({thinking:value});close();}}><span>{thinkingLabel(value)}</span><span className="terminal-check" aria-hidden="true">✓</span></button>)}</div>}</CompactPopover>}
        {node?.kind==='compute'&&thinkingQuery.isError&&<button type="button" className="unload" onClick={()=>void thinkingQuery.refetch()}>Thinking: повторить проверку</button>}</div>}/>
      </>}

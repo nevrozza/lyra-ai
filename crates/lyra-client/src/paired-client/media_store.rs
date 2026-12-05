@@ -5,7 +5,7 @@
 //! Never evict referenced assets here.
 use std::{fs,io::{self,Write},path::Path,sync::Mutex};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use serde::Serialize;
+use serde::{Deserialize,Serialize};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
 
@@ -15,14 +15,15 @@ const MAX_PROJECT_IMAGES:usize=4096;
 const MAX_RESULT_IMAGES:usize=32;
 static WRITE_LOCK:Mutex<()>=Mutex::new(());
 
-#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
-pub(super) struct ImageAsset{
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageAsset{
     id:String,
     mime_type:String,
     byte_size:usize,
 }
 
-impl ImageAsset{pub(super) fn id(&self)->&str{&self.id}}
+impl ImageAsset{pub(crate) fn id(&self)->&str{&self.id}}
 
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
 fn hex_identity(value:&str,len:usize)->bool{
@@ -50,6 +51,40 @@ fn checked_file(path:&Path)->io::Result<fs::Metadata>{
     }
     Ok(metadata)
 }
+pub(crate) const MAX_ATTACHMENTS:usize=4;
+const MAX_ATTACHMENT_BYTES:usize=32*1024*1024;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UserImage{
+    mime_type:String,
+    data:String,
+}
+
+/// Compute the manifest without touching storage, so a duplicate request
+/// can be checked against its exact previously accepted attachments.
+pub(crate) fn attachment_manifest(images:&[UserImage])->io::Result<Vec<ImageAsset>>{
+    if images.len()>MAX_ATTACHMENTS{return Err(invalid("Too many image attachments"))}
+    let mut total=0usize;
+    let mut assets=Vec::with_capacity(images.len());
+    for image in images{
+        if image.data.len()>MAX_ATTACHMENT_BYTES.div_ceil(3)*4{return Err(invalid("Image attachment too large"))}
+        let bytes=STANDARD.decode(&image.data).map_err(|_|invalid("Invalid attachment base64"))?;
+        total=total.saturating_add(bytes.len());
+        if total>MAX_ATTACHMENT_BYTES||mime(&bytes)!=Some(image.mime_type.as_str()){
+            return Err(invalid("Invalid image attachment format or total size"))
+        }
+        assets.push(ImageAsset{id:format!("{:x}",Sha256::digest(&bytes)),mime_type:image.mime_type.clone(),byte_size:bytes.len()});
+    }
+    Ok(assets)
+}
+pub(crate) fn save_attachments(base:&Path,project:&str,images:&[UserImage])->io::Result<()>{
+    // Validate the entire batch before storing anything. A failed disk write
+    // can leave an unreferenced blob, never an admitted partial message.
+    attachment_manifest(images)?;
+    for image in images{store(base,project,&image.mime_type,&image.data)?;}
+    Ok(())
+}
+
 fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAsset>{
     if !hex_identity(project,32)||encoded.len()>MAX_IMAGE_BYTES.div_ceil(3)*4{
         return Err(invalid("Invalid media scope or oversized image"));
@@ -324,6 +359,18 @@ mod tests{
         assert!(quality_request(&json!({"image_id":id,"quality":"original","path":"other"})).is_none());
         assert!(quality_request(&json!({"image_id":"../image","quality":"original"})).is_none());
         assert!(quality_request(&json!({"image_id":id,"quality":"max"})).is_none());
+    }
+    #[test]
+    fn attachments_validate_before_storage_and_preserve_original_identity(){
+        let base=tempfile::tempdir().unwrap();
+        let image=UserImage{mime_type:"image/png".into(),data:PNG.into()};
+        let manifest=attachment_manifest(&[image]).unwrap();
+        assert_eq!(manifest.len(),1);
+        assert!(!base.path().join("media").exists());
+        let image=UserImage{mime_type:"image/png".into(),data:PNG.into()};
+        save_attachments(base.path(),PROJECT,&[image]).unwrap();
+        assert_eq!(read_asset(base.path(),PROJECT,manifest[0].id()).unwrap().1,STANDARD.decode(PNG).unwrap());
+        assert!(attachment_manifest(&[UserImage{mime_type:"image/jpeg".into(),data:PNG.into()}]).is_err());
     }
     #[test]
     fn original_pixel_regions_require_exact_bounded_integer_coordinates(){

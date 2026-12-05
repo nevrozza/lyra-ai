@@ -56,3 +56,9 @@ test('vision override is exact owner POST only',()=>{
  assert.equal(clientPathAllowed('/local/agents/vision-model',false),false);
  assert.equal(clientPathAllowed('/local/agents/vision-model?model=x',true),false);
 });
+
+test('image attachment send is an exact owner POST',()=>{
+ assert.equal(clientPathAllowed('/local/work-send-images',true),true);
+ assert.equal(clientPathAllowed('/local/work-send-images',false),false);
+ assert.equal(clientPathAllowed('/local/work-send-images?project=x',true),false);
+});
