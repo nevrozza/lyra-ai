@@ -105,6 +105,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
+        .route("/local/api-connections/key",post(set_api_key))
+        .route("/local/connection-hints",post(connection_hint_action))
         .route("/local/api-connections/pi-context",post(set_api_pi_context))
         .route("/local/api-connections/concurrency",post(set_api_concurrency))
         .route("/local/api-connections/probe",post(probe_api_connection))
@@ -392,6 +394,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
+        "connection_hints": crate::connection_hints::read(&crate::data_directory()).ok(),
         "webui_session":state.webui_session.view(),
         "project_approvals": project_approvals,
         "approvals": approvals,
@@ -499,6 +502,29 @@ async fn set_api_concurrency(State(state):State<Shared>,Json(input):Json<ApiConc
 struct ApiPiContext{id:String,tokens:u32}
 async fn set_api_pi_context(State(state):State<Shared>,Json(input):Json<ApiPiContext>)->Result<StatusCode,ApiError>{
     state.api_catalog.set_pi_context(&input.id,input.tokens).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiKeyInput{id:String,api_key:String}
+async fn set_api_key(State(state):State<Shared>,Json(input):Json<ApiKeyInput>)->Result<StatusCode,ApiError>{
+    state.api_catalog.set_key(&input.id,input.api_key).map_err(failed)?;Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum HintAction{DismissCompute{endpoint:SocketAddr},DismissWebui,ApplyWebui}
+async fn connection_hint_action(State(state):State<Shared>,Json(input):Json<HintAction>)->Result<StatusCode,ApiError>{
+    let base=crate::data_directory();
+    match input{
+        HintAction::DismissCompute{endpoint}=>crate::connection_hints::dismiss_compute(&base,endpoint),
+        HintAction::DismissWebui=>crate::connection_hints::dismiss_webui(&base),
+        HintAction::ApplyWebui=>{
+            let hints=crate::connection_hints::read(&base).map_err(failed)?;
+            let prefs=hints.webui.as_ref().ok_or_else(||failed("No imported WebUI preferences"))?;
+            state.webui_session.apply_portable(prefs).map_err(failed)?;
+            crate::connection_hints::dismiss_webui(&base)
+        }
+    }.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn add_api_connection(State(state):State<Shared>,Json(input):Json<api_catalog::Add>)->Result<StatusCode,ApiError>{

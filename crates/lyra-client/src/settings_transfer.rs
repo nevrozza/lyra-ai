@@ -7,13 +7,13 @@ use crate::{task_queue::PortableWork,text_chats::PortableText,pi_runner::media_s
 use std::collections::BTreeMap;
 
 const FORMAT:&str="lyra-client-settings";
-const VERSION:u32=2;
+const VERSION:u32=3;
 const IMAGE_BUDGET:usize=48*1024*1024;
 const BODY_LIMIT:usize=96*1024*1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection { agents:bool, skills:bool, mcp:bool, project_ids:Vec<String>, #[serde(default)] history:bool }
+struct Selection { agents:bool, skills:bool, mcp:bool, project_ids:Vec<String>, #[serde(default)] history:bool, #[serde(default)] connections:bool }
 
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +29,12 @@ struct Backup {
     projects:Vec<PortableProject>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     history:BTreeMap<String,ProjectHistory>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    connections:Option<Connections>,
 }
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct Connections{api:Vec<crate::api_catalog::PortableApi>,hints:crate::connection_hints::Hints,vision:Vec<(String,String)>}
 
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +47,7 @@ struct Restore {
     projects:Vec<ProjectImport>,
     agents:bool, skills:bool, mcp:bool,
     #[serde(default)] history:bool,
+    #[serde(default)] connections:bool,
 }
 
 fn bad(message:impl std::fmt::Display)->Error{(StatusCode::BAD_REQUEST,message.to_string())}
@@ -84,7 +90,18 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
                 history.insert(project.id.clone(),entry);
             }
         }
-        let backup=Backup{format:FORMAT.into(),version:VERSION,agents,skills,mcp,projects,history};
+        let connections=if input.connections{
+            let mut hints=crate::connection_hints::read(&crate::data_directory()).map_err(failed)?;
+            let mut endpoints=state.controllers.iter().filter_map(|c|c.view.borrow().endpoint).collect::<Vec<_>>();
+            for endpoint in hints.compute{if !endpoints.contains(&endpoint)&&endpoints.len()<8{endpoints.push(endpoint)}}
+            hints.compute=endpoints;
+            if let Some(webui)=state.webui_session.export_portable(){hints.webui=Some(webui);}
+            hints.validate().map_err(bad)?;
+            let api=state.api_catalog.export_portable();
+            let vision=settings.vision_models().into_iter().filter(|(node,_)|api.iter().any(|p|&p.source_id==node)).collect();
+            Some(Connections{api,hints,vision})
+        }else{None};
+        let backup=Backup{format:FORMAT.into(),version:VERSION,agents,skills,mcp,projects,history,connections};
         if serde_json::to_vec(&backup).map_err(failed)?.len()>BODY_LIMIT-1024*1024 {return Err(bad("Архив слишком большой"))}
         Ok(Json(backup))
     }).await.map_err(failed)?
@@ -93,10 +110,10 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
 // Each independent category reports its result. Project registration itself
 // is transactional. Do not retry successful categories after a later error.
 async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->Result<Json<Value>,Error>{
-    let Restore{mut backup,projects,agents,skills,mcp,history}=input;
-    if backup.format!=FORMAT||!matches!(backup.version,1|VERSION)||backup.projects.len()>64||backup.history.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
+    let Restore{mut backup,projects,agents,skills,mcp,history,connections}=input;
+    if backup.format!=FORMAT||!matches!(backup.version,1|2|VERSION)||backup.projects.len()>64||backup.history.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
     if projects.iter().any(|input|!backup.projects.contains(&input.project)){return Err(bad("Выбранный проект отсутствует в архиве"))}
-    if agents&&backup.agents.is_none()||skills&&backup.skills.is_none()||mcp&&backup.mcp.is_none(){return Err(bad("В архиве отсутствует выбранный раздел"))}
+    if agents&&backup.agents.is_none()||skills&&backup.skills.is_none()||mcp&&backup.mcp.is_none()||connections&&backup.connections.is_none(){return Err(bad("В архиве отсутствует выбранный раздел"))}
     if let Some(a)=backup.agents.as_ref().filter(|_|agents){
         if a.global.len()>MAX_AGENTS||a.global.contains('\0'){return Err(bad("Некорректный AGENTS.md"))}
     }
@@ -111,6 +128,32 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
             Ok(rows)=>results.extend(rows),
             Err(e)=>return Ok(Json(json!({"results":[{"section":"projects","ok":false,"error":e.to_string()}]}))),
         }
+    }
+    if let Some(config)=backup.connections.filter(|_|connections){
+        let result=tokio::task::spawn_blocking({let state=state.clone();move||->io::Result<Vec<Value>>{
+            config.hints.validate()?;
+            if config.vision.len()>512||config.vision.iter().any(|(node,model)|!valid_vision_key(node,model)||!config.api.iter().any(|p|&p.source_id==node)){return Err(invalid("Invalid imported API vision preferences"))}
+            let mapping=state.api_catalog.import_portable(config.api)?;
+            let mut rows=vec![json!({"section":"connections","ok":true,"count":mapping.len()})];
+            let mut vision=state.agent_settings.vision_models.lock().map_err(|_|invalid("Vision settings unavailable"))?;
+            let mut next=vision.clone();
+            for (node,model) in config.vision{if let Some(id)=mapping.get(&node){next.insert((id.clone(),model));}}
+            if next.len()>512||serde_json::to_vec_pretty(&next)?.len()+1>MAX_AGENTS{
+                rows.push(json!({"section":"connection_vision","ok":false,"error":"Лимит настроек моделей; API-профили уже импортированы"}));
+            }else if next!=*vision{
+                match crate::storage::write_json(&state.agent_settings.vision_file,&next){
+                    Ok(())=>*vision=next,
+                    Err(e)=>rows.push(json!({"section":"connection_vision","ok":false,"error":e.to_string()})),
+                }
+            }
+            drop(vision);
+            rows.push(match crate::connection_hints::merge(&crate::data_directory(),config.hints){
+                Ok(count)=>json!({"section":"connection_hints","ok":true,"count":count}),
+                Err(e)=>json!({"section":"connection_hints","ok":false,"error":e.to_string()}),
+            });
+            Ok(rows)
+        }}).await.map_err(failed)?;
+        match result{Ok(rows)=>results.extend(rows),Err(e)=>results.push(json!({"section":"connections","ok":false,"error":e.to_string()}))}
     }
     if let Some(packages)=backup.skills.filter(|_|skills){
         let result=tokio::task::spawn_blocking({let settings=settings.clone();move||settings.skills.import_portable(packages)}).await.map_err(failed)?;

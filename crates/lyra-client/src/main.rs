@@ -20,6 +20,7 @@ mod terminal_session;
 mod terminal_archive;
 mod workspace_policy;
 mod agent_settings;
+mod connection_hints;
 mod mcp_transport;
 mod mcp_runtime;
 mod client_runtime;

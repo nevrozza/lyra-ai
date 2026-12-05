@@ -53,6 +53,22 @@ struct Record{origin:String,credentials:Credentials,refresh_request:Option<Strin
 fn default_pi_context()->u32{8192}
 fn default_slots()->usize{1}
 type ModelContexts=std::collections::BTreeMap<String,u32>;
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableWebui{
+    pub(super) origin:String,
+    max_slots:usize,
+    model_context_overrides:ModelContexts,
+}
+impl PortableWebui{
+    pub(super) fn validate(&self)->io::Result<()>{
+        if origin(&self.origin)?!=self.origin||!(1..=8).contains(&self.max_slots)||self.model_context_overrides.len()>1000||
+            self.model_context_overrides.iter().any(|(id,n)|id.trim().is_empty()||id.len()>512||id.chars().any(char::is_control)||!(1024..=1<<20).contains(n)){
+            return Err(invalid("Invalid portable Open WebUI preferences"))
+        }
+        Ok(())
+    }
+}
 
 // Only explicit window-size metadata is accepted. max_tokens /
 // max_completion_tokens describe output budgets, not the context window.
@@ -467,6 +483,22 @@ impl Session{
         let mut record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
         record.max_slots=max_slots;self.store.write(&Some(&record))?;s.record=Some(record);Ok(())
     }
+    pub(super) fn export_portable(&self)->Option<PortableWebui>{
+        let s=self.state.lock().expect("native session");
+        s.record.as_ref().map(|r|PortableWebui{origin:r.origin.clone(),max_slots:r.max_slots,model_context_overrides:r.model_context_overrides.clone()})
+    }
+    pub(super) fn apply_portable(&self,prefs:&PortableWebui)->io::Result<()>{
+        prefs.validate()?;
+        let mut s=self.state.lock().expect("native session");
+        if s.busy||s.active_slots()>0||s.pending.is_some(){return Err(invalid("Native session is busy"))}
+        let mut record=s.record.clone().filter(|r|r.origin==prefs.origin).ok_or_else(||invalid("Sign in to the imported server first"))?;
+        let models=s.models.as_ref().ok_or_else(||invalid("Discover models before applying imported settings"))?;
+        record.max_slots=prefs.max_slots;
+        for (id,tokens) in &prefs.model_context_overrides{
+            if models.contains(id){record.model_context_overrides.insert(id.clone(),*tokens);}
+        }
+        record.validate()?;self.store.write(&Some(&record))?;s.record=Some(record);Ok(())
+    }
     pub(super) fn set_model_context(&self,model:&str,tokens:Option<u32>)->io::Result<()>{
         if tokens.is_some_and(|n|!(1024..=1<<20).contains(&n)){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
         let mut s=self.state.lock().expect("native session");
@@ -784,6 +816,14 @@ impl Session{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn portable_webui_rejects_credentials_and_invalid_context(){
+        let p:PortableWebui=serde_json::from_value(json!({"origin":"https://example.com","max_slots":3,"model_context_overrides":{"model":32768}})).unwrap();
+        assert!(p.validate().is_ok());
+        let serialized=serde_json::to_value(&p).unwrap();
+        assert!(serialized.get("credentials").is_none());
+        let bad:PortableWebui=serde_json::from_value(json!({"origin":"https://example.com","max_slots":3,"model_context_overrides":{"model":0}})).unwrap();
+        assert!(bad.validate().is_err());
+    }
     #[test]fn usage_counts_latest_report_not_streaming_sum(){
         let frames=b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: {\"usage\":{\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
         let mut reader=UsageReader{inner:&frames[..],line:Vec::new(),skipping:false,usage:None,done:false};
