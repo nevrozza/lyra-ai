@@ -117,7 +117,10 @@ export function SettingsTransfer({status}:{status?:Status}){
     const mapped=[...restoredProjects,...reply.results.filter(r=>r.section==='projects'&&r.ok).flatMap(r=>r.project_mappings??[])];
     const histories=[...restoredHistories,...reply.results.flatMap(r=>r.section==='history'&&r.ok&&r.source_id&&r.project_id&&r.group_ids?[{source_id:r.source_id,project_id:r.project_id,group_ids:r.group_ids}]:[])];
     setRestoredProjects(mapped);setRestoredHistories(histories);
-    if(ui&&(portableUi||treeUi)){try{
+    // Registration failure is retryable; don't consume the UI section before
+    // its source-to-target mapping exists.
+    const registrationFailed=reply.results.some(r=>r.section==='projects'&&!r.ok);
+    if(ui&&!registrationFailed&&(portableUi||treeUi)){try{
      const count=(portableUi?importPortableUi(localStorage,portableUi):0)+(treeUi?importPortableTreeUi(localStorage,treeUi,mapped,histories):0);
      reply.results.push({section:'ui',ok:true,count});setReloadUi(true);
     }catch(e){reply.results.push({section:'ui',ok:false,error:e instanceof Error?e.message:String(e)});}}
