@@ -9,7 +9,6 @@ use serde_json::{Value,json};
 use std::{collections::{BTreeMap,BTreeSet},io::Read,sync::{Arc,Mutex},time::{Duration,Instant}};
 use crate::http::StateData;
 
-const TTL:Duration=Duration::from_secs(900);
 const MAX_REQUESTS:usize=16;
 const HISTORY_TTL:Duration=Duration::from_secs(86400);
 const MAX_HISTORY:usize=128;
@@ -27,14 +26,7 @@ pub(super) struct Queue(Mutex<BTreeMap<String,Entry>>);
 struct Entry{created:Instant,tool:String,target:String,args:Value,revision:Option<String>,status:String,result:Option<Value>,bytes:usize}
 impl Queue{
     fn clean(entries:&mut BTreeMap<String,Entry>){
-        // Keep small receipts, not expired payloads. A pending proposal never executed.
-        for entry in entries.values_mut(){
-            if entry.status=="pending"&&entry.created.elapsed()>=TTL{
-                entry.status="expired".into();
-                entry.result=Some(json!({"executed":false,"fresh_proposal_allowed":true}));
-                entry.args=Value::Null;entry.bytes=0;entry.created=Instant::now();
-            }
-        }
+        // Pending requests live until owner decision or Client restart; only receipts expire.
         entries.retain(|_,e|matches!(e.status.as_str(),"pending"|"running")||e.created.elapsed()<HISTORY_TTL);
         let mut history=entries.iter().filter(|(_,e)|!matches!(e.status.as_str(),"pending"|"running")).map(|(id,e)|(e.created,id.clone())).collect::<Vec<_>>();
         history.sort();
@@ -43,6 +35,7 @@ impl Queue{
     }
     fn view(id:&str,e:&Entry,owner:bool)->Value{
         let mut row=json!({"request_id":id,"tool":e.tool,"name":e.target,"status":e.status,"result":e.result});
+        if !owner&&e.status=="pending"{row["note"]=json!("Request awaiting owner approval in Lyra Client → Agents → Skills or MCP. Nothing has executed. If Client restarts, submit a fresh request.");}
         if owner&&e.status=="pending"{
             if e.bytes<=INLINE_PREVIEW_LIMIT{row["arguments"]=e.args.clone();}
             else{
@@ -79,7 +72,7 @@ impl Queue{
         let mut entries=self.0.lock().map_err(|_|"Request queue unavailable")?;
         Self::clean(&mut entries);
         Ok(entries.get(id).map(|e|Self::view(id,e,false)).unwrap_or_else(||json!({
-            "request_id":id,"status":"unknown","note":"Request history unavailable (restart, retention or unknown ID). Check list_skills/list_mcp_servers and list_agent_tool_requests. For an explicitly requested installation whose target is absent and has no active proposal, you may submit a NEW owner-approved installation proposal; this does not replay execution. For other uncertain operations, verify effects or ask the owner before proposing again."
+            "request_id":id,"status":"not_found","can_submit_new_request":true,"note":"This request ID is not in the current Client memory. Requests are intentionally lost on restart. Check the current installed catalog and submit a fresh proposal for any still-needed skill or MCP operation requested by the user. A fresh proposal only asks the owner; it never executes or reuses old approval. Do not retry an explicit denial without new user authorization."
         })))
     }
     fn recent(&self)->Result<Value,String>{
@@ -87,7 +80,7 @@ impl Queue{
         Self::clean(&mut entries);
         let mut rows=entries.iter().collect::<Vec<_>>();
         rows.sort_by_key(|(_,e)|std::cmp::Reverse(e.created));
-        Ok(json!({"requests":rows.into_iter().map(|(id,e)|Self::view(id,e,false)).collect::<Vec<_>>(),"history":"Current Client process only; missing history is unknown, not proof of failure."}))
+        Ok(json!({"requests":rows.into_iter().map(|(id,e)|Self::view(id,e,false)).collect::<Vec<_>>(),"history":"In-memory current Client session only. After restart, submit fresh requests for still-needed operations."}))
     }
     fn pending(&self)->Result<Vec<Value>,String>{
         let mut entries=self.0.lock().map_err(|_|"Request queue unavailable")?;
@@ -223,7 +216,7 @@ pub(crate) async fn call(settings:&Arc<Settings>,tool:&str,args:Value)->Result<V
         "list_agent_tool_requests"=>{if args!=json!({}){return Err("Expected empty arguments".into())}settings.requests.recent()},
         _ if MUTATIONS.contains(&tool)=>{
             validate(tool,&args)?;
-            let revision=if tool.contains("mcp_server"){Some(mcp_settings::revision(&settings.mcp.load().await.map_err(|_|"Cannot load MCP catalog")?))}else{None};
+            let revision=if tool.contains("mcp_server")&&tool!="install_mcp_server"{Some(mcp_settings::revision(&settings.mcp.load().await.map_err(|_|"Cannot load MCP catalog")?))}else{None};
             settings.requests.submit(tool,args,revision)
         },
         _=>Err("Unknown agent management tool".into())
@@ -232,15 +225,17 @@ pub(crate) async fn call(settings:&Arc<Settings>,tool:&str,args:Value)->Result<V
 
 async fn execute(settings:Arc<Settings>,tool:String,args:Value,revision:Option<String>)->Result<Value,String>{
     if tool.contains("mcp_server"){
-        let revision=revision.ok_or("Missing MCP configuration revision")?;
         if tool=="test_mcp_server"{
+            let revision=revision.ok_or("Missing MCP configuration revision")?;
             let name=parse::<Name>(&args)?.name;
             return tokio::task::spawn_blocking(move||settings.mcp_runtime.probe(&settings.mcp,&name,&revision).map_err(|_|"MCP verification failed".into())).await.map_err(|_|"MCP verification interrupted".to_owned())?;
         }
         settings.mcp_runtime.invalidate();
         let result=settings.mcp.update(move|config|{
             let bad=|s:String|(StatusCode::BAD_REQUEST,s);
-            if mcp_settings::revision(config)!=revision{return Err(bad("Configuration changed; request fresh approval".into()))}
+            // A new server is a create-only operation, not a change to an existing server.
+            // Other approved creates must not invalidate it. Existing-server edits remain revision-bound.
+            if tool!="install_mcp_server"&&revision.as_deref()!=Some(mcp_settings::revision(config).as_str()){return Err(bad("Configuration changed; request fresh approval".into()))}
             match tool.as_str(){
                 "install_mcp_server"=>{
                     let p:McpInstall=parse(&args).map_err(bad)?;
@@ -304,8 +299,8 @@ pub(crate) fn tools()->Vec<Value>{
     for (tool,description,props,required,read) in [
         ("list_skills","List installed Client skills.",json!({}),json!([]),true),
         ("list_mcp_servers","List Client MCP server names, enabled and verification status; never credentials.",json!({}),json!([]),true),
-        ("get_agent_tool_request","Read request status. Expired means never executed; unknown means history unavailable. Check current catalog and list_agent_tool_requests. On explicit user retry, a missing install target with no active proposal may receive a new owner-approved proposal. Never replay execution or override a denial.",json!({"request_id":name}),json!(["request_id"]),true),
-        ("list_agent_tool_requests","List current Client request receipts (no payload or credentials), including pending, running, expired and completed. History resets on restart.",json!({}),json!([]),true),
+        ("get_agent_tool_request","Read request status. not_found means the request is absent from RAM. After restart or missing ID, check the installed catalog and directly submit a fresh proposal for any still-needed user-requested skill or MCP operation. A proposal only asks for new owner approval; it does not execute or replay old approval. Do not override explicit denial.",json!({"request_id":name}),json!(["request_id"]),true),
+        ("list_agent_tool_requests","List current Client request receipts (no payload or credentials), including pending, running, denied and completed. All requests reset on restart; pending requests do not expire while Client runs.",json!({}),json!([]),true),
         ("install_skill","Propose installation of a Client skill: inline UTF-8 files OR exact public GitHub commit and explicit relative file paths, including SKILL.md. Up to 32 MiB decoded package, 64 files, and 48 MiB encoded RPC body. Owner approval required; no arbitrary host paths.",package.clone(),json!(["name"]),false),
         ("update_skill","Propose replacement of an existing custom skill; same manifest name, preserve enabled setting. Owner approval required.",package,json!(["name"]),false),
         ("set_skill_enabled","Propose enabling or disabling a Client skill. Owner approval required.",json!({"name":name,"enabled":{"type":"boolean"}}),json!(["name","enabled"]),false),
@@ -355,22 +350,27 @@ mod tests{
         assert_eq!(MAX_PACKAGE,32*1024*1024);
         assert!(MCP_BODY_LIMIT>MAX_PACKAGE*4/3);
     }
-    #[test]fn expiry_keeps_receipt_and_releases_payload(){
-        let q=Queue::default();let args=json!({"name":"example"});
-        let row=q.submit("install_skill",args.clone(),None).unwrap();
-        let id=row["request_id"].as_str().unwrap();
-        q.0.lock().unwrap().get_mut(id).unwrap().created=Instant::now()-TTL;
-        let receipt=q.get(id).unwrap();
-        assert_eq!(receipt["status"],"expired");
-        assert_eq!(receipt["result"]["executed"],false);
-        assert!(q.pending().unwrap().is_empty());
-        assert!(q.claim(id,true).is_err());
-        assert_ne!(q.submit("install_skill",args,None).unwrap()["request_id"],id);
-        assert_eq!(q.0.lock().unwrap().get(id).unwrap().bytes,0);
+    #[test]fn pending_proposals_survive_waiting_but_not_restart(){
+        for tool in ["install_skill","install_mcp_server"]{
+            let q=Queue::default();let args=json!({"name":"example"});
+            let row=q.submit(tool,args.clone(),None).unwrap();
+            let id=row["request_id"].as_str().unwrap();
+            q.0.lock().unwrap().get_mut(id).unwrap().created=Instant::now()-Duration::from_secs(3600);
+            assert_eq!(q.get(id).unwrap()["status"],"pending");
+            assert_eq!(q.pending().unwrap().len(),1);
+            let fresh=Queue::default();
+            let missing=fresh.get(id).unwrap();
+            assert_eq!(missing["status"],"not_found");
+            assert_eq!(missing["can_submit_new_request"],true);
+            let next=fresh.submit(tool,args,None).unwrap();
+            assert_eq!(next["status"],"pending");
+            assert_ne!(next["request_id"],id);
+            assert!(fresh.claim(id,true).is_err());
+        }
     }
     #[test]fn missing_history_and_active_target_are_distinct(){
         let q=Queue::default();
-        assert_eq!(q.get("missing").unwrap()["status"],"unknown");
+        assert_eq!(q.get("missing").unwrap()["status"],"not_found");
         let row=q.submit("install_skill",json!({"name":"test"}),None).unwrap();
         let id=row["request_id"].as_str().unwrap();
         assert!(q.submit("update_skill",json!({"name":"test"}),None).is_err());

@@ -52,6 +52,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
    </nav>}
    <div className="react-content client-view-content">
     {!compact&&view!=='agents'&&pendingExtensions.length>0&&<div className="settings-row" role="status"><div className="settings-info"><strong>Запросы оркестратора · {pendingExtensions.length}</strong><span className="secondary">Требуется подтверждение владельца Client</span></div><div className="settings-actions">{!!skillRequests&&<button type="button" onClick={()=>{setAgentView('skills');navigate('agents');}}>Скиллы · {skillRequests}</button>}{!!mcpRequests&&<button type="button" onClick={()=>{setAgentView('mcp');navigate('agents');}}>MCP · {mcpRequests}</button>}</div></div>}
+    {!compact&&view!=='agents'&&extensionRequests.isError&&<Feedback error message={'Не удалось загрузить запросы оркестратора: '+extensionRequests.error.message}/>}
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
     {!compact&&view!=='projects'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, инструменты, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
