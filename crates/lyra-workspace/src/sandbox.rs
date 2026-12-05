@@ -28,6 +28,7 @@ pub fn backend() -> io::Result<&'static str> {
 pub struct Policy {
     roots: Vec<PathBuf>,
     project: Option<(PathBuf,String)>,
+    additional_projects: Option<(PathBuf,Vec<(String,PathBuf,String)>)>,
     isolated_network:bool,
     internet:bool,
     lan:Option<std::net::SocketAddrV4>,
@@ -140,6 +141,7 @@ impl Policy {
         let policy = Self {
             roots: Vec::new(),
             project:None,
+            additional_projects:None,
             isolated_network:false,
             internet:false,
             lan:None,
@@ -173,6 +175,30 @@ impl Policy {
         Ok(Self{project:Some((root,guard.identity()?)),..Self::default()})
     }
 
+    /// Caller supplies the exact owner-pinned identities, never model paths.
+    /// This grants the same read/write mode as the primary, not output dirs.
+    pub fn with_additional_projects(mut self,workspace:&Path,extra:Vec<(String,PathBuf,String)>)->io::Result<Self>{
+        if extra.is_empty(){return Ok(self)}
+        backend()?;
+        if extra.len()>7||!self.roots.is_empty()||self.requires_approval()||self.additional_projects.is_some(){return Err(denied("Invalid additional project scope"))}
+        if workspace.canonicalize()?!=workspace{return Err(denied("Primary project is not canonical"))}
+        let mut paths=vec![crate::path_key(workspace)];
+        let mut ids=std::collections::BTreeSet::new();
+        for (id,path,identity) in &extra{
+            if id.len()!=32||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||!ids.insert(id.clone()){
+                return Err(denied("Invalid or duplicate additional root ID"))
+            }
+            if path.canonicalize()?!=*path||path.parent().is_none(){return Err(denied("Additional root is not a dedicated canonical directory"))}
+            let key=crate::path_key(path);
+            if paths.iter().any(|p|crate::paths_overlap(p,&key)){return Err(denied("Overlapping project roots"))}
+            let guard=crate::remote_fs::Root::capture(path)?;
+            if guard.identity()?!=*identity{return Err(denied("Additional project root was replaced"))}
+            paths.push(key);
+        }
+        self.additional_projects=Some((workspace.to_owned(),extra));
+        Ok(self)
+    }
+
     /// Only a private Linux namespace is supported; never share host networking.
     pub fn isolated_network(mut self)->io::Result<Self>{
         if !isolated_network_available()||self.requires_approval()||!self.roots.is_empty(){return Err(denied("Isolated terminal networking unavailable"))}
@@ -199,6 +225,16 @@ impl Policy {
             let guard=crate::remote_fs::Root::capture(root)?;
             if &guard.identity()?!=identity{return Err(denied("Writable project root was replaced"))}
             guard.check_native_tree(&||false)?;
+        }
+        if let Some((primary,extra))=&self.additional_projects{
+            if primary!=workspace||!self.roots.is_empty(){return Err(denied("Additional projects bound to another workspace"))}
+            for (_,root,identity) in extra{
+                let guard=crate::remote_fs::Root::capture(root)?;
+                if root.canonicalize()?!=*root||guard.identity()?!=*identity{return Err(denied("Additional project root was replaced"))}
+                guard.check_native_tree(&||false)?;
+                #[cfg(target_os="linux")]
+                reject_nested_mounts(root,root)?;
+            }
         }
         Ok(())
     }
@@ -343,6 +379,12 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     if crate::paths_overlap(&crate::path_key(&workspace), &crate::path_key(&base)) {
         return Err(denied("Workspace overlaps private sandbox state"));
     }
+    let extra=policy.additional_projects.as_ref().map(|(_,roots)|roots.as_slice()).unwrap_or_default();
+    for (_,root,_) in extra{
+        if crate::paths_overlap(&crate::path_key(root),&crate::path_key(&base))||crate::paths_overlap(&crate::path_key(root),&crate::path_key(data)){
+            return Err(denied("Additional project overlaps private sandbox state"))
+        }
+    }
     let scratch = tempfile::Builder::new().prefix("check-").tempdir_in(&base)?;
     let scratch_path = scratch.path().canonicalize()?;
     #[cfg(target_os = "linux")]
@@ -355,7 +397,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
         .command(&workspace, script)?;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan)?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan)?;
     #[cfg(target_os="linux")]
     let bridge=policy.publication.map(|p|crate::terminal_port::Bridge::start(&scratch_path,p.address)).transpose()?;
     command.current_dir(&workspace).env_clear()
@@ -384,7 +426,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
     if internet||lan.is_some()||isolated_network||publication.is_some(){return Err(denied("Isolated terminal networking unavailable on macOS"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
@@ -457,6 +499,12 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     for index in 0..roots.len() {
         profile.push_str(&format!("\n(allow file-write* (subpath (param \"OUTPUT_{index}\")))\n"));
     }
+    for index in 0..extra.len(){
+        profile.push_str(&format!("\n(allow file-read* file-map-executable (subpath (param \"PROJECT_{index}\")))\n"));
+        if project_writable{
+            profile.push_str(&format!("\n(allow file-write* (subpath (param \"PROJECT_{index}\")))\n(deny file-write-unlink (literal (param \"PROJECT_{index}\")))\n"));
+        }
+    }
     profile.push_str("\n(deny file-link)\n");
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(profile)
@@ -465,12 +513,15 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     for (index, root) in roots.iter().enumerate() {
         command.arg("-D").arg(parameter(&format!("OUTPUT_{index}"), root)?);
     }
+    for (index,(_,root,_)) in extra.iter().enumerate(){
+        command.arg("-D").arg(parameter(&format!("PROJECT_{index}"),root)?);
+    }
     command.args(["/bin/sh", "-c", script]);
     Ok(command)
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with only the exact authorized project mounted at /workspace.
     // A private PID namespace contains descendants, and a private network
@@ -509,6 +560,12 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     for root in roots {
         let relative = root.strip_prefix(workspace).map_err(|_| denied("Output root escaped workspace"))?;
         command.arg("--bind").arg(root).arg(Path::new("/workspace").join(relative));
+    }
+    if !extra.is_empty(){
+        command.args(["--dir","/workspaces"]);
+        for (id,root,_) in extra{
+            command.arg(if project_writable{"--bind"}else{"--ro-bind"}).arg(root).arg(Path::new("/workspaces").join(id));
+        }
     }
     command.arg("--bind").arg(scratch).arg("/scratch")
         // The synthetic namespace root is initially a writable tmpfs.
