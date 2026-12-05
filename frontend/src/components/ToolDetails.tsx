@@ -80,3 +80,27 @@ export const LiveToolPreview=memo(function LiveToolPreview({tool,metadataOnly=fa
     {open&&!metadataOnly&&<div className="live-tool-body">{tool.read_requests&&tool.read_requests.length>1?<ReadRequests requests={tool.read_requests}/>:tool.name==='write'?<CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/>:edit?<><p className="tool-inline-status">Замен: {edit.total}</p>{edit.replacements.map((replacement,index)=><div className="tool-diff" key={index}><h4>Замена {index+1}</h4>{(['before','after'] as const).map(side=><div key={side} className="tool-diff-part" data-side={side}><span>{side==='before'?'Было':'Стало'}</span><pre><code>{replacement[side]}</code></pre></div>)}{replacement.truncated&&<p className="tool-code-note">Показана часть замены.</p>}</div>)}</>:tool.name==='edit'&&tool.phase==='generating'?<><p className="tool-inline-status">{view.text?view.label:'Ожидаем содержимое замены…'}</p><CodeBlock target={view.target} text={view.text} clipped={tool.preview_truncated} live/></>:null}<details className="tool-technical" open={technical} onToggle={e=>setTechnical(e.currentTarget.open)}><summary>Технические детали</summary>{technical&&<div className="tool-technical-content"><p className="secondary">{tool.name} · {size(tool.argument_bytes)}{elapsed!=null?' · Аргументы: '+duration(elapsed):''}{tool.execution_ms!=null?' · Вызов: '+duration(tool.execution_ms):''}</p>{tool.wire_stream&&<WireDetails stream={tool.wire_stream}/>}{tool.preview!=null?<Output label="Аргументы" text={tool.preview} clipped={tool.preview_truncated}/>:<p className="secondary">Предпросмотр аргументов недоступен.</p>}</div>}</details></div>}
   </details>;
 });
+
+/** Keep the same timeline row across a tool's live -> returned transition.
+ * Retain only the last live preview during the short exit animation. Neither
+ * the saved disclosure preference nor the tool's actual result is changed. */
+export const TimelineTool=memo(function TimelineTool({message,liveTool}:{message:Message;liveTool?:Tool}){
+  const [lastLive,setLastLive]=useState<Tool|undefined>(liveTool);
+  useLayoutEffect(()=>{
+    if(liveTool){setLastLive(liveTool);return;}
+    if(!lastLive)return;
+    if(window.matchMedia('(prefers-reduced-motion: reduce)').matches){setLastLive(undefined);return;}
+    const timer=window.setTimeout(()=>setLastLive(undefined),300);
+    return ()=>window.clearTimeout(timer);
+  },[liveTool,lastLive]);
+  const preview=liveTool??lastLive;
+  const live=!!liveTool;
+  return <div className="tool-timeline-transition" data-live={live}>
+    <div className="tool-timeline-layer tool-timeline-live" data-visible={live} inert={!live} aria-hidden={!live}>
+      <div className="tool-timeline-clip">{preview&&<LiveToolPreview tool={preview}/>}</div>
+    </div>
+    <div className="tool-timeline-layer tool-timeline-saved" data-visible={!live} inert={live} aria-hidden={live}>
+      <div className="tool-timeline-clip">{!live&&<SavedTool message={message}/>}</div>
+    </div>
+  </div>;
+});

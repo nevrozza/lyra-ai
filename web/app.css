@@ -330,6 +330,14 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .tool-code-note { margin: 0; padding: 6px 10px; color: var(--muted); font-size: .72rem; border-top: 1px solid var(--line); }
 .live-tool-body .tool-code-block { margin: 0; }
 .live-tool .disclosure-chevron { color: var(--muted); }
+/* Keep the outgoing live card in normal layout while it shrinks. The
+   incoming result grows into its place instead of replacing its height
+   in a single frame. Separate grid tracks handle unknown content heights. */
+.tool-timeline-transition { min-width:0; }
+.tool-timeline-layer { display:grid; grid-template-rows:0fr; min-width:0; opacity:0; transition:grid-template-rows 260ms cubic-bezier(.22,.75,.22,1), opacity 180ms ease; }
+.tool-timeline-layer[data-visible="true"] { grid-template-rows:1fr; opacity:1; }
+.tool-timeline-clip { min-width:0; min-height:0; overflow:hidden; }
+@media(prefers-reduced-motion:reduce) { .tool-timeline-layer { transition:none; } }
 @media (prefers-reduced-motion: reduce) {
   .live-tool[data-phase] .live-tool-icon::before { animation: none; }
 }
