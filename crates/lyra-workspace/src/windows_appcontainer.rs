@@ -112,7 +112,7 @@ fn verify_appcontainer(process:HANDLE)->io::Result<()>{
 }
 // Check the specific fresh container SID, not merely the token's boolean
 // AppContainer bit. An unrelated container must never inherit these grants.
-fn verify_profile_sid(process:HANDLE,profile:&Profile)->io::Result<()>{
+fn verify_profile_sid(process:HANDLE,expected:PSID)->io::Result<()>{
     let mut token=ptr::null_mut();
     check(unsafe{OpenProcessToken(process,TOKEN_QUERY,&mut token)})?;
     let token=Handle(token);
@@ -124,7 +124,7 @@ fn verify_profile_sid(process:HANDLE,profile:&Profile)->io::Result<()>{
     let mut storage=vec![0usize;(bytes as usize).div_ceil(size_of::<usize>())];
     check(unsafe{GetTokenInformation(token.0,TokenAppContainerSid,storage.as_mut_ptr().cast(),bytes,&mut bytes)})?;
     let info=unsafe{&*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()};
-    if info.TokenAppContainer.is_null()||unsafe{EqualSid(info.TokenAppContainer,profile.sid)}==0{
+    if info.TokenAppContainer.is_null()||unsafe{EqualSid(info.TokenAppContainer,expected)}==0{
         return Err(io::Error::other("AppContainer token SID does not match the fresh profile"))
     }
     Ok(())
@@ -189,6 +189,12 @@ impl JobTreeSession{
         Ok(status)
     }
 }
+fn job_active(job:&Handle)->io::Result<u32>{
+    let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    check(unsafe{QueryInformationJobObject(job.0,JobObjectBasicAccountingInformation,
+        ptr::from_mut(&mut info).cast(),size_of_val(&info) as u32,ptr::null_mut())})?;
+    Ok(info.ActiveProcesses)
+}
 struct Child{job:Handle,process:Option<Handle>}
 impl Child{
     fn wait(&self,timeout_ms:u32)->io::Result<u32>{
@@ -200,12 +206,7 @@ impl Child{
         check(unsafe{GetExitCodeProcess(process.0,&mut status)})?;
         Ok(status)
     }
-    fn active_processes(&self)->io::Result<u32>{
-        let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        check(unsafe{QueryInformationJobObject(self.job.0,JobObjectBasicAccountingInformation,
-            ptr::from_mut(&mut info).cast(),size_of_val(&info) as u32,ptr::null_mut())})?;
-        Ok(info.ActiveProcesses)
-    }
+    fn active_processes(&self)->io::Result<u32>{job_active(&self.job)}
     fn stop_and_wait(&mut self,timeout:std::time::Duration)->io::Result<u32>{
         let deadline=std::time::Instant::now()+timeout;
         if self.active_processes()?!=0{
@@ -238,15 +239,7 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
 fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>)->io::Result<Child>{
     launch_checked(profile,exe,command_line,cwd,environment,stdio,|_|Ok(()))
 }
-fn launch_checked(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>,before_resume:impl FnOnce(u32)->io::Result<()>)->io::Result<Child>{
-    if environment.len()<2||!environment.ends_with(&[0,0]){
-        return Err(io::Error::other("Expected explicit double-NUL environment"))
-    }
-    let exe=wide(exe)?;
-    let cwd=wide(cwd)?;
-    let mut line=wide(command_line)?;
-    let mut caps=SECURITY_CAPABILITIES{AppContainerSid:profile.sid,Capabilities:ptr::null_mut(),CapabilityCount:0,Reserved:0};
-    let mut inherited=stdio.as_ref().map(ChildStdio::handles);
+fn create_job()->io::Result<Handle>{
     let job=unsafe{CreateJobObjectW(ptr::null(),ptr::null())};
     if job.is_null(){return Err(io::Error::last_os_error())}
     let job=Handle(job);
@@ -255,6 +248,22 @@ fn launch_checked(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,envir
     check(unsafe{SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32)})?;
     // Never inherit the job handle: the creator must own its lifetime.
     inheritable(job.0,false)?;
+    Ok(job)
+}
+fn launch_checked(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>,before_resume:impl FnOnce(u32)->io::Result<()>)->io::Result<Child>{
+    launch_in_job(profile.sid,create_job()?,exe,command_line,cwd,environment,stdio,before_resume)
+}
+// Only used by trusted, fixed test supervisors. Never pass a job handle
+// to the sandbox itself or accept one from an untrusted request.
+fn launch_in_job(sid:PSID,job:Handle,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>,before_resume:impl FnOnce(u32)->io::Result<()>)->io::Result<Child>{
+    if environment.len()<2||!environment.ends_with(&[0,0]){
+        return Err(io::Error::other("Expected explicit double-NUL environment"))
+    }
+    let exe=wide(exe)?;
+    let cwd=wide(cwd)?;
+    let mut line=wide(command_line)?;
+    let mut caps=SECURITY_CAPABILITIES{AppContainerSid:sid,Capabilities:ptr::null_mut(),CapabilityCount:0,Reserved:0};
+    let mut inherited=stdio.as_ref().map(ChildStdio::handles);
     // The kernel assigns this single job during CreateProcessW. No
     // post-creation AssignProcessToJobObject fallback is allowed.
     let mut jobs=[job.0];
@@ -286,7 +295,7 @@ fn launch_checked(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,envir
     // Verify both the token and membership in our exact job before resume.
     let process=child.process.as_ref().unwrap().0;
     verify_appcontainer(process).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
-    verify_profile_sid(process,profile)?;
+    verify_profile_sid(process,sid)?;
     let mut member=0;
     stage(unsafe{IsProcessInJob(process,child.job.0,&mut member)},"IsProcessInJob")?;
     if member==0{return Err(io::Error::other("Process was not assigned to its job at creation"))}
@@ -901,6 +910,10 @@ fn tree_crash_recovery(inherited:bool){
     assert!(!journal.exists());
     assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
     run("revoked");
+    guardian_crash_fixture(&profile,&runner,&roots,&journal,&outside,inherited);
+    assert!(!journal.exists());
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
+    run("revoked");
     assert_eq!(recovery::fixture_object_snapshot(&outside).unwrap(),outside_acl);
     assert_eq!(recovery::fixture_object_snapshot(temp.path()).unwrap(),parent_acl);
 }
@@ -966,7 +979,7 @@ fn windows_terminal_stop_child(){
 fn windows_terminal_descendant_child(){
     use std::io::Write;
     verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
-    io::stdout().write_all(b"LYRA_STOP_READY\n").unwrap();
+    writeln!(io::stdout(),"LYRA_STOP_READY PID={}",std::process::id()).unwrap();
     io::stdout().flush().unwrap();
     loop{std::thread::sleep(std::time::Duration::from_secs(1));}
 }
@@ -1183,4 +1196,147 @@ fn windows_appcontainer_foundation_job_creation_crash(){
     let mut status=0;
     check(unsafe{GetExitCodeProcess(payload.0.0,&mut status)}).unwrap();
     assert_ne!(status,99,"payload unexpectedly ran");
+}
+
+
+#[test]
+#[ignore="trusted fixed supervisor for guardian recovery fixture"]
+fn windows_guardian_supervisor(){
+    use std::{io::{BufRead,BufReader,Write},path::PathBuf,time::Duration};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    let runner=PathBuf::from(std::env::var_os("LYRA_GUARDIAN_RUNNER").unwrap());
+    let sid_text=std::env::var("LYRA_GUARDIAN_SID").unwrap();
+    let mut sid=ptr::null_mut();
+    check(unsafe{ConvertStringSidToSidW(wide(&sid_text).unwrap().as_ptr(),&mut sid)}).unwrap();
+    struct Sid(PSID);
+    impl Drop for Sid{fn drop(&mut self){unsafe{LocalFree(self.0);}}}
+    let sid=Sid(sid);
+    // Private parent-to-supervisor stdin. The handle was duplicated by the
+    // guardian into this process; it is not inherited by the payload.
+    let mut line=String::new();
+    io::stdin().read_line(&mut line).unwrap();
+    let job=Handle(line.trim().parse::<usize>().unwrap() as HANDLE);
+    assert!(!job.0.is_null());
+    assert_eq!(job_active(&job).unwrap(),0);
+    let exe=runner.join("reader.exe");
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let first=std::env::var_os("LYRA_TREE_FIRST").unwrap();
+    let second=std::env::var_os("LYRA_TREE_SECOND").unwrap();
+    let journal=std::env::var_os("LYRA_TREE_JOURNAL").unwrap();
+    let outside=std::env::var_os("LYRA_TREE_OUTSIDE").unwrap();
+    let env=environment(&[
+        ("LOCALAPPDATA",local.as_os_str()),
+        ("LYRA_TREE_FIRST",first.as_os_str()),("LYRA_TREE_SECOND",second.as_os_str()),
+        ("LYRA_TREE_JOURNAL",journal.as_os_str()),("LYRA_TREE_OUTSIDE",outside.as_os_str()),
+        ("LYRA_TREE_MODE",OsStr::new("live")),
+        ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+    ]).unwrap();
+    let command=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_tree_reader --test-threads=1 --nocapture",exe.display());
+    let (host,stdio)=pipes().unwrap();
+    let mut main_pid=0;
+    let _child=launch_in_job(sid.0,job,&exe,OsStr::new(&command),&runner,&env,Some(stdio),|pid|{
+        main_pid=pid;Ok(())
+    }).unwrap();
+    let HostStdio{input:_input,output,error:_error}=host;
+    // The fixed payload creates exactly one descendant after proving
+    // actual read access to both roots. Preserve the pipe handles until
+    // the guardian forcibly terminates this supervisor.
+    for line in BufReader::new(output).lines(){
+        let line=line.unwrap();
+        if let Some((_,pid))=line.split_once("LYRA_STOP_READY PID="){
+            let pid=pid.trim().parse::<u32>().unwrap();
+            println!("LYRA_GUARDIAN_READY={main_pid},{pid}");
+            io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            panic!("guardian did not terminate supervisor");
+        }
+    }
+    panic!("payload did not reach running descendant");
+}
+
+fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio},sync::mpsc,time::{Duration,Instant}};
+    use crate::windows_acl_recovery as recovery;
+    use windows_sys::Win32::{
+        Foundation::{DuplicateHandle,DUPLICATE_SAME_ACCESS},
+        System::Threading::{GetCurrentProcess,OpenProcess,PROCESS_SYNCHRONIZE,PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    struct Supervisor(std::process::Child);
+    impl Drop for Supervisor{
+        fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}
+    }
+    // Guardian holds the lease and its own job reference BEFORE allowing
+    // the supervised Client to create a payload. Drop order is deliberate:
+    // terminate supervisor, then close job, then release the lease.
+    let sid=profile.sid_string().unwrap();
+    let lease=recovery::TreeLease::acquire(roots,journal,&sid,inherited).unwrap();
+    let job=create_job().unwrap();
+    let mut supervisor=Supervisor(Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_guardian_supervisor","--test-threads=1","--nocapture"])
+        .env("LYRA_GUARDIAN_RUNNER",runner).env("LYRA_GUARDIAN_SID",&sid)
+        .env("LYRA_TREE_FIRST",&roots[0]).env("LYRA_TREE_SECOND",&roots[1])
+        .env("LYRA_TREE_JOURNAL",journal).env("LYRA_TREE_OUTSIDE",outside)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap());
+    let mut remote=ptr::null_mut();
+    check(unsafe{DuplicateHandle(GetCurrentProcess(),job.0,supervisor.0.as_raw_handle(),&mut remote,0,0,DUPLICATE_SAME_ACCESS)}).unwrap();
+    assert!(!remote.is_null());
+    // The numeric value belongs to the remote process: never CloseHandle
+    // it in this process. No job reference is passed to the AppContainer.
+    let mut stdin=supervisor.0.stdin.take().unwrap();
+    writeln!(stdin,"{}",remote as usize).unwrap();
+    drop(stdin);
+    let stdout=supervisor.0.stdout.take().unwrap();
+    let (tx,rx)=mpsc::sync_channel(1);
+    std::thread::spawn(move||{
+        for line in BufReader::new(stdout).lines(){
+            let Ok(line)=line else{break};
+            if let Some((_,pids))=line.split_once("LYRA_GUARDIAN_READY="){
+                let _=tx.send(pids.to_owned());break
+            }
+        }
+    });
+    let pids=rx.recv_timeout(Duration::from_secs(20)).expect("guardian supervisor did not reach running payload");
+    let (first,second)=pids.split_once(',').unwrap();
+    let pids=[first.parse::<u32>().unwrap(),second.parse::<u32>().unwrap()];
+    assert_ne!(pids[0],pids[1]);
+    // This fixed fixture has exactly two processes and cannot spawn more
+    // after readiness. Real arbitrary commands need a stronger admission
+    // and process-tracking protocol; job accounting alone is insufficient.
+    assert_eq!(job_active(&job).unwrap(),2);
+    let processes=pids.map(|pid|{
+        let process=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
+        assert!(!process.is_null(),"open known job member: {}",io::Error::last_os_error());
+        let process=Handle(process);
+        let mut member=0;
+        check(unsafe{IsProcessInJob(process.0,job.0,&mut member)}).unwrap();
+        assert_ne!(member,0);
+        verify_profile_sid(process.0,profile.sid).unwrap();
+        assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258);
+        process
+    });
+    let granted=recovery::tree_snapshot(roots,journal,inherited).unwrap();
+    assert!(journal.exists());
+    assert_eq!(recovery::recover_tree(roots,journal,inherited).unwrap_err().raw_os_error(),Some(32));
+    // Real abrupt Client death, not normal Rust unwinding.
+    supervisor.0.kill().unwrap();
+    supervisor.0.wait().unwrap();
+    // Guardian still owns the job, so kill-on-close has NOT fired.
+    assert_eq!(job_active(&job).unwrap(),2);
+    for process in &processes{assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258);}
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    check(unsafe{TerminateJobObject(job.0,1)}).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(10);
+    for process in &processes{
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        assert_eq!(unsafe{WaitForSingleObject(process.0,remaining.as_millis() as u32)},WAIT_OBJECT_0,
+            "known sandbox process did not terminate; retain journal");
+    }
+    drop(processes);
+    while job_active(&job).unwrap()!=0{
+        assert!(Instant::now()<deadline,"job accounting did not drain; retain journal");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    lease.restore().unwrap();
+    assert!(!journal.exists());
 }
