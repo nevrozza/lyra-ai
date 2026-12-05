@@ -406,6 +406,17 @@ pub(super) fn settled_tool_rejection(error:&io::Error)->bool{
     error.get_ref().is_some_and(|e|e.is::<SettledToolRejection>())
 }
 #[derive(Debug)]
+pub(super) struct SettledApiFailure(pub(super) String);
+impl std::fmt::Display for SettledApiFailure{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"{}; worker cleanup confirmed; previously confirmed changes remain. Continue with remaining work, not the original mutations.",self.0)
+    }
+}
+impl std::error::Error for SettledApiFailure{}
+pub(super) fn settled_api_failure(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<SettledApiFailure>())
+}
+#[derive(Debug)]
 struct LoopStopped;
 impl std::fmt::Display for LoopStopped{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Lyra stopped repeated model behavior after a loop warning (5+3)")}
@@ -816,11 +827,22 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
         let looping=error.get_ref().is_some_and(|e|e.is::<LoopStopped>())||pi_broker::raw_loop_stopped(&error);
         let wire_limit=pi_broker::wire_limit_reached(&error);
         out.watchdog=None;out.phase=Some(if idle{"inference_idle_cleanup"}else if looping{"loop_cleanup"}else{"finishing"});publish(&out);
+        let api_target=matches!(&spec.target,pi_broker::Target::Api(_));
+        let api_failure=super::api_stream::api_failure(&error);
         process.terminate_protected().await.map_err(invalid)?;
-        broker.drain().await?;
+        // A typed API transport error from drain is returned only after the
+        // blocking reader joined. Do not mask an unrelated cleanup failure.
+        if let Err(cleanup)=broker.drain().await{
+            if !(api_target&&(idle||api_failure||stop_requested(&error))&&super::api_stream::api_failure(&cleanup)){
+                return Err(cleanup)
+            }
+        }
         if spec.history.is_some(){run.commit_history()?;}
         if stop_requested(&error)&&!uncertain_effects{return Err(io::Error::other(SettledCancellation))}
         if idle&&!possible_effects{return Err(io::Error::other(pi_broker::SettledIdle))}
+        if api_target&&(api_failure||idle)&&!uncertain_effects&&guard.pending.is_empty()&&guard.code_parent.is_none(){
+            return Err(io::Error::other(SettledApiFailure(error.to_string())))
+        }
         if wire_limit&&!possible_effects{return Err(io::Error::other(pi_broker::SettledWireLimit))}
         if looping&&!uncertain_effects{return Err(io::Error::other(SettledLoop))}
         if !uncertain_effects&&error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()){
