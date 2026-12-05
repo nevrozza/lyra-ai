@@ -842,7 +842,18 @@ fn tree_crash_recovery(inherited:bool){
     assert!(journal.is_file());
     let partial=recovery::tree_snapshot(&roots,&journal,inherited).unwrap();
     assert_eq!(before.iter().zip(&partial).filter(|(a,b)|a!=b).count(),2);
-    recovery::recover_tree(&roots,&journal,inherited).unwrap();
+    // A fresh host process died and left a real partially applied
+    // journal. No sandbox was launched on this path. A normal Client
+    // restart on the same Windows boot must NOT authorize restoration.
+    let saved_restart=fs::read(&journal).unwrap();
+    let err=recovery::recover_tree_after_restart(&roots,&journal,inherited).unwrap_err();
+    assert!(err.to_string().contains("System restart not established"),"{err}");
+    assert_eq!(fs::read(&journal).unwrap(),saved_restart);
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),partial);
+    // Simulate an earlier uptime on a fresh boot for the positive path.
+    // CI does not reboot the host; the crashed grant-only fixture has
+    // already exited and no process uses these grants.
+    recovery::fixture_recover_simulated_restart(&roots,&journal,inherited).unwrap();
     assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
     assert!(!journal.exists());
     run("revoked");
@@ -911,6 +922,8 @@ fn tree_crash_recovery(inherited:bool){
     assert_eq!(early.kind(),io::ErrorKind::PermissionDenied);
     let busy=recovery::recover_tree(&roots,&journal,inherited).unwrap_err();
     assert_eq!(busy.raw_os_error(),Some(32),"expected journal sharing violation: {busy}");
+    let startup_busy=recovery::recover_tree_after_restart(&roots,&journal,inherited).unwrap_err();
+    assert_eq!(startup_busy.raw_os_error(),Some(32),"startup recovery must respect the live lease: {startup_busy}");
     assert!(journal.exists());
     assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),active_acl);
     assert_eq!(session.finish(Duration::from_secs(5)).unwrap(),1);
