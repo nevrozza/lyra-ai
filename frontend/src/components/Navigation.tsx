@@ -1,8 +1,9 @@
 import type {ReactNode} from 'react';
 import type {View} from '../state/navigation';
-type NavView=View|'connection'|'sidebar'|'tools';
+type NavView=View|'connection'|'sidebar'|'tools'|'orchestrator';
 export function NavIcon({view}:{view:NavView}){
   const paths:Record<NavView,ReactNode>={
+    orchestrator:<><circle cx="12" cy="5" r="2.5"/><rect x="3" y="16" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1"/><path d="M12 7.5v4M5.5 16v-4h13v4"/></>,
     projects:<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3z"/>,
     models:<path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>,
     system:<><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2m6-2v2M9 20v2m6-2v2M2 9h2m-2 6h2m16-6h2m-2 6h2"/></>,

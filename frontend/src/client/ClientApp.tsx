@@ -5,6 +5,7 @@ import {useStatus,currentStatus} from './state';
 import {ClientConnection} from './Connection';
 import {ClientApprovals} from './Projects';
 import {ClientWorkspace} from './Workspace';
+import {ClientOrchestrator} from './Orchestrator';
 import {ClientWorkspaceAccess,ClientMcp,ClientPiRuntime,ClientCodeMode} from './Resources';
 import {ClientLauncher} from './Launcher';
 import {nodeSummary} from './node-summary';
@@ -13,10 +14,10 @@ import {Skills} from '../views/Skills';
 import {McpServers} from '../views/McpServers';
 import {useAgentToolRequests} from '../components/AgentToolRequests';
 
-const views=['projects','connection','agents','system'] as const;
+const views=['projects','orchestrator','connection','agents','system'] as const;
 type View=typeof views[number]|'sidebar';
-const titles:Record<View,string>={projects:'Проекты',connection:'Ноды',agents:'Агенты',system:'Настройки',sidebar:'Боковая панель'};
-const icons={projects:'projects',connection:'connection',agents:'tools',system:'system'} as const;
+const titles:Record<View,string>={projects:'Проекты',orchestrator:'Оркестратор',connection:'Ноды',agents:'Агенты',system:'Настройки',sidebar:'Боковая панель'};
+const icons={projects:'projects',orchestrator:'orchestrator',connection:'connection',agents:'tools',system:'system'} as const;
 function initial():View|undefined{
  if(new URLSearchParams(location.search).get('view')==='sidebar')return 'sidebar';
  try{const saved=sessionStorage.getItem('lyra-client-view');return saved==='overview'||saved==='queue'||saved==='sidebar'?'projects':views.find(v=>v===saved);}catch{return undefined;}
@@ -55,10 +56,11 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     {!compact&&view!=='agents'&&extensionRequests.isError&&<Feedback error message={'Не удалось загрузить запросы оркестратора: '+extensionRequests.error.message}/>}
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
-    {!compact&&view!=='projects'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, инструменты, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
+    {!compact&&view!=='projects'&&view!=='orchestrator'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, инструменты, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
     {(workspaceVisible||visited.has('projects')||visited.has('sidebar'))&&<Activity mode={workspaceVisible?'visible':'hidden'}>
      <ClientWorkspace status={status} compact={compact} visible={workspaceVisible}/>
     </Activity>}
+    {keep('orchestrator')&&<Activity mode={view==='orchestrator'?'visible':'hidden'}><ClientOrchestrator status={status} visible={view==='orchestrator'} onProjects={()=>navigate('projects')} onNodes={()=>navigate('connection')}/></Activity>}
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
     {view==='agents'&&<><ClientCodeMode status={status}/><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы{skillRequests>0&&' · '+skillRequests}</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP{mcpRequests>0&&' · '+mcpRequests}</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
