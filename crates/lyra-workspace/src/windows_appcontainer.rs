@@ -160,14 +160,15 @@ fn pipes()->io::Result<(HostStdio,ChildStdio)>{
 impl ChildStdio{
     fn handles(&self)->[HANDLE;3]{[self.input.as_raw_handle(),self.output.as_raw_handle(),self.error.as_raw_handle()]}
 }
-struct Child{job:Handle,process:Handle}
+struct Child{job:Handle,process:Option<Handle>}
 impl Child{
     fn wait(&self,timeout_ms:u32)->io::Result<u32>{
-        if unsafe{WaitForSingleObject(self.process.0,timeout_ms)}!=WAIT_OBJECT_0{
+        let process=self.process.as_ref().ok_or_else(||io::Error::other("Process handle already released"))?;
+        if unsafe{WaitForSingleObject(process.0,timeout_ms)}!=WAIT_OBJECT_0{
             return Err(io::Error::other("AppContainer child did not exit within deadline"))
         }
         let mut status=0;
-        check(unsafe{GetExitCodeProcess(self.process.0,&mut status)})?;
+        check(unsafe{GetExitCodeProcess(process.0,&mut status)})?;
         Ok(status)
     }
     fn active_processes(&self)->io::Result<u32>{
@@ -176,23 +177,27 @@ impl Child{
             ptr::from_mut(&mut info).cast(),size_of_val(&info) as u32,ptr::null_mut())})?;
         Ok(info.ActiveProcesses)
     }
-    fn stop_and_wait(&self,timeout:std::time::Duration)->io::Result<()>{
+    fn stop_and_wait(&mut self,timeout:std::time::Duration)->io::Result<u32>{
+        let deadline=std::time::Instant::now()+timeout;
         if self.active_processes()?!=0{
             stage(unsafe{TerminateJobObject(self.job.0,1)},"TerminateJobObject")?;
         }
-        let deadline=std::time::Instant::now()+timeout;
+        // A terminated process can remain in job accounting until its
+        // outstanding handles are closed. Observe exit, then release ours.
+        let status=self.wait(timeout.as_millis().min(u32::MAX as u128-1) as u32)?;
+        drop(self.process.take());
         while self.active_processes()?!=0{
             if std::time::Instant::now()>=deadline{return Err(io::Error::other("Job did not drain before deadline"))}
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(())
+        Ok(status)
     }
 }
 impl Drop for Child{
     fn drop(&mut self){
         // Kill the entire job on handle close; explicitly terminate the
         // main process first and wait briefly to bound profile cleanup.
-        unsafe{TerminateProcess(self.process.0,1);WaitForSingleObject(self.process.0,5000);}
+        if let Some(process)=self.process.as_ref(){unsafe{TerminateProcess(process.0,1);WaitForSingleObject(process.0,5000);}}
         let _=&self.job;
     }
 }
@@ -209,13 +214,13 @@ fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,enviro
     let cwd=wide(cwd)?;
     let mut line=wide(command_line)?;
     let mut caps=SECURITY_CAPABILITIES{AppContainerSid:profile.sid,Capabilities:ptr::null_mut(),CapabilityCount:0,Reserved:0};
+    let mut inherited=stdio.as_ref().map(ChildStdio::handles);
     let attrs=Attributes::new(if stdio.is_some(){2}else{1})?;
     check(unsafe{UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
         ptr::from_mut(&mut caps).cast(),size_of::<SECURITY_CAPABILITIES>(),ptr::null_mut(),ptr::null())})?;
     let mut startup=STARTUPINFOEXW::default();
     startup.StartupInfo.cb=size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList=attrs.list;
-    let mut inherited=stdio.as_ref().map(ChildStdio::handles);
     if let Some(handles)=inherited.as_mut(){
         check(unsafe{UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
             handles.as_mut_ptr().cast(),size_of_val(handles),ptr::null_mut(),ptr::null_mut())})?;
@@ -235,13 +240,15 @@ fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,enviro
         environment.as_ptr().cast(),cwd.as_ptr(),&startup.StartupInfo,&mut info)},"CreateProcessW(AppContainer)")?;
     // Close host copies of the child endpoints immediately; otherwise
     // EOF cannot be observed by the parent or the payload.
+    drop(attrs);
     drop(stdio);
-    let child=Child{job,process:Handle(info.hProcess)};
+    let child=Child{job,process:Some(Handle(info.hProcess))};
     let thread=Handle(info.hThread);
     // Verify token and attach job BEFORE any payload instruction executes.
-    verify_appcontainer(child.process.0).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
-    verify_profile_sid(child.process.0,profile)?;
-    stage(unsafe{AssignProcessToJobObject(child.job.0,child.process.0)},"AssignProcessToJobObject")?;
+    let process=child.process.as_ref().unwrap().0;
+    verify_appcontainer(process).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
+    verify_profile_sid(process,profile)?;
+    stage(unsafe{AssignProcessToJobObject(child.job.0,process)},"AssignProcessToJobObject")?;
     if unsafe{ResumeThread(thread.0)}!=1{return Err(io::Error::other("Unexpected suspended-thread state"))}
     Ok(child)
 }
@@ -815,6 +822,18 @@ fn windows_terminal_pipe_child(){
 #[test]
 #[ignore="fixed child payload for terminal cancellation"]
 fn windows_terminal_stop_child(){
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    // Spawn a real descendant within the same AppContainer/job; do not
+    // request breakaway. Drop its handle while it is still running.
+    let descendant=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_terminal_descendant_child","--test-threads=1","--nocapture"])
+        .spawn().unwrap();
+    drop(descendant);
+    loop{std::thread::sleep(std::time::Duration::from_secs(1));}
+}
+#[test]
+#[ignore="fixed grandchild payload for terminal cancellation"]
+fn windows_terminal_descendant_child(){
     use std::io::Write;
     verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
     io::stdout().write_all(b"LYRA_STOP_READY\n").unwrap();
@@ -872,7 +891,7 @@ fn windows_appcontainer_foundation_terminal_pipes(){
         });
         (ready,done)
     };
-    let (child,host)=start("windows_terminal_pipe_child");
+    let (mut child,host)=start("windows_terminal_pipe_child");
     let HostStdio{mut input,output,error}=host;
     let (out_ready,out_done)=drain(output,b"LYRA_STDOUT_READY");
     let (err_ready,err_done)=drain(error,b"LYRA_STDERR_READY");
@@ -882,7 +901,7 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     input.write_all(b"second line\n").unwrap();
     drop(input);
     assert_eq!(child.wait(10000).unwrap(),42);
-    child.stop_and_wait(Duration::from_secs(5)).unwrap();
+    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),42);
     let out=out_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     let err=err_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     assert!(out.windows(b"LYRA_STDOUT_DONE".len()).any(|w|w==b"LYRA_STDOUT_DONE"));
@@ -892,15 +911,14 @@ fn windows_appcontainer_foundation_terminal_pipes(){
     assert_eq!(unsafe{WaitForSingleObject(event.0,0)},258,"host sentinel event was signaled");
     drop(child);
 
-    let (child,host)=start("windows_terminal_stop_child");
+    let (mut child,host)=start("windows_terminal_stop_child");
     let HostStdio{input,output,error}=host;
     let (ready,done)=drain(output,b"LYRA_STOP_READY");
     let (_unused,err_done)=drain(error,b"not expected");
     ready.recv_timeout(Duration::from_secs(10)).expect("live cancellable process");
-    assert!(child.active_processes().unwrap()>0);
-    child.stop_and_wait(Duration::from_secs(5)).unwrap();
+    assert!(child.active_processes().unwrap()>=2,"descendant did not join the job");
+    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),1);
     assert_eq!(child.active_processes().unwrap(),0);
-    assert_eq!(child.wait(5000).unwrap(),1);
     drop(input);
     done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     err_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
