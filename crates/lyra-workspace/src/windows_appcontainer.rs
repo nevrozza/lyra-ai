@@ -1801,7 +1801,7 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
     let env=environment(&[
         ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
         ("LOCALAPPDATA",local.as_os_str()),("PATH",system32.as_os_str()),
-        ("LYRA_TEST_SECONDARY",secondary.as_os_str()),("LYRA_TEST_OUTSIDE",outside.as_os_str()),
+        ("LYRA_TEST_PRIMARY",primary.as_os_str()),("LYRA_TEST_SECONDARY",secondary.as_os_str()),("LYRA_TEST_OUTSIDE",outside.as_os_str()),
     ]).unwrap();
     let drain=|reader:io::PipeReader|{
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1843,7 +1843,9 @@ fn windows_appcontainer_foundation_native_shells_direct_roots(){
     run(&cmd,&cmd_line);
 
     let powershell=system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let ps_script="$ErrorActionPreference='Stop'; Get-Content -LiteralPath 'allowed.txt'; Get-Content -LiteralPath (Join-Path $env:LYRA_TEST_SECONDARY 'allowed.txt'); try { Get-Content -LiteralPath $env:LYRA_TEST_OUTSIDE | Out-Null; exit 31 } catch { Write-Output 'LYRA_OUTSIDE_DENIED' }; try { Set-Content -LiteralPath 'blocked-ps.txt' -Value 'unexpected'; exit 32 } catch { Write-Output 'LYRA_WRITE_DENIED' }; Write-Output 'LYRA_SHELL_OK'; exit 0";
+    // Use exact approved absolute paths to avoid relative provider normalization.
+    // Diagnose direct .NET access on failure, but never count it as a cmdlet pass.
+    let ps_script="$ErrorActionPreference='Stop'; $first=[IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'allowed.txt'); $second=[IO.Path]::Combine($env:LYRA_TEST_SECONDARY,'allowed.txt'); try { Get-Content -LiteralPath $first; Get-Content -LiteralPath $second } catch { [Console]::Error.WriteLine(('Provider error: '+$_)); try { [void][IO.File]::ReadAllText($first); [void][IO.File]::ReadAllText($second); [Console]::Error.WriteLine('Direct .NET reads succeeded') } catch { [Console]::Error.WriteLine(('Direct .NET read error: '+$_)) }; exit 33 }; try { Get-Content -LiteralPath $env:LYRA_TEST_OUTSIDE | Out-Null; exit 31 } catch { Write-Output 'LYRA_OUTSIDE_DENIED' }; try { Set-Content -LiteralPath ([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'blocked-ps.txt')) -Value 'unexpected'; exit 32 } catch { Write-Output 'LYRA_WRITE_DENIED' }; Write-Output 'LYRA_SHELL_OK'; exit 0";
     let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -Command \"{}\"",powershell.display(),ps_script);
     run(&powershell,&ps_line);
 
