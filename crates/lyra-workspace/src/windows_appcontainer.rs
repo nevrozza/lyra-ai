@@ -3,7 +3,7 @@
 use std::{ffi::OsStr,io,os::windows::ffi::OsStrExt,path::Path,ptr};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree, WAIT_OBJECT_0},
-    Security::{FreeSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TokenIsAppContainer, TOKEN_QUERY,
+    Security::{EqualSid, FreeSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TokenIsAppContainer, TokenAppContainerSid, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
         Authorization::ConvertSidToStringSidW,
         Isolation::{CreateAppContainerProfile,DeleteAppContainerProfile}},
     System::{
@@ -110,6 +110,25 @@ fn verify_appcontainer(process:HANDLE)->io::Result<()>{
     if actual!=1||bytes!=size_of::<u32>() as u32{return Err(io::Error::other("Process was not created in AppContainer"))}
     Ok(())
 }
+// Check the specific fresh container SID, not merely the token's boolean
+// AppContainer bit. An unrelated container must never inherit these grants.
+fn verify_profile_sid(process:HANDLE,profile:&Profile)->io::Result<()>{
+    let mut token=ptr::null_mut();
+    check(unsafe{OpenProcessToken(process,TOKEN_QUERY,&mut token)})?;
+    let token=Handle(token);
+    let mut bytes=0u32;
+    unsafe{GetTokenInformation(token.0,TokenAppContainerSid,ptr::null_mut(),0,&mut bytes);}
+    if (bytes as usize)<size_of::<TOKEN_APPCONTAINER_INFORMATION>()||bytes>65536{
+        return Err(io::Error::other("Invalid AppContainer token SID size"))
+    }
+    let mut storage=vec![0usize;(bytes as usize).div_ceil(size_of::<usize>())];
+    check(unsafe{GetTokenInformation(token.0,TokenAppContainerSid,storage.as_mut_ptr().cast(),bytes,&mut bytes)})?;
+    let info=unsafe{&*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()};
+    if info.TokenAppContainer.is_null()||unsafe{EqualSid(info.TokenAppContainer,profile.sid)}==0{
+        return Err(io::Error::other("AppContainer token SID does not match the fresh profile"))
+    }
+    Ok(())
+}
 struct Child{job:Handle,process:Handle}
 impl Child{
     fn wait(&self,timeout_ms:u32)->io::Result<u32>{
@@ -160,6 +179,7 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
     let thread=Handle(info.hThread);
     // Verify token and attach job BEFORE any payload instruction executes.
     verify_appcontainer(child.process.0).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
+    verify_profile_sid(child.process.0,profile)?;
     stage(unsafe{AssignProcessToJobObject(child.job.0,child.process.0)},"AssignProcessToJobObject")?;
     if unsafe{ResumeThread(thread.0)}!=1{return Err(io::Error::other("Unexpected suspended-thread state"))}
     Ok(child)
@@ -233,6 +253,177 @@ fn windows_appcontainer_foundation(){
     assert_eq!(fs::read(&outside).unwrap(),b"private");
     assert_eq!(fs::read(granted.join("allowed.txt")).unwrap(),b"allowed");
     assert!(!granted.join("new.txt").exists());
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+}
+
+
+// All ACL operations below are restricted to disposable fixtures created
+// by this test. Never call this helper with an actual registered project.
+fn fixture_acl(system:&Path,path:&Path,args:&[&str]){
+    let result=std::process::Command::new(system.join(r"System32\icacls.exe"))
+        .arg(path).args(args).output().unwrap();
+    assert!(result.status.success(),"fixture ACL {args:?} on {path:?}: {}; {}",
+        String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+}
+#[test]
+#[ignore="fixed child payload for the multi-root AppContainer test"]
+fn windows_appcontainer_multi_root_child(){
+    use std::{fs,path::PathBuf};
+    let first=PathBuf::from(std::env::var_os("LYRA_TEST_ROOT").unwrap());
+    let second=PathBuf::from(std::env::var_os("LYRA_TEST_SECOND").unwrap());
+    let outside=PathBuf::from(std::env::var_os("LYRA_TEST_OUTSIDE").unwrap());
+    let mode=std::env::var("LYRA_TEST_MODE").unwrap();
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    assert!(fs::read(&outside).is_err(),"unexpected outside read");
+    assert!(fs::write(&outside,b"unexpected").is_err(),"unexpected outside write");
+    assert!(fs::remove_file(&outside).is_err(),"unexpected outside deletion");
+    let addr=std::env::var("LYRA_TEST_HOST").unwrap().parse().unwrap();
+    assert!(std::net::TcpStream::connect_timeout(&addr,std::time::Duration::from_secs(2)).is_err());
+    if mode=="revoked"{
+        for root in [&first,&second]{
+            assert!(fs::read(root.join("allowed.txt")).is_err(),"revoked read succeeded");
+            assert!(fs::write(root.join("new-after-revoke.txt"),b"unexpected").is_err(),"revoked create succeeded");
+        }
+        assert!(fs::read(second.join("protected/nested.txt")).is_err(),"protected child grant survived revocation");
+        std::process::exit(42);
+    }
+    assert_eq!(fs::read(first.join("allowed.txt")).unwrap(),b"first");
+    assert_eq!(fs::read(second.join("allowed.txt")).unwrap(),b"second");
+    assert_eq!(fs::read(second.join("protected/nested.txt")).unwrap(),b"nested");
+    if mode=="read-only"{
+        for root in [&first,&second]{
+            assert!(fs::write(root.join("allowed.txt"),b"unexpected").is_err());
+            assert!(fs::write(root.join("new.txt"),b"unexpected").is_err());
+            assert!(fs::remove_file(root.join("allowed.txt")).is_err());
+            assert!(fs::create_dir(root.join("new-dir")).is_err());
+        }
+        assert!(fs::write(second.join("protected/nested.txt"),b"unexpected").is_err());
+    }else{
+        assert_eq!(mode,"writable");
+        // Both roots are usable in one process, including pre-existing
+        // protected child ACLs and newly created nested directories/files.
+        fs::write(first.join("allowed.txt"),b"edited-first").unwrap();
+        fs::write(second.join("allowed.txt"),b"edited-second").unwrap();
+        fs::write(second.join("protected/nested.txt"),b"edited-nested").unwrap();
+        fs::create_dir(first.join("generated")).unwrap();
+        fs::create_dir(second.join("generated")).unwrap();
+        fs::copy(first.join("allowed.txt"),second.join("generated/copied.txt")).unwrap();
+        fs::rename(second.join("generated/copied.txt"),first.join("generated/moved.txt")).unwrap();
+        fs::write(second.join("generated/result.txt"),b"result").unwrap();
+        for root in [&first,&second]{
+            fs::write(root.join("generated/remove.txt"),b"temporary").unwrap();
+            fs::remove_file(root.join("generated/remove.txt")).unwrap();
+            fs::create_dir(root.join("generated/empty")).unwrap();
+            fs::remove_dir(root.join("generated/empty")).unwrap();
+            // The grant is on the selected root, not its parent.
+            assert!(fs::rename(root,root.with_extension("moved-root")).is_err(),"root rename unexpectedly succeeded");
+        }
+    }
+    std::process::exit(42);
+}
+
+#[test]
+fn windows_appcontainer_foundation_multiple_roots(){
+    use std::{fs,net::TcpListener,path::PathBuf};
+    let temp=tempfile::Builder::new().prefix("lyra-ac-multi-").tempdir().unwrap();
+    let name=format!("Lyra.Multi.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy());
+    let profile=Profile::new(&name).unwrap();
+    let fixture=temp.path().join("runner");
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let protected=second.join("protected");
+    for dir in [&fixture,&first,&second,&protected]{fs::create_dir(dir).unwrap();}
+    let outside=temp.path().join("outside.txt");
+    fs::write(&outside,b"private").unwrap();
+    fs::write(first.join("allowed.txt"),b"first").unwrap();
+    fs::write(second.join("allowed.txt"),b"second").unwrap();
+    fs::write(protected.join("nested.txt"),b"nested").unwrap();
+    let exe=fixture.join("fixture.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    // Simulate a pre-existing directory with inheritance disabled.
+    fixture_acl(&system,&protected,&["/inheritance:d"]);
+    // Refuse a linked file before changing any ACL in either project.
+    let pinned=crate::remote_fs::Root::capture(&first.canonicalize().unwrap()).unwrap();
+    let link=first.join("outside-link.txt");
+    fs::hard_link(&outside,&link).unwrap();
+    assert!(pinned.inspect_windows_native_tree(&||false).is_err());
+    fs::remove_file(&link).unwrap();
+    // A real NTFS directory junction to another disposable directory must
+    // also be refused. Remove the junction itself, never follow it.
+    let ungranted=temp.path().join("ungranted-dir");
+    fs::create_dir(&ungranted).unwrap();
+    fs::write(ungranted.join("sentinel.txt"),b"private-dir").unwrap();
+    let junction=first.join("junction");
+    let result=std::process::Command::new(system.join(r"System32\cmd.exe"))
+        .args(["/D","/C","mklink","/J"]).arg(&junction).arg(&ungranted).output().unwrap();
+    assert!(result.status.success(),"junction fixture: {}; {}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(pinned.inspect_windows_native_tree(&||false).is_err(),"reparse point accepted");
+    fs::remove_dir(&junction).unwrap();
+    assert_eq!(fs::read(ungranted.join("sentinel.txt")).unwrap(),b"private-dir");
+    assert!(pinned.inspect_windows_native_tree(&||true).is_err());
+    pinned.inspect_windows_native_tree(&||false).unwrap();
+    crate::remote_fs::Root::capture(&second.canonicalize().unwrap()).unwrap()
+        .inspect_windows_native_tree(&||false).unwrap();
+    drop(pinned);
+
+    let sid=format!("*{}",profile.sid_string().unwrap());
+    let read=format!("{sid}:(OI)(CI)RX");
+    let modify=format!("{sid}:(OI)(CI)M");
+    let no_root_delete=format!("{sid}:(D)");
+    fixture_acl(&system,&fixture,&["/grant",&read]);
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let host=listener.local_addr().unwrap().to_string();
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_appcontainer_multi_root_child --test-threads=1",exe.display());
+    let run=|mode:&str|{
+        let env=environment(&[
+            ("LOCALAPPDATA",local.as_os_str()),
+            ("LYRA_TEST_HOST",OsStr::new(&host)),
+            ("LYRA_TEST_OUTSIDE",outside.as_os_str()),
+            ("LYRA_TEST_ROOT",first.as_os_str()),
+            ("LYRA_TEST_SECOND",second.as_os_str()),
+            ("LYRA_TEST_MODE",OsStr::new(mode)),
+            ("SystemRoot",system.as_os_str()),
+            ("WINDIR",system.as_os_str()),
+        ]).unwrap();
+        let child=launch(&profile,&exe,OsStr::new(&line),&fixture,&env)
+            .unwrap_or_else(|e|panic!("launch {mode}: {e}"));
+        assert_eq!(child.wait(30000).unwrap(),42,"fixture {mode} failed or did not run");
+        drop(child);
+    };
+    for root in [&first,&second]{
+        fixture_acl(&system,root,&["/grant",&read,"/T","/L"]);
+    }
+    run("read-only");
+    for root in [&first,&second]{
+        // A low-integrity AppContainer needs both DACL and mandatory
+        // integrity permission to write. Do NOT lower real project labels.
+        fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)L","/T","/L"]);
+        fixture_acl(&system,root,&["/grant:r",&modify,"/T","/L"]);
+        // Root-only explicit denial; child deletions remain permitted.
+        fixture_acl(&system,root,&["/deny",&no_root_delete,"/L"]);
+    }
+    run("writable");
+    assert_eq!(fs::read(first.join("allowed.txt")).unwrap(),b"edited-first");
+    assert_eq!(fs::read(second.join("allowed.txt")).unwrap(),b"edited-second");
+    assert_eq!(fs::read(first.join("generated/moved.txt")).unwrap(),b"edited-first");
+    assert_eq!(fs::read(second.join("generated/result.txt")).unwrap(),b"result");
+    assert_eq!(fs::read(protected.join("nested.txt")).unwrap(),b"edited-nested");
+    for root in [&first,&second]{
+        assert!(!root.join("generated/remove.txt").exists());
+        assert!(!root.join("generated/empty").exists());
+        // Retire this fixture's explicit grants before another process runs.
+        fixture_acl(&system,root,&["/remove",&sid,"/T","/L"]);
+        fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)M","/T","/L"]);
+    }
+    // Same profile, fresh process: removal must actually revoke access.
+    run("revoked");
+    for root in [&first,&second]{
+        assert!(!root.join("new-after-revoke.txt").exists());
+    }
+    assert_eq!(fs::read(&outside).unwrap(),b"private");
     listener.set_nonblocking(true).unwrap();
     assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
 }
