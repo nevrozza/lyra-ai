@@ -18,7 +18,7 @@ struct Local(*mut std::ffi::c_void);
 impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
-struct Identity{volume:u32,high:u32,low:u32,birth_high:u32,birth_low:u32}
+pub(super) struct Identity{volume:u32,high:u32,low:u32,birth_high:u32,birth_low:u32}
 fn object_identity(file:&File,directory:bool)->io::Result<Identity>{
     let mut i=BY_HANDLE_FILE_INFORMATION::default();
     if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut i)}==0{return Err(io::Error::last_os_error())}
@@ -30,7 +30,7 @@ fn object_identity(file:&File,directory:bool)->io::Result<Identity>{
     Ok(Identity{volume:i.dwVolumeSerialNumber,high:i.nFileIndexHigh,low:i.nFileIndexLow,
         birth_high:i.ftCreationTime.dwHighDateTime,birth_low:i.ftCreationTime.dwLowDateTime})
 }
-fn identity(file:&File)->io::Result<Identity>{object_identity(file,false)}
+pub(super) fn identity(file:&File)->io::Result<Identity>{object_identity(file,false)}
 fn open_object(path:&Path,directory:bool)->io::Result<File>{open_object_scoped(path,directory,false)}
 fn open_object_scoped(path:&Path,directory:bool,nonpropagating:bool)->io::Result<File>{
     if path.canonicalize()?!=path{return Err(denied("Recovery target is not canonical"))}
@@ -178,9 +178,9 @@ struct Record{version:u32,identity:Identity,before:Acl,after:Acl}
 // The journal lives in a dedicated, trusted host directory. The kernel
 // share-mode lock is held for the complete grant/recovery transaction.
 // Keep its file permanently: unlinking lock files can split lock identity.
-struct JournalLock{_file:File,path:PathBuf}
+pub(super) struct JournalLock{_file:File,pub(super) path:PathBuf}
 impl JournalLock{
-    fn acquire(path:&Path)->io::Result<Self>{
+    pub(super) fn acquire(path:&Path)->io::Result<Self>{
         let parent=path.parent().ok_or_else(||denied("Missing journal directory"))?.canonicalize()?;
         let name=path.file_name().and_then(|n|n.to_str()).ok_or_else(||denied("Invalid journal name"))?;
         if name.is_empty()||name.len()>100||!name.ends_with(".json")||
@@ -205,7 +205,7 @@ impl JournalLock{
             Err(e)=>Err(e),
         }
     }
-    fn publish(&self,encoded:&[u8])->io::Result<()>{
+    pub(super) fn publish(&self,encoded:&[u8])->io::Result<()>{
         // A pre-existing published record is never replaced.
         match fs::symlink_metadata(&self.path){
             Ok(_)=>return Err(denied("Existing published recovery journal")),
@@ -230,7 +230,7 @@ impl JournalLock{
         Ok(())
     }
 }
-fn open_journal(path:&Path)->io::Result<File>{
+pub(super) fn open_journal(path:&Path)->io::Result<File>{
     let file=OpenOptions::new().read(true).share_mode(1)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     identity(&file)?;
