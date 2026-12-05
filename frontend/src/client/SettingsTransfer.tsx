@@ -4,6 +4,7 @@ import {clientRequest,clientOwnerWritable} from './api';
 import {clientQueries,useClientAction} from './state';
 import type {Status,PortableProjectPreferences} from './types';
 import {exportPortableUi,importPortableUi,parsePortableUi,type PortableUi} from './portable-ui';
+import {archiveCryptoAvailable,archiveLimit,encryptedArchiveLimit,isEncryptedArchive,openArchive,sealArchive,validArchivePassword} from './portable-archive-crypto';
 
 type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string;preferences?:PortableProjectPreferences|null};
 type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown;secrets?:unknown;ui?:PortableUi};
@@ -11,9 +12,10 @@ type Section='agents'|'skills'|'mcp'|'connections'|'ui';
 type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string};
 const names:Record<string,string>={agents:'Агенты, AGENTS.md и Code Mode',skills:'Пользовательские скиллы',mcp:'MCP-серверы',projects:'Проекты',history:'История проекта',connections:'API-провайдеры и подключения',connection_hints:'Адреса Compute и Open WebUI',connection_vision:'Настройки моделей API',ui:'Настройки интерфейса'};
 const sections:Section[]=['agents','skills','mcp','connections','ui'];
-const limit=96*1024*1024;
+const limit=archiveLimit;
 function parseArchive(text:string):Archive{
- const a=JSON.parse(text) as Archive;
+ let a:Archive;
+ try{a=JSON.parse(text) as Archive;}catch{throw new Error('Некорректный JSON архива Lyra Client.');}
  if(!a||a.format!=='lyra-client-settings'||![1,2,3,4,5].includes(a.version)||!Array.isArray(a.projects)||a.projects.length>64)throw new Error('Неподдерживаемый архив Lyra Client.');
  if(a.history!=null&&(typeof a.history!=='object'||Array.isArray(a.history)||Object.keys(a.history).length>64))throw new Error('Некорректная история проектов.');
  if(a.ui!==undefined)a.ui=parsePortableUi(a.ui);
@@ -25,8 +27,11 @@ function parseArchive(text:string):Archive{
  return a;
 }
 export function SettingsTransfer({status}:{status?:Status}){
- const [mode,setMode]=useState<'export'|'import'>();
+ const [mode,setMode]=useState<'export'|'import'|'unlock'>();
  const [archive,setArchive]=useState<Archive>();
+ const [lockedFile,setLockedFile]=useState<File>();
+ const [encryptAll,setEncryptAll]=useState(false),[openedEncrypted,setOpenedEncrypted]=useState(false);
+ const cryptoAvailable=archiveCryptoAvailable();
  const [selection,setSelection]=useState<Record<Section,boolean>>({agents:true,skills:true,mcp:true,connections:true,ui:true});
  const [projects,setProjects]=useState<string[]>([]);
  const [history,setHistory]=useState(true);
@@ -34,6 +39,7 @@ export function SettingsTransfer({status}:{status?:Status}){
  const [includeSecrets,setIncludeSecrets]=useState(false),[password,setPassword]=useState(''),[repeatPassword,setRepeatPassword]=useState('');
  const [reloadUi,setReloadUi]=useState(false);
  function clearPassword(){setPassword('');setRepeatPassword('');setIncludeSecrets(false);}
+ function closeTransfer(){clearPassword();setLockedFile(undefined);setArchive(undefined);setMode(undefined);setError('');}
  const [projectNames,setProjectNames]=useState<Record<string,string>>({});
  const [paths,setPaths]=useState<Record<string,string[]>>({});
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[results,setResults]=useState<Result[]>([]);
@@ -52,20 +58,41 @@ export function SettingsTransfer({status}:{status?:Status}){
   }else if(!launcher.pending)setPick(undefined);
  },[launcher,pick]);
  function startExport(){
-  clearPassword();setReloadUi(false);setError('');setResults([]);setArchive(undefined);setProjects((status?.projects??[]).map(p=>p.id));setSelection({agents:true,skills:true,mcp:true,connections:true,ui:true});setHistory(true);setMode('export');
+  clearPassword();setLockedFile(undefined);setEncryptAll(cryptoAvailable);setOpenedEncrypted(false);setReloadUi(false);setError('');setResults([]);setArchive(undefined);setProjects((status?.projects??[]).map(p=>p.id));setSelection({agents:true,skills:true,mcp:true,connections:true,ui:true});setHistory(true);setMode('export');
+ }
+ function prepareImport(a:Archive){
+  setArchive(a);setProjects(a.projects.map(p=>p.id));setKeepPreferences(true);
+  setIncludeSecrets(a.secrets!=null&&(a.connections!=null||a.mcp!=null));
+  setHistory(Object.keys(a.history??{}).length>0);setProjectNames(Object.fromEntries(a.projects.map(p=>[p.id,p.name])));
+  setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null,ui:a.ui!==undefined});
+  setPaths(Object.fromEntries(a.projects.map(p=>[p.id,Array.from({length:1+p.additional_roots.length},()=> '')])));
+  setMode('import');
  }
  async function load(file:File){
-  clearPassword();setReloadUi(false);setError('');setResults([]);setBusy(true);
+  clearPassword();setLockedFile(undefined);setArchive(undefined);setOpenedEncrypted(false);setReloadUi(false);setError('');setResults([]);setBusy(true);
   try{
+   if(file.size>encryptedArchiveLimit)throw new Error('Архив превышает допустимый размер 96 МиБ.');
+   if(isEncryptedArchive(await file.slice(0,8).arrayBuffer())){
+    if(!cryptoAvailable)throw new Error('Для открытия зашифрованного архива используй localhost или HTTPS.');
+    setLockedFile(file);setMode('unlock');return;
+   }
    if(file.size>limit)throw new Error('Архив превышает 96 МиБ.');
-   const a=parseArchive(await file.text());
-   setArchive(a);setProjects(a.projects.map(p=>p.id));setKeepPreferences(true);
-   setIncludeSecrets(a.secrets!=null&&(a.connections!=null||a.mcp!=null));
-   setHistory(Object.keys(a.history??{}).length>0);setProjectNames(Object.fromEntries(a.projects.map(p=>[p.id,p.name])));
-   setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null,ui:a.ui!==undefined});
-   setPaths(Object.fromEntries(a.projects.map(p=>[p.id,Array.from({length:1+p.additional_roots.length},()=> '')])));
-   setMode('import');
+   prepareImport(parseArchive(await file.text()));
   }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
+ }
+ async function unlock(){
+  if(!lockedFile||!validArchivePassword(password)||busy)return;
+  setBusy(true);setError('');
+  let plain:ArrayBuffer|undefined;
+  try{
+   plain=await openArchive(await lockedFile.arrayBuffer(),password);
+   const a=parseArchive(new TextDecoder('utf-8',{fatal:true}).decode(plain));
+   prepareImport(a);setOpenedEncrypted(true);setLockedFile(undefined);
+   // New exports use one passphrase for the outer and inner layers.
+   // Legacy/externally wrapped archives may still require another inner password.
+   if(a.secrets==null)setPassword('');
+  }catch(e){setPassword('');setError(e instanceof Error?e.message:String(e));}
+  finally{if(plain)new Uint8Array(plain).fill(0);setBusy(false);}
  }
  async function run(){
   setBusy(true);setError('');setResults([]);
@@ -75,11 +102,12 @@ export function SettingsTransfer({status}:{status?:Status}){
    if(mode==='export'){
     const a=await clientRequest<Archive>('/local/settings-transfer/export',{...serverSelection,project_ids:projects,history,password:secretPassword});
     if(ui)a.ui=exportPortableUi(localStorage);
-    const blob=new Blob([JSON.stringify(a)],{type:'application/json'});
+    let blob=new Blob([JSON.stringify(a)],{type:'application/json'});
     if(blob.size>limit)throw new Error('Архив превышает 96 МиБ.');
+    if(encryptAll){const plain=await blob.arrayBuffer();try{blob=await sealArchive(plain,password);}finally{new Uint8Array(plain).fill(0);}}
     const url=URL.createObjectURL(blob);
-    const link=document.createElement('a');link.href=url;link.download='lyra-client-settings.lyra';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
-    clearPassword();setMode(undefined);
+    const link=document.createElement('a');link.href=url;link.download=encryptAll?'lyra-client-settings-encrypted.lyra':'lyra-client-settings.lyra';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    closeTransfer();
    }else if(archive){
     const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean),keep_preferences:keepPreferences}));
     const {ui:portableUi,...backup}=archive;
@@ -96,7 +124,8 @@ export function SettingsTransfer({status}:{status?:Status}){
  }
  const invalidPaths=importing&&projects.some(id=>!paths[id]?.[0]?.trim());
  const canSecrets=(selection.connections||selection.mcp)&&(!importing||archive?.secrets!=null);
- const invalidPassword=includeSecrets&&canSecrets&&(Array.from(password).length<12||new TextEncoder().encode(password).length>1024||password.includes('\0')||(!importing&&password!==repeatPassword));
+ const needsPassword=(includeSecrets&&canSecrets)||(!importing&&encryptAll);
+ const invalidPassword=needsPassword&&(!validArchivePassword(password)||(!importing&&password!==repeatPassword));
  return <>
   <div className="launcher-rows">
    <div className="launcher-row"><span className="launcher-row-icon" aria-hidden="true">↓</span><div className="launcher-row-copy"><strong>Экспорт настроек</strong><p className="secondary">Переносимая конфигурация и выбранные проекты.</p></div><button className="unload" disabled={!status||!clientOwnerWritable()||busy} onClick={startExport}>Экспорт</button></div>
@@ -104,22 +133,34 @@ export function SettingsTransfer({status}:{status?:Status}){
    <input ref={input} type="file" accept=".lyra,.json" hidden onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void load(f);}}/>
   </div>
   {!mode&&error&&<p className="settings-feedback" data-error="true">{error}</p>}
-  {mode&&<Dialog title={importing?'Импорт настроек':'Экспорт настроек'} busy={busy||!!pick} onClose={()=>{clearPassword();setMode(undefined);}}>
+  {mode==='unlock'&&<Dialog title="Зашифрованный архив Lyra" busy={busy} onClose={closeTransfer}>
+   <form className="react-editor-body" onSubmit={e=>{e.preventDefault();void unlock();}}>
+    <p className="secondary">Введи пароль, чтобы увидеть настройки и проекты. До расшифровки ничего не импортируется.</p>
+    <label>Пароль архива<input type="password" autoComplete="current-password" autoFocus value={password} maxLength={1024} disabled={busy} onChange={e=>setPassword(e.target.value)}/></label>
+    {error&&<p className="settings-feedback" data-error="true">{error}</p>}
+    <div className="react-composer-actions"><button type="submit" disabled={busy||!validArchivePassword(password)}>{busy?'Расшифровка…':'Открыть архив'}</button><button type="button" className="unload" disabled={busy} onClick={closeTransfer}>Отмена</button></div>
+   </form>
+  </Dialog>}
+  {(mode==='export'||mode==='import')&&<Dialog title={importing?'Импорт настроек':'Экспорт настроек'} busy={busy||!!pick} onClose={closeTransfer}>
    <div className="react-editor-body">
     {sections.map(section=><label key={section}><input type="checkbox" checked={selection[section]} disabled={busy||(importing&&archive?.[section]==null)} onChange={e=>setSelection(old=>({...old,[section]:e.target.checked}))}/>{names[section]}</label>)}
-    {canSecrets&&<div className="react-editor-body">
-     <label><input type="checkbox" checked={includeSecrets} disabled={busy} onChange={e=>{setIncludeSecrets(e.target.checked);setPassword('');setRepeatPassword('');}}/>{importing?'Восстановить зашифрованные API-ключи и MCP env/headers':'Включить API-ключи и MCP env/headers (шифрование паролем)'}</label>
-     {includeSecrets&&<><label>Пароль архива<input type="password" autoComplete={importing?'current-password':'new-password'} value={password} maxLength={1024} disabled={busy} onChange={e=>setPassword(e.target.value)}/></label>
-      {!importing&&<label>Повтори пароль<input type="password" autoComplete="new-password" value={repeatPassword} maxLength={1024} disabled={busy} onChange={e=>setRepeatPassword(e.target.value)}/></label>}
-      <p className="secondary">Минимум 12 символов. Используй длинную уникальную парольную фразу. Без пароля ключи восстановить нельзя.</p></>}
+    {!importing&&<><label><input type="checkbox" checked={encryptAll} disabled={busy||!cryptoAvailable} onChange={e=>setEncryptAll(e.target.checked)}/>Зашифровать весь архив</label>
+     {!cryptoAvailable&&<p className="secondary">Полное шифрование доступно через localhost или HTTPS.</p>}
+    </>}
+    {importing&&openedEncrypted&&<p className="secondary">Зашифрованный архив открыт. Выбери разделы и папки для восстановления.</p>}
+    {canSecrets&&<label><input type="checkbox" checked={includeSecrets} disabled={busy} onChange={e=>{setIncludeSecrets(e.target.checked);if(importing&&!e.target.checked)setPassword('');}}/>{importing?'Восстановить зашифрованные API-ключи и MCP env/headers':'Включить API-ключи и MCP env/headers (шифрование паролем)'}</label>}
+    {needsPassword&&<div className="react-editor-body">
+     <label>{importing?'Пароль ключей (из архива)':'Пароль архива'}<input type="password" autoComplete={importing?'current-password':'new-password'} value={password} maxLength={1024} disabled={busy} onChange={e=>setPassword(e.target.value)}/></label>
+     {!importing&&<label>Повтори пароль<input type="password" autoComplete="new-password" value={repeatPassword} maxLength={1024} disabled={busy} onChange={e=>setRepeatPassword(e.target.value)}/></label>}
+     <p className="secondary">Минимум 12 символов. Используй длинную уникальную парольную фразу. Потерянный пароль восстановить нельзя.</p>
     </div>}
-    <p className="secondary">Шифруется только защищённый раздел. Другие данные архива (история, команды, аргументы, URL, скиллы) могут содержать секреты — не передавай архив без проверки. Токены авторизации браузера, pairing, сессии Open WebUI и активная работа не переносятся.</p>
+    <p className="secondary">{!importing&&encryptAll?'Весь скачиваемый файл защищён паролем, включая историю, вложения, скиллы, папки и настройки.':importing&&openedEncrypted?'Архив был защищён целиком. После импорта данные хранятся по обычным правилам Client.':'Без полного шифрования история, команды, аргументы, URL и скиллы остаются открытыми и могут содержать секреты.'} Токены авторизации браузера, pairing, сессии Open WebUI и активная работа не переносятся.</p>
     {selection.ui&&<p className="secondary">Ширина панели, её видимость и раскрытие разделов сохраняются в текущем браузере. После импорта обнови страницу. Состояние дерева конкретных проектов и чатов не переносится, потому что их идентификаторы меняются.</p>}
     {importing&&<p className="secondary">Новые MCP и скиллы будут отключены до проверки. Существующие одноимённые записи не заменяются. AGENTS.md и Code Mode заменяются с локальной резервной копией.</p>}
     <div className="react-composer-actions"><strong>Проекты</strong><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects(available.map(p=>p.id))}>Выбрать все</button><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects([])}>Снять все</button></div>
     <p className="secondary">{importing?'Сними галочку, чтобы пропустить проект. Укажи новые пути вручную или через системный диалог. Пустые дополнительные пути не импортируются.':'Отметь нужные проекты. Файлы проекта и активные очереди не переносятся.'}</p>
     <label><input type="checkbox" checked={history} disabled={busy||!projects.length||(importing&&!projects.some(id=>Object.prototype.hasOwnProperty.call(archive?.history??{},id)))} onChange={e=>setHistory(e.target.checked)}/>Переносить историю Chat и Work, группы, контекст и изображения выбранных проектов</label>
-    {history&&!importing&&<p className="secondary">Заверши активные и неопределённые задачи выбранных проектов перед экспортом. История содержит личные данные и не шифруется; полный журнал терминала не включается.</p>}
+    {history&&!importing&&<p className="secondary">Заверши активные и неопределённые задачи выбранных проектов перед экспортом. История может содержать личные данные; полный журнал терминала не включается.</p>}
     {importing&&archive?.projects.some(p=>p.preferences)&&<><label><input type="checkbox" checked={keepPreferences} disabled={busy} onChange={e=>setKeepPreferences(e.target.checked)}/>Сохранить прежние права и обязанности нод для проверки</label><p className="secondary">Настройки появятся в каждом импортированном проекте как шаблон. Разрешения не выдаются до твоего подтверждения. После проверки шаблон можно удалить.</p></>}
     {available.map(p=><div className="client-item" key={p.id}>
      <label><input type="checkbox" checked={projects.includes(p.id)} disabled={busy||!!pick} onChange={e=>setProjects(old=>e.target.checked?[...old,p.id]:old.filter(id=>id!==p.id))}/>{p.name}{p.archived?' · Архив':''}{importing&&Object.prototype.hasOwnProperty.call(archive?.history??{},p.id)?' · Есть история':''}</label>
@@ -132,7 +173,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     {picker.error&&<p className="settings-feedback" data-error="true">{picker.error}</p>}
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
     {results.map(r=><p key={r.section+(r.source_id??'')} className="settings-feedback" data-error={!r.ok}>{names[r.section]??r.section}{r.source_id?' · '+(projectNames[r.source_id]??r.source_id):''}: {r.ok?'Готово'+(r.count!=null?' · '+r.count:''):r.error}</p>)}
-    <div className="react-composer-actions"><button disabled={busy||!!pick||invalidPaths||invalidPassword||(!projects.length&&!sections.some(s=>selection[s]))} onClick={()=>void run()}>{busy?'Обработка…':importing?'Импортировать':'Сохранить архив'}</button><button className="unload" disabled={busy||!!pick} onClick={()=>{clearPassword();setMode(undefined);}}>{results.length?'Закрыть':'Отмена'}</button>{reloadUi&&<button type="button" className="unload" disabled={busy} onClick={()=>window.location.reload()}>Обновить интерфейс</button>}</div>
+    <div className="react-composer-actions"><button disabled={busy||!!pick||invalidPaths||invalidPassword||(!projects.length&&!sections.some(s=>selection[s]))} onClick={()=>void run()}>{busy?'Обработка…':importing?'Импортировать':'Сохранить архив'}</button><button className="unload" disabled={busy||!!pick} onClick={closeTransfer}>{results.length?'Закрыть':'Отмена'}</button>{reloadUi&&<button type="button" className="unload" disabled={busy} onClick={()=>window.location.reload()}>Обновить интерфейс</button>}</div>
    </div>
   </Dialog>}
  </>;
