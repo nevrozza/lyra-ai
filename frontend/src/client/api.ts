@@ -46,6 +46,11 @@ export async function clientRequest<T>(path:string,body?:unknown,signal?:AbortSi
 }
 export function clientOwnerWritable(){return !import.meta.env.DEV&&!!ownerToken;}
 export async function clientOwnerRequest<T>(path:string,{body,signal,etag}:{body?:unknown;signal?:AbortSignal;etag?:string}={}):Promise<{data:T;etag:string|null}>{
+  const response=await ownerResponse(path,{body,signal,etag});
+  const text=await response.text();
+  return {data:(text?JSON.parse(text):undefined) as T,etag:response.headers.get('ETag')};
+}
+async function ownerResponse(path:string,{body,signal,etag}:{body?:unknown;signal?:AbortSignal;etag?:string}):Promise<Response>{
   const post=body!==undefined;
   if(import.meta.env.DEV||!ownerToken)throw new ApiError(403,'Открой Lyra Client и войди с кодом из трея.');
   if(!clientPathAllowed(path,post))throw new ApiError(403,'Запрос не разрешён интерфейсом Lyra Client: '+(post?'POST ':'GET ')+path);
@@ -60,6 +65,14 @@ export async function clientOwnerRequest<T>(path:string,{body,signal,etag}:{body
     window.dispatchEvent(new Event('lyra-owner-expired'));
   }
   if(!response.ok)throw new ApiError(response.status,response.status===401?'Сессия владельца устарела. Войди с новым кодом из трея.':(await response.text())||'HTTP '+response.status);
-  const text=await response.text();
-  return {data:(text?JSON.parse(text):undefined) as T,etag:response.headers.get('ETag')};
+  return response;
+}
+export async function clientWorkImage(scope:{project_id:string;task_id:string},asset:{id:string;mime_type:string;byte_size:number},signal:AbortSignal):Promise<Blob>{
+  const response=await ownerResponse('/local/work-image',{body:{...scope,image_id:asset.id},signal});
+  const mime=response.headers.get('x-lyra-image-type');
+  if(mime!==asset.mime_type||!['image/png','image/jpeg','image/webp','image/gif'].includes(mime??'')||response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный формат изображения.');
+  if(!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024)throw new Error('Некорректный размер изображения.');
+  const bytes=await response.arrayBuffer();
+  if(bytes.byteLength!==asset.byte_size)throw new Error('Размер изображения изменился.');
+  return new Blob([bytes],{type:mime!});
 }
