@@ -673,6 +673,24 @@ mod tests {
     }
 
     #[test]
+    fn large_scoped_images_are_read_only_and_non_image_limit_is_unchanged() {
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().canonicalize().unwrap();
+        let root=crate::remote_fs::Root::capture(&path).unwrap();
+        let mut bytes=b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(FILE_LIMIT+1,0);
+        fs::write(path.join("frame.png"),&bytes).unwrap();
+        fs::write(path.join("large.txt"),vec![b'a';FILE_LIMIT+1]).unwrap();
+        let mut versions=FileVersions::default();
+        let image=versions.read_scoped(&root,r#"{"path":"frame.png"}"#).unwrap();
+        assert_eq!(image["mime"],"image/png");
+        assert!(image["image"].as_str().unwrap().len()>FILE_LIMIT);
+        assert!(versions.preflight_scoped(&root,Path::new("frame.png"),"replace").is_err());
+        assert!(versions.read_scoped(&root,r#"{"path":"frame.png","for_delete":true}"#).is_err());
+        let error=versions.read_scoped(&root,r#"{"path":"large.txt"}"#).unwrap_err();
+        assert_eq!(recoverable_edit_code(&error),Some("FILE_TOO_LARGE"));
+    }
+    #[test]
     fn oversized_scoped_json_does_not_authorize_unseen_edits_and_can_retry() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap();
