@@ -52,44 +52,12 @@ function ClientVisionModels({status}:{status?:Status}){
   </div>
  </details>;
 }
-type ComfyConfig={enabled:boolean;port:number};
-type ComfyProbe={version:string;ram_total:number;ram_free:number;queue_remaining:number;devices:{name:string;type:string;vram_total:number;vram_free:number}[]};
-function ClientComfyConnection(){
- const [open,setOpen]=useState(false),[port,setPort]=useState('8188'),[enabled,setEnabled]=useState(false),[pending,setPending]=useState(false),[error,setError]=useState(''),[info,setInfo]=useState<ComfyProbe>();
- const query=useQuery({queryKey:['client-comfy-config'],queryFn:()=>clientRequest<ComfyConfig>('/local/settings/comfyui'),enabled:open,retry:false,refetchOnWindowFocus:false});
- useEffect(()=>{if(query.data){setPort(String(query.data.port));setEnabled(query.data.enabled);setInfo(undefined);}},[query.data]);
- const number=Number(port),valid=/^\d+$/.test(port)&&Number.isInteger(number)&&number>0&&number<=65535;
- const dirty=!!query.data&&(number!==query.data.port||enabled!==query.data.enabled);
- async function save(){
-  setPending(true);setError('');setInfo(undefined);
-  try{await clientRequest<ComfyConfig>('/local/settings/comfyui',{enabled,port:number});await query.refetch();}
-  catch(e){setError(e instanceof Error?e.message:String(e));}finally{setPending(false);}
- }
- async function probe(){
-  setPending(true);setError('');setInfo(undefined);
-  try{setInfo(await clientRequest<ComfyProbe>('/local/settings/comfyui/probe',{}));}
-  catch(e){setError(e instanceof Error?e.message:String(e));}finally{setPending(false);}
- }
- return <details className="client-model-list" onToggle={e=>setOpen(e.currentTarget.open)}><summary>ComfyUI</summary>
-  <div className="react-editor-body">
-   <p className="secondary">Подключение к уже запущенному ComfyUI на компьютере Client. Пока только диагностика, без генерации.</p>
-   <Switch label="Подключить ComfyUI" checked={enabled} disabled={pending||!query.data} onChange={setEnabled}/>
-   <label>Порт 127.0.0.1<input type="number" min={1} max={65535} value={port} disabled={pending||!query.data} onChange={e=>setPort(e.target.value)}/></label>
-   <button type="button" disabled={pending||!valid||!dirty} onClick={()=>void save()}>Сохранить</button>
-   <button type="button" disabled={pending||dirty||!query.data?.enabled} onClick={()=>void probe()}>{pending?'Проверка…':'Проверить подключение'}</button>
-   {query.isError&&<p className="settings-feedback" data-error="true">{String(query.error)}</p>}
-   {error&&<p className="settings-feedback" data-error="true">{error}</p>}
-   {info&&<div className="react-editor-body"><strong>ComfyUI {info.version} · доступен</strong><p className="secondary">Задач в очереди: {info.queue_remaining}</p><MemoryGauge name="RAM" memory={{total:info.ram_total,used:info.ram_total-info.ram_free}}/>{info.devices.map((device,i)=><MemoryGauge key={i} name={device.name} memory={{total:device.vram_total,used:device.vram_total-device.vram_free}}/>)}</div>}
-  </div>
- </details>;
-}
 export function ClientCodeMode({status}:{status?:Status}){
  const action=useClientAction('agent-code-mode');
  return <section className="panel"><header className="panel-header"><h2>Инструменты агентов</h2></header><div className="panel-body react-editor-body">
   <Switch label="Code Mode" checked={status?.code_mode_enabled===true} disabled={action.pending||status?.code_mode_enabled===undefined} onChange={enabled=>void action.perform('/local/agents/code-mode',{enabled})} help="Глобально для всех моделей в Work: Compute, API и Open WebUI. Модель сама решает, когда использовать инструмент."/>
   <p className="secondary">Пакетное чтение и фильтрация файлов в изолированном JavaScript. Обычные инструменты остаются доступны. Chat и Review не изменяются. Настройка применяется к новым запускам Work.</p>
   <ClientVisionModels status={status}/>
-  <ClientComfyConnection/>
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div></section>;
 }
