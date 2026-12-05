@@ -1,7 +1,7 @@
 import type { Memory,ExecutionNode } from '../api/types';
 export type OrchestrationStrategy='speed'|'balanced'|'local_first';
 export type TerminalMode='disabled'|'ask_user'|'ask_orchestrator'|'sandbox';
-export interface Project {id:string;name:string;root:string;enabled:boolean;archived?:boolean;native_checks:boolean;terminal_mode?:TerminalMode;terminal_root_approved?:boolean;file_write?:boolean;file_delete?:boolean;parallel_allowed?:boolean;orchestration_strategy?:OrchestrationStrategy;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
+export interface Project {id:string;name:string;root:string;enabled:boolean;archived?:boolean;native_checks:boolean;terminal_mode?:TerminalMode;terminal_root_approved?:boolean;terminal_long_commands?:boolean;file_write?:boolean;file_delete?:boolean;parallel_allowed?:boolean;orchestration_strategy?:OrchestrationStrategy;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
 export interface ProjectApproval {id:string;root:string;name?:string}
 export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;stdin_allowed?:boolean;workspace_writable?:boolean;timeout_secs?:number|null;approval_stage?:'owner'|'orchestrator'|'running';expires_at?:number;project_id?:string|null;group_id?:string|null;task_id?:string|null;running:boolean;stopping:boolean}
 export interface Provider {catalog?:{names:string[];total:number}|null;managed?:boolean|null;loaded?:{name:string;size_vram?:number;context_length?:number}[]|null;residency?:{model:string|null;loading:boolean;context_tokens?:number}|null}
