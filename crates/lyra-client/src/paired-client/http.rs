@@ -86,6 +86,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
         .route("/local/webui-session",post(webui_session_action))
+        .route("/local/webui-usage",post(webui_usage))
         .route("/local/webui-chat",post(webui_chat))
         .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer/{node_id}",get(node_viewer_status))
@@ -406,6 +407,13 @@ async fn webui_chat(State(state):State<Shared>,Json(input):Json<WebuiChat>)->Res
         WebuiChat::Clear=>session.chat_clear().map(|_|session.chat_view()),
     };
     result.map(Json).map_err(failed)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebuiUsage{days:u64,fetch:bool}
+async fn webui_usage(State(state):State<Shared>,Json(input):Json<WebuiUsage>)->Result<Json<Value>,ApiError>{
+    let session=state.webui_session.clone();
+    tokio::task::spawn_blocking(move||session.usage(input.days,input.fetch)).await.map_err(failed)?.map(Json).map_err(failed)
 }
 async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiAction>)->Result<StatusCode,ApiError>{
     match input{
