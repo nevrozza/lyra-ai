@@ -6,6 +6,16 @@ use serde_json::{Value,json};
 use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,ProjectLease},node_access::Admission,remote_fs};
 
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
+const GUARDED_RESULT_LIMIT:usize=lyra_workspace::write_scope::SCOPED_READ_RESULT_LIMIT;
+
+fn oversized_read_result(name:&str)->Value{
+    let guidance=if name=="read"{
+        "Use read again with the same offset and a smaller line limit in this task. If necessary, inspect another relevant range. Do not prepare a write based on undelivered content."
+    }else{
+        "Inspect a known narrower subdirectory or report the listing limitation. Do not repeat the same oversized listing."
+    };
+    json!({"ok":false,"error":"GUARDED_RESULT_TOO_LARGE","message":format!("Guarded {name} result exceeds 256 KiB. {guidance}"),"guidance":guidance,"mutation_applied":false})
+}
 // Preserve the reason for known no-write failures. Never classify arbitrary
 // I/O errors, permission revocation or post-publication failures as retryable.
 fn recoverable_file_error(error:&io::Error)->Option<Value>{
@@ -273,13 +283,20 @@ impl ProjectTools<'_,'_>{
                 if matches!(name,"write"|"edit"|"mkdir"|"delete"){self.mutations.insert(path.clone());}
                 if name=="prepare_write"{self.prepared.insert(path,intent.expect("validated intent"));}
                 if value.get("image").is_some(){return Ok(json!({"ok":false,"error":"Text-only API tools do not return images"}))}
-                // Do not continue after a read whose full returned text
-                // could not fit the result budget (the read version exists).
-                if serde_json::to_vec(&value)?.len()>47*1024{return Err(invalid("Guarded result too large; use a smaller read range in a new turn"))}
+                if serde_json::to_vec(&value)?.len()>GUARDED_RESULT_LIMIT{
+                    // Listings do not establish file versions or apply effects.
+                    if name=="ls"{return Ok(oversized_read_result(name))}
+                    // Scoped text reads check the same limit before recording
+                    // a version. If that invariant fails, do not continue.
+                    return Err(invalid("Guarded result exceeds tool budget; inspect current project state before continuing"))
+                }
                 Ok(json!({"ok":true,"result":value}))
             },
             Err(error)=>{
                 let text=error.to_string();
+                if name=="read"&&lyra_workspace::write_scope::scoped_read_result_too_large(&error){
+                    return Ok(oversized_read_result(name))
+                }
                 // Known pre-publication errors may be corrected by the model.
                 if let Some(result)=recoverable_file_error(&error){return Ok(result)}
                 if matches!(name,"write"|"edit"|"mkdir"|"delete"){
@@ -308,6 +325,15 @@ mod tests{
         assert!(validate_args("delete",&args,true).is_err());
         assert!(validate_args("delete",&json!({"path":".git","kind":"directory"}),false).is_err());
         assert!(validate_args("delete",&json!({"path":"../outside","kind":"file"}),false).is_err());
+    }
+    #[test]fn oversized_read_is_a_recoverable_tool_result(){
+        assert_eq!(GUARDED_RESULT_LIMIT,256*1024);
+        let result=oversized_read_result("read");
+        assert_eq!(result["ok"],false);
+        assert_eq!(result["error"],"GUARDED_RESULT_TOO_LARGE");
+        assert_eq!(result["mutation_applied"],false);
+        assert!(result["guidance"].as_str().unwrap().contains("smaller line limit"));
+        assert!(oversized_read_result("ls")["guidance"].as_str().unwrap().contains("subdirectory"));
     }
     #[test]fn file_conflict_is_a_recoverable_tool_result_not_an_uncertain_task(){
         let result=recoverable_file_error(&invalid("FILE_CHANGED: file changed since last read")).unwrap();
