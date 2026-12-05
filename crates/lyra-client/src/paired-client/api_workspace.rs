@@ -43,9 +43,9 @@ pub(super) struct Access{
     root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,native_checks:bool,group:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 impl Access{
-    pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,api:&str,scope:&Scope)->io::Result<Self>{
+    pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,task:&str,api:&str,scope:&Scope)->io::Result<Self>{
         let (admission,root,guard)=if super::webui_session::webui_node(api){projects.webui_work_access(&scope.project_id,api)?}else{projects.api_access(&scope.project_id,api)?};
-        let lease=queue.admit_workspace(api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
+        let lease=queue.admit_assignment_workspace(task,api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
         Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},native_checks:false,group:None})
     }
