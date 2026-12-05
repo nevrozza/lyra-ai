@@ -74,7 +74,8 @@ impl Acl{
         acl.aligned()?;
         Ok(acl)
     }
-    fn read(file:&File)->io::Result<Self>{
+    fn read(file:&File)->io::Result<Self>{Ok(Self::read_state(file,false)?.0)}
+    fn read_state(file:&File,allow_inherited:bool)->io::Result<(Self,u16)>{
         let mut dacl=ptr::null_mut();
         let mut sd=ptr::null_mut();
         status(unsafe{GetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,
@@ -84,8 +85,11 @@ impl Acl{
         let mut rev=0u32;
         if unsafe{GetSecurityDescriptorControl(sd,&mut control,&mut rev)}==0{return Err(io::Error::last_os_error())}
         // No inheritance semantics to reconstruct in this limited fixture.
-        if control & (SE_DACL_PROTECTED as u16)==0{return Err(denied("Only protected file DACLs supported by recovery fixture"))}
-        unsafe{Self::capture(dacl)}
+        if !allow_inherited&&control & (SE_DACL_PROTECTED as u16)==0{return Err(denied("Only protected file DACLs supported by recovery fixture"))}
+        // Record protection, automatic inheritance and inheritance request
+        // bits. Do not compare unrelated owner/SACL control bits.
+        let inheritance=control&0x1500;
+        Ok((unsafe{Self::capture(dacl)}?,inheritance))
     }
     fn grant_read(&self,sid:PSID)->io::Result<Self>{self.grant_access(sid,FILE_GENERIC_READ)}
     fn grant_access(&self,sid:PSID,mask:u32)->io::Result<Self>{
@@ -119,11 +123,45 @@ impl Acl{
         Ok(())
     }
     fn set(&self,file:&File)->io::Result<()>{
+        self.write_dacl(file)?;
+        if Self::read(file)?!=*self{return Err(denied("DACL verification after write failed"))}
+        Ok(())
+    }
+    fn write_dacl(&self,file:&File)->io::Result<()>{
         let mut bytes=self.aligned()?;
         // Never set a NULL DACL; no SACL, owner, group or label change.
         status(unsafe{SetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,
             ptr::null_mut(),ptr::null_mut(),bytes.as_mut_ptr().cast(),ptr::null_mut())})?;
-        if Self::read(file)?!=*self{return Err(denied("DACL verification after write failed"))}
+        Ok(())
+    }
+    fn ace_bytes(&self)->io::Result<Vec<&[u8]>>{
+        self.aligned()?;
+        let mut offset=8;
+        let mut aces=Vec::new();
+        for _ in 0..u16::from_le_bytes([self.0[4],self.0[5]]){
+            if offset+4>self.0.len(){return Err(denied("Invalid ACE header"))}
+            let size=u16::from_le_bytes([self.0[offset+2],self.0[offset+3]]) as usize;
+            if size<4||offset+size>self.0.len(){return Err(denied("Invalid ACE size"))}
+            aces.push(&self.0[offset..offset+size]);offset+=size;
+        }
+        Ok(aces)
+    }
+    fn verify_single_explicit_grant(&self,after:&Self,mask:u32)->io::Result<()>{
+        let original=self.ace_bytes()?;
+        let updated=after.ace_bytes()?;
+        // Never silently reorder, merge or alter existing entries. The
+        // API is called with a fresh fixture SID and one explicit allow.
+        if updated.len()!=original.len()+1{return Err(denied("Grant altered existing ACL entries"))}
+        let mut index=0;
+        let mut extra=false;
+        for ace in updated{
+            if original.get(index).is_some_and(|old|*old==ace){index+=1;continue}
+            if extra||ace.len()<8||ace[0]!=0||ace[1]!=0||u32::from_le_bytes(ace[4..8].try_into().unwrap())!=mask{
+                return Err(denied("Grant did not preserve original ACEs"))
+            }
+            extra=true;
+        }
+        if !extra||index!=original.len(){return Err(denied("Grant changed existing ACE order"))}
         Ok(())
     }
 }
@@ -282,19 +320,20 @@ fn windows_appcontainer_foundation_journal_lock_and_publication(){
 }
 
 
-// Test-only, bounded read-only transaction. All objects must already have
-// protected DACLs; directory ACEs must not inherit. Never turn a live tree
-// into this restricted shape by rewriting its permissions.
+// Test-only, bounded read-only transaction. The original strict mode
+// requires protected non-inheriting DACLs; the separate inherited mode
+// verifies existing ACE order and inheritance control bits. Neither is
+// authorized to operate on actual project directories.
 const MAX_TREE_OBJECTS:usize=256;
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TreeEntry{path:PathBuf,directory:bool,identity:Identity,before:Acl,after:Acl}
+struct TreeEntry{path:PathBuf,directory:bool,identity:Identity,before:Acl,after:Acl,inheritance:u16}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TreeRecord{version:u32,roots:Vec<PathBuf>,entries:Vec<TreeEntry>}
-struct Pinned{path:PathBuf,directory:bool,file:File,identity:Identity,acl:Acl}
+struct TreeRecord{version:u32,allow_inherited:bool,roots:Vec<PathBuf>,entries:Vec<TreeEntry>}
+struct Pinned{path:PathBuf,directory:bool,file:File,identity:Identity,acl:Acl,inheritance:u16}
 
-fn collect_tree(roots:&[PathBuf],journal:&Path)->io::Result<(Vec<PathBuf>,Vec<Pinned>)>{
+fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<(Vec<PathBuf>,Vec<Pinned>)>{
     if roots.is_empty()||roots.len()>8{return Err(denied("Expected one to eight roots"))}
     let mut roots=roots.to_vec();roots.sort();
     let journal_parent=journal.parent().ok_or_else(||denied("Missing journal parent"))?.canonicalize()?;
@@ -328,9 +367,9 @@ fn collect_tree(roots:&[PathBuf],journal:&Path)->io::Result<(Vec<PathBuf>,Vec<Pi
                 if parent.identity.volume!=id.volume{return Err(denied("Tree crosses volume"))}
             }
             if pinned.iter().any(|p:&Pinned|p.identity==id){return Err(denied("Duplicate tree object identity"))}
-            let acl=Acl::read(&file)?;
-            if directory{acl.directory_is_noninheriting()?;}
-            pinned.push(Pinned{path:path.clone(),directory,file,identity:id,acl});
+            let (acl,inheritance)=Acl::read_state(&file,allow_inherited)?;
+            if directory&&!allow_inherited{acl.directory_is_noninheriting()?;}
+            pinned.push(Pinned{path:path.clone(),directory,file,identity:id,acl,inheritance});
             if directory{
                 for entry in fs::read_dir(&path)?{
                     if pending.len()+pinned.len()>=MAX_TREE_OBJECTS{return Err(denied("Tree recovery object budget exceeded"))}
@@ -350,9 +389,9 @@ fn collect_tree(roots:&[PathBuf],journal:&Path)->io::Result<(Vec<PathBuf>,Vec<Pi
     Ok((roots,pinned))
 }
 
-pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,mut after_apply:impl FnMut(usize))->io::Result<()>{
+pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,allow_inherited:bool,mut after_apply:impl FnMut(usize))->io::Result<()>{
     let lock=JournalLock::acquire(journal)?;
-    let (roots,pinned)=collect_tree(roots,&lock.path)?;
+    let (roots,pinned)=collect_tree(roots,&lock.path,allow_inherited)?;
     let mut sid=ptr::null_mut();
     let mut wide=sid_text.encode_utf16().collect::<Vec<_>>();wide.push(0);
     if unsafe{ConvertStringSidToSidW(wide.as_ptr(),&mut sid)}==0{return Err(io::Error::last_os_error())}
@@ -361,47 +400,71 @@ pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,mut after_
     for p in &pinned{
         let mask=FILE_GENERIC_READ|if p.directory{FILE_GENERIC_EXECUTE}else{0};
         let after=p.acl.grant_access(sid,mask)?;
-        if p.directory{after.directory_is_noninheriting()?;}
+        if p.directory&&!allow_inherited{after.directory_is_noninheriting()?;}
         if after==p.acl{return Err(denied("Tree read grant did not change DACL"))}
-        entries.push(TreeEntry{path:p.path.clone(),directory:p.directory,identity:p.identity.clone(),before:p.acl.clone(),after});
+        if allow_inherited{p.acl.verify_single_explicit_grant(&after,mask)?;}
+        entries.push(TreeEntry{path:p.path.clone(),directory:p.directory,identity:p.identity.clone(),before:p.acl.clone(),after,inheritance:p.inheritance});
     }
-    let record=TreeRecord{version:2,roots,entries};
+    let record=TreeRecord{version:3,allow_inherited,roots,entries};
     let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
     if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized tree journal"))}
     lock.publish(&encoded)?;
     for (i,(p,entry)) in pinned.iter().zip(&record.entries).enumerate(){
-        if object_identity(&p.file,p.directory)?!=entry.identity||Acl::read(&p.file)?!=entry.before{
+        if object_identity(&p.file,p.directory)?!=entry.identity||!tree_matches(p,entry,&entry.before,allow_inherited)?{
             return Err(denied("Tree object changed before grant"))
         }
-        entry.after.set(&p.file)?;
+        tree_set(p,entry,&entry.after,allow_inherited)?;
+        // Windows may propagate existing inheritable rules when a directory
+        // DACL is set. Verify the complete expected prefix before exposing
+        // any success or simulating a crash. This is intentionally bounded.
+        if allow_inherited{
+            for (j,(object,expected)) in pinned.iter().zip(&record.entries).enumerate(){
+                if !tree_matches(object,expected,if j<=i{&expected.after}else{&expected.before},true)?{
+                    return Err(denied("Unexpected DACL propagation during tree grant"))
+                }
+            }
+        }
         after_apply(i+1);
     }
     Ok(())
 }
 
-pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path)->io::Result<()>{
+fn tree_matches(p:&Pinned,e:&TreeEntry,expected:&Acl,allow_inherited:bool)->io::Result<bool>{
+    let (acl,control)=Acl::read_state(&p.file,allow_inherited)?;
+    Ok(acl==*expected&&if allow_inherited{control==e.inheritance}else{control&0x1000==e.inheritance&0x1000})
+}
+fn tree_set(p:&Pinned,e:&TreeEntry,acl:&Acl,allow_inherited:bool)->io::Result<()>{
+    if allow_inherited{
+        // No PROTECTED/UNPROTECTED flag changes. Do not normalize the
+        // directory's existing inheritance policy for the new grant.
+        acl.write_dacl(&p.file)?;
+        if !tree_matches(p,e,acl,true)?{return Err(denied("Tree DACL or inheritance verification failed"))}
+        Ok(())
+    }else{acl.set(&p.file)}
+}
+pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<()>{
     let lock=JournalLock::acquire(journal)?;
     let record:TreeRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
-    if record.version!=2||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
-    let (roots,pinned)=collect_tree(roots,&lock.path)?;
+    if record.version!=3||record.allow_inherited!=allow_inherited||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
+    let (roots,pinned)=collect_tree(roots,&lock.path,allow_inherited)?;
     if roots!=record.roots||pinned.len()!=record.entries.len(){return Err(denied("Recovery tree manifest changed"))}
     // Validate the entire manifest before touching any object. A conflicting
     // object keeps the complete journal; never blindly overwrite its ACL.
     for (p,e) in pinned.iter().zip(&record.entries){
         e.before.aligned()?;e.after.aligned()?;
-        if e.directory{e.before.directory_is_noninheriting()?;e.after.directory_is_noninheriting()?;}
+        if e.directory&&!allow_inherited{e.before.directory_is_noninheriting()?;e.after.directory_is_noninheriting()?;}
+        if allow_inherited{e.before.verify_single_explicit_grant(&e.after,FILE_GENERIC_READ|if e.directory{FILE_GENERIC_EXECUTE}else{0})?;}
         if p.path!=e.path||p.directory!=e.directory||p.identity!=e.identity||
-            (p.acl!=e.before&&p.acl!=e.after){
+            (allow_inherited&&p.inheritance!=e.inheritance)||(p.acl!=e.before&&p.acl!=e.after){
             return Err(denied("Tree recovery conflict: identity or DACL changed"))
         }
     }
     for (p,e) in pinned.iter().zip(&record.entries).rev(){
-        let current=Acl::read(&p.file)?;
-        if current==e.after{e.before.set(&p.file)?;}
-        else if current!=e.before{return Err(denied("Tree DACL changed during recovery"))}
+        if tree_matches(p,e,&e.after,allow_inherited)?{tree_set(p,e,&e.before,allow_inherited)?;}
+        else if !tree_matches(p,e,&e.before,allow_inherited)?{return Err(denied("Tree DACL changed during recovery"))}
     }
     for (p,e) in pinned.iter().zip(&record.entries){
-        if Acl::read(&p.file)?!=e.before{return Err(denied("Tree restoration verification failed"))}
+        if !tree_matches(p,e,&e.before,allow_inherited)?{return Err(denied("Tree restoration verification failed"))}
     }
     fs::remove_file(&lock.path)
 }
@@ -438,7 +501,11 @@ pub(super) fn fixture_protect(path:&Path,user:&str)->io::Result<()>{
     Ok(())
 }
 
-pub(super) fn tree_snapshot(roots:&[PathBuf],journal:&Path)->io::Result<Vec<(PathBuf,Vec<u8>)>>{
-    let (_,pinned)=collect_tree(roots,journal)?;
-    Ok(pinned.into_iter().map(|p|(p.path,p.acl.0)).collect())
+pub(super) fn tree_snapshot(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<Vec<(PathBuf,u16,Vec<u8>)>>{
+    let (_,pinned)=collect_tree(roots,journal,allow_inherited)?;
+    Ok(pinned.into_iter().map(|p|(p.path,if allow_inherited{p.inheritance}else{p.inheritance&0x1000},p.acl.0)).collect())
+}
+pub(super) fn fixture_object_snapshot(path:&Path)->io::Result<(u16,Vec<u8>)>{
+    let (acl,inheritance)=Acl::read_state(&open_object(&path.canonicalize()?,fs::metadata(path)?.is_dir())?,true)?;
+    Ok((inheritance,acl.0))
 }
