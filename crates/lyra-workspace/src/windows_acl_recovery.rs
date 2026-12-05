@@ -218,10 +218,13 @@ fn windows_acl_journal_lock_child(){
     let path=PathBuf::from(std::env::var_os("LYRA_LOCK_TEST_PATH").unwrap());
     let expect_busy=std::env::var("LYRA_LOCK_TEST_BUSY").unwrap()=="1";
     match JournalLock::acquire(&path){
-        Ok(_lock)=>assert!(!expect_busy,"another process acquired the held journal lock"),
+        Ok(_lock)=>{
+            assert!(!expect_busy,"another process acquired the held journal lock");
+            // Exit while the lock is live, bypassing its destructor.
+            std::process::exit(42);
+        }
         Err(e)=>{assert!(expect_busy,"released journal lock failed: {e}");assert_eq!(e.raw_os_error(),Some(32));}
     }
-    // Exit without destructors; Windows must release the handle itself.
     std::process::exit(42);
 }
 #[test]
