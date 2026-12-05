@@ -11,6 +11,7 @@ import {nodeSummary} from './node-summary';
 import {projectQueueAttention} from './project-queue';
 import {Skills} from '../views/Skills';
 import {McpServers} from '../views/McpServers';
+import {useAgentToolRequests} from '../components/AgentToolRequests';
 
 const views=['projects','connection','agents','system'] as const;
 type View=typeof views[number]|'sidebar';
@@ -25,6 +26,10 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
  const [selected,setSelected]=useState(initial);
  const view=selected??(status?.projects.length?'projects':'connection');
  const [agentView,setAgentView]=useState<'skills'|'mcp'>('skills');
+ const extensionRequests=useAgentToolRequests();
+ const pendingExtensions=extensionRequests.data?.data??[];
+ const skillRequests=pendingExtensions.filter(r=>!r.tool.includes('mcp_server')).length;
+ const mcpRequests=pendingExtensions.length-skillRequests;
  const attention=projectQueueAttention(status?.client_queue??[]);
  const approvals=(status?.project_approvals.length??0)+(status?.approvals.filter(item=>!item.running).length??0);
  const [visited,setVisited]=useState<Set<View>>(()=>new Set([view]));
@@ -36,7 +41,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
  function navigate(next:typeof views[number]){if(selected==='sidebar')return;setSelected(next);try{sessionStorage.setItem('lyra-client-view',next);}catch{}}
  const keep=(item:View)=>view===item||visited.has(item);
  const compact=view==='sidebar',workspaceVisible=view==='projects'||compact;
- const counts:Partial<Record<View,number>>={projects:approvals+attention,connection:nodes.total};
+ const counts:Partial<Record<View,number>>={projects:approvals+attention,connection:nodes.total,agents:pendingExtensions.length};
  return <main className="shell client-shell react-dashboard client-redesign" data-client-view={view}>
   <header className="topbar client-header"><Identity client/>
    <span className="runtime-state client-connection-status" role="status" data-state={nodes.online>0?'ready':status?'waiting':'error'}>{status?nodes.online+' / '+nodes.total+' нод онлайн':query.isPending?'Подключение…':'Недоступно'}</span>
@@ -46,6 +51,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     {views.map(item=><button type="button" key={item} aria-current={view===item?'page':undefined} onClick={()=>navigate(item)}><NavIcon view={icons[item]}/><span>{titles[item]}</span>{!!counts[item]&&<small>{counts[item]}</small>}</button>)}
    </nav>}
    <div className="react-content client-view-content">
+    {!compact&&view!=='agents'&&pendingExtensions.length>0&&<div className="settings-row" role="status"><div className="settings-info"><strong>Запросы оркестратора · {pendingExtensions.length}</strong><span className="secondary">Требуется подтверждение владельца Client</span></div><div className="settings-actions">{!!skillRequests&&<button type="button" onClick={()=>{setAgentView('skills');navigate('agents');}}>Скиллы · {skillRequests}</button>}{!!mcpRequests&&<button type="button" onClick={()=>{setAgentView('mcp');navigate('agents');}}>MCP · {mcpRequests}</button>}</div></div>}
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
     {!compact&&view!=='projects'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, инструменты, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
@@ -54,7 +60,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     </Activity>}
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
-    {view==='agents'&&<><ClientCodeMode status={status}/><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
+    {view==='agents'&&<><ClientCodeMode status={status}/><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы{skillRequests>0&&' · '+skillRequests}</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP{mcpRequests>0&&' · '+mcpRequests}</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
     {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientMcp status={status}/><ClientWorkspaceAccess status={status}/><ClientPiRuntime status={status}/><ClientLauncher status={status}/></Activity>}
    </div>
   </div>
