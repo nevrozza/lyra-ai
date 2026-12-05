@@ -391,6 +391,96 @@ impl Root {
         Ok(())
     }
 
+    #[cfg(all(windows,test))]
+    pub(crate) fn stage_entry_identity_fixture(&self,relative:&Path,directory:bool)->io::Result<crate::windows_acl_recovery::Identity>{
+        let target=self.resolve(relative,directory)?;
+        if target==self.path{return Err(denied("Cannot select stage root as an entry"))}
+        let handle=if directory{open_directory(&target)?}else{open_file(&target)?};
+        check_handle(&handle,&self.handle)?;
+        if windows_final_path(&handle)?!=target{return Err(denied("Stage entry path changed"))}
+        self.check()?;
+        crate::windows_acl_recovery::object_identity(&handle,directory)
+    }
+
+    // Test-only deletion of one captured object. Retain all ancestor
+    // handles, admit only an empty directory or exact expected file
+    // bytes, publish the intent through the caller while the target is
+    // pinned, then mark the exact handle for deletion. No recursive
+    // deletion or path-based fallback.
+    #[cfg(all(windows,test))]
+    pub(crate) fn delete_stage_entry_fixture(&self,relative:&Path,expected:Option<&[u8]>,
+        identity:&crate::windows_acl_recovery::Identity,
+        publish:impl FnOnce()->io::Result<()>,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        use std::{io::{Seek,SeekFrom},os::windows::{fs::OpenOptionsExt,io::AsRawHandle},path::Component};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle};
+        use crate::windows_acl_recovery::object_identity;
+        let directory=expected.is_none();
+        if relative.as_os_str().is_empty()||!relative.components().all(|c|matches!(c,Component::Normal(_))){
+            return Err(denied("Invalid stage deletion path"))
+        }
+        let target=self.resolve(relative,directory)?;
+        let parent=target.parent().ok_or_else(||denied("Missing deletion parent"))?;
+        let parent_relative=parent.strip_prefix(&self.path).map_err(|_|denied("Deletion parent outside root"))?;
+        let mut path=self.path.clone();
+        let mut pinned=Vec::new();
+        let pin_dir=|path:&Path|->io::Result<fs::File>{
+            let handle=fs::OpenOptions::new().read(true).share_mode(3)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+            check_handle(&handle,&self.handle)?;
+            if !handle.metadata()?.is_dir()||windows_final_path(&handle)?!=path{
+                return Err(denied("Deletion ancestor changed"))
+            }
+            Ok(handle)
+        };
+        let root=pin_dir(&path)?;
+        if !same_identity(&root,&self.handle)?{return Err(denied("Deletion root changed"))}
+        pinned.push(root);
+        for component in parent_relative.components(){
+            path.push(component);
+            pinned.push(pin_dir(&path)?);
+        }
+        check_access()?;
+        let mut file=fs::OpenOptions::new().access_mode(0x80010000).share_mode(1)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0})
+            .open(&target)?;
+        let verify=|file:&mut fs::File|->io::Result<()>{
+            self.check()?;
+            check_handle(file,&self.handle)?;
+            if object_identity(file,directory)?!=*identity||windows_final_path(file)?!=target||
+                windows_final_path(pinned.last().unwrap())?!=parent{
+                return Err(denied("Deletion target identity or path changed"))
+            }
+            if let Some(expected)=expected{
+                if expected.len()>4*1024*1024{return Err(denied("Deletion byte budget exceeded"))}
+                file.seek(SeekFrom::Start(0))?;
+                let mut actual=Vec::new();
+                (&mut *file).take(expected.len() as u64+1).read_to_end(&mut actual)?;
+                if actual!=expected{return Err(denied("Deletion conflict: file contents changed"))}
+            }else if fs::read_dir(&target)?.next().is_some(){
+                return Err(denied("Deletion conflict: directory is not empty"))
+            }
+            Ok(())
+        };
+        verify(&mut file)?;
+        check_access()?;
+        publish()?;
+        check_access()?;
+        verify(&mut file)?;
+        // Windows also enforces directory emptiness when marking for
+        // deletion. Do not retry with a recursive or path-based removal.
+        let info=FILE_DISPOSITION_INFO{DeleteFile:true};
+        if unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)}==0{
+            return Err(io::Error::last_os_error())
+        }
+        drop(file);
+        self.check()?;
+        match fs::symlink_metadata(&target){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+            Ok(_)=>Err(denied("Deletion outcome uncertain: destination still exists; intent retained")),
+            Err(e)=>Err(e),
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn delete_entry(&self,relative:&Path,directory:bool,expected:Option<&[u8]>,limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};

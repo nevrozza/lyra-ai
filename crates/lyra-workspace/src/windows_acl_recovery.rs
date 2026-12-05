@@ -19,7 +19,7 @@ impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(sel
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(super) struct Identity{volume:u32,high:u32,low:u32,birth_high:u32,birth_low:u32}
-fn object_identity(file:&File,directory:bool)->io::Result<Identity>{
+pub(super) fn object_identity(file:&File,directory:bool)->io::Result<Identity>{
     let mut i=BY_HANDLE_FILE_INFORMATION::default();
     if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut i)}==0{return Err(io::Error::last_os_error())}
     let meta=file.metadata()?;
