@@ -81,6 +81,8 @@ struct Session {
     stop: watch::Sender<bool>,
     stdin: Option<mpsc::Sender<Option<Vec<u8>>>>,
     worker: JoinHandle<()>,
+    #[cfg(target_os="linux")]
+    publication:Option<crate::terminal_port::Endpoint>,
 }
 
 impl Drop for Session {
@@ -179,6 +181,8 @@ impl Runtime {
         let (stop, stop_rx) = watch::channel(false);
         let (input, input_rx) = mpsc::channel(16);
         let state_for_worker = state.clone();
+        #[cfg(target_os="linux")]
+        let publication=prepared.as_ref().and_then(|p|p.bridge.as_ref()).map(|b|b.endpoint());
         let worker = tokio::spawn(async move {
             // Keep the native sandbox scratch directory alive until cleanup.
             let _prepared = prepared;
@@ -186,6 +190,7 @@ impl Runtime {
         });
         self.sessions.insert(id, Session {
             state, logs, stop, stdin: allow_stdin.then_some(input), worker,
+            #[cfg(target_os="linux")] publication,
         });
         Ok(snapshot)
     }
@@ -196,6 +201,18 @@ impl Runtime {
 
     pub fn poll(&self, id: u64) -> io::Result<Snapshot> {
         Ok(self.session(id)?.state.lock().map_err(|_| invalid("Terminal state poisoned"))?.clone())
+    }
+
+    /// Display only: a closed/settled bridge never advertises an active address.
+    pub fn published_address(&self,id:u64)->Option<std::net::SocketAddr>{
+        #[cfg(target_os="linux")]
+        {
+            if self.poll(id).ok()?.status!=Status::Running{return None}
+            let endpoint=self.session(id).ok()?.publication.as_ref()?;
+            if endpoint.alive.load(std::sync::atomic::Ordering::Acquire){return Some(endpoint.address)}
+        }
+        let _=id;
+        None
     }
 
     pub fn list(&self) -> io::Result<Vec<Snapshot>> {
