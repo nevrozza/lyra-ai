@@ -4,10 +4,10 @@ use std::{collections::{BTreeMap,BTreeSet},io,path::{Component,Path,PathBuf}};
 
 pub(crate) type Snapshot=Vec<(PathBuf,Option<Vec<u8>>)>;
 
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]
 pub(crate) enum Entry{Directory,File(Vec<u8>)}
 
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone,Debug,Eq,PartialEq,serde::Serialize,serde::Deserialize)]
 pub(crate) struct Change{
     pub(crate) root:usize,
     pub(crate) path:PathBuf,
@@ -1236,4 +1236,249 @@ fn windows_appcontainer_foundation_stage_guarded_deletion(){
     assert!(DeleteBaseline::capture(&roots,0,Path::new("alias.txt"),false).is_err());
     fs::remove_file(alias).unwrap();
     assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(),b"private");
+}
+
+
+// Mixed operation experiment. A journal describes the complete intent,
+// not a transactional commit or authority to replay any operation.
+type ObjectIds=BTreeMap<PathBuf,crate::windows_acl_recovery::Identity>;
+struct MixedBaseline{
+    base:EditBaseline,
+    objects:Vec<ObjectIds>,
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedIntent{
+    version:u32,
+    roots:Vec<String>,
+    changes:Vec<Change>,
+    existing:Vec<Option<crate::windows_acl_recovery::Identity>>,
+}
+fn apply_to_snapshot(snapshot:&mut Snapshot,change:&Change){
+    snapshot.retain(|(p,_)|p!=&change.path);
+    if let Some(after)=&change.after{
+        snapshot.push((change.path.clone(),match after{
+            Entry::Directory=>None,Entry::File(bytes)=>Some(bytes.clone()),
+        }));
+    }
+    snapshot.sort_by(|a,b|a.0.cmp(&b.0));
+}
+impl MixedBaseline{
+    fn capture(roots:&[crate::remote_fs::Root])->io::Result<Self>{
+        let base=EditBaseline::capture(roots)?;
+        let paths=roots.iter().map(|root|crate::path_key(root.stage_root_path_fixture())).collect::<Vec<_>>();
+        for (i,path) in paths.iter().enumerate(){
+            if paths[..i].iter().any(|other|crate::paths_overlap(path,other)){
+                return Err(refused("Mixed roots overlap"))
+            }
+        }
+        let mut objects=Vec::new();
+        for (i,root) in roots.iter().enumerate(){
+            let mut ids=ObjectIds::new();
+            for (relative,data) in &base.snapshots[i]{
+                ids.insert(relative.clone(),root.stage_entry_identity_fixture(relative,data.is_none())?);
+            }
+            if root.stage_snapshot_fixture()?!=base.snapshots[i]||
+                root.identity()?!=base.identities[i]{
+                return Err(refused("Mixed baseline changed during capture"))
+            }
+            objects.push(ids);
+        }
+        Ok(Self{base,objects})
+    }
+    fn live(&self,roots:&[crate::remote_fs::Root])->io::Result<Vec<Snapshot>>{
+        if roots.len()!=self.base.identities.len(){return Err(refused("Mixed root mapping mismatch"))}
+        roots.iter().zip(&self.base.identities).map(|(root,id)|{
+            if root.identity()?!=*id{return Err(refused("Mixed root identity mismatch"))}
+            root.stage_snapshot_fixture()
+        }).collect()
+    }
+    fn apply(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
+        check_access:impl Fn()->io::Result<()>,after_step:impl Fn(usize))->io::Result<Vec<Change>>{
+        use crate::windows_acl_recovery as recovery;
+        check_access()?;
+        let lock=recovery::JournalLock::acquire(backup)?;
+        let mut expected=self.live(roots)?;
+        let changes=plan(&self.base.snapshots,stage,&expected)?;
+        if changes.is_empty()||changes.len()>MAX_BATCH_FILES{return Err(refused("Mixed change count outside fixture budget"))}
+        let mut total=0usize;
+        for change in &changes{
+            for entry in [&change.before,&change.after]{
+                if let Some(Entry::File(bytes))=entry{
+                    total=total.checked_add(bytes.len()).ok_or_else(||refused("Mixed byte budget overflow"))?;
+                    if total>MAX_BATCH_BYTES{return Err(refused("Mixed byte budget exceeded"))}
+                }
+            }
+        }
+        let mut goal=expected.clone();
+        let mut ids=self.objects.clone();
+        let mut existing=Vec::new();
+        for change in &changes{
+            existing.push(if change.before.is_some(){
+                Some(ids[change.root].get(&change.path).ok_or_else(||refused("Missing mixed baseline identity"))?.clone())
+            }else{None});
+            apply_to_snapshot(&mut goal[change.root],change);
+        }
+        // Verify existing targets AND existing ancestors from the
+        // baseline, including byte-identical replacements. New parent
+        // identities are captured after their exclusive creation.
+        let verify_path=|change:&Change,ids:&[ObjectIds],expected:&[Snapshot]|->io::Result<()>{
+            let root=&roots[change.root];
+            if root.identity()?!=self.base.identities[change.root]{return Err(refused("Mixed root identity mismatch"))}
+            for path in change.path.ancestors().filter(|p|!p.as_os_str().is_empty()){
+                if let Some((_,data))=expected[change.root].iter().find(|(p,_)|p==path){
+                    let identity=ids[change.root].get(path).ok_or_else(||refused("Missing mixed ancestor identity"))?;
+                    if root.stage_entry_identity_fixture(path,data.is_none())?!=*identity{
+                        return Err(refused(format!("Mixed object identity changed: {path:?}")))
+                    }
+                }
+            }
+            Ok(())
+        };
+        let verify_progress=|index:usize,ids:&[ObjectIds],expected:&[Snapshot]|->io::Result<()>{
+            let live=self.live(roots)?;
+            if plan(expected,&goal,&live)?!=changes[index..]{
+                return Err(refused("Mixed remaining plan changed"))
+            }
+            // Also verify already-applied paths; a new user edit is
+            // reported, not overwritten, and stops further operations.
+            for change in &changes{
+                let wanted=expected[change.root].iter().find(|(p,_)|p==&change.path);
+                let actual=live[change.root].iter().find(|(p,_)|p==&change.path);
+                if wanted!=actual{return Err(refused("Mixed target contents changed"))}
+                verify_path(change,ids,expected)?;
+            }
+            Ok(())
+        };
+        verify_progress(0,&ids,&expected)?;
+        let intent=MixedIntent{version:1,roots:self.base.identities.clone(),changes:changes.clone(),existing};
+        let encoded=serde_json::to_vec(&intent).map_err(io::Error::other)?;
+        if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized mixed intent"))}
+        check_access()?;
+        lock.publish(&encoded)?;
+        for (i,change) in changes.iter().enumerate(){
+            let result=(||->io::Result<()>{
+                check_access()?;
+                verify_progress(i,&ids,&expected)?;
+                let root=&roots[change.root];
+                let authorize=||->io::Result<()>{
+                    check_access()?;
+                    verify_path(change,&ids,&expected)
+                };
+                match (&change.before,&change.after){
+                    (Some(before),None)=>{
+                        let data=match before{Entry::Directory=>None,Entry::File(b)=>Some(b.as_slice())};
+                        let identity=intent.existing[i].as_ref().ok_or_else(||refused("Missing deletion identity"))?;
+                        root.delete_stage_entry_fixture(&change.path,data,identity,||Ok(()),authorize)?;
+                    }
+                    (None,Some(after))=>{
+                        let data=match after{Entry::Directory=>None,Entry::File(b)=>Some(b.as_slice())};
+                        root.create_stage_entry_fixture(&change.path,data,authorize)?;
+                    }
+                    (Some(Entry::File(before)),Some(Entry::File(after)))=>{
+                        let mut pinned=root.pin_existing_write_fixture(&change.path)?;
+                        authorize()?;
+                        if recovery::identity(&pinned.file)?!=*intent.existing[i].as_ref().unwrap()||
+                            read_edit_bytes(&mut pinned.file)?!=*before{
+                            return Err(refused("Mixed edit changed before mutation"))
+                        }
+                        write_edit_bytes(&mut pinned.file,after,||{})?;
+                    }
+                    _=>return Err(refused("Unsupported mixed operation")),
+                }
+                if let Some(after)=&change.after{
+                    let identity=root.stage_entry_identity_fixture(&change.path,matches!(after,Entry::Directory))?;
+                    if let Some(old)=&intent.existing[i]{
+                        if identity!=*old{return Err(refused("Mixed edited object was replaced"))}
+                    }
+                    ids[change.root].insert(change.path.clone(),identity);
+                }else{ids[change.root].remove(&change.path);}
+                apply_to_snapshot(&mut expected[change.root],change);
+                Ok(())
+            })();
+            if let Err(e)=result{
+                // No automatic rollback of names or recursive removal.
+                // A failed operation may have partially applied.
+                return Err(io::Error::other(format!("Mixed synchronization stopped at step {i}: {e}; intent retained; inspect actual state")))
+            }
+            after_step(i);
+        }
+        verify_progress(changes.len(),&ids,&expected)?;
+        Ok(changes)
+    }
+}
+
+#[test]
+fn windows_appcontainer_foundation_stage_mixed_operations(){
+    use std::{fs,cell::Cell};
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    for interrupt in [false,true]{
+        let temp=tempfile::tempdir().unwrap();
+        let first=temp.path().join("first");
+        let second=temp.path().join("second");
+        let private=temp.path().join("private");
+        for dir in [&first,&second,&private]{fs::create_dir(dir).unwrap();}
+        fs::create_dir(first.join("old")).unwrap();
+        fs::create_dir(first.join("old/nested")).unwrap();
+        fs::write(first.join("old/nested/remove.txt"),b"remove").unwrap();
+        fs::write(first.join("edit.txt"),b"old contents").unwrap();
+        fs::write(second.join("keep.txt"),b"keep").unwrap();
+        let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+        let nested=Root::capture(&first.join("old").canonicalize().unwrap()).unwrap();
+        assert!(MixedBaseline::capture(&[roots[0].duplicate(&first.canonicalize().unwrap()).unwrap(),nested]).is_err());
+        let baseline=MixedBaseline::capture(&roots).unwrap();
+        let mut stage=baseline.base.snapshots.clone();
+        stage[0].retain(|(p,_)|!p.starts_with("old"));
+        stage[0].iter_mut().find(|(p,_)|p==Path::new("edit.txt")).unwrap().1=Some(b"new".to_vec());
+        stage[1].extend([("generated".into(),None),("generated/nested".into(),None),
+            ("generated/nested/result.txt".into(),Some(b"result".to_vec()))]);
+        let backup=private.join("mixed.json");
+        // A conflict in the second root blocks even the first deletion.
+        fs::create_dir(second.join("generated")).unwrap();
+        assert!(baseline.apply(&roots,&stage,&backup,||Ok(()),|_|panic!("Conflict must precede mutation")).is_err());
+        assert!(!backup.exists());
+        assert_eq!(fs::read(first.join("old/nested/remove.txt")).unwrap(),b"remove");
+        fs::remove_dir(second.join("generated")).unwrap();
+        // Native identity protects byte-identical replacements before
+        // any deletion, even though content planning cannot see them.
+        let edit=first.join("edit.txt");
+        let saved=first.join("saved.txt");
+        fs::rename(&edit,&saved).unwrap();
+        fs::write(&edit,b"old contents").unwrap();
+        assert!(baseline.apply(&roots,&stage,&backup,||Ok(()),|_|panic!("Identity conflict must precede mutation")).is_err());
+        assert!(!backup.exists());
+        fs::remove_file(&edit).unwrap();
+        fs::rename(&saved,&edit).unwrap();
+        let acl=recovery::fixture_object_snapshot(&edit).unwrap();
+        fs::write(second.join("keep.txt"),b"independent user edit").unwrap();
+        let count=Cell::new(0);
+        let result=baseline.apply(&roots,&stage,&backup,||Ok(()),|i|{
+            count.set(count.get()+1);
+            if interrupt&&i==0{
+                // A late new child prevents the remaining directory
+                // deletion. The user's file must never be removed.
+                fs::write(first.join("old/nested/user.txt"),b"late user file").unwrap();
+            }
+        });
+        let journal:MixedIntent=serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(journal.changes.len(),7);
+        assert_eq!(journal.existing.iter().filter(|x|x.is_some()).count(),4);
+        assert_eq!(fs::read(second.join("keep.txt")).unwrap(),b"independent user edit");
+        if interrupt{
+            assert!(result.unwrap_err().to_string().contains("stopped at step 1"));
+            assert_eq!(count.get(),1);
+            assert!(!first.join("old/nested/remove.txt").exists());
+            assert_eq!(fs::read(first.join("old/nested/user.txt")).unwrap(),b"late user file");
+            assert_eq!(fs::read(&edit).unwrap(),b"old contents");
+            assert!(!second.join("generated").exists());
+        }else{
+            assert_eq!(result.unwrap(),journal.changes);
+            assert_eq!(count.get(),7);
+            assert!(!first.join("old").exists());
+            assert_eq!(fs::read(&edit).unwrap(),b"new");
+            assert_eq!(fs::read(second.join("generated/nested/result.txt")).unwrap(),b"result");
+        }
+        assert_eq!(recovery::fixture_object_snapshot(&edit).unwrap(),acl);
+        assert!(backup.exists());
+    }
 }
