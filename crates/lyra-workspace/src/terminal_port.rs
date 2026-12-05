@@ -1,4 +1,4 @@
-//! Linux-only inbound TCP bridge. The sandbox never receives a host socket
+//! Inbound TCP bridge on Linux and macOS. The sandbox never receives a host socket
 //! or a host network namespace. The two pre-opened FIFO descriptors carry
 //! untrusted frames; the host can only write to sockets it has accepted.
 use std::{collections::BTreeMap,fs::{File,OpenOptions},io::{self,Read,Write},net::{Ipv4Addr,Shutdown,SocketAddr,TcpListener,TcpStream},os::unix::{ffi::OsStrExt,fs::OpenOptionsExt},path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};

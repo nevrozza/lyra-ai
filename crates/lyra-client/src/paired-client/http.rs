@@ -348,6 +348,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "code_mode_enabled":state.agent_settings.code_mode_enabled(),
         "native_checks_available":super::sandbox::backend().is_ok(),
         "terminal_isolated_network_available":lyra_workspace::sandbox::isolated_network_available(),
+        "terminal_local_socket_only":cfg!(target_os="macos"),
         "terminal_publication_available":lyra_workspace::sandbox::publication_available(),
         "terminal_internet_available":lyra_workspace::sandbox::internet_available(),
         "terminal_lan_available":lyra_workspace::sandbox::lan_available(),
