@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {Activity,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {clientRequest} from './api';
 import {clientQueries} from './state';
@@ -24,7 +24,7 @@ function ToolActivity({turn}:{turn:Turn}){
  const open=manual??active;
  if(!turn.activity.length)return null;
  return <details className="orc-activity" open={open}>
-  <summary onClick={e=>{e.preventDefault();setManual(!open);}}><span>Действия MCP <small>{turn.activity.length}</small></span><span className="secondary">{running&&active?'В работе':errors?'Ошибок: '+errors:'Завершено'}</span></summary>
+  <summary onClick={e=>{e.preventDefault();setManual(!open);}}><span>Действия MCP <small>{turn.activity.length}</small></span><span className="secondary">{running?(active?'В работе':'Прервано'):errors?'Ошибок: '+errors:'Завершено'}</span></summary>
   {open&&<div className="orc-tool-list">{turn.activity.map((a,i)=><div className="orc-tool" key={i}><span className="orc-tool-dot" data-state={a.status==='running'&&!active?'interrupted':a.status}/><span title={a.name}>{toolLabel(a.name)}</span><small>{toolStatus(a.status,active)}</small></div>)}</div>}
  </details>;
 }
@@ -47,9 +47,9 @@ function ProjectConversation({status,project,visible,draft,setDraft,onProjects,o
  const targets=projectTargets(status,project,'work').filter(n=>n.kind!=='compute');
  const unavailable=externalTargetReasons(status,project,'work');
  const [choice,setChoice]=useState<{node:string;model:string}>();
- const target=targets.find(n=>n.id===choice?.node&&n.models.includes(choice.model))??targets[0];
+ const target=targets.find(n=>choice!=null&&n.id===choice.node&&n.models.includes(choice.model))??targets[0];
  const node=locked?session!.node_id:target?.id??'';
- const model=locked?session!.model:target?(target.id===choice?.node&&target.models.includes(choice.model)?choice.model:target.models[0]):'';
+ const model=locked?session!.model:target?(choice!=null&&target.id===choice.node&&target.models.includes(choice.model)?choice.model:target.models[0]):'';
  const nodeLabel=targets.find(n=>n.id===node)?.name??status?.execution_nodes?.find(n=>n.id===node)?.name??node;
  const schedule=status?.execution_nodes?.find(n=>n.id===node)?.schedule;
  const [error,setError]=useState(''),[pending,setPending]=useState(false);
@@ -57,7 +57,7 @@ function ProjectConversation({status,project,visible,draft,setDraft,onProjects,o
  const scroll=useRef<HTMLDivElement>(null),pinned=useRef(true);
  const [jump,setJump]=useState(false);
  const current=running?session?.turns.at(-1):undefined;
- const liveLabel=orchestratorPhase(current?.phase,session?.stopping);
+ const liveLabel=current?.phase==='mcp'&&!session?.stopping?toolLabel(current.activity.at(-1)?.name??'MCP'):orchestratorPhase(current?.phase,session?.stopping);
  const selected=status?.projects.find(p=>p.id===project);
  const eligible=targets.some(t=>t.id===node&&t.models.includes(model));
  const canSend=!!(visible&&selected&&status?.workspace_access&&session&&!query.isError&&!running&&!pending&&eligible&&draft.trim());
@@ -107,7 +107,7 @@ function ProjectConversation({status,project,visible,draft,setDraft,onProjects,o
      <div className="orc-answer"><div className="orc-answer-head"><span className="orc-mini-mark" aria-hidden="true">✦</span><strong>Lyra</strong><small>{modelLabel(session.model)}</small></div>
       <ToolActivity turn={t}/>
       {t.text&&<HistoryMessage id={t.id+':assistant'} message={{role:'assistant',text:t.text}}/>}
-      {t.status==='running'&&<div className="orc-live" role="status"><span className="orc-pulse"/>{orchestratorPhase(t.phase,session.stopping)}</div>}
+      {t.status==='running'&&<div className="orc-live" role="status"><span className="orc-pulse"/>{t.phase==='mcp'&&!session.stopping?toolLabel(t.activity.at(-1)?.name??'MCP'):orchestratorPhase(t.phase,session.stopping)}</div>}
       {t.status==='cancelled'&&<div className="orc-notice">Оркестратор остановлен. Уже запущенные воркеры не отменены.</div>}
       {t.status==='failed'&&<div className="orc-notice" data-error="true" role="alert">{t.error??'Не удалось завершить запрос'}</div>}
      </div>
@@ -134,9 +134,11 @@ export function ClientOrchestrator({status,visible,onProjects,onNodes}:{status?:
  const [selected,setSelected]=useState(()=>{try{return sessionStorage.getItem('lyra-orchestrator-project')??'';}catch{return '';}});
  const [drafts,setDrafts]=useState<Record<string,string>>({});
  const project=projects.find(p=>p.id===selected)?.id??projects[0]?.id??'';
+ const [visited,setVisited]=useState<Set<string>>(()=>new Set());
+ useEffect(()=>{if(project)setVisited(old=>old.has(project)?old:new Set([...old,project]));},[project]);
  function select(id:string){setSelected(id);try{sessionStorage.setItem('lyra-orchestrator-project',id);}catch{}}
  return <div className="panel orc-shell client-chat-surface">
   <aside className="orc-sidebar"><div className="orc-side-heading"><strong>Оркестратор</strong><span>Проекты</span></div><nav aria-label="Проекты оркестратора">{projects.map(p=><button type="button" className="orc-project" key={p.id} aria-pressed={p.id===project} onClick={()=>select(p.id)}><TreeIcon kind="project"/><span>{p.name}</span></button>)}</nav>{!projects.length&&<p className="secondary">Нет активных проектов.</p>}<div className="orc-side-foot"><span className="orc-mini-mark" aria-hidden="true">✦</span><div><strong>Lyra MCP</strong><small>Без Codex · история в памяти Client</small></div></div></aside>
-  {project?<ProjectConversation key={project} status={status} project={project} visible={visible} draft={drafts[project]??''} setDraft={value=>setDrafts(old=>({...old,[project]:value}))} onProjects={onProjects} onNodes={onNodes}/>:<div className="orc-welcome orc-no-project"><h2>Выбери рабочий проект</h2><p>Оркестратор работает с существующими проектами и их разрешениями.</p><button type="button" onClick={onProjects}>Открыть проекты</button></div>}
+  {project?projects.filter(p=>p.id===project||visited.has(p.id)).map(p=><Activity key={p.id} mode={p.id===project?'visible':'hidden'}><ProjectConversation status={status} project={p.id} visible={visible&&p.id===project} draft={drafts[p.id]??''} setDraft={value=>setDrafts(old=>({...old,[p.id]:value}))} onProjects={onProjects} onNodes={onNodes}/></Activity>):<div className="orc-welcome orc-no-project"><h2>Выбери рабочий проект</h2><p>Оркестратор работает с существующими проектами и их разрешениями.</p><button type="button" onClick={onProjects}>Открыть проекты</button></div>}
  </div>;
 }

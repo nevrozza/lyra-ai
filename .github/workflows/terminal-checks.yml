@@ -29,6 +29,8 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
+      - run: node --experimental-strip-types --test tests/orchestrator-labels.test.mjs
+        working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
       - if: runner.os == 'Linux'
