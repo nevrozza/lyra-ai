@@ -350,6 +350,18 @@ fn windows_appcontainer_foundation_multiple_roots(){
     fs::hard_link(&outside,&link).unwrap();
     assert!(pinned.inspect_windows_native_tree(&||false).is_err());
     fs::remove_file(&link).unwrap();
+    // A real NTFS directory junction to another disposable directory must
+    // also be refused. Remove the junction itself, never follow it.
+    let ungranted=temp.path().join("ungranted-dir");
+    fs::create_dir(&ungranted).unwrap();
+    fs::write(ungranted.join("sentinel.txt"),b"private-dir").unwrap();
+    let junction=first.join("junction");
+    let result=std::process::Command::new(system.join(r"System32\cmd.exe"))
+        .args(["/D","/C","mklink","/J"]).arg(&junction).arg(&ungranted).output().unwrap();
+    assert!(result.status.success(),"junction fixture: {}; {}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(pinned.inspect_windows_native_tree(&||false).is_err(),"reparse point accepted");
+    fs::remove_dir(&junction).unwrap();
+    assert_eq!(fs::read(ungranted.join("sentinel.txt")).unwrap(),b"private-dir");
     assert!(pinned.inspect_windows_native_tree(&||true).is_err());
     pinned.inspect_windows_native_tree(&||false).unwrap();
     crate::remote_fs::Root::capture(&second.canonicalize().unwrap()).unwrap()
