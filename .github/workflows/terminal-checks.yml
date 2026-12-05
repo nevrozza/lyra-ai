@@ -64,5 +64,19 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap slirp4netns nftables iproute2
+      - name: Install native network tools and Bubblewrap build dependencies
+        run: sudo apt-get update && sudo apt-get install -y slirp4netns nftables iproute2 meson ninja-build libcap-dev libselinux1-dev pkg-config
+      - name: Build pinned rootless Bubblewrap for compatibility runner
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output bubblewrap-0.13.1.tar.xz https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
+          echo '0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d  bubblewrap-0.13.1.tar.xz' | sha256sum --check
+          tar -xf bubblewrap-0.13.1.tar.xz
+          meson setup bwrap-build bubblewrap-0.13.1 -Dtests=false -Dman=disabled -Dbash_completion=disabled -Dzsh_completion=disabled
+          meson compile -C bwrap-build
+          sudo install -o root -g root -m 0755 bwrap-build/bwrap /usr/bin/bwrap
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --help > bwrap-help.txt
+          grep -F -- --disable-userns bwrap-help.txt
       - run: cargo +stable test --locked -p lyra-workspace native_terminal_public_internet_blocks_private_destinations -- --ignored --nocapture
