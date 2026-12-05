@@ -549,6 +549,7 @@ else:
             printf after > source.txt || exit 81
             mkdir -p arbitrary/nested || exit 82
             printf artifact > arbitrary/nested/result || exit 83
+            printf scratch > "$TMPDIR/probe" || exit 90
             mv arbitrary/nested/result arbitrary/nested/renamed || exit 84
             rm arbitrary/nested/renamed || exit 85
             if (printf changed > {private}) 2>/dev/null; then exit 86; fi

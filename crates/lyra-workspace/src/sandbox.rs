@@ -427,7 +427,10 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
         command.arg("--bind").arg(root).arg(Path::new("/workspace").join(relative));
     }
     command.arg("--bind").arg(scratch).arg("/scratch")
-        .args(["--setenv", "HOME", "/scratch", "--setenv", "TMPDIR", "/scratch",
+        // The synthetic namespace root is initially a writable tmpfs.
+        // Freeze it after all mounts exist; this is non-recursive and
+        // leaves the explicit project and scratch bind mounts unchanged.
+        .args(["--remount-ro", "/", "--setenv", "HOME", "/scratch", "--setenv", "TMPDIR", "/scratch",
             "--setenv", "TMP", "/scratch", "--setenv", "TEMP", "/scratch",
             "--chdir", "/workspace", "--", "/bin/sh", "-c", script]);
     Ok(command)

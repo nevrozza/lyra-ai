@@ -11,7 +11,7 @@ There is no full-access mode, and no fallback when the native backend cannot run
 
 ## Platform boundary
 
-Linux uses unprivileged Bubblewrap, private namespaces, a minimal device tree, read-only host/toolchain mounts and a project mount matching its owner-authorized permissions, dropped capabilities, seccomp and no_new_privs. The additional syscall denials cover privileged identity changes, host mount operations, kernel modules, reboot, tracing and cross-process memory. If the host requires elevated Bubblewrap or disallows the necessary namespaces, the command must fail rather than run outside isolation.
+Linux uses unprivileged Bubblewrap, private namespaces, a minimal device tree, read-only host/toolchain mounts and a project mount matching its owner-authorized permissions, a read-only synthetic namespace root (the project and scratch submounts retain their own permissions), dropped capabilities, seccomp and no_new_privs. The additional syscall denials cover privileged identity changes, host mount operations, kernel modules, reboot, tracing and cross-process memory. If the host requires elevated Bubblewrap or disallows the necessary namespaces, the command must fail rather than run outside isolation.
 
 macOS uses the existing default-deny Seatbelt profile, with writable scratch and, only when authorized, the project root (not its parent), restricted file/device access and no general network or privileged service IPC grant. Known privilege-elevation helpers are denied as defense in depth, not a complete executable denylist. The Client refuses native sandbox preparation when running with root or changed real/effective Unix IDs. The OS kernel remains part of the trusted computing base.
 
