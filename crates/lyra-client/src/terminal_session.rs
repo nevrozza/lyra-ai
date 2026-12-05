@@ -1,0 +1,153 @@
+//! Client-owned terminal sessions. All starts are owner-approved and use the
+//! existing offline read-only native sandbox. A dedicated reactor keeps I/O
+//! running while the synchronous Pi tool bridge is waiting for inference.
+use std::{
+    io, path::PathBuf, sync::{Arc, mpsc}, thread, time::Duration,
+};
+use lyra_workspace::terminal::{Runtime, Status, Stream};
+use serde_json::{Value, json};
+use tokio::sync::mpsc as async_mpsc;
+use crate::{node_access::Admission, node_approval::Pending, remote_fs::Root, workspace_locks::ProjectLease};
+
+fn invalid(message: impl Into<String>) -> io::Error { io::Error::other(message.into()) }
+
+pub(super) enum Request {
+    Start { command: String, stdin: bool, timeout_secs: u64, pending: Pending },
+    Poll(u64, u64),
+    List,
+    Read(u64, Stream, u64, usize),
+    Stdin(u64, Option<Vec<u8>>),
+    Stop(u64),
+}
+type Reply = mpsc::SyncSender<io::Result<Value>>;
+type Message = (Request, Reply);
+
+pub(super) struct Terminal {
+    tx: Option<async_mpsc::UnboundedSender<Message>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Terminal {
+    pub(super) fn new(
+        root: PathBuf, guard: Root, lease: Arc<ProjectLease>,
+        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>,
+    ) -> io::Result<Self> {
+        let (tx, rx) = async_mpsc::unbounded_channel();
+        let (ready, result) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new().name("lyra-terminal".into()).spawn(move || {
+            let reactor = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            let reactor = match reactor {
+                Ok(reactor) => reactor,
+                Err(error) => { let _ = ready.send(Err(error)); return; }
+            };
+            let runtime = Runtime::new(&crate::data_directory(), &root);
+            let runtime = match runtime {
+                Ok(runtime) => runtime,
+                Err(error) => { let _ = ready.send(Err(error)); return; }
+            };
+            if ready.send(Ok(())).is_err() { return; }
+            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute));
+        })?;
+        match result.recv() {
+            Ok(Ok(())) => Ok(Self { tx: Some(tx), worker: Some(worker) }),
+            Ok(Err(error)) => { let _ = worker.join(); Err(error) }
+            Err(_) => { let _ = worker.join(); Err(invalid("Terminal worker did not initialize")) }
+        }
+    }
+
+    pub(super) fn call(&self, request: Request) -> io::Result<Value> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.tx.as_ref().ok_or_else(|| invalid("Terminal closed"))?
+            .send((request, reply)).map_err(|_| invalid("Terminal worker closed"))?;
+        result.recv().map_err(|_| invalid("Terminal result uncertain; do not replay"))?
+    }
+
+    pub(super) fn active(&self) -> io::Result<bool> {
+        let list = self.call(Request::List)?;
+        Ok(list["sessions"].as_array().ok_or_else(|| invalid("Missing terminal sessions"))?
+            .iter().any(|session| session["status"] == "running"))
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+async fn serve(
+    mut runtime: Runtime, mut rx: async_mpsc::UnboundedReceiver<Message>,
+    guard: Root, lease: Arc<ProjectLease>, admission: Admission,
+    compute: Option<lyra_protocol::client_link::Handle>,
+) {
+    // At most one native process per project lease (including other workers'
+    // guarded mutations and legacy native checks). Release only after cleanup.
+    let mut active = None;
+    let revoked = || admission.revoked() || guard.check().is_err()
+        || compute.as_ref().is_some_and(|handle| *handle.closed().borrow());
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        if let Some((id, pending, _lock)) = active.as_ref() {
+            if runtime.poll(*id).is_ok_and(|s| s.status != Status::Running) {
+                active = None;
+            } else if pending.stopped() || revoked() {
+                let _ = runtime.stop(*id);
+            }
+        }
+        if revoked() { break; }
+        tokio::select! {
+            _ = tick.tick() => {},
+            message = rx.recv() => {
+                let Some((request, reply)) = message else { break; };
+                let result = async {
+                    if revoked() { return Err(invalid("Terminal workspace revoked")); }
+                    match request {
+                        Request::Start { command, stdin, timeout_secs, pending } => {
+                            if active.is_some() { return Err(invalid("A native terminal command is already active")); }
+                            let lock = lease.native.try_write().map_err(|_| invalid("WORKSPACE_BUSY: another guarded operation is active"))?;
+                            let cancelled = || pending.stopped() || revoked();
+                            guard.check_native_tree(&cancelled)?;
+                            if cancelled() { return Err(invalid("Terminal approval revoked or stopped")); }
+                            let snapshot = runtime.start_native(&command, &crate::sandbox::Policy::default(),
+                                Duration::from_secs(timeout_secs), stdin)?;
+                            active = Some((snapshot.id, pending, lock));
+                            Ok(serde_json::to_value(snapshot)?)
+                        }
+                        Request::Poll(id, wait_ms) => {
+                            let mut snapshot = runtime.poll(id)?;
+                            let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                            while snapshot.status == Status::Running && tokio::time::Instant::now() < until {
+                                if revoked() || active.as_ref().is_some_and(|(_, p, _)| p.stopped()) {
+                                    let _ = runtime.stop(id);
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                snapshot = runtime.poll(id)?;
+                            }
+                            Ok(serde_json::to_value(snapshot)?)
+                        }
+                        Request::List => Ok(json!({"sessions":runtime.list()?})),
+                        Request::Read(id, stream, offset, limit) => {
+                            Ok(serde_json::to_value(runtime.read(id, stream, offset, limit).await?)?)
+                        }
+                        Request::Stdin(id, input) => { runtime.stdin(id, input)?; Ok(json!({"id":id})) }
+                        Request::Stop(id) => { runtime.stop(id)?; Ok(json!({"id":id,"stop_requested":true})) }
+                    }
+                }.await;
+                let _ = reply.send(result);
+            }
+        }
+    }
+    runtime.stop_all();
+    // Do not release the project lock while the supervisor is draining logs.
+    // The runtime's Drop also aborts remaining workers and their tree guards.
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while runtime.list().is_ok_and(|sessions| sessions.iter().any(|s| s.status == Status::Running)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await;
+    drop(runtime);
+    // Let aborted Tokio tasks drop their process-tree guards before unlocking.
+    tokio::task::yield_now().await;
+    drop(active);
+}

@@ -34,6 +34,7 @@ pub(super) struct Workspace<'a> {
     lease: Option<Arc<ProjectLease>>,
     claims: Option<FileClaims>,
     native_backend: Option<&'static str>,
+    terminal: Option<super::terminal_session::Terminal>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a std::sync::atomic::AtomicBool,
     admission: &'a super::node_access::Admission,
@@ -49,6 +50,7 @@ impl Workspace<'_> {
     /// No outstanding synchronous tool operation can overlap this call.
     pub(super) fn seal(&mut self){
         self.native_backend=None;
+        drop(self.terminal.take());
         self.mcp_run=None;
         self.agent_context=None;
         drop(self.claims.take());
@@ -61,6 +63,47 @@ impl Workspace<'_> {
         self.root_guard.check()?;
         if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
         Ok(())
+    }
+    pub(super) fn terminal_active(&self) -> io::Result<bool> {
+        self.terminal.as_ref().map_or(Ok(false), |terminal| terminal.active())
+    }
+    fn terminal_request(&mut self, request: &Value) -> io::Result<Value> {
+        use super::terminal_session::{Terminal, Request};
+        use lyra_workspace::terminal::Stream;
+        let backend = self.native_backend.ok_or_else(|| invalid("Native terminal unavailable"))?;
+        let name = request["tool"].as_str().unwrap_or_default();
+        if name == "terminal_exec" {
+            if self.terminal_active()? { return Err(invalid("A terminal command is already running; collect or stop it first")); }
+            let command = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
+            let stdin = request["stdin"].as_bool().unwrap_or(false);
+            let timeout_secs = request["timeout_secs"].as_u64().unwrap_or(300);
+            if !(1..=300).contains(&timeout_secs) || command.trim().is_empty() || command.len()>4000 || command.contains('\0') {
+                return Err(invalid("Invalid terminal command or deadline"));
+            }
+            if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, || self.check())?;
+            self.check()?;
+            if self.terminal.is_none() {
+                self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
+                    self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned())?);
+            }
+            return self.terminal.as_ref().unwrap().call(Request::Start{command:command.into(),stdin,timeout_secs,pending});
+        }
+        if name == "terminal_list" && self.terminal.is_none() { return Ok(json!({"sessions":[]})); }
+        let terminal = self.terminal.as_ref().ok_or_else(|| invalid("No terminal session in this run"))?;
+        let id = || request["id"].as_u64().ok_or_else(|| invalid("Expected terminal session id"));
+        let action = match name {
+            "terminal_list" => Request::List,
+            "terminal_poll" => Request::Poll(id()?,request["wait_ms"].as_u64().unwrap_or(0).min(1000)),
+            "terminal_read" => {
+                let stream = match request["stream"].as_str() { Some("stdout")=>Stream::Stdout,Some("stderr")=>Stream::Stderr,_=>return Err(invalid("Expected stdout or stderr")) };
+                Request::Read(id()?,stream,request["offset"].as_u64().unwrap_or(0),request["limit"].as_u64().unwrap_or(4096).min(4096) as usize)
+            },
+            "terminal_stdin" => Request::Stdin(id()?,if request["eof"]==true {None}else{Some(request["text"].as_str().ok_or_else(||invalid("Expected stdin text"))?.as_bytes().to_vec())}),
+            "terminal_stop" => Request::Stop(id()?),
+            _=>return Err(invalid("Unknown terminal request")),
+        };
+        terminal.call(action)
     }
     fn run_command(&self, script: &str) -> io::Result<Value> {
         if script.trim().is_empty() || script.len() > 4000 || script.contains('\0') {
@@ -101,7 +144,7 @@ impl Workspace<'_> {
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
-                if self.native_backend.is_some() { capabilities.push("run_sandboxed_check"); }
+                if self.native_backend.is_some() { capabilities.extend(["run_sandboxed_check","terminal_exec","terminal_poll","terminal_read","terminal_list","terminal_stdin","terminal_stop"]); }
                 Ok(json!({
                 "protocol": VERSION,
                 "os": std::env::consts::OS,
@@ -112,7 +155,7 @@ impl Workspace<'_> {
                 "sandbox_output_dirs": [],
                 "command_approval": "ask",
                 "concurrency": 1,
-                "terminal": false,
+                "terminal": self.native_backend.is_some(),
             }))
             },
             Some("set_session_mode") => {
@@ -124,6 +167,7 @@ impl Workspace<'_> {
                 });
                 Ok(json!({}))
             },
+            Some("terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stdin"|"terminal_stop") => self.terminal_request(request),
             Some("run_sandboxed_check") => {
                 if self.native_backend.is_none() { return Err(invalid("SANDBOX_UNAVAILABLE: native checks are not authorized")); }
                 let script = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
@@ -426,7 +470,7 @@ fn with_local_workspace<T>(
     }else{None};
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+        native_backend,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }

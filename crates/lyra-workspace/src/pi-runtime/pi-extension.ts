@@ -228,6 +228,31 @@ export default async function (pi) {
             },
         });
     }
+    const terminalTools = nativeChecks && !textOnly ? [
+        ["terminal_exec", "Start one owner-approved offline read-only native command at project root. Returns session id immediately after approval. No source writes, network or unrestricted fallback. Optional stdin is a separate explicit owner grant. Do not replay denied or uncertain commands.",
+            Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:300}))})],
+        ["terminal_poll", "Get terminal status, exit code and available log byte counts. Optional wait_ms (up to 1000) avoids busy polling.",
+            Type.Object({id:Type.Integer({minimum:1}),wait_ms:Type.Optional(Type.Integer({minimum:0,maximum:1000}))})],
+        ["terminal_read", "Read a bounded terminal log page; use next_offset for more. Prefer relevant output only.",
+            Type.Object({id:Type.Integer({minimum:1}),stream:Type.Union([Type.Literal("stdout"),Type.Literal("stderr")]),offset:Type.Optional(Type.Integer({minimum:0})),limit:Type.Optional(Type.Integer({minimum:1,maximum:4096}))})],
+        ["terminal_list", "List terminal sessions owned by this run.",Type.Object({})],
+        ["terminal_stop", "Stop this run's terminal process and its supervised descendants. Poll to confirm cleanup.",Type.Object({id:Type.Integer({minimum:1})})],
+        ...(!review ? [["terminal_stdin","Send text or EOF to a session with an explicit interactive stdin grant. Never send input to bypass approval.",
+            Type.Union([Type.Object({id:Type.Integer({minimum:1}),text:Type.String({maxLength:4096})}),Type.Object({id:Type.Integer({minimum:1}),eof:Type.Literal(true)})])]] : []),
+    ] : [];
+    for (const [name, description, parameters] of terminalTools) {
+        guardedDescriptions.set(name, description);
+        pi.registerTool({
+            name, label:name.replaceAll("_"," "), description, parameters, executionMode:"sequential", ...directOnly,
+            async execute(id,args,signal,_onUpdate,ctx) {
+                const value=await ctx.ui.input("lyra:remote-file",JSON.stringify({...args,tool:name,tool_call_id:id}),{signal});
+                if (value===undefined) throw new Error("Client did not return terminal result");
+                const result=JSON.parse(value);
+                if (!result.ok) throw new Error(value);
+                return {content:[{type:"text",text:value}],details:result};
+            },
+        });
+    }
     if (!textOnly) {
         const completionDescription = "Permanently finish the assignment as completed or blocked. Include verified changed paths, actual checks and blockers in summary. Once accepted, no project tools are permitted. The following short answer is only a human-facing report.";
         guardedDescriptions.set("finish_task", completionDescription);
@@ -328,7 +353,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check"] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

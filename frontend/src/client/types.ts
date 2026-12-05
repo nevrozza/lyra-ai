@@ -2,7 +2,7 @@ import type { Memory,ExecutionNode } from '../api/types';
 export type OrchestrationStrategy='speed'|'balanced'|'local_first';
 export interface Project {id:string;name:string;root:string;enabled:boolean;archived?:boolean;native_checks:boolean;parallel_allowed?:boolean;orchestration_strategy?:OrchestrationStrategy;worker_nodes?:string[];api_grants?:string[];webui_work_grant?:string|null;node_duties?:Record<string,string>;issue?:string}
 export interface ProjectApproval {id:string;root:string;name?:string}
-export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;running:boolean;stopping:boolean}
+export interface CommandApproval {id:string;workspace:string;command:string;backend?:string;review?:boolean;stdin_allowed?:boolean;timeout_secs?:number|null;running:boolean;stopping:boolean}
 export interface Provider {catalog?:{names:string[];total:number}|null;managed?:boolean|null;loaded?:{name:string;size_vram?:number;context_length?:number}[]|null;residency?:{model:string|null;loading:boolean;context_tokens?:number}|null}
 export interface Compute {routing_profile?:'both'|'ollama'|'rustingstrata';text_stream?:boolean;inference_model_labels?:Record<string,string>;hardware?:{cpu_percent?:number|null;ram?:Memory|null;gpus?:{name:string;load?:number|null;temperature?:number|null;vram?:Memory|null}[]};active_tasks:number;busy:boolean;engine_control:boolean;viewer_enabled:boolean;ollama?:Provider;rustingstrata?:Provider}
 export interface ComputeSlot {slot:number;compute_endpoint?:string|null;node_id?:string|null;probed_endpoint?:string|null;pairing_busy:boolean;failed_cleanup:boolean;credential_error:boolean;error?:string|null;online:boolean;compute_status?:Compute|null}
