@@ -1,4 +1,5 @@
 import type {Catalog,Message,Chat} from '../api/types';
+import {newestFirst} from '../client/project-queue';
 type Turn={request_id:string;mode:'chat'|'work';status:string;model:string;prompt:string;text:string;reasoning:string;error:string;usage?:{prompt_tokens?:number;completion_tokens?:number};tools?:{name:string;phase:string}[]};
 type ChatRow={id:string;name:string;group_id?:string|null;mode:'chat'|'work';status:string;turns:Turn[]};
 type Snapshot={projects:{id:string;name:string;groups:{id:string;name:string}[];chats:ChatRow[]}[];truncated:boolean};
@@ -7,8 +8,13 @@ export type MirrorProjection={catalog:Catalog;histories:Record<number,Message[]>
 export function projectMirror(snapshot:Snapshot,ids:Map<string,number>):MirrorProjection{
  const get=(key:string)=>{let id=ids.get(key);if(id===undefined){id=ids.size+1;ids.set(key,id);}return id;};
  const histories:Record<number,Message[]>={};let active=0;
- const projects=snapshot.projects.map(project=>{
-   const sessions:Chat[]=project.chats.map(chat=>{
+ const projects=newestFirst(snapshot.projects).map(project=>{
+   const groups=new Set(project.groups.map(group=>group.id));
+   const orderedChats=[
+     ...newestFirst(project.chats.filter(chat=>!chat.group_id||!groups.has(chat.group_id))),
+     ...newestFirst(project.groups).flatMap(group=>project.chats.filter(chat=>chat.group_id===group.id)),
+   ];
+   const sessions:Chat[]=orderedChats.map(chat=>{
      const id=get('chat:'+project.id+':'+chat.id),messages:Message[]=[];
      const status=chat.status==='stopping'?'running':chat.status;
      if(status==='running'||status==='queued')active++;
