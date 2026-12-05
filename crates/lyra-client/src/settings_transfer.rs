@@ -3,14 +3,17 @@
 use super::*;
 use serde::Serialize;
 use crate::projects::{PortableProject,ProjectImport};
+use crate::{task_queue::PortableWork,text_chats::PortableText,pi_runner::media_store::{self,PortableImage}};
+use std::collections::BTreeMap;
 
 const FORMAT:&str="lyra-client-settings";
-const VERSION:u32=1;
+const VERSION:u32=2;
+const IMAGE_BUDGET:usize=48*1024*1024;
 const BODY_LIMIT:usize=96*1024*1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection { agents:bool, skills:bool, mcp:bool, project_ids:Vec<String> }
+struct Selection { agents:bool, skills:bool, mcp:bool, project_ids:Vec<String>, #[serde(default)] history:bool }
 
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +27,13 @@ struct Backup {
     skills:Option<Vec<skills::PortableSkill>>,
     mcp:Option<Config>,
     projects:Vec<PortableProject>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    history:BTreeMap<String,ProjectHistory>,
 }
+
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectHistory{work:PortableWork,text:PortableText,work_images:Vec<PortableImage>,chat_images:Vec<PortableImage>}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +41,7 @@ struct Restore {
     backup:Backup,
     projects:Vec<ProjectImport>,
     agents:bool, skills:bool, mcp:bool,
+    #[serde(default)] history:bool,
 }
 
 fn bad(message:impl std::fmt::Display)->Error{(StatusCode::BAD_REQUEST,message.to_string())}
@@ -56,8 +66,25 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
         let agents=if input.agents { Some(AgentPreferences{global:settings.global().map_err(failed)?,code_mode:settings.code_mode_enabled()}) } else {None};
         let skills=if input.skills {Some(settings.skills.export_portable().map_err(failed)?)}else{None};
         let mcp=if input.mcp {let mut config=settings.mcp.load_blocking().map_err(failed)?;sanitize(&mut config);Some(config)}else{None};
+        let _admission=crate::http::CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
         let projects=state.projects.export_portable(&input.project_ids).map_err(bad)?;
-        let backup=Backup{format:FORMAT.into(),version:VERSION,agents,skills,mcp,projects};
+        let mut history=BTreeMap::new();
+        if input.history{
+            let base=crate::data_directory();
+            let mut remaining=IMAGE_BUDGET;
+            let mut history_bytes=0usize;
+            for project in &projects{
+                let work=state.queue.export_portable(&project.id).map_err(bad)?;
+                let text=state.text_chats.export_portable(&project.id).map_err(bad)?;
+                let work_images=media_store::export_portable(&base,&project.id,work.assets().map_err(bad)?,&mut remaining).map_err(bad)?;
+                let chat_images=media_store::export_portable(&base.join("projects"),&project.id,text.assets().map_err(bad)?,&mut remaining).map_err(bad)?;
+                let entry=ProjectHistory{work,text,work_images,chat_images};
+                history_bytes=history_bytes.saturating_add(serde_json::to_vec(&entry).map_err(failed)?.len());
+                if history_bytes>BODY_LIMIT-1024*1024{return Err(bad("История проектов превышает лимит архива; выбери меньше проектов"))}
+                history.insert(project.id.clone(),entry);
+            }
+        }
+        let backup=Backup{format:FORMAT.into(),version:VERSION,agents,skills,mcp,projects,history};
         if serde_json::to_vec(&backup).map_err(failed)?.len()>BODY_LIMIT-1024*1024 {return Err(bad("Архив слишком большой"))}
         Ok(Json(backup))
     }).await.map_err(failed)?
@@ -66,8 +93,8 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
 // Each independent category reports its result. Project registration itself
 // is transactional. Do not retry successful categories after a later error.
 async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->Result<Json<Value>,Error>{
-    let Restore{backup,projects,agents,skills,mcp}=input;
-    if backup.format!=FORMAT||backup.version!=VERSION||backup.projects.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
+    let Restore{mut backup,projects,agents,skills,mcp,history}=input;
+    if backup.format!=FORMAT||!matches!(backup.version,1|VERSION)||backup.projects.len()>64||backup.history.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
     if projects.iter().any(|input|!backup.projects.contains(&input.project)){return Err(bad("Выбранный проект отсутствует в архиве"))}
     if agents&&backup.agents.is_none()||skills&&backup.skills.is_none()||mcp&&backup.mcp.is_none(){return Err(bad("В архиве отсутствует выбранный раздел"))}
     if let Some(a)=backup.agents.as_ref().filter(|_|agents){
@@ -76,8 +103,14 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
     let settings=state.agent_settings.clone();
     let mut results=Vec::new();
     if !projects.is_empty(){
-        let result=tokio::task::spawn_blocking({let state=state.clone();move||state.projects.import_portable(projects)}).await.map_err(failed)?;
-        match result{Ok(ids)=>results.push(json!({"section":"projects","ok":true,"count":ids.len()})),Err(e)=>return Ok(Json(json!({"results":[{"section":"projects","ok":false,"error":e.to_string()}]})))}
+        let selected=projects.iter().map(|p|p.project.id.clone()).collect::<Vec<_>>();
+        let mut incoming=std::mem::take(&mut backup.history);
+        incoming.retain(|id,_|history&&selected.contains(id));
+        let result=tokio::task::spawn_blocking({let state=state.clone();move||restore_projects(&state,projects,selected,incoming)}).await.map_err(failed)?;
+        match result{
+            Ok(rows)=>results.extend(rows),
+            Err(e)=>return Ok(Json(json!({"results":[{"section":"projects","ok":false,"error":e.to_string()}]}))),
+        }
     }
     if let Some(packages)=backup.skills.filter(|_|skills){
         let result=tokio::task::spawn_blocking({let settings=settings.clone();move||settings.skills.import_portable(packages)}).await.map_err(failed)?;
@@ -114,6 +147,58 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
         results.push(match result{Ok(())=>json!({"section":"agents","ok":true}),Err(e)=>json!({"section":"agents","ok":false,"error":e.to_string()})});
     }
     Ok(Json(json!({"results":results})))
+}
+
+fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<String>,mut history:BTreeMap<String,ProjectHistory>)->io::Result<Vec<Value>>{
+    // The same admission gate as regular conversation creation/deletion.
+    let _admission=crate::http::CONVERSATION_ADMISSION.lock().map_err(|_|invalid("Conversation admission unavailable"))?;
+    let mut remaining=IMAGE_BUDGET;
+    let mut mappings=BTreeMap::new();
+    // Validate every selected archive before granting any new project roots.
+    for (source,entry) in &mut history{
+        entry.work.validate(source)?;
+        entry.text.validate(source)?;
+        media_store::validate_portable(&entry.work_images,entry.work.assets()?,&mut remaining)?;
+        media_store::validate_portable(&entry.chat_images,entry.text.assets()?,&mut remaining)?;
+        let mut names=BTreeMap::new();
+        for (id,name) in entry.work.chat_names().chain(entry.text.chat_names()){
+            if let Some(old)=names.insert(id.to_owned(),name.to_owned()){
+                if old!=name{return Err(invalid("Chat and Work names disagree in archive"))}
+            }
+        }
+        let mut ids=BTreeMap::new();
+        for id in names.into_keys(){
+            let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|io::Error::other(e.to_string()))?;
+            ids.insert(id,random.iter().map(|b|format!("{b:02x}")).collect::<String>());
+        }
+        mappings.insert(source.clone(),ids);
+    }
+    let ids=state.projects.import_portable(projects)?;
+    let mut results=vec![json!({"section":"projects","ok":true,"count":ids.len()})];
+    let base=crate::data_directory();
+    for (source,target) in selected.into_iter().zip(ids){
+        let Some(entry)=history.remove(&source)else{continue};
+        let chat_ids=mappings.remove(&source).expect("validated history mapping");
+        let result=(||->io::Result<()>{
+            media_store::import_portable(&base,&target,entry.work_images)?;
+            media_store::import_portable(&base.join("projects"),&target,entry.chat_images)?;
+            state.queue.import_portable(&source,&target,entry.work,&chat_ids)?;
+            if let Err(e)=state.text_chats.import_portable(&source,&target,entry.text,&chat_ids){
+                // Undo only the newly added, settled Work records. Never touch
+                // pre-existing projects or replay the archive.
+                if let Err(rollback)=state.queue.delete_history(&target,&BTreeSet::new(),&BTreeSet::new(),true){
+                    return Err(io::Error::other(format!("{e}; Work rollback failed: {rollback}")))
+                }
+                return Err(e)
+            }
+            Ok(())
+        })();
+        results.push(match result{
+            Ok(())=>json!({"section":"history","project_id":target,"source_id":source,"ok":true}),
+            Err(e)=>json!({"section":"history","project_id":target,"source_id":source,"ok":false,"error":format!("Проект создан, история не восстановлена: {e}. Удали новый проект перед повторным импортом.")}),
+        });
+    }
+    Ok(results)
 }
 
 #[cfg(test)]

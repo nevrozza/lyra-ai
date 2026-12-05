@@ -386,7 +386,174 @@ fn save(path:&Path,data:&Data)->io::Result<()>{
     fs::File::open(path.parent().ok_or_else(||invalid("Invalid queue path"))?)?.sync_all()?;
     Ok(())
 }
+fn validate_data(data:&Data)->io::Result<()>{
+    let mut ids=BTreeSet::new();let mut batches=BTreeSet::new();
+    if data.batches.len()>MAX_BATCHES{return Err(invalid("Invalid queue size"))}
+    for b in &data.batches {
+        b.input.validate()?;
+        if b.tasks.len()!=b.input.tasks.len()||!batches.insert((b.input.client_project_id.clone(),b.input.batch_id.clone())){return Err(invalid("Invalid saved batch"))}
+        for t in &b.tasks {
+            if !project_id(&t.id)||!ids.insert(t.id.clone())||t.remote_task_ids.len()>16{return Err(invalid("Invalid saved task"))}
+
+        }
+    }
+    if data.chats.len()>MAX_CHATS||data.groups.len()>MAX_CHATS{return Err(invalid("Too many saved conversations"))}
+    let mut group_ids=BTreeSet::new();
+    for g in &data.groups{if !project_id(&g.project)||!key(&g.id)||g.id.starts_with(CHAT_PREFIX)||!chat_name(&g.name)||!context_valid(&g.context.text)||!group_ids.insert((&g.project,&g.id)){return Err(invalid("Invalid saved conversation group"))}}
+    let mut chat_ids=BTreeSet::new();let mut linked=BTreeSet::new();
+    for c in &data.chats{
+        if !project_id(&c.id)||!project_id(&c.project)||!chat_name(&c.name)||!chat_ids.insert(&c.id)||c.turns.len()>MAX_CHAT_TURNS{return Err(invalid("Invalid saved local chat"))}
+        if let Some(group)=&c.group_id{if !group_ids.contains(&(&c.project,group))&&!batches.contains(&(c.project.clone(),group.clone())){return Err(invalid("Missing conversation group"))}}
+        let mut requests=BTreeSet::new();
+        for t in &c.turns{
+            if !key(&t.request_id)||!(if t.batch_id.starts_with(CHAT_PREFIX){chat_prompt(&t.prompt)}else{!t.prompt.trim().is_empty()&&t.prompt.len()<=24000&&!t.prompt.contains('\0')})||!requests.insert(&t.request_id)||!linked.insert((&c.project,&t.batch_id,t.task_index)){return Err(invalid("Invalid saved local chat turn"))}
+            turn_batch(&data,c,t)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableWork {
+    data:Data,
+    previews:BTreeMap<String,WorkHistory>,
+}
+
+impl PortableWork{
+    pub(super) fn chat_ids(&self)->impl Iterator<Item=&str>{
+        self.data.chats.iter().map(|c|c.id.as_str())
+    }
+    pub(super) fn chat_names(&self)->impl Iterator<Item=(&str,&str)>{
+        self.data.chats.iter().map(|c|(c.id.as_str(),c.name.as_str()))
+    }
+    pub(super) fn assets(&self)->io::Result<Vec<crate::pi_runner::media_store::ImageAsset>>{
+        use crate::pi_runner::media_store::{ImageAsset,validate_delegated_images};
+        let mut assets=Vec::new();
+        for turn in self.data.chats.iter().flat_map(|c|&c.turns){
+            validate_delegated_images(&turn.image_attachments)?;
+            assets.extend(turn.image_attachments.iter().cloned());
+        }
+        for row in self.previews.values().flat_map(|h|&h.ui_tools){
+            if let Some(value)=row.get("image_assets"){
+                let images:Vec<ImageAsset>=serde_json::from_value(value.clone())?;
+                if images.len()>32||images.iter().any(|a|!a.valid()){return Err(invalid("Invalid Work preview image manifest"))}
+                assets.extend(images);
+            }
+        }
+        Ok(assets)
+    }
+    pub(super) fn validate(&mut self,project:&str)->io::Result<()>{
+        if !project_id(project)||self.data.batches.iter().any(|b|b.input.client_project_id!=project)||
+            self.data.chats.iter().any(|c|c.project!=project||c.creation_order==u64::MAX||c.turns.iter().any(|t|t.sequence==u64::MAX))||
+            self.data.groups.iter().any(|g|g.project!=project||g.creation_order==u64::MAX||g.context.revision==u64::MAX)||
+            !self.data.deleted_chats.is_empty()||!self.data.deleted_groups.is_empty(){
+            return Err(invalid("Invalid portable Work scope"))
+        }
+        archive_idle(&self.data,project,&BTreeSet::new(),&BTreeSet::new(),true)?;
+        validate_data(&self.data)?;
+        let ids:BTreeSet<_>=self.data.batches.iter().flat_map(|b|&b.tasks).map(|t|t.id.as_str()).collect();
+        if self.previews.len()!=ids.len()||self.previews.keys().any(|id|!ids.contains(id.as_str())){
+            return Err(invalid("Missing or unrelated Work previews"))
+        }
+        for history in self.previews.values_mut(){
+            if serde_json::to_vec(history)?.len() as u64>MAX_HISTORY_BYTES{return Err(invalid("Oversized Work preview"))}
+            settle_preview_rows(&mut history.ui_tools);
+            for row in &mut history.ui_tools{
+                if let Some(terminal)=row.get_mut("terminal").and_then(Value::as_object_mut){
+                    terminal.remove("archive_id");terminal.remove("archive_task");terminal.remove("approval_id");
+                }
+            }
+        }
+        self.assets()?;
+        Ok(())
+    }
+}
+
 impl Queue {
+    /// Snapshot one settled project; never copy live execution or reporting state.
+    pub(super) fn export_portable(&self,project:&str)->io::Result<PortableWork>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        archive_idle(&data,project,&BTreeSet::new(),&BTreeSet::new(),true)?;
+        let mut snapshot=Data{
+            batches:data.batches.iter().filter(|b|b.input.client_project_id==project).cloned().collect(),
+            chats:data.chats.iter().filter(|c|c.project==project).cloned().collect(),
+            groups:data.groups.iter().filter(|g|g.project==project).cloned().collect(),
+            ..Data::default()
+        };
+        let reports=self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?;
+        let mut previews=BTreeMap::new();
+        for task in snapshot.batches.iter_mut().flat_map(|b|&mut b.tasks){
+            if reports.contains_key(&task.id){return Err(invalid("Wait for the final Work report before exporting"))}
+            let mut history=read_history(&self.history_dir,&task.id)?;
+            if !task.ui_tools.is_empty(){history.ui_tools=std::mem::take(&mut task.ui_tools);}
+            if task.ui_summary.is_some(){history.ui_summary=task.ui_summary.take();}
+            previews.insert(task.id.clone(),history);
+        }
+        let mut portable=PortableWork{data:snapshot,previews};
+        portable.validate(project)?;
+        Ok(portable)
+    }
+
+    /// The new project is already registered by the owner. Fresh task/chat
+    /// IDs prevent collisions even when restoring into the source Client.
+    pub(super) fn import_portable(&self,source:&str,target:&str,mut work:PortableWork,chat_ids:&BTreeMap<String,String>)->io::Result<()>{
+        work.validate(source)?;
+        if !project_id(target){return Err(invalid("Invalid destination project"))}
+        let mut lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if lock.batches.iter().any(|b|b.input.client_project_id==target)||lock.chats.iter().any(|c|c.project==target)||lock.groups.iter().any(|g|g.project==target){return Err(invalid("Destination already has Work history"))}
+        let mut next=lock.clone();
+        let base=next_tree_order(&next)?;
+        let orders:BTreeSet<_>=work.data.chats.iter().map(|c|c.creation_order).chain(work.data.groups.iter().map(|g|g.creation_order)).filter(|n|*n!=0).collect();
+        let mut order_map=BTreeMap::new();
+        for (i,order) in orders.into_iter().enumerate(){order_map.insert(order,base.checked_add(i as u64).filter(|v|*v!=u64::MAX).ok_or_else(||invalid("Conversation order exhausted"))?);}
+        for chat in &mut work.data.chats{
+            chat.project=target.into();
+            chat.id=chat_ids.get(&chat.id).ok_or_else(||invalid("Missing conversation ID mapping"))?.clone();
+            chat.creation_order=order_map.get(&chat.creation_order).copied().unwrap_or(0);
+        }
+        for group in &mut work.data.groups{
+            group.project=target.into();
+            group.creation_order=order_map.get(&group.creation_order).copied().unwrap_or(0);
+        }
+        let mut histories=Vec::new();
+        for batch in &mut work.data.batches{
+            batch.input.client_project_id=target.into();
+            // Old remote receipts are display data, never a capability on a
+            // different Client. Keep their confirmed answer as a local handoff.
+            for index in 0..batch.tasks.len(){
+                let remote=batch.tasks[index].remote_project_id.is_some();
+                let text=if remote{handoff(batch,index).map(str::to_owned)}else{None};
+                let task=&mut batch.tasks[index];
+                let history=work.previews.remove(&task.id).ok_or_else(||invalid("Missing Work preview"))?;
+                task.id=random_id()?;
+                if remote{task.result=text.map(|text|json!({"text":text}));}
+                task.remote_project_id=None;
+                task.remote_task_ids.clear();
+                task.ui_tools.clear();task.ui_summary=None;
+                histories.push((task.id.clone(),history));
+            }
+        }
+        next.batches.extend(work.data.batches);
+        next.chats.extend(work.data.chats);
+        next.groups.extend(work.data.groups);
+        validate_data(&next)?;
+        if serde_json::to_vec(&next)?.len()>MAX_BYTES{return Err(invalid("Client queue storage is full"))}
+        // No new record references a preview until every file is durable.
+        let mut written=Vec::new();
+        let result=(||->io::Result<()>{
+            for (id,history) in &histories{
+                let path=history_path(&self.history_dir,id)?;
+                if fs::symlink_metadata(&path).is_ok(){return Err(invalid("Work preview identity collision"))}
+                written.push(path);
+                write_history(&self.history_dir,id,history)?;
+            }
+            save(&self.path,&next)
+        })();
+        if let Err(e)=result{for path in written{let _=fs::remove_file(path);}return Err(e)}
+        *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));
+        Ok(())
+    }
     pub(super) fn open(base:&Path)->io::Result<Self>{
         let path=base.join("client-task-queue.json");
         let history_dir=history_directory(base)?;
@@ -401,28 +568,10 @@ impl Queue {
             },
             Err(e) if e.kind()==io::ErrorKind::NotFound=>Data::default(),Err(e)=>return Err(e),
         };
-        let mut ids=BTreeSet::new();let mut batches=BTreeSet::new();let mut recovered=false;
-        if data.batches.len()>MAX_BATCHES{return Err(invalid("Invalid queue size"))}
-        for b in &mut data.batches {
-            b.input.validate()?;
-            if b.tasks.len()!=b.input.tasks.len()||!batches.insert((b.input.client_project_id.clone(),b.input.batch_id.clone())){return Err(invalid("Invalid saved batch"))}
-            for t in &mut b.tasks {
-                if !project_id(&t.id)||!ids.insert(t.id.clone())||t.remote_task_ids.len()>16{return Err(invalid("Invalid saved task"))}
-                if t.phase==Phase::Running {t.phase=Phase::Unknown;t.error=Some("Client stopped during execution; inspect project files and any tool effects before owner resolution. Never replay automatically.".into());recovered=true;}
-            }
-        }
-        if data.chats.len()>MAX_CHATS||data.groups.len()>MAX_CHATS{return Err(invalid("Too many saved conversations"))}
-        let mut group_ids=BTreeSet::new();
-        for g in &data.groups{if !project_id(&g.project)||!key(&g.id)||g.id.starts_with(CHAT_PREFIX)||!chat_name(&g.name)||!context_valid(&g.context.text)||!group_ids.insert((&g.project,&g.id)){return Err(invalid("Invalid saved conversation group"))}}
-        let mut chat_ids=BTreeSet::new();let mut linked=BTreeSet::new();
-        for c in &data.chats{
-            if !project_id(&c.id)||!project_id(&c.project)||!chat_name(&c.name)||!chat_ids.insert(&c.id)||c.turns.len()>MAX_CHAT_TURNS{return Err(invalid("Invalid saved local chat"))}
-            if let Some(group)=&c.group_id{if !group_ids.contains(&(&c.project,group))&&!batches.contains(&(c.project.clone(),group.clone())){return Err(invalid("Missing conversation group"))}}
-            let mut requests=BTreeSet::new();
-            for t in &c.turns{
-                if !key(&t.request_id)||!(if t.batch_id.starts_with(CHAT_PREFIX){chat_prompt(&t.prompt)}else{!t.prompt.trim().is_empty()&&t.prompt.len()<=24000&&!t.prompt.contains('\0')})||!requests.insert(&t.request_id)||!linked.insert((&c.project,&t.batch_id,t.task_index)){return Err(invalid("Invalid saved local chat turn"))}
-                turn_batch(&data,c,t)?;
-            }
+        validate_data(&data)?;
+        let mut recovered=false;
+        for task in data.batches.iter_mut().flat_map(|b|&mut b.tasks){
+            if task.phase==Phase::Running{task.phase=Phase::Unknown;task.error=Some("Client stopped during execution; inspect project files and any tool effects before owner resolution. Never replay automatically.".into());recovered=true;}
         }
         for task in data.batches.iter_mut().flat_map(|b|&mut b.tasks){
             match move_legacy_history(&history_dir,task,true){Ok(changed)=>recovered|=changed,Err(error)=>eprintln!("Could not migrate Work history for {}: {error}",task.id)}

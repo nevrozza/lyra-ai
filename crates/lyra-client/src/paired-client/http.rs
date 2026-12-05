@@ -593,7 +593,7 @@ async fn set_node_duties(State(state): State<Shared>, Json(input): Json<NodeDuti
 
 // Serialize admissions for the shared conversation across both execution
 // stores. Workers publish/finish independently and never acquire this lock.
-static CONVERSATION_ADMISSION:std::sync::Mutex<()>=std::sync::Mutex::new(());
+pub(super) static CONVERSATION_ADMISSION:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum ProjectChatAction{

@@ -94,7 +94,67 @@ fn history(c:&Chat,prompt:&str)->io::Result<Vec<Value>>{
 fn busy_node(s:&State,node:&str)->bool{
     s.data.chats.iter().any(|c|s.active.contains_key(&c.id)&&c.turns.last().is_some_and(|t|t.node_id==node))
 }
+fn validate_data(data:&Data)->io::Result<()>{
+    let mut ids=BTreeSet::new();
+    if data.chats.len()>MAX_CHATS{return Err(invalid("Too many text chats"))}
+    for c in &data.chats{
+        if !identity(&c.id)||!identity(&c.project)||!name_ok(&c.name)||!ids.insert(c.id.clone())||c.turns.len()>MAX_TURNS{return Err(invalid("Invalid saved text chat"))}
+        let mut requests=BTreeSet::new();
+        for t in &c.turns{
+            if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!text_node(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortableText{data:Data}
+impl PortableText{
+    pub(super) fn chat_names(&self)->impl Iterator<Item=(&str,&str)>{
+        self.data.chats.iter().map(|c|(c.id.as_str(),c.name.as_str()))
+    }
+    pub(super) fn assets(&self)->io::Result<Vec<ImageAsset>>{
+        let mut assets=Vec::new();
+        for turn in self.data.chats.iter().flat_map(|c|&c.turns){
+            media_store::validate_delegated_images(&turn.image_attachments)?;
+            assets.extend(turn.image_attachments.iter().cloned());
+        }
+        Ok(assets)
+    }
+    pub(super) fn validate(&self,project:&str)->io::Result<()>{
+        if !identity(project)||self.data.chats.iter().any(|c|c.project!=project||c.turns.iter().any(|t|t.status==Phase::Running||t.sequence==u64::MAX)){
+            return Err(invalid("Invalid or unsettled portable Chat history"))
+        }
+        validate_data(&self.data)?;
+        self.assets()?;
+        Ok(())
+    }
+}
+
 impl Chats{
+    pub(super) fn export_portable(&self,project:&str)->io::Result<PortableText>{
+        let s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&s.active.contains_key(&c.id)){
+            return Err(invalid("Finish active Chat messages before exporting"))
+        }
+        let snapshot=PortableText{data:Data{chats:s.data.chats.iter().filter(|c|c.project==project).cloned().collect()}};
+        snapshot.validate(project)?;
+        Ok(snapshot)
+    }
+    pub(super) fn import_portable(&self,source:&str,target:&str,mut text:PortableText,chat_ids:&BTreeMap<String,String>)->io::Result<()>{
+        text.validate(source)?;
+        let mut s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if s.data.chats.iter().any(|c|c.project==target){return Err(invalid("Destination already has Chat history"))}
+        for chat in &mut text.data.chats{
+            chat.project=target.into();
+            chat.id=chat_ids.get(&chat.id).ok_or_else(||invalid("Missing conversation ID mapping"))?.clone();
+        }
+        let mut next=s.data.clone();next.chats.extend(text.data.chats);
+        validate_data(&next)?;
+        if serde_json::to_vec(&next)?.len().saturating_add(s.active.len().saturating_mul(TURN_RESERVE))>MAX_DISK{return Err(invalid("Text chat storage is full"))}
+        self.commit(&mut s,next)
+    }
     pub(super) fn ensure_archive_idle(&self,project:&str)->io::Result<()>{
         self.ensure_archive_selection_idle(project,&BTreeSet::new(),true)
     }
@@ -127,17 +187,10 @@ impl Chats{
             },
             Err(e) if e.kind()==io::ErrorKind::NotFound=>Data::default(),Err(e)=>return Err(e),
         };
-        let mut ids=BTreeSet::new();let mut recovered=false;
-        if data.chats.len()>MAX_CHATS{return Err(invalid("Too many text chats"))}
-        for c in &mut data.chats{
-            if !identity(&c.id)||!identity(&c.project)||!name_ok(&c.name)||!ids.insert(c.id.clone())||c.turns.len()>MAX_TURNS{return Err(invalid("Invalid saved text chat"))}
-            let mut requests=BTreeSet::new();
-            for t in &mut c.turns{
-                if !request_id(&t.request_id)||!requests.insert(t.request_id.clone())||!text_node(&t.node_id)||!prompt_ok(&t.prompt)||t.model.trim().is_empty()||t.model.len()>512||t.text.len()>MAX_OUTPUT||t.reasoning.len()>MAX_OUTPUT{return Err(invalid("Invalid saved text turn"))}
-                if t.status==Phase::Running{
-                    t.status=Phase::Interrupted;t.error=Some("Client stopped during generation; request will not be replayed".into());recovered=true;
-                }
-            }
+        validate_data(&data)?;
+        let mut recovered=false;
+        for turn in data.chats.iter_mut().flat_map(|c|&mut c.turns){
+            if turn.status==Phase::Running{turn.status=Phase::Interrupted;turn.error=Some("Client stopped during generation; request will not be replayed".into());recovered=true;}
         }
         if recovered{save(&path,&data)?;}
         Ok(Self{path,state:Mutex::new(State{data,active:BTreeMap::new(),storage_failed:false})})
