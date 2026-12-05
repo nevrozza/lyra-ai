@@ -1920,7 +1920,7 @@ fn windows_appcontainer_foundation_native_shell_writable_roots(){
         });
         rx
     };
-    let run=|exe:&Path,line:&str,cwd:&Path,marker:&str|{
+    let run=|exe:&Path,line:&str,cwd:&Path,expected:u32,marker:Option<&str>|{
         let (host,stdio)=pipes().unwrap();
         let mut child=launch_scoped(&profile,exe,OsStr::new(line),cwd,&env,Some(stdio)).unwrap();
         let HostStdio{input,output,error}=host;
@@ -1931,26 +1931,34 @@ fn windows_appcontainer_foundation_native_shell_writable_roots(){
         let out=stdout.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         let err=stderr.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         let out=String::from_utf8_lossy(&out);let err=String::from_utf8_lossy(&err);
-        assert!(matches!(status,Ok(0))&&matches!(cleanup,Ok(0))&&out.contains(marker),
+        assert!(status.as_ref().is_ok_and(|code|*code==expected)&&cleanup.as_ref().is_ok_and(|code|*code==expected)
+            &&marker.is_none_or(|marker|out.contains(marker)),
             "Shell {exe:?}: exit {status:?}, cleanup {cleanup:?}; stdout {out:?}; stderr {err:?}");
+        if expected!=0{assert!(!err.trim().is_empty(),"Denied command produced no diagnostic: {line}");}
         assert_eq!(fs::read(&outside).unwrap(),b"outside original");
     };
     let cmd=system32.join("cmd.exe");
-    let cmd_script=r#"echo CMD_PRIMARY>existing.txt && echo CMD_SECONDARY>"%LYRA_TEST_SECONDARY%\existing.txt" && mkdir generated && echo CMD_NEW>generated\new.txt && move /Y generated\new.txt generated\moved.txt && echo disposable>generated\remove.txt && del generated\remove.txt && (echo unexpected>"%LYRA_TEST_OUTSIDE%" && exit /b 31 || echo LYRA_OUTSIDE_DENIED) && echo LYRA_CMD_WRITES_OK"#;
+    let cmd_script=r#"echo CMD_PRIMARY>existing.txt && echo CMD_SECONDARY>"%LYRA_TEST_SECONDARY%\existing.txt" && mkdir generated && echo CMD_NEW>generated\new.txt && move /Y generated\new.txt generated\moved.txt && echo disposable>generated\remove.txt && del generated\remove.txt && echo LYRA_CMD_WRITES_OK"#;
     let cmd_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),cmd_script);
-    run(&cmd,&cmd_line,&primary,"LYRA_CMD_WRITES_OK");
+    run(&cmd,&cmd_line,&primary,0,Some("LYRA_CMD_WRITES_OK"));
     assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"CMD_PRIMARY\r\n");
     assert_eq!(fs::read(secondary.join("existing.txt")).unwrap(),b"CMD_SECONDARY\r\n");
     assert_eq!(fs::read(primary.join("generated/moved.txt")).unwrap(),b"CMD_NEW\r\n");
     assert!(!primary.join("generated/new.txt").exists());
     assert!(!primary.join("generated/remove.txt").exists());
 
+    // A redirection error can terminate CMD's compound command before its
+    // OR branch runs. Test the denied operation as an independent process.
+    let denied_script=r#"echo unexpected>"%LYRA_TEST_OUTSIDE%""#;
+    let denied_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),denied_script);
+    run(&cmd,&denied_line,&primary,1,None);
+
     // Use direct .NET file methods, not the unsupported PS FileSystem
     // provider. All mutations must succeed on the original project paths.
     let powershell=system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
     let ps_script=concat!(
         "$ErrorActionPreference='Stop'; ",
-        "try { Get-Content -LiteralPath ([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'existing.txt')) | Out-Null } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }; ",
+        "try { $null=Get-Content -LiteralPath ([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'existing.txt')) } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw } }; ",
         "$a=$env:LYRA_TEST_PRIMARY; $b=$env:LYRA_TEST_SECONDARY; ",
         "[IO.File]::WriteAllText([IO.Path]::Combine($a,'existing.txt'),'PS_PRIMARY'); ",
         "[IO.File]::WriteAllText([IO.Path]::Combine($b,'existing.txt'),'PS_SECONDARY'); ",
@@ -1965,7 +1973,7 @@ fn windows_appcontainer_foundation_native_shell_writable_roots(){
     use base64::{Engine as _,engine::general_purpose::STANDARD};
     let encoded=STANDARD.encode(ps_script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",powershell.display(),encoded);
-    run(&powershell,&ps_line,&primary,"LYRA_PS_WRITES_OK");
+    run(&powershell,&ps_line,&primary,0,Some("LYRA_PS_WRITES_OK"));
     assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"PS_PRIMARY");
     assert_eq!(fs::read(secondary.join("existing.txt")).unwrap(),b"PS_SECONDARY");
     assert_eq!(fs::read(secondary.join("generated/moved.txt")).unwrap(),b"PS_NEW");
@@ -1978,9 +1986,14 @@ fn windows_appcontainer_foundation_native_shell_writable_roots(){
         fixture_acl(&system,root,&["/remove",&sid,"/T","/L"]);
         fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)M","/T","/L"]);
     }
-    let revoke_script=r#"(type "%LYRA_TEST_PRIMARY%\existing.txt" >nul 2>&1 && exit /b 41 || echo primary-denied) && (type "%LYRA_TEST_SECONDARY%\generated\moved.txt" >nul 2>&1 && exit /b 42 || echo secondary-denied) && (echo unexpected>"%LYRA_TEST_SECONDARY%\revoked.txt" && exit /b 43 || echo write-denied) && echo LYRA_REVOKED_OK"#;
-    let revoke_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),revoke_script);
-    run(&cmd,&revoke_line,&system32,"LYRA_REVOKED_OK");
+    for script in [
+        r#"type "%LYRA_TEST_PRIMARY%\existing.txt""#,
+        r#"type "%LYRA_TEST_SECONDARY%\generated\moved.txt""#,
+        r#"echo unexpected>"%LYRA_TEST_SECONDARY%\revoked.txt""#,
+    ]{
+        let line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),script);
+        run(&cmd,&line,&system32,1,None);
+    }
     assert!(!secondary.join("revoked.txt").exists());
     assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"PS_PRIMARY");
     assert_eq!(fs::read(secondary.join("generated/moved.txt")).unwrap(),b"PS_NEW");
