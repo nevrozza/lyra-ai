@@ -11,8 +11,10 @@ use crate::{node_access::Admission, node_approval::Pending, remote_fs::Root, wor
 
 fn invalid(message: impl Into<String>) -> io::Error { io::Error::other(message.into()) }
 
+pub(super) type Observer=Arc<dyn Fn(&str,&Value)+Send+Sync>;
+
 pub(super) enum Request {
-    Start { command: String, stdin: bool, timeout_secs: u64, pending: Pending, owned:BTreeSet<PathBuf> },
+    Start { command: String, stdin: bool, timeout_secs: u64, pending: Pending, owned:BTreeSet<PathBuf>, call_id:String },
     Poll(u64, u64),
     List,
     Read(u64, Stream, u64, usize),
@@ -31,7 +33,7 @@ pub(super) struct Terminal {
 impl Terminal {
     pub(super) fn new(
         root: PathBuf, guard: Root, lease: Arc<ProjectLease>,
-        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>, stop:Arc<AtomicBool>, workspace_writable:bool,
+        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>, stop:Arc<AtomicBool>, workspace_writable:bool, observer:Option<Observer>,
     ) -> io::Result<Self> {
         let (tx, rx) = async_mpsc::unbounded_channel();
         let (ready, result) = mpsc::sync_channel(1);
@@ -47,7 +49,7 @@ impl Terminal {
                 Err(error) => { let _ = ready.send(Err(error)); return; }
             };
             if ready.send(Ok(())).is_err() { return; }
-            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute,stop,root,workspace_writable));
+            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute,stop,root,workspace_writable,observer));
         })?;
         match result.recv() {
             Ok(Ok(())) => Ok(Self { tx: Some(tx), worker: Some(worker) }),
@@ -83,18 +85,55 @@ fn task_or_link_stopped(stop:&AtomicBool,compute:Option<&lyra_protocol::client_l
     stop.load(Ordering::Acquire)||compute.is_some_and(|handle|*handle.closed().borrow())
 }
 
+const PREVIEW_BYTES:u64=4096;
+struct Preview{call_id:String,command:String,last:Option<Value>,last_at:Option<std::time::Instant>}
+fn display_text(s:&str)->String{
+    // Render control characters as inert text, never terminal escape actions.
+    s.chars().filter_map(|c|match c{'\r'=>Some('\n'),'\n'|'\t'=>Some(c),'\x1b'=>Some('␛'),c if c.is_control()=>None,c=>Some(c)}).collect()
+}
+async fn tail(runtime:&Runtime,id:u64,stream:Stream,bytes:u64)->Value{
+    let offset=bytes.saturating_sub(PREVIEW_BYTES);
+    if bytes==0{return json!("")}
+    match runtime.read(id,stream,offset,PREVIEW_BYTES as usize).await{
+        Ok(page)=>json!(display_text(&page.text)),
+        Err(_)=>Value::Null,
+    }
+}
+async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut Preview,observer:Option<&Observer>,force:bool){
+    let Some(observer)=observer else{return};
+    if preview.call_id.is_empty(){return}
+    let Ok(s)=runtime.poll(id) else{return};
+    if !force&&s.status==Status::Running&&preview.last_at.is_some_and(|t|t.elapsed()<Duration::from_millis(250)){return}
+    let mut stamp=match serde_json::to_value(&s){Ok(v)=>v,Err(_)=>return};
+    stamp["stopping"]=json!(pending.stopped());
+    if preview.last.as_ref()==Some(&stamp){return}
+    preview.last_at=Some(std::time::Instant::now());
+    let stdout=tail(runtime,id,Stream::Stdout,s.stdout.bytes).await;
+    let stderr=tail(runtime,id,Stream::Stderr,s.stderr.bytes).await;
+    let mut view=stamp.clone();
+    view["approval_id"]=json!(pending.id());
+    view["command"]=json!(display_text(&preview.command));
+    view["stdout_tail"]=stdout;view["stderr_tail"]=stderr;
+    view["stdout_clipped"]=json!(s.stdout.truncated||s.stdout.bytes>PREVIEW_BYTES);
+    view["stderr_clipped"]=json!(s.stderr.truncated||s.stderr.bytes>PREVIEW_BYTES);
+    observer(&preview.call_id,&view);
+    // If a concurrent read failed, permit a later refresh to recover.
+    if !view["stdout_tail"].is_null()&&!view["stderr_tail"].is_null(){preview.last=Some(stamp);}
+}
+
 async fn serve(
     mut runtime: Runtime, mut rx: async_mpsc::UnboundedReceiver<Message>,
     guard: Root, lease: Arc<ProjectLease>, admission: Admission,
-    compute: Option<lyra_protocol::client_link::Handle>,stop:Arc<AtomicBool>,root:PathBuf,workspace_writable:bool,
+    compute: Option<lyra_protocol::client_link::Handle>,stop:Arc<AtomicBool>,root:PathBuf,workspace_writable:bool,observer:Option<Observer>,
 ) {
     // At most one native process per project lease (including other workers'
     // guarded mutations and legacy native checks). Release only after cleanup.
-    let mut active: Option<(u64, Pending, std::sync::RwLockWriteGuard<'_, ()>)> = None;
+    let mut active: Option<(u64, Pending, std::sync::RwLockWriteGuard<'_, ()>,Preview)> = None;
     let revoked = || task_or_link_stopped(&stop,compute.as_ref()) || admission.revoked() || guard.check().is_err();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
-        if let Some((id, pending, _lock)) = active.as_ref() {
+        if let Some((id, pending, _lock,preview)) = active.as_mut() {
+            refresh_preview(&runtime,*id,pending,preview,observer.as_ref(),false).await;
             if runtime.poll(*id).is_ok_and(|s| s.status != Status::Running) {
                 active = None;
             } else if pending.stopped() || revoked() {
@@ -109,7 +148,7 @@ async fn serve(
                 let result = async {
                     if revoked() { return Err(invalid("Terminal workspace revoked")); }
                     match request {
-                        Request::Start { command, stdin, timeout_secs, pending, owned } => {
+                        Request::Start { command, stdin, timeout_secs, pending, owned,call_id } => {
                             if active.is_some() { return Err(invalid("A native terminal command is already active")); }
                             let lock = lease.native.try_write().map_err(|_| invalid("WORKSPACE_BUSY: another guarded operation is active"))?;
                             if workspace_writable{lease.check_native_write_claims(&owned)?;}
@@ -120,7 +159,9 @@ async fn serve(
                             if cancelled(){return Err(invalid("Terminal approval revoked or stopped"))}
                             let snapshot = runtime.start_native(&command, &policy,
                                 Duration::from_secs(timeout_secs), stdin)?;
-                            active = Some((snapshot.id, pending, lock));
+                            let mut preview=Preview{call_id,command,last:None,last_at:None};
+                            refresh_preview(&runtime,snapshot.id,&pending,&mut preview,observer.as_ref(),true).await;
+                            active = Some((snapshot.id, pending, lock,preview));
                             if revoked(){let _=runtime.stop(snapshot.id);return Err(invalid("Terminal workspace revoked during launch"))}
                             let mut value=serde_json::to_value(snapshot)?;
                             value["workspace_writable"]=json!(workspace_writable);
@@ -130,7 +171,7 @@ async fn serve(
                             let mut snapshot = runtime.poll(id)?;
                             let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
                             while snapshot.status == Status::Running && tokio::time::Instant::now() < until {
-                                if revoked() || active.as_ref().is_some_and(|(_, p, _)| p.stopped()) {
+                                if revoked() || active.as_ref().is_some_and(|(_, p, _,_)| p.stopped()) {
                                     let _ = runtime.stop(id);
                                 }
                                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -144,7 +185,10 @@ async fn serve(
                         }
                         Request::Stdin(id, input) => { runtime.stdin(id, input)?; Ok(json!({"id":id})) }
                         Request::Stop(id) => { runtime.stop(id)?; Ok(json!({"id":id,"stop_requested":true})) }
-                        Request::Forget(id) => { runtime.forget(id)?; Ok(json!({"id":id,"forgotten":true})) }
+                        Request::Forget(id) => {
+                            if let Some((active_id,pending,_,preview))=active.as_mut(){if *active_id==id{refresh_preview(&runtime,id,pending,preview,observer.as_ref(),true).await;}}
+                            runtime.forget(id)?; Ok(json!({"id":id,"forgotten":true}))
+                        }
                     }
                 }.await;
                 let _ = reply.send(result);
@@ -153,6 +197,7 @@ async fn serve(
     }
     // Await process supervisors before releasing the workspace lock.
     runtime.shutdown().await;
+    if let Some((id,pending,_,preview))=active.as_mut(){refresh_preview(&runtime,*id,pending,preview,observer.as_ref(),true).await;}
     drop(runtime);
     drop(active);
 }
