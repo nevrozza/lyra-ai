@@ -243,8 +243,17 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .project-markdown :is(th, td) { border: 1px solid var(--line); padding: 6px 9px; text-align: left; }
 .project-markdown th { background: #292e33; }
 .project-thinking { padding: 5px 8px; color: var(--muted); min-width: 0; }
-.project-thinking summary { cursor: pointer; font-size: .78rem; overflow-wrap: anywhere; }
-.project-thinking > p, #project-messages .project-thinking > p { margin: 7px 0 0; padding: 8px 10px; border-left: 2px solid var(--line); font-size: .8rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-thinking .project-thinking-toggle { display:flex; align-items:center; gap:6px; width:100%; min-width:0; text-align:left; white-space:normal; overflow-wrap:anywhere; padding:4px 2px; border:0; background:transparent; color:var(--muted); font-size:.78rem; font-weight:400; }
+.project-thinking .project-thinking-toggle:hover:not(:disabled) { background:transparent; color:var(--text); }
+.project-thinking-toggle svg { flex:none; transition:transform 180ms ease; }
+.project-thinking[data-open="true"] .project-thinking-toggle svg { transform:rotate(90deg); }
+.project-thinking-disclosure { display:grid; grid-template-rows:0fr; opacity:0; transition:grid-template-rows 200ms ease,opacity 160ms ease; }
+.project-thinking[data-open="true"] .project-thinking-disclosure { grid-template-rows:1fr; opacity:1; }
+.project-thinking-clip { min-height:0; overflow:hidden; }
+.project-thinking-scroll { box-sizing:border-box; max-height:min(40dvh,360px); overflow:auto; scrollbar-width:thin; margin-top:7px; padding:8px 10px; border-left:2px solid var(--line); }
+.project-thinking-scroll p, #project-messages .project-thinking-scroll p { margin:0; font-size:.8rem; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
+.project-thinking-scroll .project-message-usage { display:block; margin-top:6px; }
+@media(prefers-reduced-motion:reduce) { .project-thinking-disclosure,.project-thinking-toggle svg { transition:none; } }
 #project-messages > li:is([data-role="activity"], [data-role="tool"], [data-role="thinking"]) { justify-self: start; width: min(100%, 680px); max-width: 100%; gap: 3px; }
 .project-activity { min-width: 0; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: #1a1d20; }
 .project-activity > summary, .project-tool > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; min-width: 0; }
