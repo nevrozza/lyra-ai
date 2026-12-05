@@ -34,7 +34,7 @@ async function prepareQualityImage(image,quality,budget,resize,canSee) {
     if(!validImage(data,mimeType))return omitted("Unsupported image data.");
     const maxBytes=Math.min(budget,QUALITY_PROFILES[quality].maxBytes);
     if(quality==="original"){
-        if(data.length>maxBytes)return omitted("Original exceeds the inline image budget; request high quality instead. No pixels were delivered.");
+        if(data.length>maxBytes)return omitted("Original exceeds the inline image budget; request high quality or original with a smaller pixel region for static PNG. No pixels were delivered.");
         return {metadata:{...metadata,delivery:"original",delivered_mime:mimeType,delivered_bytes:byteSize(data)},block:{type:"image",data,mimeType}};
     }
     if(maxBytes<4096)return omitted("The total visual result budget is exhausted. Request this image separately.");
@@ -55,13 +55,76 @@ async function prepareQualityImage(image,quality,budget,resize,canSee) {
         ...(mimeType!=="image/jpeg"&&resized.mimeType==="image/jpeg"?{format_note:"JPEG conversion may lose transparency or animation; inspect the original if relevant."}:{})},
         block:{type:"image",data:resized.data,mimeType:resized.mimeType}};
 }
+// Static, at-most-8-bit PNG only: no EXIF orientation ambiguity,
+// animation frame selection or silent 16-bit -> 8-bit conversion.
+const MAX_SOURCE_PIXELS=32*1024*1024;
+function pngRasterInfo(bytes){
+    if(bytes.length<33||!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
+        ||bytes.readUInt32BE(8)!==13||bytes.toString("ascii",12,16)!=="IHDR")return null;
+    const width=bytes.readUInt32BE(16),height=bytes.readUInt32BE(20),depth=bytes[24];
+    let animated=false,orientation=false;
+    for(let offset=33;offset+12<=bytes.length;){
+        const length=bytes.readUInt32BE(offset),end=offset+12+length;
+        if(end>bytes.length)return null;
+        const type=bytes.toString("ascii",offset+4,offset+8);
+        if(type==="acTL"||type==="fcTL"||type==="fdAT")animated=true;
+        if(type==="eXIf")orientation=true;
+        if(type==="IEND")return {width,height,depth,animated,orientation};
+        offset=end;
+    }
+    return null;
+}
+function boundedRegion(region){
+    if(!region||typeof region!=="object"||Object.keys(region).length!==4)return false;
+    const {x,y,width,height}=region;
+    return [x,y,width,height].every(Number.isSafeInteger)&&x>=0&&y>=0&&width>=1&&height>=1
+        &&width<=2048&&height<=2048&&width*height<=1024*1024&&x+width<=16384&&y+height<=16384;
+}
+
+async function prepareOriginalRegion(result,canSee,loadCropper){
+    const data=result.image,mime=result.mime,region=result.lyra_region;
+    const metadata={image_id:result.lyra_image_id??null,requested_quality:"original",original_mime:mime,
+        original_bytes:typeof data==="string"?byteSize(data):null,region,coordinate_space:"original_raster_pixels"};
+    const omitted=reason=>({metadata:{...metadata,delivery:"omitted",reason}});
+    if(!canSee)return omitted("This model is configured for text only. No pixels were delivered.");
+    if(!boundedRegion(region))return omitted("Invalid region; use bounded integer coordinates in the original raster.");
+    if(mime!=="image/png"||typeof data!=="string")return omitted("Original-pixel regions currently require static PNG; use full-image quality for other formats.");
+    const bytes=Buffer.from(data,"base64"),info=pngRasterInfo(bytes);
+    if(!info)return omitted("Invalid PNG structure; no pixels were delivered.");
+    const {width,height,depth,animated,orientation}=info;
+    metadata.original_width=width;metadata.original_height=height;
+    if(animated||orientation||depth>8)return omitted("Animated, EXIF-oriented and 16-bit PNG regions are not supported; no pixels were delivered.");
+    if(!width||!height||width>16384||height>16384||width*height>MAX_SOURCE_PIXELS)return omitted("Source exceeds the bounded raster decode budget.");
+    const {x,y,width:w,height:h}=region;
+    if(x+w>width||y+h>height)return omitted("Region exceeds original image bounds.");
+    if(typeof loadCropper!=="function")return omitted("Image crop decoder unavailable in this Pi runtime.");
+    let photon,source,cropped;
+    try{
+        photon=await loadCropper();
+        if(!photon?.PhotonImage||typeof photon.crop!=="function")return omitted("Image crop decoder unavailable in this Pi runtime.");
+        source=photon.PhotonImage.new_from_byteslice(bytes);
+        if(source.get_width()!==width||source.get_height()!==height)return omitted("Decoded raster dimensions do not match the PNG header.");
+        cropped=photon.crop(source,x,y,x+w,y+h);
+        if(cropped.get_width()!==w||cropped.get_height()!==h)return omitted("Unexpected crop dimensions; no pixels were delivered.");
+        const encoded=Buffer.from(cropped.get_bytes()).toString("base64");
+        if(encoded.length>QUALITY_PROFILES.original.maxBytes)return omitted("Lossless crop exceeds the inline budget; request a smaller region. No pixels were delivered.");
+        return {metadata:{...metadata,delivery:"original_region",delivered_width:w,delivered_height:h,delivered_mime:"image/png",
+            delivered_bytes:byteSize(encoded),note:"Lossless PNG encoding of the selected decoded RGBA8 pixels, at 1:1 scale. This is a region, not the original file. Add region x/y to local coordinates; provider processing may still apply."},
+            block:{type:"image",data:encoded,mimeType:"image/png"}};
+    }catch{return omitted("Region decoding or encoding failed; no pixels were delivered.");}
+    finally{try{cropped?.free();}finally{source?.free();}}
+}
 function qualityNote(metadata){
     return JSON.stringify({image:metadata,quality_tool:metadata.image_id?"read_image_quality":"unavailable",guidance:metadata.image_id?
-        "Request high or original quality using this image_id if needed or requested by the user. Original means byte-identical at Lyra's boundary; providers may apply their own processing. Do not claim to see omitted pixels.":
+        "Request high or original quality using this image_id if needed or requested by the user. For static PNG, original plus region {x,y,width,height} returns an unscaled crop in original raster pixels. A full original is byte-identical at Lyra's boundary; providers may apply their own processing. Do not claim to see omitted pixels.":
         "The original was not saved; requesting higher quality by ID is unavailable."});
 }
 
-export async function guardedQualityContent(name,result,resize,canSee=true){
+export async function guardedQualityContent(name,result,resize,canSee=true,loadCropper){
+    if(name==="read_image_quality"&&result.lyra_region!==undefined){
+        const prepared=await prepareOriginalRegion(result,canSee,loadCropper);
+        return [{type:"text",text:qualityNote(prepared.metadata)},...(prepared.block?[prepared.block]:[])];
+    }
     if((name==="read"||name==="read_image_quality")&&typeof result.image==="string"){
         const quality=result.lyra_quality??"preview";
         if(!Object.hasOwn(QUALITY_PROFILES,quality))return [{type:"text",text:"Unsupported image quality."}];
@@ -78,6 +141,6 @@ export async function guardedQualityContent(name,result,resize,canSee=true){
         if(prepared.block){remaining-=prepared.block.data.length;blocks.push(prepared.block);}
     }
     const summary={...result,result:{...payload,images:summaries}};
-    if(summaries.length)summary.result.image_quality_guidance="Image metadata is ordered as returned; image blocks are the non-omitted entries in that order. Compressed images may lose detail. Use read_image_quality with an image_id and high or original when needed or requested. Do not replay MCP to obtain higher quality. Providers may apply additional processing.";
+    if(summaries.length)summary.result.image_quality_guidance="Image metadata is ordered as returned; image blocks are the non-omitted entries in that order. Compressed images may lose detail. Use read_image_quality with an image_id and high or original when needed or requested. For static PNG, original with a region requests 1:1 pixels. Do not replay MCP to obtain higher quality. Providers may apply additional processing.";
     return [{type:"text",text:JSON.stringify(summary)},...blocks];
 }
