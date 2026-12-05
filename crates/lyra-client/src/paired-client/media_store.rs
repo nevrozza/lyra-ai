@@ -1,0 +1,191 @@
+//! Owner-local, project-scoped image assets for guarded Work results.
+//! This store is not a new filesystem capability: only already admitted
+//! tool results are captured. The timeline holds references, not image bytes.
+//! Retrieval, thumbnails, model capability discovery and garbage collection
+//! are deliberately separate follow-ups. Never evict referenced assets here.
+use std::{fs,io::{self,Write},path::Path,sync::Mutex};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest,Sha256};
+
+const MAX_IMAGE_BYTES:usize=32*1024*1024;
+const MAX_PROJECT_BYTES:u64=512*1024*1024;
+const MAX_PROJECT_IMAGES:usize=4096;
+const MAX_RESULT_IMAGES:usize=32;
+static WRITE_LOCK:Mutex<()>=Mutex::new(());
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub(super) struct ImageAsset{
+    id:String,
+    mime_type:String,
+    byte_size:usize,
+}
+
+fn invalid(message:&str)->io::Error{io::Error::other(message)}
+fn hex_identity(value:&str,len:usize)->bool{
+    value.len()==len&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+}
+fn mime(bytes:&[u8])->Option<&'static str>{
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n"){Some("image/png")}
+    else if bytes.starts_with(&[0xff,0xd8,0xff]){Some("image/jpeg")}
+    else if bytes.starts_with(b"GIF87a")||bytes.starts_with(b"GIF89a"){Some("image/gif")}
+    else if bytes.starts_with(b"RIFF")&&bytes.get(8..12)==Some(b"WEBP"){Some("image/webp")}
+    else{None}
+}
+fn checked_file(path:&Path)->io::Result<fs::Metadata>{
+    let metadata=fs::symlink_metadata(path)?;
+    if !metadata.is_file()||metadata.file_type().is_symlink(){return Err(invalid("Unsafe media file"))}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid()!=unsafe{libc::geteuid()}||metadata.nlink()!=1||metadata.mode()&0o077!=0{
+            return Err(invalid("Media file is not owner-private"));
+        }
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes()&0x400!=0{return Err(invalid("Media reparse point refused"))}
+    }
+    Ok(metadata)
+}
+fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAsset>{
+    if !hex_identity(project,32)||encoded.len()>MAX_IMAGE_BYTES.div_ceil(3)*4{
+        return Err(invalid("Invalid media scope or oversized image"));
+    }
+    let bytes=STANDARD.decode(encoded).map_err(|_|invalid("Invalid image base64"))?;
+    if bytes.len()>MAX_IMAGE_BYTES||mime(&bytes)!=Some(declared){
+        return Err(invalid("Invalid image signature or size"));
+    }
+    // Signatures are not a full image decoder. Do not serve or render this
+    // untrusted binary until the future retrieval/preview path validates it.
+    let id=format!("{:x}",Sha256::digest(&bytes));
+    let asset=ImageAsset{id:id.clone(),mime_type:declared.to_owned(),byte_size:bytes.len()};
+    let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+    let root=crate::private_child(base,"media")?;
+    let directory=crate::private_child(&root,project)?;
+    let target=directory.join(&id);
+    match checked_file(&target){
+        Ok(existing)=>{
+            if existing.len()!=bytes.len() as u64||fs::read(&target)?!=bytes{
+                return Err(invalid("Media asset collision or corruption"));
+            }
+            return Ok(asset)
+        }
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let mut total=0u64;let mut count=0usize;
+    for entry in fs::read_dir(&directory)?{
+        let entry=entry?;
+        // Unexpected files consume the same quota; do not silently delete
+        // partial files from an earlier interrupted process.
+        total=total.saturating_add(checked_file(&entry.path())?.len());
+        count+=1;
+        if count>=MAX_PROJECT_IMAGES||total.saturating_add(bytes.len() as u64)>MAX_PROJECT_BYTES{
+            return Err(invalid("Project image storage quota reached"));
+        }
+    }
+    let mut pending=tempfile::Builder::new().prefix(".pending-image-").tempfile_in(&directory)?;
+    pending.write_all(&bytes)?;
+    pending.as_file().sync_all()?;
+    pending.persist_noclobber(&target).map_err(|e|e.error)?;
+    Ok(asset)
+}
+
+#[derive(Default)]
+pub(super) struct Capture{
+    pub assets:Vec<ImageAsset>,
+    pub omitted:bool,
+}
+
+/// Accept only the exact post-admission read/MCP envelope produced by
+/// ProjectTools::pi_request. Never treat arbitrary text or URLs as files.
+pub(super) fn capture(base:Option<&Path>,project:&str,name:&str,result:&Value)->Capture{
+    let mut out=Capture::default();
+    if result["ok"]!=true{return out}
+    let mut add=|mime:Option<&str>,data:Option<&str>|{
+        if out.assets.len()>=MAX_RESULT_IMAGES{
+            out.omitted=true;return
+        }
+        match base.zip(mime).zip(data).and_then(|((base,mime),data)|store(base,project,mime,data).ok()){
+            Some(asset)=>out.assets.push(asset),
+            None=>out.omitted=true,
+        }
+    };
+    if name=="read"&&result.get("image").is_some(){
+        add(result["mime"].as_str(),result["image"].as_str());
+    }else if name=="call_mcp_tool"{
+        if let Some(images)=result["result"]["images"].as_array(){
+            for image in images.iter().take(MAX_RESULT_IMAGES){
+                add(image["mimeType"].as_str(),image["data"].as_str());
+            }
+            if images.len()>MAX_RESULT_IMAGES{out.omitted=true;}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use serde_json::json;
+    // A real 1x1 PNG fixture. Capture validates the declared format and
+    // exact bytes, without decoding untrusted pixels in the Client.
+    const PNG:&str="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    const PROJECT:&str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn read_and_mcp_share_assets_without_inline_data_or_cross_project_dedup(){
+        let base=tempfile::tempdir().unwrap();
+        let read=json!({"ok":true,"image":PNG,"mime":"image/png"});
+        let mcp=json!({"ok":true,"server":"godot","name":"capture","result":{"images":[{"mimeType":"image/png","data":PNG}]}});
+        let a=capture(Some(base.path()),PROJECT,"read",&read);
+        let b=capture(Some(base.path()),PROJECT,"call_mcp_tool",&mcp);
+        assert!(!a.omitted&&!b.omitted);
+        assert_eq!(a.assets.len(),1);
+        assert_eq!(a.assets,b.assets);
+        assert!(!serde_json::to_string(&a.assets).unwrap().contains(PNG));
+        let path=base.path().join("media").join(PROJECT).join(&a.assets[0].id);
+        assert_eq!(fs::read(path).unwrap(),STANDARD.decode(PNG).unwrap());
+        assert_eq!(fs::read_dir(base.path().join("media").join(PROJECT)).unwrap().count(),1);
+        let c=capture(Some(base.path()),OTHER,"read",&read);
+        assert_eq!(a.assets,c.assets);
+        assert!(base.path().join("media").join(OTHER).join(&c.assets[0].id).is_file());
+    }
+    #[test]
+    fn rejects_invalid_scope_format_and_malformed_data_without_replay(){
+        let base=tempfile::tempdir().unwrap();
+        assert!(store(base.path(),"../outside","image/png",PNG).is_err());
+        assert!(store(base.path(),PROJECT,"image/jpeg",PNG).is_err());
+        assert!(store(base.path(),PROJECT,"image/png","not base64").is_err());
+        let result=json!({"ok":true,"result":{"images":[{"mimeType":"image/png","data":PNG},{"mimeType":"image/png","data":"bad"}]}});
+        let capture=capture(Some(base.path()),PROJECT,"call_mcp_tool",&result);
+        assert_eq!(capture.assets.len(),1);
+        assert!(capture.omitted);
+        assert_eq!(result["result"]["images"][0]["data"],PNG);
+    }
+    #[test]
+    fn does_not_overwrite_existing_corrupt_asset(){
+        let base=tempfile::tempdir().unwrap();
+        let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
+        let path=base.path().join("media").join(PROJECT).join(a.id);
+        fs::write(&path,b"corrupt").unwrap();
+        assert!(store(base.path(),PROJECT,"image/png",PNG).is_err());
+        assert_eq!(fs::read(path).unwrap(),b"corrupt");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn refuses_linked_asset(){
+        use std::os::unix::fs::symlink;
+        let base=tempfile::tempdir().unwrap();
+        let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
+        let path=base.path().join("media").join(PROJECT).join(a.id);
+        fs::remove_file(&path).unwrap();
+        let outside=base.path().join("outside");
+        fs::write(&outside,b"keep").unwrap();
+        symlink(&outside,&path).unwrap();
+        assert!(store(base.path(),PROJECT,"image/png",PNG).is_err());
+        assert_eq!(fs::read(outside).unwrap(),b"keep");
+    }
+}
