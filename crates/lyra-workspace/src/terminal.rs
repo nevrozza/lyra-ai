@@ -81,7 +81,7 @@ struct Session {
     stop: watch::Sender<bool>,
     stdin: Option<mpsc::Sender<Option<Vec<u8>>>>,
     worker: JoinHandle<()>,
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",target_os="macos"))]
     publication:Option<crate::terminal_port::Endpoint>,
 }
 
@@ -181,7 +181,7 @@ impl Runtime {
         let (stop, stop_rx) = watch::channel(false);
         let (input, input_rx) = mpsc::channel(16);
         let state_for_worker = state.clone();
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux",target_os="macos"))]
         let publication=prepared.as_ref().and_then(|p|p.bridge.as_ref()).map(|b|b.endpoint());
         let worker = tokio::spawn(async move {
             // Keep the native sandbox scratch directory alive until cleanup.
@@ -190,7 +190,7 @@ impl Runtime {
         });
         self.sessions.insert(id, Session {
             state, logs, stop, stdin: allow_stdin.then_some(input), worker,
-            #[cfg(target_os="linux")] publication,
+            #[cfg(any(target_os="linux",target_os="macos"))] publication,
         });
         Ok(snapshot)
     }
@@ -205,7 +205,7 @@ impl Runtime {
 
     /// Display only: a closed/settled bridge never advertises an active address.
     pub fn published_address(&self,id:u64)->Option<std::net::SocketAddr>{
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux",target_os="macos"))]
         {
             if self.poll(id).ok()?.status!=Status::Running{return None}
             let endpoint=self.session(id).ok()?.publication.as_ref()?;
