@@ -43,7 +43,7 @@ export function ProjectActions({ scope, project, writable, archiveView = false, 
   const disabled = !writable || action.pending;
   const busy=useMembersBusy(scope,project,project?.sessions.filter(s=>!archiveView||project.archived||s.archived)??[]);
   async function archive() {
-    if (!project || scope.kind !== 'local' || !window.confirm(project.archived ? 'Восстановить проект?' : 'Архивировать проект?')) return;
+    if (!project || scope.kind !== 'local' || (project.archived && !window.confirm('Восстановить проект?'))) return;
     await action.perform('/projects/archive', { project_id: project.id, archived: !project.archived });
   }
   return <>
@@ -80,15 +80,15 @@ export function ProjectChatActions({ scope, project, chat, writable }: { scope: 
   const [editing, setEditing] = useState(false);
   const action = useProjectMutation(scope);
   const disabled = !writable || action.pending || Boolean(project.archived);
-  async function change(path: ProjectWrite, body: unknown, confirm: string) {
-    if (window.confirm(confirm)) await action.perform(path, body);
+  async function change(path: ProjectWrite, body: unknown, confirm?: string) {
+    if (!confirm || window.confirm(confirm)) await action.perform(path, body);
   }
   const target = { project_id: project.id, project_session_id: chat.id };
   const busy=useMembersBusy(scope,project,[chat]);
   return <>
     <Menu name={chat.name}>
       {!chat.archived && <button type="button" disabled={disabled||busy} onClick={() => setEditing(true)}>Настройки чата</button>}
-      <button type="button" disabled={disabled||(!chat.archived&&busy)} onClick={() => void change('/projects/archive', { ...target, archived: !chat.archived }, chat.archived ? 'Восстановить чат?' : 'Архивировать чат?')}>{chat.archived ? 'Восстановить' : 'Архивировать'}</button>
+      <button type="button" disabled={disabled||(!chat.archived&&busy)} onClick={() => void change('/projects/archive', { ...target, archived: !chat.archived }, chat.archived ? 'Восстановить чат?' : undefined)}>{chat.archived ? 'Восстановить' : 'Архивировать'}</button>
       {chat.archived && <button type="button" className="project-delete-action" disabled={disabled||busy} onClick={() => void change('/projects/archive/delete', target, 'Удалить архивный чат и его историю без возможности восстановления?')}>Удалить</button>}
       <ErrorText action={action}/>
     </Menu>
@@ -109,7 +109,7 @@ export function ProjectGroupActions({ scope, project, group, writable, archiveVi
         <button type="button" disabled={disabled} onClick={() => setEditor('rename')}>Настройки группы</button>
       </>}
       {!project.archived && <button type="button" disabled={disabled||(!archiveView&&busy)} onClick={() => {
-        if (window.confirm(archiveView ? 'Восстановить группу?' : 'Архивировать группу?'))
+        if (!archiveView || window.confirm('Восстановить группу?'))
           void action.perform('/projects/archive', { project_id: project.id, group_id: group.id, archived: !archiveView });
       }}>{archiveView ? 'Восстановить' : 'Архивировать'}</button>}
       {archiveView && <button type="button" className="project-delete-action" disabled={!writable || action.pending||busy} onClick={() => {
