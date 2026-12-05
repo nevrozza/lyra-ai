@@ -9,7 +9,7 @@ use super::{api_stream::{Output,MAX_OUTPUT},pi_broker::{self,Broker,Target}};
 #[path="loop_detector.rs"]
 pub(super) mod loop_detector;
 #[path="media_store.rs"]
-mod media_store;
+pub(crate) mod media_store;
 use loop_detector::{Signal,Tools as ToolLoop,Text as TextLoop};
 type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
