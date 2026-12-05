@@ -446,6 +446,13 @@ fn windows_acl_crash_child(){
 fn windows_acl_recovery_reader(){
     let path=std::env::var_os("LYRA_ACL_TARGET").unwrap();
     let mode=std::env::var("LYRA_ACL_MODE").unwrap();
+    let journal=std::env::var_os("LYRA_ACL_JOURNAL").unwrap();
+    let lock=std::env::var_os("LYRA_ACL_LOCK").unwrap();
+    // These are host-only fixtures, even after the target's read grant.
+    for private in [journal,lock]{
+        assert!(std::fs::read(&private).is_err(),"private journal/lock readable");
+        assert!(std::fs::OpenOptions::new().write(true).open(&private).is_err(),"private journal/lock writable");
+    }
     verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
     if mode=="granted"{
         assert_eq!(std::fs::read(&path).unwrap(),b"private");
@@ -482,12 +489,15 @@ fn windows_appcontainer_foundation_acl_crash_recovery(){
     let target=target.canonicalize().unwrap();
     let journal=temp.path().join("recovery.json");
     let conflict=temp.path().join("conflict.json");
+    let lock_path=temp.path().join("recovery.json.lock");
     let before=recovery::snapshot(&target).unwrap();
     let run=|mode:&str|{
         let env=environment(&[
             ("LOCALAPPDATA",local.as_os_str()),
             ("LYRA_ACL_TARGET",target.as_os_str()),
             ("LYRA_ACL_MODE",OsStr::new(mode)),
+            ("LYRA_ACL_JOURNAL",journal.as_os_str()),
+            ("LYRA_ACL_LOCK",lock_path.as_os_str()),
             ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
         ]).unwrap();
         let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_recovery_reader --test-threads=1",exe.display());

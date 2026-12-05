@@ -1,12 +1,12 @@
 //! Test-only write-ahead recovery for ONE protected, regular file DACL.
 //! No recursive grants, integrity-label changes, or live project integration.
-use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::{fs::OpenOptionsExt,io::AsRawHandle},path::Path,ptr};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::{ffi::OsStrExt,fs::OpenOptionsExt,io::AsRawHandle},path::{Path,PathBuf},ptr};
 use serde::{Deserialize,Serialize};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{ACL,GetSecurityDescriptorControl,IsValidAcl,PSID,SE_DACL_PROTECTED,DACL_SECURITY_INFORMATION,
         Authorization::{GetSecurityInfo,SetSecurityInfo,SetEntriesInAclW,SE_FILE_OBJECT,EXPLICIT_ACCESS_W,GRANT_ACCESS,TRUSTEE_IS_SID,TRUSTEE_IS_UNKNOWN,ConvertStringSidToSidW}},
-    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ},
+    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH},
 };
 const MAX_JOURNAL:u64=1024*1024;
 fn denied(s:&str)->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,s)}
@@ -109,9 +109,70 @@ impl Acl{
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record{version:u32,identity:Identity,before:Acl,after:Acl}
+// The journal lives in a dedicated, trusted host directory. The kernel
+// share-mode lock is held for the complete grant/recovery transaction.
+// Keep its file permanently: unlinking lock files can split lock identity.
+struct JournalLock{_file:File,path:PathBuf}
+impl JournalLock{
+    fn acquire(path:&Path)->io::Result<Self>{
+        let parent=path.parent().ok_or_else(||denied("Missing journal directory"))?.canonicalize()?;
+        let name=path.file_name().and_then(|n|n.to_str()).ok_or_else(||denied("Invalid journal name"))?;
+        if name.is_empty()||name.len()>100||!name.ends_with(".json")||
+            !name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+            return Err(denied("Invalid journal filename"))
+        }
+        let path=parent.join(name);
+        let lock=parent.join(format!("{name}.lock"));
+        let file=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(lock)?;
+        identity(&file)?;
+        Ok(Self{_file:file,path})
+    }
+    fn staging(&self)->PathBuf{
+        self.path.with_file_name(format!("{}.pending",self.path.file_name().unwrap().to_string_lossy()))
+    }
+    fn discard_unpublished(&self)->io::Result<()>{
+        let staging=self.staging();
+        match open_journal(&staging){
+            Ok(file)=>{drop(file);fs::remove_file(staging)},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+            Err(e)=>Err(e),
+        }
+    }
+    fn publish(&self,encoded:&[u8])->io::Result<()>{
+        // A pre-existing published record is never replaced.
+        match fs::symlink_metadata(&self.path){
+            Ok(_)=>return Err(denied("Existing published recovery journal")),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e),
+        }
+        self.discard_unpublished()?;
+        let staging=self.staging();
+        let mut out=OpenOptions::new().write(true).create_new(true).share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&staging)?;
+        identity(&out)?;
+        out.write_all(encoded)?;
+        out.sync_all()?;
+        drop(out);
+        let wide=|p:&Path|p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+        let source=wide(&staging);let target=wide(&self.path);
+        // Same-directory rename, without REPLACE_EXISTING. A complete
+        // flushed record becomes visible before any target ACL mutation.
+        if unsafe{MoveFileExW(source.as_ptr(),target.as_ptr(),MOVEFILE_WRITE_THROUGH)}==0{
+            return Err(io::Error::last_os_error())
+        }
+        Ok(())
+    }
+}
+fn open_journal(path:&Path)->io::Result<File>{
+    let file=OpenOptions::new().read(true).share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    identity(&file)?;
+    Ok(file)
+}
 fn load(path:&Path)->io::Result<Record>{
     let mut data=Vec::new();
-    File::open(path)?.take(MAX_JOURNAL+1).read_to_end(&mut data)?;
+    open_journal(path)?.take(MAX_JOURNAL+1).read_to_end(&mut data)?;
     if data.len() as u64>MAX_JOURNAL{return Err(denied("Oversized recovery journal"))}
     let r:Record=serde_json::from_slice(&data).map_err(io::Error::other)?;
     if r.version!=1{return Err(denied("Unknown recovery version"))}
@@ -119,6 +180,7 @@ fn load(path:&Path)->io::Result<Record>{
     Ok(r)
 }
 pub(super) fn grant(path:&Path,journal:&Path,sid_text:&str)->io::Result<()>{
+    let lock=JournalLock::acquire(journal)?;
     let file=open(path)?;
     let mut sid=ptr::null_mut();
     let mut wide=sid_text.encode_utf16().collect::<Vec<_>>();wide.push(0);
@@ -130,15 +192,14 @@ pub(super) fn grant(path:&Path,journal:&Path,sid_text:&str)->io::Result<()>{
     let record=Record{version:1,identity:identity(&file)?,before,after};
     let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
     if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized ACL journal"))}
-    // Write-ahead record is flushed before the first security mutation.
-    // The test journal is outside the sandbox in a host-only directory.
-    let mut out=OpenOptions::new().write(true).create_new(true).open(journal)?;
-    out.write_all(&encoded)?;out.sync_all()?;drop(out);
+    // Flush and publish a complete write-ahead record under the lock.
+    lock.publish(&encoded)?;
     if identity(&file)?!=record.identity||Acl::read(&file)?!=record.before{return Err(denied("Target changed before grant"))}
     record.after.set(&file)
 }
 pub(super) fn recover(path:&Path,journal:&Path)->io::Result<()>{
-    let r=load(journal)?;
+    let lock=JournalLock::acquire(journal)?;
+    let r=load(&lock.path)?;
     let file=open(path)?;
     if identity(&file)?!=r.identity{return Err(denied("Recovery target identity changed"))}
     let current=Acl::read(&file)?;
@@ -146,6 +207,52 @@ pub(super) fn recover(path:&Path,journal:&Path)->io::Result<()>{
     else if current!=r.before{return Err(denied("Recovery conflict: DACL was independently modified"))}
     if Acl::read(&file)?!=r.before{return Err(denied("Recovery verification failed"))}
     // A repeat after restoration but before removal is idempotent.
-    fs::remove_file(journal)
+    fs::remove_file(&lock.path)
 }
 pub(super) fn snapshot(path:&Path)->io::Result<Vec<u8>>{Ok(Acl::read(&open(path)?)?.0)}
+
+
+#[test]
+#[ignore="fixed host child for kernel journal lock test"]
+fn windows_acl_journal_lock_child(){
+    let path=PathBuf::from(std::env::var_os("LYRA_LOCK_TEST_PATH").unwrap());
+    let expect_busy=std::env::var("LYRA_LOCK_TEST_BUSY").unwrap()=="1";
+    match JournalLock::acquire(&path){
+        Ok(_lock)=>{
+            assert!(!expect_busy,"another process acquired the held journal lock");
+            // Exit while the lock is live, bypassing its destructor.
+            std::process::exit(42);
+        }
+        Err(e)=>{assert!(expect_busy,"released journal lock failed: {e}");assert_eq!(e.raw_os_error(),Some(32));}
+    }
+    std::process::exit(42);
+}
+#[test]
+fn windows_appcontainer_foundation_journal_lock_and_publication(){
+    let dir=tempfile::tempdir().unwrap();
+    let journal=dir.path().join("test.json");
+    let run=|busy:bool|{
+        let result=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","windows_acl_recovery::windows_acl_journal_lock_child","--test-threads=1"])
+            .env("LYRA_LOCK_TEST_PATH",&journal).env("LYRA_LOCK_TEST_BUSY",if busy{"1"}else{"0"})
+            .output().unwrap();
+        assert_eq!(result.status.code(),Some(42),"lock fixture: {}; {}",
+            String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    };
+    let lock=JournalLock::acquire(&journal).unwrap();
+    run(true);
+    // Simulate interruption during the staging write: no published record.
+    fs::write(lock.staging(),b"{partial").unwrap();
+    assert!(!journal.exists());
+    lock.publish(b"complete").unwrap();
+    assert_eq!(fs::read(&journal).unwrap(),b"complete");
+    assert!(!lock.staging().exists());
+    assert!(lock.publish(b"replacement").is_err());
+    assert_eq!(fs::read(&journal).unwrap(),b"complete");
+    drop(lock);
+    run(false);
+    // The child exits without destructors after acquiring the lock.
+    let lock=JournalLock::acquire(&journal).unwrap();
+    assert!(lock.path.is_file());
+    drop(lock);
+}
