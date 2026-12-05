@@ -15,8 +15,10 @@ import './orchestrator.css';
 type Turn={id:string;prompt:string;status:string;text:string;phase?:string|null;error?:string;activity:{name:string;status:string}[]};
 type Session={node_id:string;model:string;running:boolean;stopping:boolean;turns:Turn[]};
 const endpoint='/local/orchestrator';
-const key=(project:string)=>['client-owner','orchestrator',project];
-const read=(project:string,signal:AbortSignal)=>clientRequest<Session>(endpoint,{action:'read',project_id:project},signal);
+type ChatRow={id:string;title:string;model:string;updated_at:number;running:boolean;status?:string};
+const listKey=(project:string)=>['client-owner','orchestrator-list',project];
+const key=(project:string,chat:string)=>['client-owner','orchestrator',project,chat];
+const read=(project:string,chat:string,signal:AbortSignal)=>clientRequest<Session>(endpoint,{action:'read',project_id:project,chat_id:chat},signal);
 
 function ToolActivity({turn}:{turn:Turn}){
  const [manual,setManual]=useState<boolean>();
@@ -41,8 +43,8 @@ function Welcome({project,onChoose}:{project:string;onChoose(text:string):void})
  </div>;
 }
 
-function ProjectConversation({status,project,visible,draft,setDraft,onProjects,onNodes}:{status?:Status;project:string;visible:boolean;draft:string;setDraft(value:string):void;onProjects():void;onNodes():void}){
- const query=useQuery({queryKey:key(project),queryFn:({signal})=>read(project,signal),enabled:visible&&!!project,refetchInterval:q=>visible?(q.state.data?.running?500:2500):false,staleTime:0,retry:false});
+function ProjectConversation({status,project,chat,visible,draft,setDraft,onProjects,onNodes,onNew,onDeleted}:{status?:Status;project:string;chat:string;visible:boolean;draft:string;setDraft(value:string):void;onProjects():void;onNodes():void;onNew():void;onDeleted():void}){
+ const query=useQuery({queryKey:key(project,chat),queryFn:({signal})=>read(project,chat,signal),enabled:visible&&!!project,refetchInterval:q=>visible?(q.state.data?.running?500:2500):false,staleTime:0,retry:false});
  const session=query.data,locked=Boolean(session?.node_id),running=Boolean(session?.running);
  const targets=projectTargets(status,project,'work').filter(n=>n.kind!=='compute');
  const unavailable=externalTargetReasons(status,project,'work');
@@ -67,14 +69,14 @@ function ProjectConversation({status,project,visible,draft,setDraft,onProjects,o
  async function act(action:Record<string,unknown>){
   if(busy.current)return;
   busy.current=true;setPending(true);setError('');
-  await clientQueries.cancelQueries({queryKey:key(project),exact:true});
+  await clientQueries.cancelQueries({queryKey:key(project,chat),exact:true});
   try{
-   const next=await clientRequest<Session>(endpoint,{...action,project_id:project});
-   clientQueries.setQueryData(key(project),next);
+   const next=await clientRequest<Session>(endpoint,{...action,project_id:project,chat_id:chat});
+   clientQueries.setQueryData(key(project,chat),next);
    if(action.action==='start'){setDraft('');request.current=undefined;bottom();}
-   if(action.action==='clear'){request.current=undefined;setChoice(undefined);bottom();}
+   if(action.action==='clear'){request.current=undefined;setChoice(undefined);setDraft('');onDeleted();}
   }catch(e){setError(e instanceof Error?e.message:String(e));}
-  finally{busy.current=false;setPending(false);void clientQueries.invalidateQueries({queryKey:key(project),exact:true});}
+  finally{busy.current=false;setPending(false);void clientQueries.invalidateQueries({queryKey:key(project,chat),exact:true});void clientQueries.invalidateQueries({queryKey:listKey(project),exact:true});}
  }
  // Preserve the request ID across an ambiguous failed submission. The
  // server deduplicates it; never automatically create a second turn.
@@ -96,7 +98,7 @@ function ProjectConversation({status,project,visible,draft,setDraft,onProjects,o
  },[session,draft,setDraft]);
  return <section className="orc-chat react-chat" aria-label="Диалог оркестратора">
   <header className="orc-header"><div className="orc-header-main"><span className="orc-eyebrow">Рабочее пространство</span><h2>{selected?.name??'Проект'}</h2><span className="orc-subtitle">{running?liveLabel:locked?'Диалог оркестратора':'Новый диалог'}{locked&&nodeLabel?' · '+nodeLabel:''}</span></div>
-   <div className="orc-header-actions"><button type="button" className="orc-quiet" onClick={onProjects}>Чаты проекта <span aria-hidden="true">↗</span></button><button type="button" className="orc-icon-button" aria-label="Новый диалог" title="Новый диалог" disabled={!locked||running||pending||query.isError} onClick={()=>{if(window.confirm('Начать новый диалог? История оркестратора будет очищена, чаты воркеров сохранятся.'))void act({action:'clear'});}}><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/><rect x="3" y="3" width="18" height="18" rx="4"/></svg></button></div>
+   <div className="orc-header-actions"><button type="button" className="orc-quiet" onClick={onProjects}>Чаты проекта <span aria-hidden="true">↗</span></button><button type="button" className="orc-icon-button" aria-label="Новый диалог" title="Новый диалог" onClick={onNew}><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/><rect x="3" y="3" width="18" height="18" rx="4"/></svg></button>{locked&&<button type="button" className="orc-icon-button" aria-label="Удалить диалог" title="Удалить диалог" disabled={running||pending||query.isError} onClick={()=>{if(window.confirm('Удалить этот диалог оркестратора? Чаты воркеров останутся.'))void act({action:'clear'});}}>×</button>}</div>
   </header>
   <div className="orc-reading">
    <div className="orc-messages react-messages" ref={scroll} onScroll={e=>{const el=e.currentTarget;pinned.current=el.scrollHeight-el.scrollTop-el.clientHeight<80;setJump(!pinned.current);}}>
@@ -118,7 +120,7 @@ function ProjectConversation({status,project,visible,draft,setDraft,onProjects,o
   <div className="orc-bottom">
    {query.isError&&<div className="orc-notice" data-error="true" role="alert">Не удалось обновить диалог. <button type="button" onClick={()=>void query.refetch()}>Повторить</button></div>}
    {error&&<div className="orc-notice" data-error="true" role="alert">{error}</div>}
-   {!running&&!eligible&&session&&!query.isError&&<div className="orc-notice">{locked?'Выбранная модель сейчас недоступна. Новый диалог позволит сменить модель.':'Нет доступных API / Open WebUI моделей с разрешением на Work.'} <button type="button" onClick={onNodes}>Ноды</button></div>}
+   {!running&&!eligible&&session&&!query.isError&&<div className="orc-notice">{locked?'Выбранная модель сейчас недоступна. Создай новый чат, чтобы выбрать другую модель.':'Нет доступных API / Open WebUI моделей с разрешением на Work.'} <button type="button" onClick={onNodes}>Ноды</button></div>}
    <form className="react-composer" onSubmit={e=>{e.preventDefault();send();}}>
     {running?<ActiveChatInput disabled={pending||session?.stopping||query.isError} stopLabel="Остановить оркестратора" onStop={()=>void act({action:'stop'})}><span className="orc-pulse"/><span>{liveLabel}</span></ActiveChatInput>:
       <ChatInputBox value={draft} maxLength={16000} disabled={pending||!session||query.isError} placeholder="Поставь задачу оркестратору…" onChange={edit} onSend={send} showSend canSend={canSend} controls={
@@ -133,12 +135,32 @@ export function ClientOrchestrator({status,visible,onProjects,onNodes}:{status?:
  const projects=status?.projects.filter(p=>p.enabled&&!p.issue)??[];
  const [selected,setSelected]=useState(()=>{try{return sessionStorage.getItem('lyra-orchestrator-project')??'';}catch{return '';}});
  const [drafts,setDrafts]=useState<Record<string,string>>({});
+ const [chosen,setChosen]=useState<Record<string,string>>({});
+ const [visited,setVisited]=useState<Record<string,string>>({});
  const project=projects.find(p=>p.id===selected)?.id??projects[0]?.id??'';
- const [visited,setVisited]=useState<Set<string>>(()=>new Set());
- useEffect(()=>{if(project)setVisited(old=>old.has(project)?old:new Set([...old,project]));},[project]);
+ const list=useQuery({queryKey:listKey(project),queryFn:({signal})=>clientRequest<{chats:ChatRow[]}>(endpoint,{action:'list',project_id:project},signal),enabled:visible&&!!project,refetchInterval:visible?2000:false,staleTime:0,retry:false});
+ const rows=list.data?.chats??[];
+ const chat=chosen[project]??rows[0]?.id??'';
+ useEffect(()=>{if(project&&list.isSuccess&&!chat)setChosen(old=>({...old,[project]:crypto.randomUUID()}));},[project,list.isSuccess,chat]);
+ useEffect(()=>{if(project&&chat)setVisited(old=>old[chat]===project?old:{...old,[chat]:project});},[project,chat]);
  function select(id:string){setSelected(id);try{sessionStorage.setItem('lyra-orchestrator-project',id);}catch{}}
+ function selectChat(id:string){setChosen(old=>({...old,[project]:id}));}
+ function newChat(){selectChat(crypto.randomUUID());}
+ function deleted(id:string){setVisited(old=>{const next={...old};delete next[id];return next;});setChosen(old=>old[project]===id?{...old,[project]:crypto.randomUUID()}:old);}
+ const mounted=chat?{...visited,[chat]:project}:visited;
  return <div className="panel orc-shell client-chat-surface">
-  <aside className="orc-sidebar"><div className="orc-side-heading"><strong>Оркестратор</strong><span>Проекты</span></div><nav aria-label="Проекты оркестратора">{projects.map(p=><button type="button" className="orc-project" key={p.id} aria-pressed={p.id===project} onClick={()=>select(p.id)}><TreeIcon kind="project"/><span>{p.name}</span></button>)}</nav>{!projects.length&&<p className="secondary">Нет активных проектов.</p>}<div className="orc-side-foot"><span className="orc-mini-mark" aria-hidden="true">✦</span><div><strong>Lyra MCP</strong><small>Без Codex · история в памяти Client</small></div></div></aside>
-  {project?projects.filter(p=>p.id===project||visited.has(p.id)).map(p=><Activity key={p.id} mode={p.id===project?'visible':'hidden'}><ProjectConversation status={status} project={p.id} visible={visible&&p.id===project} draft={drafts[p.id]??''} setDraft={value=>setDrafts(old=>({...old,[p.id]:value}))} onProjects={onProjects} onNodes={onNodes}/></Activity>):<div className="orc-welcome orc-no-project"><h2>Выбери рабочий проект</h2><p>Оркестратор работает с существующими проектами и их разрешениями.</p><button type="button" onClick={onProjects}>Открыть проекты</button></div>}
+  <aside className="orc-sidebar"><div className="orc-side-heading"><strong>Оркестратор</strong><span>Проект</span></div>
+   <select aria-label="Проект оркестратора" value={project} onChange={e=>select(e.target.value)}>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
+   <button className="orc-new-chat" type="button" disabled={!project||list.isError} onClick={newChat}>＋ Новый чат</button>
+   <span className="orc-history-heading">История чатов</span>
+   <nav aria-label="История оркестратора">
+    {chat&&!rows.some(r=>r.id===chat)&&<button type="button" className="orc-project" aria-pressed="true" onClick={()=>selectChat(chat)}><TreeIcon kind="chat"/><span>Новый диалог</span></button>}
+    {rows.map(row=><button type="button" className="orc-project orc-history-row" key={row.id} aria-pressed={row.id===chat} onClick={()=>selectChat(row.id)} title={row.title}><TreeIcon kind="chat"/><span>{row.title}</span>{row.running&&<i className="orc-pulse"/>}</button>)}
+   </nav>
+   {list.isError&&<p className="secondary">Не удалось загрузить историю. <button type="button" onClick={()=>void list.refetch()}>Повторить</button></p>}
+   {!projects.length&&<p className="secondary">Нет активных проектов.</p>}
+   <div className="orc-side-foot"><span className="orc-mini-mark" aria-hidden="true">✦</span><div><strong>Lyra MCP</strong><small>История хранится на этом Client</small></div></div>
+  </aside>
+  {project&&chat?Object.entries(mounted).filter(([,p])=>projects.some(x=>x.id===p)).map(([id,p])=><Activity key={id} mode={id===chat&&p===project?'visible':'hidden'}><ProjectConversation status={status} project={p} chat={id} visible={visible&&id===chat&&p===project} draft={drafts[id]??''} setDraft={value=>setDrafts(old=>({...old,[id]:value}))} onProjects={onProjects} onNodes={onNodes} onNew={newChat} onDeleted={()=>deleted(id)}/></Activity>):<div className="orc-welcome orc-no-project"><h2>{project?'Загружаем историю…':'Выбери рабочий проект'}</h2><p>{project?'Выбери диалог или начни новый.':'Оркестратор работает с существующими проектами и их разрешениями.'}</p>{!project&&<button type="button" onClick={onProjects}>Открыть проекты</button>}</div>}
  </div>;
 }

@@ -3,13 +3,14 @@
 use super::{Shared,StateData,ApiError,failed,mcp,require_working_project,execution_nodes};
 use axum::{Json,extract::State,http::HeaderMap,body::to_bytes};
 use crate::{api_catalog::Protocol,api_stream::{self,Output,Options},task_queue,webui_session};
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,LazyLock,atomic::{AtomicBool,Ordering}},time::Duration};
 
 const MAX_HISTORY:usize=4*1024*1024;
 const MAX_ROUNDS:usize=128;
-const MAX_SESSIONS:usize=16;
+const MAX_SESSIONS:usize=64;
+const MAX_STORE:usize=64*1024*1024;
 const SLOT_WAIT:Duration=Duration::from_secs(120);
 const PROJECT_TOOLS:&[&str]=&["create_chat_group","create_chat","get_project_chats","get_chat_group","await_chat_group","send_chat_message","await_chat_message","cancel_chat_message","resolve_chat_message","get_group_context","update_group_context","list_terminal_approvals","resolve_terminal_approval"];
 fn allowed(name:&str)->bool{
@@ -19,22 +20,59 @@ fn allowed(name:&str)->bool{
 fn scoped(name:&str,args:&Value,project:&str)->bool{
     allowed(name)&&args.is_object()&&(!PROJECT_TOOLS.contains(&name)||args["client_project_id"].as_str()==Some(project))
 }
-#[derive(Default)]
+#[derive(Default,Clone,Serialize,Deserialize)]
 struct Session{
     node:String,model:String,history:Vec<Value>,turns:Vec<Value>,
-    stop:Option<Arc<AtomicBool>>,
+    #[serde(skip)] stop:Option<Arc<AtomicBool>>,
+    #[serde(default)] updated_at:u64,
 }
 impl Session{
     fn view(&self)->Value{json!({"node_id":self.node,"model":self.model,"turns":self.turns,"running":self.stop.is_some(),"stopping":self.stop.as_ref().is_some_and(|s|s.load(Ordering::Acquire))})}
 }
-static SESSIONS:LazyLock<Mutex<BTreeMap<String,Session>>>=LazyLock::new(||Mutex::new(BTreeMap::new()));
+type Sessions=BTreeMap<String,Session>;
+fn store_path()->std::path::PathBuf{crate::data_directory().join("orchestrator-chats.json")}
+fn valid_chat(id:&str)->bool{id.len()==36&&id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-')}
+fn chat_key(project:&str,chat:&str)->String{format!("{project}/{chat}")}
+fn now()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}
+fn load_sessions(path:&std::path::Path)->std::io::Result<Sessions>{
+    use std::io::Read;
+    let file=match std::fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Sessions::new()),Err(e)=>return Err(e)};
+    let mut bytes=Vec::new();file.take((MAX_STORE+1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len()>MAX_STORE{return Err(std::io::Error::other("Orchestrator history storage limit exceeded"))}
+    let mut sessions:Sessions=serde_json::from_slice(&bytes)?;
+    if sessions.len()>MAX_SESSIONS{return Err(std::io::Error::other("Too many stored orchestrator chats"))}
+    for s in sessions.values_mut(){
+        if let Some(t)=s.turns.last_mut().filter(|t|t["status"]=="running"){
+            t["status"]=json!("failed");t["phase"]=Value::Null;
+            t["error"]=json!("Client restarted during orchestration. Inspect original worker chats and tool effects before continuing. Nothing was replayed.");
+        }
+    }
+    Ok(sessions)
+}
+fn save_sessions(path:&std::path::Path,sessions:&Sessions)->std::io::Result<()>{
+    if serde_json::to_vec(sessions)?.len()>MAX_STORE{return Err(std::io::Error::other("Orchestrator history storage is full; delete an unused chat"))}
+    lyra_workspace::storage::write_json(path,sessions)
+}
+static SESSIONS:LazyLock<Mutex<Result<Sessions,String>>>=LazyLock::new(||Mutex::new(load_sessions(&store_path()).map_err(|e|e.to_string())));
+fn summaries(sessions:&Sessions,project:&str)->Value{
+    let prefix=format!("{project}/");
+    let mut rows=sessions.iter().filter_map(|(key,s)|{
+        let id=key.strip_prefix(&prefix)?;
+        let prompt=s.turns.first().and_then(|t|t["prompt"].as_str()).unwrap_or("Новый диалог");
+        let title=prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
+        Some(json!({"id":id,"title":title,"model":s.model,"updated_at":s.updated_at,"running":s.stop.is_some(),"status":s.turns.last().map(|t|&t["status"])}))
+    }).collect::<Vec<_>>();
+    rows.sort_by(|a,b|b["updated_at"].as_u64().cmp(&a["updated_at"].as_u64()).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
+    json!({"chats":rows})
+}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 pub(super) enum Action{
-    Read{project_id:String},
-    Start{project_id:String,node_id:String,model:String,prompt:String,request_id:String},
-    Stop{project_id:String},
-    Clear{project_id:String},
+    List{project_id:String},
+    Read{project_id:String,chat_id:String},
+    Start{project_id:String,chat_id:String,node_id:String,model:String,prompt:String,request_id:String},
+    Stop{project_id:String,chat_id:String},
+    Clear{project_id:String,chat_id:String},
 }
 fn check(state:&StateData,project:&str,node:&str,model:&str)->Result<(),String>{
     require_working_project(state,project)?;
@@ -48,25 +86,36 @@ fn check(state:&StateData,project:&str,node:&str,model:&str)->Result<(),String>{
     Ok(())
 }
 pub(super) async fn owner(State(state):State<Shared>,Json(action):Json<Action>)->Result<Json<Value>,ApiError>{
-    let project=match &action{Action::Read{project_id}|Action::Start{project_id,..}|Action::Stop{project_id}|Action::Clear{project_id}=>project_id.clone()};
+    let (project,chat)=match &action{
+        Action::List{project_id}=>(project_id.clone(),None),
+        Action::Read{project_id,chat_id}|Action::Start{project_id,chat_id,..}|Action::Stop{project_id,chat_id}|Action::Clear{project_id,chat_id}=>(project_id.clone(),Some(chat_id.clone())),
+    };
     super::known_project(&state,&project).map_err(failed)?;
-    let mut sessions=SESSIONS.lock().map_err(|_|failed("Orchestrator state unavailable"))?;
+    if chat.as_ref().is_some_and(|id|!valid_chat(id)){return Err(failed("Invalid orchestrator chat identity"))}
+    let mut guard=SESSIONS.lock().map_err(|_|failed("Orchestrator state unavailable"))?;
+    let sessions=guard.as_mut().map_err(|e|failed(e.as_str()))?;
+    if matches!(&action,Action::List{..}){return Ok(Json(summaries(sessions,&project)))}
+    let key=chat_key(&project,chat.as_deref().ok_or_else(||failed("Missing chat identity"))?);
     match action{
-        Action::Read{..}=>Ok(Json(sessions.get(&project).map(Session::view).unwrap_or_else(||Session::default().view()))),
+        Action::List{..}=>unreachable!(),
+        Action::Read{..}=>Ok(Json(sessions.get(&key).map(Session::view).unwrap_or_else(||Session::default().view()))),
         Action::Stop{..}=>{
-            if let Some(flag)=sessions.get(&project).and_then(|s|s.stop.as_ref()){flag.store(true,Ordering::Release)}
-            Ok(Json(sessions.get(&project).map(Session::view).unwrap_or_else(||Session::default().view())))
+            if let Some(flag)=sessions.get(&key).and_then(|s|s.stop.as_ref()){flag.store(true,Ordering::Release)}
+            Ok(Json(sessions.get(&key).map(Session::view).unwrap_or_else(||Session::default().view())))
         }
         Action::Clear{..}=>{
-            if sessions.get(&project).is_some_and(|s|s.stop.is_some()){return Err(failed("Stop the orchestrator first"))}
-            sessions.remove(&project);Ok(Json(Session::default().view()))
+            if sessions.get(&key).is_some_and(|s|s.stop.is_some()){return Err(failed("Stop the orchestrator first"))}
+            let removed=sessions.remove(&key);
+            if let Err(e)=save_sessions(&store_path(),sessions){if let Some(s)=removed{sessions.insert(key,s);}return Err(failed(e))}
+            Ok(Json(Session::default().view()))
         }
         Action::Start{node_id,model,prompt,request_id,..}=>{
             if prompt.trim().is_empty()||prompt.len()>64*1024||request_id.is_empty()||request_id.len()>80||!request_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){return Err(failed("Invalid prompt or request identity"))}
             check(&state,&project,&node_id,&model).map_err(failed)?;
-            if sessions.len()>=MAX_SESSIONS&&!sessions.contains_key(&project){return Err(failed("Clear an unused orchestrator conversation first"))}
-            if sessions.iter().any(|(id,s)|id!=&project&&s.node==node_id&&s.stop.is_some()){return Err(failed("Another orchestrator is already using this node"))}
-            let s=sessions.entry(project.clone()).or_default();
+            if sessions.len()>=MAX_SESSIONS&&!sessions.contains_key(&key){return Err(failed("Clear an unused orchestrator conversation first"))}
+            if sessions.iter().any(|(id,s)|id!=&key&&s.stop.is_some()&&(s.node==node_id||id.starts_with(&format!("{project}/")))){return Err(failed("Another orchestrator is already running on this project or node"))}
+            let previous=sessions.get(&key).cloned();
+            let s=sessions.entry(key.clone()).or_default();
             if let Some(old)=s.turns.iter().find(|t|t["id"]==request_id){
                 if old["prompt"]!=prompt||s.node!=node_id||s.model!=model{return Err(failed("Request identity already used"))}
                 return Ok(Json(s.view()))
@@ -75,30 +124,48 @@ pub(super) async fn owner(State(state):State<Shared>,Json(action):Json<Action>)-
             if !s.node.is_empty()&&(s.node!=node_id||s.model!=model){return Err(failed("Clear the orchestrator conversation before switching model; worker chats stay intact"))}
             if s.turns.len()>=64{return Err(failed("Conversation limit reached; clear the orchestrator conversation"))}
             let flag=Arc::new(AtomicBool::new(false));
-            s.node=node_id.clone();s.model=model.clone();s.stop=Some(flag.clone());
+            s.node=node_id.clone();s.model=model.clone();s.stop=Some(flag.clone());s.updated_at=now();
             s.turns.push(json!({"id":request_id,"prompt":prompt,"status":"running","text":"","activity":[]}));
             let initial=s.view();
             let history=s.history.clone();
             let recovery=s.turns.iter().rev().nth(1).is_some_and(|t|matches!(t["status"].as_str(),Some("failed"|"cancelled")));
-            drop(sessions);
+            if let Err(e)=save_sessions(&store_path(),sessions){
+                if let Some(s)=previous{sessions.insert(key,s);}else{sessions.remove(&key);}
+                return Err(failed(e))
+            }
+            drop(guard);
             tokio::spawn(async move{
-                let result=run(state,&project,&node_id,&model,&prompt,history,recovery,&flag).await;
-                if let Ok(mut sessions)=SESSIONS.lock(){
-                    if let Some(s)=sessions.get_mut(&project){
+                let result=run(state,&project,&key,&node_id,&model,&prompt,history,recovery,&flag).await;
+                if let Ok(mut guard)=SESSIONS.lock(){
+                  if let Ok(sessions)=guard.as_mut(){
+                    if let Some(s)=sessions.get_mut(&key){
                         if let Some(t)=s.turns.last_mut(){
                             t["status"]=json!(if flag.load(Ordering::Acquire){"cancelled"}else if result.is_ok(){"completed"}else{"failed"});
                             if let Err(error)=result{t["error"]=json!(error);}
                         }
-                        s.stop=None;
+                        s.stop=None;s.updated_at=now();
                     }
+                    if let Err(e)=save_sessions(&store_path(),sessions){
+                        if let Some(t)=sessions.get_mut(&key).and_then(|s|s.turns.last_mut()){
+                            t["status"]=json!("failed");t["error"]=json!(format!("Could not save final history: {e}. Inspect existing worker chats before continuing."));
+                        }
+                    }
+                  }
                 }
             });
             Ok(Json(initial))
         }
     }
 }
-fn update(project:&str,f:impl FnOnce(&mut Session)){
-    if let Ok(mut sessions)=SESSIONS.lock(){if let Some(s)=sessions.get_mut(project){f(s)}}
+fn update(key:&str,f:impl FnOnce(&mut Session)){
+    if let Ok(mut guard)=SESSIONS.lock(){if let Ok(sessions)=guard.as_mut(){if let Some(s)=sessions.get_mut(key){f(s)}}}
+}
+fn checkpoint(key:&str,history:Vec<Value>)->Result<(),String>{
+    let mut guard=SESSIONS.lock().map_err(|_|"Orchestrator state unavailable")?;
+    let sessions=guard.as_mut().map_err(|e|e.clone())?;
+    let s=sessions.get_mut(key).ok_or("Missing orchestrator chat")?;
+    s.history=history;s.updated_at=now();
+    save_sessions(&store_path(),sessions).map_err(|e|format!("Could not save orchestration checkpoint: {e}"))
 }
 fn stopped(flag:&AtomicBool)->Result<(),String>{if flag.load(Ordering::Acquire){Err("Orchestrator stopped; submitted worker messages remain in their project chats".into())}else{Ok(())}}
 async fn rpc(state:&Shared,method:&str,params:Value)->Result<Value,String>{
@@ -178,7 +245,7 @@ impl Permit{
         }
     }
 }
-async fn acquire(state:&Shared,project:&str,node:&str,model:&str,flag:&AtomicBool)->Result<Permit,String>{
+async fn acquire(state:&Shared,project:&str,key:&str,node:&str,model:&str,flag:&AtomicBool)->Result<Permit,String>{
     // Orchestration is control-plane inference, not another Work assignment.
     // Unknown workers must not prevent the model from inspecting recovery.
     let deadline=std::time::Instant::now()+SLOT_WAIT;
@@ -188,7 +255,7 @@ async fn acquire(state:&Shared,project:&str,node:&str,model:&str,flag:&AtomicBoo
         if webui_session::webui_node(node){
             if let Some(r)=state.webui_session.reserve_work(node){if r.work_models.iter().any(|m|m==model){return Ok(Permit::Webui(r))}}
         }else if let Some(r)=state.api_catalog.reserve(node){if r.models.iter().any(|m|m==model){return Ok(Permit::Api(r))}}
-        update(project,|s|{if let Some(t)=s.turns.last_mut(){t["phase"]=json!("waiting_slot")}});
+        update(key,|s|{if let Some(t)=s.turns.last_mut(){t["phase"]=json!("waiting_slot")}});
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -203,7 +270,7 @@ fn asks_orchestrator(state:&StateData,project:&str)->bool{
     let (rows,_)=state.projects.view();
     rows.as_array().into_iter().flatten().any(|row|row["id"]==project&&row["terminal_mode"]=="ask_orchestrator")
 }
-async fn run(state:Shared,project:&str,node:&str,model:&str,prompt:&str,mut history:Vec<Value>,recovery:bool,flag:&Arc<AtomicBool>)->Result<(),String>{
+async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,prompt:&str,mut history:Vec<Value>,recovery:bool,flag:&Arc<AtomicBool>)->Result<(),String>{
     let list=rpc(&state,"tools/list",json!({})).await?;
     if schemas(&list,Protocol::Compatible).is_empty(){return Err("No MCP orchestration tools advertised".into())}
     if history.is_empty(){
@@ -219,12 +286,12 @@ async fn run(state:Shared,project:&str,node:&str,model:&str,prompt:&str,mut hist
         stopped(flag)?;
         if serde_json::to_vec(&history).map_err(|e|e.to_string())?.len()>MAX_HISTORY{return Err("Orchestrator history budget exhausted; start a fresh orchestrator conversation and inspect existing worker chats".into())}
         check(&state,project,node,model)?;
-        let permit=match &reserved{Some(p)=>p.clone(),None=>Arc::new(acquire(&state,project,node,model,flag).await?)};
+        let permit=match &reserved{Some(p)=>p.clone(),None=>Arc::new(acquire(&state,project,key,node,model,flag).await?)};
         let slots=permit.max_slots();
         if slots>1&&reserved.is_none(){reserved=Some(permit.clone());}
         let protocol=permit.protocol();
-        let (messages,tools,stop,p,m)=(history.clone(),list.clone(),flag.clone(),project.to_owned(),model.to_owned());
-        update(project,|s|{if let Some(t)=s.turns.last_mut(){t["phase"]=json!("generating")}});
+        let (messages,tools,stop,p,m)=(history.clone(),list.clone(),flag.clone(),key.to_owned(),model.to_owned());
+        update(key,|s|{if let Some(t)=s.turns.last_mut(){t["phase"]=json!("generating")}});
         let out=tokio::task::spawn_blocking(move||permit.generate(&m,&messages,&tools,&stop,|o|{
             update(&p,|s|{if let Some(t)=s.turns.last_mut(){t["text"]=json!(o.text);}})
         })).await.map_err(|_|"Orchestrator inference worker failed")?.map_err(|e|e.to_string())?;
@@ -233,7 +300,8 @@ async fn run(state:Shared,project:&str,node:&str,model:&str,prompt:&str,mut hist
         stopped(flag)?;
         if out.finish_reason.as_deref()==Some("stop")&&out.calls.is_empty(){
             history.extend(out.items);
-            update(project,|s|{s.history=history;if let Some(t)=s.turns.last_mut(){t["text"]=json!(out.text);t["phase"]=Value::Null;}});
+            update(key,|s|{if let Some(t)=s.turns.last_mut(){t["text"]=json!(out.text);t["phase"]=Value::Null;}});
+            checkpoint(key,history)?;
             return Ok(())
         }
         if out.finish_reason.as_deref()!=Some("tool_calls")||out.calls.is_empty(){return Err("Model did not return a confirmed MCP tool round".into())}
@@ -247,7 +315,7 @@ async fn run(state:Shared,project:&str,node:&str,model:&str,prompt:&str,mut hist
         history.extend(out.items);
         for (call,args) in batch{
             stopped(flag)?;check(&state,project,node,model)?;
-            update(project,|s|{if let Some(t)=s.turns.last_mut(){t["phase"]=json!("mcp");if let Some(a)=t["activity"].as_array_mut(){a.push(json!({"name":call.name,"status":"running"}));}}});
+            update(key,|s|{if let Some(t)=s.turns.last_mut(){t["phase"]=json!("mcp");if let Some(a)=t["activity"].as_array_mut(){a.push(json!({"name":call.name,"status":"running"}));}}});
             let result=if !scoped(&call.name,&args,project){
                 json!({"isError":true,"content":[{"type":"text","text":"Tool or project outside the owner-selected orchestration scope"}]})
             }else if slots==1&&same_node_assignment(&call.name,&args,node)&&asks_orchestrator(&state,project){
@@ -265,16 +333,28 @@ async fn run(state:Shared,project:&str,node:&str,model:&str,prompt:&str,mut hist
             };
             let error=result["isError"]==true;
             history.push(result_item(protocol,&call.id,result.to_string()));
-            update(project,|s|{if let Some(t)=s.turns.last_mut(){if let Some(a)=t["activity"].as_array_mut().and_then(|a|a.last_mut()){a["status"]=json!(if error{"error"}else{"completed"});}}});
+            update(key,|s|{if let Some(t)=s.turns.last_mut(){if let Some(a)=t["activity"].as_array_mut().and_then(|a|a.last_mut()){a["status"]=json!(if error{"error"}else{"completed"});}}});
         }
         // Only fully settled tool batches are valid provider conversation history.
-        update(project,|s|s.history=history.clone());
+        checkpoint(key,history.clone())?;
     }
     Err("Orchestrator round budget reached; inspect the original worker chats before continuing".into())
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn history_survives_restart_without_replaying_running_turns(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("history.json");
+        let mut sessions=Sessions::new();
+        let id="00000000-0000-0000-0000-000000000001";
+        sessions.insert(chat_key("p",id),Session{node:"api:test".into(),model:"m".into(),history:vec![json!({"role":"user","content":"hello"})],turns:vec![json!({"id":"r","prompt":"hello","status":"running"})],stop:Some(Arc::new(AtomicBool::new(false))),updated_at:1});
+        save_sessions(&path,&sessions).unwrap();
+        let loaded=load_sessions(&path).unwrap();
+        let session=&loaded[&chat_key("p",id)];
+        assert!(session.stop.is_none());assert_eq!(session.turns[0]["status"],"failed");assert_eq!(session.history[0]["content"],"hello");
+        assert_eq!(summaries(&loaded,"p")["chats"][0]["id"],id);
+        assert_eq!(summaries(&loaded,"q")["chats"],json!([]));
+    }
     #[test]fn scope_blocks_other_projects_and_host_setup(){
         assert!(scoped("create_chat_group",&json!({"client_project_id":"p"}),"p"));
         assert!(!scoped("create_chat_group",&json!({"client_project_id":"q"}),"p"));
