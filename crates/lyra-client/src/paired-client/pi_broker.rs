@@ -160,7 +160,7 @@ fn relay_api(profile:Profile,model:&str,body:Value,check:&dyn Fn()->io::Result<(
             ("responses",body)
         },
     };
-    let mut reader=api_stream::open_sse(&format!("{}/{path}",profile.base_url),&profile.api_key,body,stop)?;
+    let mut reader=api_stream::open_sse_retry(&format!("{}/{path}",profile.base_url),&profile.api_key,body,stop,check)?;
     check()?;
     consume(&mut reader)?;
     check()
@@ -425,7 +425,7 @@ impl Broker{
             _=>Err(invalid("Unknown Pi inference operation")),
         };
         if result.is_err(){self.failed=true;}
-        if result.as_ref().is_err_and(|e|idle_timeout(e)||raw_loop_stopped(e)){return result}
+        if result.as_ref().is_err_and(|e|idle_timeout(e)||raw_loop_stopped(e)||api_stream::api_failure(e)){return result}
         Ok(match result{
             Ok(result)=>json!({"type":"lyra_inference_reply","id":id,"ok":true,"result":result}),
             Err(error)=>json!({"type":"lyra_inference_reply","id":id,"ok":false,"error":error.to_string()}),

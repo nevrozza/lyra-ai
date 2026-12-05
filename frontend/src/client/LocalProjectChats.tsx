@@ -290,10 +290,10 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
         {t.history_error&&<p className="settings-feedback" data-error="true">Не удалось сохранить или прочитать историю выполнения: {t.history_error}</p>}
         {(!live||t.summary_pending)&&(usage||t.duration_ms!=null)&&<MessageUsage message={{role:'assistant',text:'',usage}} durationMs={t.duration_ms??undefined}/>}
         {t.ui_summary?.error&&<p className="settings-feedback" data-error="true">Задача закрыта; дополнительный отчёт не получен: {t.ui_summary.error}</p>}
-        {((!live&&t.status!=='completed'&&t.error)||t.result_omitted )&&<div className="react-message compute-history-message" data-role="assistant">
-         {!live&&t.error&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
+        {((!live&&t.status!=='completed'&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id))||t.result_omitted )&&<div className="react-message compute-history-message" data-role="assistant">
+         {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
-         {!live&&t.error&&<p className="settings-feedback" data-error="true">{t.error}</p>}
+         {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="settings-feedback" data-error="true">{t.error}</p>}
         </div>}
        </Fragment>;
       })}
