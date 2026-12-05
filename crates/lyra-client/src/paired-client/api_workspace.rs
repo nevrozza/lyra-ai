@@ -54,7 +54,7 @@ pub(super) struct Scope{pub project_id:String,pub mode:Mode}
 
 pub(super) struct Access{
     admission:Admission,
-    root:PathBuf,guard:remote_fs::Root,additional_roots:Arc<Vec<projects::PinnedRoot>>,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,task:String,preview_queue:Option<Arc<task_queue::Queue>>,group:Option<(Arc<task_queue::Queue>,String,String)>,
+    root:PathBuf,guard:remote_fs::Root,additional_roots:Arc<Vec<projects::PinnedRoot>>,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,task:String,node_id:String,preview_queue:Option<Arc<task_queue::Queue>>,group:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 impl Access{
     pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,task:&str,api:&str,scope:&Scope)->io::Result<Self>{
@@ -63,7 +63,7 @@ impl Access{
         admission.check()?;
         let permissions=projects.permissions_for(&scope.project_id,&admission)?;
         let additional_roots=projects.additional_roots(&scope.project_id,&admission)?;
-        Ok(Self{admission,root,guard,additional_roots,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),preview_queue:None,group:None})
+        Ok(Self{admission,root,guard,additional_roots,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),node_id:api.to_owned(),preview_queue:None,group:None})
     }
     pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,task:&str,node:&str,scope:&Scope)->io::Result<Self>{
         let (admission,root,guard,permissions)=projects.compute_work_access(&scope.project_id,node)?;
@@ -88,7 +88,9 @@ impl Access{
         project:&str,model:&str,prompt:&str,thinking:Option<String>,stop:&Arc<AtomicBool>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
         use super::{pi_runner::{self,Capabilities,TextRun},pi_broker::Target};
         let review=self.mode==Mode::Review;
-        let code_mode=!review&&crate::agent_settings::current()?.code_mode_enabled();
+        let settings=crate::agent_settings::current()?;
+        let code_mode=!review&&settings.code_mode_enabled();
+        let image_input=settings.vision_enabled(&self.node_id,model);
         let admission=self.admission.clone();
         let workspace_link=match &target{Target::Compute(handle)=>Some(handle.clone()),Target::Api(_)|Target::Webui(_)=>None};
         let link=workspace_link.clone();
@@ -149,7 +151,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group,image_scope};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},&mcp_diagnostics,
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},&mcp_diagnostics,
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
