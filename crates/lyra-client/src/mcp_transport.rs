@@ -6,8 +6,8 @@ use serde_json::{Value,json};
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,Command},runtime::Handle};
 const VERSION:&str="2025-03-26";
 const MAX_RESPONSE:usize=1024*1024;
-const MAX_TOOLS:usize=128;
-const MAX_CATALOG:usize=128*1024;
+const MAX_TOOLS:usize=512;
+const MAX_CATALOG:usize=1024*1024;
 fn error(s:&str)->io::Error{io::Error::other(s)}
 fn remaining(deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Duration>{
     let left=deadline.saturating_duration_since(Instant::now());
@@ -191,9 +191,9 @@ fn read_http(reader:impl Read,media:&str,id:u64,deadline:Instant,cancelled:&dyn 
     }
 }
 enum Transport{Local(Local),Http(Http)}
-struct Connection{transport:Transport,next:u64}
+pub(super) struct Connection{transport:Transport,next:u64}
 impl Connection{
-    fn open(server:&Server,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Self>{
+    pub(super) fn open(server:&Server,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Self>{
         remaining(deadline,cancelled)?;
         let transport=if server.url.is_some(){Transport::Http(Http::new(server)?)}else{Transport::Local(stdio_wait(Local::start(server),deadline,cancelled)?)};
         let mut connection=Self{transport,next:1};
@@ -216,7 +216,7 @@ impl Connection{
         let id=self.next;self.next=self.next.checked_add(1).ok_or_else(||error("MCP request ID exhausted"))?;
         self.exchange(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),Some(id),deadline,cancelled)
     }
-    fn tools(&mut self,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
+    pub(super) fn tools(&mut self,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
         let mut tools=Vec::new();let mut names=BTreeSet::new();let mut cursors=BTreeSet::new();let mut cursor=None::<String>;
         let mut bytes=0usize;
         for _ in 0..16{
@@ -246,7 +246,7 @@ impl Connection{
         Err(error("MCP pagination limit exceeded"))
     }
 }
-fn deadline(server:&Server)->Instant{
+pub(super) fn deadline(server:&Server)->Instant{
     // Client runtime uses seconds, bounded to 60s for the entire session.
     Instant::now()+Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,60)))
 }
@@ -254,10 +254,14 @@ pub(super) fn discover(server:&Server,cancelled:&dyn Fn()->bool)->io::Result<Vec
     let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
     connection.tools(end,cancelled)
 }
-pub(super) fn invoke(server:&Server,expected:&Value,args:Value,cancelled:&dyn Fn()->bool,authorize:&dyn Fn()->io::Result<()>)->io::Result<Value>{
+#[cfg(test)]
+fn invoke(server:&Server,expected:&Value,args:Value,cancelled:&dyn Fn()->bool,authorize:&dyn Fn()->io::Result<()>)->io::Result<Value>{
     let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
+    invoke_connected(&mut connection,expected,args,end,cancelled,authorize)
+}
+pub(super) fn invoke_connected(connection:&mut Connection,expected:&Value,args:Value,end:Instant,cancelled:&dyn Fn()->bool,authorize:&dyn Fn()->io::Result<()>)->io::Result<Value>{
     let tools=connection.tools(end,cancelled)?;
-    if !tools.iter().any(|tool|tool==expected){return Err(error("MCP tool changed since owner verification; test again"))}
+    if !tools.iter().any(|tool|tool==expected){return Err(error("MCP tool changed or disappeared; refresh the catalog before a new call"))}
     // Check the exact saved configuration and approval immediately before the
     // side-effecting request, after all potentially slow discovery.
     authorize()?;remaining(end,cancelled)?;
@@ -316,6 +320,32 @@ done"#;
             assert!(!marker.exists());
             let result=Handle::current().block_on(async{invoke(&server,&tools[0],json!({}),&||false,&||Ok(()))}).unwrap();
             assert_eq!(result["text"],json!(["done"]));assert!(marker.exists());
+        }).await.unwrap();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dynamic_tools_use_the_same_stdio_session(){
+        tokio::task::spawn_blocking(||{
+            let script=r#"enabled=no
+while IFS= read -r line; do
+case "$line" in
+  *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":true}}}}' ;;
+  *'"method":"tools/list"'*) id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+     if [ "$enabled" = yes ]; then printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"enable","inputSchema":{"type":"object"}},{"name":"scene","inputSchema":{"type":"object"}}]}}\n' "$id"
+     else printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"enable","inputSchema":{"type":"object"}}]}}\n' "$id"; fi ;;
+  *'"method":"tools/call"'*) id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+     case "$line" in *'"name":"enable"'*) enabled=yes; printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}';; esac
+     printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id" ;;
+esac
+done"#;
+            let server:Server=serde_json::from_value(json!({"command":"/bin/sh","args":["-c",script],"timeout":5})).unwrap();
+            let mut connection=Connection::open(&server,deadline(&server),&||false).unwrap();
+            let first=connection.tools(deadline(&server),&||false).unwrap();
+            assert_eq!(first.len(),1);
+            invoke_connected(&mut connection,&first[0],json!({}),deadline(&server),&||false,&||Ok(())).unwrap();
+            let next=connection.tools(deadline(&server),&||false).unwrap();
+            assert_eq!(next.len(),2);
+            invoke_connected(&mut connection,&next[1],json!({}),deadline(&server),&||false,&||Ok(())).unwrap();
         }).await.unwrap();
     }
     #[test]fn environment_references_do_not_execute_shell(){

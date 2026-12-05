@@ -294,7 +294,10 @@ impl<'a> Workspace<'a> {
             Some("list_mcp_tools")=>{
                 if !self.mcp_available(){return Err(invalid("Client MCP is not available in this Work session"))}
                 let settings=super::agent_settings::current()?;
-                self.mcp_run.as_ref().expect("MCP run").catalog(&settings.mcp_runtime,settings.mcp_store())
+                let mut run=self.mcp_run.take().ok_or_else(||invalid("MCP run unavailable"))?;
+                let result=run.catalog(&settings.mcp_runtime,settings.mcp_store(),request,&||self.check());
+                self.mcp_run=Some(run);
+                result
             }
             Some("call_mcp_tool")=>{
                 if !self.mcp_available(){return Err(invalid("Client MCP is not available in this Work session"))}

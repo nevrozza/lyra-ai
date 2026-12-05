@@ -158,7 +158,7 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     if name=="update_group_context"{return if !review&&fields(args,&["revision","text"],&[])&&args["revision"].as_u64().is_some()&&args["text"].is_string(){Ok(())}else{Err(invalid("Group context update is invalid or read-only"))}}
     if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
         if review{return Err(invalid("MCP is not authorized in Review"))}
-        let valid=if name=="list_mcp_tools"{fields(args,&[],&[])}else{
+        let valid=if name=="list_mcp_tools"{fields(args,&[],&["server","offset"])&&args.get("server").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|n<=8192))}else{
             fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=8*1024
         };
         return if valid{Ok(())}else{Err(invalid("Invalid Client MCP arguments"))}
