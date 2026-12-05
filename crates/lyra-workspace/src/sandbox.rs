@@ -528,7 +528,17 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
             profile.push_str(&format!("\n(allow file-write* (subpath (param \"PROJECT_{index}\")))\n(deny file-write-unlink (literal (param \"PROJECT_{index}\")))\n"));
         }
     }
-    if let Some(port)=proxy_port{profile.push_str(&format!("\n{}\n",crate::macos_proxy::rule(port)));}
+    if let Some(port)=proxy_port{
+        // System TLS clients need their public trust bundle and LibreSSL
+        // configuration. Grant only these exact files, never all of /etc
+        // or the user's Keychain. Keep certificate verification enabled.
+        profile.push_str(r#"
+(allow file-read-data
+    (literal "/private/etc/ssl/openssl.cnf")
+    (literal "/private/etc/ssl/cert.pem"))
+"#);
+        profile.push_str(&format!("\n{}\n",crate::macos_proxy::rule(port)));
+    }
     profile.push_str("\n(deny file-link)\n");
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(profile)
