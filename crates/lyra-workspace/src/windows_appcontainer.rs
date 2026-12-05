@@ -551,3 +551,143 @@ fn windows_appcontainer_foundation_acl_crash_recovery(){
     run("revoked");
     assert_eq!(fs::read(&target).unwrap(),b"private");
 }
+
+
+#[test]
+#[ignore="host-side partial tree grant crash fixture"]
+fn windows_acl_tree_crash_child(){
+    use std::path::PathBuf;
+    let roots=["LYRA_TREE_FIRST","LYRA_TREE_SECOND"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    let journal=PathBuf::from(std::env::var_os("LYRA_TREE_JOURNAL").unwrap());
+    let sid=std::env::var("LYRA_TREE_SID").unwrap();
+    crate::windows_acl_recovery::grant_tree(&roots,&journal,&sid,|count|{
+        if count==2{std::process::exit(77)}
+    }).unwrap();
+    panic!("expected crash after two ACL changes");
+}
+
+#[test]
+#[ignore="fixed AppContainer tree reader fixture"]
+fn windows_acl_tree_reader(){
+    use std::{fs,path::PathBuf};
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let roots=["LYRA_TREE_FIRST","LYRA_TREE_SECOND"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    let mode=std::env::var("LYRA_TREE_MODE").unwrap();
+    for (index,root) in roots.iter().enumerate(){
+        let dir=root.join("nested");
+        let target=dir.join("allowed.txt");
+        if mode=="granted"{
+            assert!(fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name()=="nested"));
+            assert!(fs::read_dir(&dir).unwrap().any(|e|e.unwrap().file_name()=="allowed.txt"));
+            assert_eq!(fs::read(&target).unwrap(),if index==0{b"first".as_slice()}else{b"second".as_slice()});
+        }else{
+            assert_eq!(mode,"revoked");
+            assert!(fs::read_dir(root).is_err(),"revoked directory listing succeeded");
+            assert!(fs::read(&target).is_err(),"revoked file read succeeded");
+        }
+        assert!(fs::write(&target,b"unexpected").is_err());
+        assert!(fs::remove_file(&target).is_err());
+        assert!(fs::create_dir(root.join("new")).is_err());
+    }
+    let outside=std::env::var_os("LYRA_TREE_OUTSIDE").unwrap();
+    let journal=std::env::var_os("LYRA_TREE_JOURNAL").unwrap();
+    for private in [outside,journal]{assert!(fs::read(&private).is_err());}
+    std::process::exit(42);
+}
+
+#[test]
+fn windows_appcontainer_foundation_tree_crash_recovery(){
+    use std::{fs,path::PathBuf,process::Command};
+    use crate::windows_acl_recovery as recovery;
+    let temp=tempfile::Builder::new().prefix("lyra-ac-tree-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.Tree.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let sid=profile.sid_string().unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let runner=temp.path().join("runner");
+    let state=temp.path().join("state");
+    for dir in [&first,&second,&runner,&state]{fs::create_dir(dir).unwrap();}
+    for (root,bytes) in [(&first,b"first".as_slice()),(&second,b"second".as_slice())]{
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/allowed.txt"),bytes).unwrap();
+    }
+    let roots=[first.canonicalize().unwrap(),second.canonicalize().unwrap()];
+    let journal=state.join("tree.json");
+    let outside=temp.path().join("outside.txt");
+    fs::write(&outside,b"outside").unwrap();
+    let exe=runner.join("reader.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{sid}:(OI)(CI)RX")]);
+
+    // Ordinary inherited DACLs are deliberately unsupported; reject before
+    // publishing any journal or mutating any object.
+    assert!(recovery::grant_tree(&roots,&journal,&sid,|_|{}).is_err());
+    assert!(!journal.exists());
+
+    // Prepare only disposable fixtures with explicit, non-inheriting host
+    // ACEs. Never normalize actual project permissions like this.
+    let who=Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
+    assert!(who.status.success());
+    let csv=String::from_utf8_lossy(&who.stdout);
+    let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
+    assert!(user.starts_with("S-1-")&&user.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'S'|b'-')));
+    let full=format!("*{user}:F");
+    for root in &roots{
+        // Bottom-up to avoid inherited propagation into unprotected children.
+        for path in [root.join("nested/allowed.txt"),root.join("nested"),root.clone()]{
+            fixture_acl(&system,&path,&["/grant:r",&full]);
+            fixture_acl(&system,&path,&["/inheritance:r"]);
+        }
+    }
+    let before=recovery::tree_snapshot(&roots,&journal).unwrap();
+    assert_eq!(before.len(),6);
+    let run=|mode:&str|{
+        let env=environment(&[
+            ("LOCALAPPDATA",local.as_os_str()),
+            ("LYRA_TREE_FIRST",roots[0].as_os_str()),("LYRA_TREE_SECOND",roots[1].as_os_str()),
+            ("LYRA_TREE_JOURNAL",journal.as_os_str()),("LYRA_TREE_OUTSIDE",outside.as_os_str()),
+            ("LYRA_TREE_MODE",OsStr::new(mode)),
+            ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+        ]).unwrap();
+        let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_tree_reader --test-threads=1",exe.display());
+        let child=launch(&profile,&exe,OsStr::new(&line),&runner,&env).unwrap();
+        assert_eq!(child.wait(30000).unwrap(),42,"tree reader {mode} failed");
+    };
+    run("revoked");
+
+    let crash=Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_acl_tree_crash_child","--test-threads=1"])
+        .env("LYRA_TREE_FIRST",&roots[0]).env("LYRA_TREE_SECOND",&roots[1])
+        .env("LYRA_TREE_JOURNAL",&journal).env("LYRA_TREE_SID",&sid).output().unwrap();
+    assert_eq!(crash.status.code(),Some(77),"tree crash fixture: {}; {}",
+        String::from_utf8_lossy(&crash.stdout),String::from_utf8_lossy(&crash.stderr));
+    assert!(journal.is_file());
+    let partial=recovery::tree_snapshot(&roots,&journal).unwrap();
+    assert_eq!(before.iter().zip(&partial).filter(|(a,b)|a!=b).count(),2);
+    recovery::recover_tree(&roots,&journal).unwrap();
+    assert_eq!(recovery::tree_snapshot(&roots,&journal).unwrap(),before);
+    assert!(!journal.exists());
+    run("revoked");
+
+    recovery::grant_tree(&roots,&journal,&sid,|_|{}).unwrap();
+    let granted=recovery::tree_snapshot(&roots,&journal).unwrap();
+    assert_eq!(before.iter().zip(&granted).filter(|(a,b)|a!=b).count(),6);
+    run("granted");
+    // Changed manifests are conflicts, not permission to overwrite ACLs.
+    let extra=roots[1].join("extra.txt");
+    fs::write(&extra,b"external edit").unwrap();
+    assert!(recovery::recover_tree(&roots,&journal).is_err());
+    assert!(journal.is_file());
+    fs::remove_file(extra).unwrap();
+    assert_eq!(recovery::tree_snapshot(&roots,&journal).unwrap(),granted);
+    let saved=fs::read(&journal).unwrap();
+    recovery::recover_tree(&roots,&journal).unwrap();
+    assert_eq!(recovery::tree_snapshot(&roots,&journal).unwrap(),before);
+    fs::write(&journal,saved).unwrap();
+    recovery::recover_tree(&roots,&journal).unwrap();
+    assert!(!journal.exists());
+    run("revoked");
+    assert_eq!(fs::read(&outside).unwrap(),b"outside");
+}
