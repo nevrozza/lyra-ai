@@ -1506,16 +1506,16 @@ fn windows_guardian_dual_crash_child(){
     panic!("guardian must not reach normal restore");
 }
 
-struct DualCrashWitness{processes:Vec<(u32,Handle)>}
+struct DualCrashWitness{processes:Vec<(u32,Handle)>,journal:crate::windows_acl_recovery::JournalWitness}
 impl DualCrashWitness{
     // Private constructor, for the fixed, quiescent process tree only.
     // The complete lifetime count must match our independent census.
-    fn capture(job:&Handle,profile:&Profile,payloads:&[u32])->io::Result<Self>{
+    fn capture(job:&Handle,profile:&Profile,payloads:&[u32],journal:&Path)->io::Result<Self>{
         let mut processes=Vec::new();
         guardian_pin_members(job,profile.sid,payloads,&mut processes)?;
         guardian_coverage(job,processes.len())?;
         if processes.is_empty(){return Err(io::Error::other("Empty crash witness"))}
-        Ok(Self{processes})
+        Ok(Self{processes,journal:crate::windows_acl_recovery::JournalWitness::capture(journal)?})
     }
     fn confirm_exited(&self,timeout:std::time::Duration)->io::Result<()>{
         use std::time::Instant;
@@ -1533,7 +1533,7 @@ fn restore_after_dual_crash(roots:&[std::path::PathBuf],journal:&Path,inherited:
     witness:Option<&DualCrashWitness>,timeout:std::time::Duration)->io::Result<()>{
     let witness=witness.ok_or_else(||io::Error::new(io::ErrorKind::PermissionDenied,"Missing independent process-death witness; retain ACL journal"))?;
     witness.confirm_exited(timeout)?;
-    crate::windows_acl_recovery::recover_tree(roots,journal,inherited)
+    witness.journal.recover(roots,journal,inherited)
 }
 
 fn guardian_dual_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool){
@@ -1570,7 +1570,7 @@ fn guardian_dual_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::
     check(unsafe{DuplicateHandle(guardian.0.as_raw_handle(),remote,GetCurrentProcess(),&mut local,0,0,DUPLICATE_SAME_ACCESS)}).unwrap();
     assert!(!local.is_null());
     let job=Handle(local);
-    let witness=DualCrashWitness::capture(&job,profile,&payloads).unwrap();
+    let witness=DualCrashWitness::capture(&job,profile,&payloads,journal).unwrap();
     // Only the guardian holds a job reference after this drop. Our
     // independent process handles do not keep the job handle open.
     drop(job);
@@ -1589,6 +1589,17 @@ fn guardian_dual_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::
     assert!(restore_after_dual_crash(roots,journal,inherited,None,Duration::ZERO).is_err());
     assert!(journal.exists());
     assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    // Even identical bytes at the same path cannot reuse a witness
+    // associated with another journal object. Keep the original file
+    // alive while creating the replacement to avoid file ID reuse.
+    let backup=journal.with_extension("backup");
+    std::fs::rename(journal,&backup).unwrap();
+    std::fs::copy(&backup,journal).unwrap();
+    let err=restore_after_dual_crash(roots,journal,inherited,Some(&witness),Duration::from_secs(1)).unwrap_err();
+    assert!(err.to_string().contains("different journal"),"{err}");
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    std::fs::remove_file(journal).unwrap();
+    std::fs::rename(&backup,journal).unwrap();
     restore_after_dual_crash(roots,journal,inherited,Some(&witness),Duration::from_secs(1)).unwrap();
     assert!(!journal.exists());
 }
