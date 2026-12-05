@@ -104,6 +104,14 @@ pub fn publication_available()->bool{
 /// namespaces (e.g. Ubuntu AppArmor). Probe the actual namespace/firewall
 /// setup once per Client process, without running any project code.
 pub fn internet_available()->bool{
+    #[cfg(target_os="macos")]
+    {return backend().is_ok()&&crate::macos_proxy::available()}
+    #[cfg(not(target_os="macos"))]
+    {linux_internet_available()}
+}
+pub fn lan_available()->bool{cfg!(target_os="linux")&&internet_available()}
+#[cfg(not(target_os="macos"))]
+fn linux_internet_available()->bool{
     if !isolated_network_available()||!["/usr/bin/python3","/usr/bin/unshare","/usr/bin/slirp4netns","/usr/sbin/ip","/usr/sbin/nft"].iter().all(|p|Path::new(p).is_file()){return false}
     #[cfg(target_os="linux")]
     {
@@ -209,7 +217,7 @@ impl Policy {
         self.internet=true;Ok(self)
     }
     pub fn lan(mut self,endpoint:std::net::SocketAddrV4)->io::Result<Self>{
-        if !internet_available()||!lan_endpoint_valid(endpoint)||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native LAN unavailable or invalid endpoint"))}
+        if !lan_available()||!lan_endpoint_valid(endpoint)||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native LAN unavailable or invalid endpoint"))}
         self.lan=Some(endpoint);Ok(self)
     }
     pub fn publish(mut self,publication:Publication)->io::Result<Self>{
@@ -361,6 +369,8 @@ pub(crate) struct Prepared {
     pub(crate) command: Command,
     #[cfg(target_os="linux")]
     pub(crate) bridge:Option<crate::terminal_port::Bridge>,
+    #[cfg(target_os="macos")]
+    _proxy:Option<crate::macos_proxy::Proxy>,
     // Keep scratch alive until the process and its output collection finish.
     _scratch: tempfile::TempDir,
 }
@@ -396,8 +406,14 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     #[cfg(windows)]
     let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
         .command(&workspace, script)?;
+    #[cfg(target_os="macos")]
+    let proxy=if policy.internet{Some(crate::macos_proxy::Proxy::start()?)}else{None};
+    #[cfg(target_os="macos")]
+    let proxy_port=proxy.as_ref().map(|p|p.port());
+    #[cfg(all(not(windows),not(target_os="macos")))]
+    let proxy_port=None;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan)?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan,proxy_port)?;
     #[cfg(target_os="linux")]
     let bridge=policy.publication.map(|p|crate::terminal_port::Bridge::start(&scratch_path,p.address)).transpose()?;
     command.current_dir(&workspace).env_clear()
@@ -407,6 +423,13 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
         .env("TMP", &scratch_path).env("TEMP", &scratch_path)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os="macos")]
+    if let Some(proxy)=&proxy{
+        // Never inherit host proxy configuration or credentials. Only the
+        // ephemeral command-specific broker capability is exposed.
+        command.env("https_proxy",proxy.url()).env("HTTPS_PROXY",proxy.url())
+            .env("http_proxy",proxy.url()).env("HTTP_PROXY",proxy.url());
+    }
     #[cfg(windows)]
     if let Some(windows) = &policy.windows {
         // Bootstrap uses the trusted Codex installation, not PATH lookup or
@@ -422,12 +445,12 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     }
     #[cfg(unix)]
     command.process_group(0);
-    Ok(Prepared { command, #[cfg(target_os="linux")] bridge, _scratch: scratch })
+    Ok(Prepared { command, #[cfg(target_os="linux")] bridge, #[cfg(target_os="macos")] _proxy:proxy, _scratch: scratch })
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
-    if internet||lan.is_some()||isolated_network||publication.is_some(){return Err(denied("Isolated terminal networking unavailable on macOS"))}
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, proxy_port:Option<u16>) -> io::Result<Command> {
+    if lan.is_some()||isolated_network||publication.is_some()||internet!=proxy_port.is_some(){return Err(denied("Unsupported macOS terminal network mode"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
     // process and descendants inherit Seatbelt. This is intentionally narrower
@@ -505,6 +528,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
             profile.push_str(&format!("\n(allow file-write* (subpath (param \"PROJECT_{index}\")))\n(deny file-write-unlink (literal (param \"PROJECT_{index}\")))\n"));
         }
     }
+    if let Some(port)=proxy_port{profile.push_str(&format!("\n{}\n",crate::macos_proxy::rule(port)));}
     profile.push_str("\n(deny file-link)\n");
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(profile)
@@ -521,7 +545,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, _proxy_port:Option<u16>) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with only the exact authorized project mounted at /workspace.
     // A private PID namespace contains descendants, and a private network
@@ -692,7 +716,7 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool,isolated_network:bool
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool, _:bool, _:Option<Publication>, _:bool, _:Option<std::net::SocketAddrV4>) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:&[(String,PathBuf,String)], _:bool, _:bool, _:Option<Publication>, _:bool, _:Option<std::net::SocketAddrV4>, _:Option<u16>) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
 
