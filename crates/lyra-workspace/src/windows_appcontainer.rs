@@ -166,7 +166,7 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
 }
 
 #[test]
-fn windows_environment_is_sorted_and_explicit(){
+fn windows_appcontainer_foundation_environment_is_sorted_and_explicit(){
     let block=environment(&[("z",OsStr::new("last")),("LOCALAPPDATA",OsStr::new(r"C:\Users\Test\AppData\Local")),("A",OsStr::new("first"))]).unwrap();
     let decoded=String::from_utf16(&block).unwrap();
     assert_eq!(decoded,"A=first\0LOCALAPPDATA=C:\\Users\\Test\\AppData\\Local\0z=last\0\0");
