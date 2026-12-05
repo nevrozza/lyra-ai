@@ -1115,6 +1115,19 @@ fn chat_wire_image_hashes(body:&Value)->io::Result<Vec<String>>{
     Ok(hashes)
 }
 
+#[test]
+fn visual_chat_verifies_exact_inline_wire_images_for_both_protocols(){
+    let url="data:image/png;base64,YQ==";
+    let completion=json!({"messages":[{"role":"user","content":[{"type":"text","text":"inspect"},{"type":"image_url","image_url":{"url":url}}]}]});
+    let responses=json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]});
+    let expected=chat_wire_image_hashes(&completion).unwrap();
+    assert_eq!(expected.len(),1);
+    assert_eq!(chat_wire_image_hashes(&responses).unwrap(),expected);
+    assert_ne!(chat_wire_image_hashes(&json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,Yg=="}]}]})).unwrap(),expected);
+    assert!(chat_wire_image_hashes(&json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/image.png"}}]}]})).is_err());
+    assert!(chat_wire_image_hashes(&json!({"messages":[{"role":"user","content":"plain"}]})).unwrap().is_empty());
+}
+
 /// A visual Chat turn is tool-free and stateless in Pi. Only confirmed
 /// text history plus explicitly attached images crosses the selected node.
 /// Do not persist base64 in native sessions or replay it on later turns.
@@ -1128,7 +1141,7 @@ pub(super) async fn run_visual_chat(runtime:&Runtime,target:Target,context_token
     };
     media_store::validate_chat_quality(assets,quality)?;
     let base=crate::data_directory();let scope=project.to_owned();let assets=assets.to_vec();
-    let images=tokio::task::spawn_blocking(move||media_store::chat_prompt_images(&base,&scope,&assets)).await.map_err(invalid)??;
+    let images=tokio::task::spawn_blocking(move||media_store::chat_prompt_images(&base,&scope,&assets)).await.map_err(|e|invalid(e.to_string()))??;
     check()?;
     if stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     let (instructions,prompt)=chat_instructions(messages,false)?;
