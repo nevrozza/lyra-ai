@@ -36,7 +36,7 @@ pub(super) struct Terminal {
 
 impl Terminal {
     pub(super) fn new(
-        root: PathBuf, guard: Root, lease: Arc<ProjectLease>,
+        root: PathBuf, guard: Root, extras:Vec<(String,PathBuf,Root)>, lease: Arc<ProjectLease>,
         admission: Admission, compute: Option<lyra_protocol::client_link::Handle>, stop:Arc<AtomicBool>, workspace_writable:bool, observer:Option<Observer>,
     ) -> io::Result<Self> {
         let (tx, rx) = async_mpsc::unbounded_channel();
@@ -53,7 +53,7 @@ impl Terminal {
                 Err(error) => { let _ = ready.send(Err(error)); return; }
             };
             if ready.send(Ok(())).is_err() { return; }
-            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute,stop,root,workspace_writable,observer));
+            reactor.block_on(serve(runtime, rx, guard, extras, lease, admission, compute,stop,root,workspace_writable,observer));
         })?;
         match result.recv() {
             Ok(Ok(())) => Ok(Self { tx: Some(tx), worker: Some(worker) }),
@@ -133,13 +133,13 @@ async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut P
 
 async fn serve(
     mut runtime: Runtime, mut rx: async_mpsc::UnboundedReceiver<Message>,
-    guard: Root, lease: Arc<ProjectLease>, admission: Admission,
+    guard: Root, extras:Vec<(String,PathBuf,Root)>, lease: Arc<ProjectLease>, admission: Admission,
     compute: Option<lyra_protocol::client_link::Handle>,stop:Arc<AtomicBool>,root:PathBuf,workspace_writable:bool,observer:Option<Observer>,
 ) {
     // At most one native process per project lease (including other workers'
     // guarded mutations and legacy native checks). Release only after cleanup.
     let mut active: Option<(u64, Pending, std::sync::RwLockWriteGuard<'_, ()>,Preview)> = None;
-    let revoked = || task_or_link_stopped(&stop,compute.as_ref()) || admission.revoked() || guard.check().is_err();
+    let revoked = || task_or_link_stopped(&stop,compute.as_ref()) || admission.revoked() || guard.check().is_err() || extras.iter().any(|(_,_,guard)|guard.check().is_err());
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         if let Some((id, pending, _lock,preview)) = active.as_mut() {
@@ -165,8 +165,11 @@ async fn serve(
                             if workspace_writable{lease.check_native_write_claims(&owned)?;}
                             let cancelled = || pending.stopped() || revoked();
                             guard.check_native_tree(&cancelled)?;
+                            for (_,_,extra) in &extras{extra.check_native_tree(&cancelled)?;}
                             if cancelled() { return Err(invalid("Terminal approval revoked or stopped")); }
                             let policy=if workspace_writable{crate::sandbox::Policy::project(&root)?}else{crate::sandbox::Policy::default()};
+                            let additional=extras.iter().map(|(id,path,guard)|Ok((id.clone(),path.clone(),guard.identity()?))).collect::<io::Result<Vec<_>>>()?;
+                            let policy=policy.with_additional_projects(&root,additional)?;
                             let policy=if isolated_network{policy.isolated_network()?}else{policy};
                             let policy=if let Some(publication)=publication{policy.publish(publication)?}else{policy};
                             let policy=if internet{policy.internet()?}else{policy};
