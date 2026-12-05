@@ -40,7 +40,9 @@ export default async function (pi) {
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const clientMcp = remote && !textOnly && !review && process.env.LYRA_PI_CLIENT_MCP === "1";
     const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
-    const prepareWrite = remote && !review && !textOnly && process.env.LYRA_PI_PREPARE_WRITE === "1";
+    const fileWrite = !review && process.env.LYRA_PI_CLIENT_DENY_WRITE !== "1";
+    const fileDelete = fileWrite && process.env.LYRA_PI_CLIENT_DENY_DELETE !== "1";
+    const prepareWrite = remote && fileWrite && !textOnly && process.env.LYRA_PI_PREPARE_WRITE === "1";
     const guardedWrite = process.env.LYRA_PI_GUARDED_WRITE === "1" && !textOnly && !review;
     const origin = process.env.LYRA_MESSAGE_ORIGIN;
     const mcpEnabled = process.env.LYRA_PI_MCP === "1" && !textOnly && !review;
@@ -139,6 +141,7 @@ export default async function (pi) {
             ] : []),
         ];
         for (const [name, description, parameters] of definitions) {
+            if (name === "delete" && !fileDelete || ["write","edit","mkdir","prepare_write"].includes(name) && !fileWrite) continue;
             guardedDescriptions.set(name, description);
             pi.registerTool({
                 name, label: name, description, parameters, executionMode: "sequential",
@@ -354,7 +357,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(!review ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(fileWrite ? ["write", "edit", "mkdir"] : []), ...(fileDelete ? ["delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

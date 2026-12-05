@@ -34,6 +34,7 @@ pub(super) struct Workspace<'a> {
     lease: Option<Arc<ProjectLease>>,
     claims: Option<FileClaims>,
     native_backend: Option<&'static str>,
+    permissions:super::workspace_policy::Permissions,
     terminal: Option<super::terminal_session::Terminal>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a std::sync::atomic::AtomicBool,
@@ -44,7 +45,8 @@ pub(super) struct Workspace<'a> {
 }
 
 impl Workspace<'_> {
-    pub(super) fn mcp_available(&self)->bool{self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
+    pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
+    pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
     /// Irreversibly close the local workspace capability for this run.
     /// No outstanding synchronous tool operation can overlap this call.
@@ -81,7 +83,7 @@ impl Workspace<'_> {
                 return Err(invalid("Invalid terminal command or deadline"));
             }
             if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
-            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, || self.check())?;
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, self.permissions.terminal==super::workspace_policy::TerminalMode::Sandbox&&!stdin, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
@@ -112,8 +114,8 @@ impl Workspace<'_> {
         }
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
-        let pending = super::node_approval::begin(self.root, script, backend, policy.output_dirs(),
-            self.mode == Some(true), || {
+        let pending = super::node_approval::begin_terminal(self.root, script, backend,
+            self.mode == Some(true), false,300,self.permissions.terminal==super::workspace_policy::TerminalMode::Sandbox, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
@@ -142,9 +144,12 @@ impl Workspace<'_> {
 
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.check()?;
+        if !self.permits(request["tool"].as_str().unwrap_or_default()){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
+                capabilities.retain(|name|self.permits(name));
+                if !self.permits("call_mcp_tool"){capabilities.retain(|name|*name!="client_mcp");}
                 if self.native_backend.is_some() { capabilities.extend(["run_sandboxed_check","terminal_exec","terminal_poll","terminal_read","terminal_list","terminal_stdin","terminal_stop","terminal_forget"]); }
                 Ok(json!({
                 "protocol": VERSION,
@@ -154,7 +159,7 @@ impl Workspace<'_> {
                 "capabilities": capabilities,
                 "sandbox_backend": self.native_backend,
                 "sandbox_output_dirs": [],
-                "command_approval": "ask",
+                "command_approval": self.permissions.terminal,
                 "concurrency": 1,
                 "terminal": self.native_backend.is_some(),
             }))
@@ -452,26 +457,26 @@ fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Resul
 pub(super) fn with_pi_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
-    compute:Option<&lyra_protocol::client_link::Handle>,native_checks:bool,
+    compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,compute,native_checks&&compute.is_some(),run)
+    with_local_workspace(root,pinned,admission,lease,stop,review,compute,if compute.is_some(){permissions}else{permissions.without_terminal()},run)
 }
 fn with_local_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
-    compute:Option<&lyra_protocol::client_link::Handle>,native_checks:bool,
+    compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
     admission.check()?;check_compute(compute)?;
     if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
-    let native_backend=if native_checks{
+    let native_backend=if permissions.terminal.available(){
         super::sandbox::Policy::new(root,Vec::new())?;
         Some(super::sandbox::backend()?)
     }else{None};
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+        native_backend,permissions,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }

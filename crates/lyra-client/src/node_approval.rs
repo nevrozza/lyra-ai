@@ -122,13 +122,13 @@ impl Drop for Pending {
 
 pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: &[PathBuf], review: bool,
     check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
-    begin_inner(workspace,script,backend,output_dirs,review,false,None,check_access)
+    begin_inner(workspace,script,backend,output_dirs,review,false,None,false,check_access)
 }
-pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,
+pub(super) fn begin_terminal(workspace:&Path,script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,automatic:bool,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
-    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),check_access)
+    begin_inner(workspace,script,backend,&[],review,stdin_allowed,Some(timeout_secs),automatic&&!stdin_allowed,check_access)
 }
-fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,
+fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,automatic:bool,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
     check_access()?;
     let dir = directory()?;
@@ -138,10 +138,10 @@ fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],r
     let pending = Pending { request: path(&dir, &id, "request"), decision: path(&dir, &id, "decision"),
         running: path(&dir, &id, "running"), stop: path(&dir, &id, "stop") };
     let request = Request { id, workspace: workspace.to_string_lossy().into_owned(), command: script.into(),
-        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: true, created: now()?, stdin_allowed, timeout_secs };
+        backend: backend.into(), output_dirs: output_dirs.to_vec(), review, approval_required: !automatic, created: now()?, stdin_allowed, timeout_secs };
     publish(&pending.request, &request)?;
     let start = Instant::now();
-    loop {
+    while !automatic {
         check_access()?;
         if start.elapsed() >= WAIT { return Err(invalid("NODE_APPROVAL_TIMEOUT: command was not approved on the workspace device")); }
         if let Some(decision) = read::<Decision>(&pending.decision)? {

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use lyra_protocol::workspace_manifest::RemoteRoot as Project;
 use serde::{Deserialize, Serialize};
 
-use super::{workspace_policy::WorkspaceProfile, node, remote_fs, remote_workspaces};
+use super::{workspace_policy::{WorkspaceProfile,Permissions,TerminalMode}, node, remote_fs, remote_workspaces};
 
 const MAX_PROJECTS: usize = 64;
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
@@ -33,6 +33,12 @@ struct Entry {
     identity: String,
     enabled: bool,
     native_checks: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    terminal_mode: Option<TerminalMode>,
+    #[serde(default="file_permission_default")]
+    file_write: bool,
+    #[serde(default="file_permission_default")]
+    file_delete: bool,
     // Existing graphs still require explicit opt-in; old registries permit it.
     #[serde(default = "parallel_default")]
     parallel_allowed: bool,
@@ -47,6 +53,14 @@ struct Entry {
     api_grants:BTreeSet<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     webui_work_grant:Option<String>,
+}
+
+fn file_permission_default()->bool{true}
+impl Entry {
+    fn permissions(&self)->Permissions {
+        let terminal=if self.native_checks { self.terminal_mode.unwrap_or(TerminalMode::AskUser) } else { TerminalMode::Disabled };
+        Permissions{terminal,file_write:self.file_write,file_delete:self.file_write&&self.file_delete}
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -202,6 +216,7 @@ impl Registry {
             if let Some(name) = name { entry.name = name; }
             entry.enabled = true;
             entry.native_checks = native_checks;
+            if !native_checks { entry.terminal_mode=None; }
             Ok(entry.id.clone())
         } else {
             if self.entries.iter().any(|entry| overlap(&entry.root, &root)) {
@@ -211,7 +226,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, enabled: true, native_checks, terminal_mode:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
             Ok(id)
         }
     }
@@ -227,7 +242,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
-            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"file_write":entry.permissions().file_write,"file_delete":entry.permissions().file_delete, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -245,7 +260,7 @@ impl Registry {
                 id: entry.id.clone(), name: entry.name.clone(),
                 root: root.to_str().ok_or_else(|| invalid("Workspace path is not UTF-8"))?.to_owned(),
             },
-            profile: WorkspaceProfile { root, native_checks: entry.native_checks },
+            profile: WorkspaceProfile { root, permissions:entry.permissions() },
             guard,
             worker_nodes:entry.worker_nodes.clone(),
         })
@@ -310,7 +325,7 @@ impl Live {
         Ok((super::node_access::Admission::capture_optional()?,self.updates.subscribe()))
     }
 
-    pub(super) fn compute_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root,bool)>{
+    pub(super) fn compute_work_access(&self,project:&str,node:&str)->io::Result<(super::node_access::Admission,PathBuf,remote_fs::Root,Permissions)>{
         let local=self.local.lock().expect("local projects");
         if !valid_node_id(node)||!local.registry.entries.iter().any(|e|e.id==project&&e.enabled&&e.worker_nodes.contains(node)){
             return Err(invalid("Compute is not authorized for this project"))
@@ -321,7 +336,16 @@ impl Live {
         let root=entry.profile.root.clone();
         let guard=entry.guard.duplicate(&root)?;
         admission.check()?;
-        Ok((admission,root,guard,entry.profile.native_checks))
+        Ok((admission,root,guard,entry.profile.permissions))
+    }
+
+    /// Read file permissions under the same registry lock as owner changes.
+    pub(super) fn permissions_for(&self,project:&str,admission:&super::node_access::Admission)->io::Result<Permissions>{
+        let _local=self.local.lock().expect("local projects");
+        admission.check()?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        admission.check()?;Ok(entry.profile.permissions)
     }
 
     /// API data egress is a distinct owner grant, never inherited from a PC
@@ -485,15 +509,20 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool)->io::Result<()>{
+    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>)->io::Result<()>{
         let name=name.trim();
         if name.is_empty()||name.chars().count()>120||name.chars().any(char::is_control){return Err(invalid("Invalid project name"))}
         let mut local=self.local.lock().expect("local projects");
         let mut next=local.registry.clone();
         let entry=next.entries.iter_mut().find(|e|e.id==id&&e.enabled).ok_or_else(||invalid("Unknown or disabled project"))?;
-        if entry.name==name&&entry.native_checks==native_checks{return Ok(())}
+        let previous=entry.permissions();
+        let mode=terminal_mode.unwrap_or(if native_checks { if entry.native_checks { previous.terminal } else { TerminalMode::AskUser } } else { TerminalMode::Disabled });
+        if native_checks!=mode.available()||matches!(mode,TerminalMode::FullAccess|TerminalMode::AskOrchestrator){return Err(invalid("Requested terminal mode is not available"))}
+        let write=file_write.unwrap_or(entry.file_write);
+        let delete=write&&file_delete.unwrap_or(entry.file_delete);
+        if entry.name==name&&previous==(Permissions{terminal:mode,file_write:write,file_delete:delete}){return Ok(())}
         self.check_approved(id)?;
-        entry.name=name.into();entry.native_checks=native_checks;
+        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.file_write=write;entry.file_delete=delete;
         let project=Registry::approve(entry)?;
         // Compare with the original pinned root, not merely a path.
         let current=self.updates.borrow();
@@ -725,6 +754,12 @@ impl Live {
 #[cfg(test)]
 mod hub_policy_tests {
     use super::*;
+    #[test]fn legacy_projects_keep_existing_permissions(){
+        let mut e:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":true})).unwrap();
+        assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_write:true,file_delete:true});
+        e.native_checks=false;assert_eq!(e.permissions().terminal,TerminalMode::Disabled);
+        e.file_write=false;assert!(!e.permissions().file_delete);
+    }
     #[test]
     fn new_project_defaults_are_explicit_node_snapshots(){
         let mut entry:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":false})).unwrap();

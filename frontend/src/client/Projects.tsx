@@ -3,7 +3,7 @@ import {useEffect,useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
 import {Dialog} from '../components/Dialog';
-import type {Status,Project,ProjectApproval,CommandApproval} from './types';
+import type {Status,Project,ProjectApproval,CommandApproval,TerminalMode} from './types';
 
 export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
  const action=useClientAction('projects');
@@ -40,22 +40,35 @@ export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreate
 
 export function ProjectSettingsDialog({status,project,onClose}:{status:Status;project:Project;onClose():void}){
  const action=useClientAction('projects');
- const [name,setName]=useState(project.name),[checks,setChecks]=useState(project.native_checks);
+ const [name,setName]=useState(project.name);
+ const originalMode=project.terminal_mode??(project.native_checks?'ask_user':'disabled');
+ const [terminalMode,setTerminalMode]=useState<TerminalMode>(originalMode);
+ const [fileWrite,setFileWrite]=useState(project.file_write??true),[fileDelete,setFileDelete]=useState(project.file_delete??true);
+ const settingsChanged=name.trim()!==project.name||terminalMode!==originalMode||fileWrite!==(project.file_write??true)||(fileWrite&&fileDelete)!==(project.file_delete??true);
  const [drafts,setDrafts]=useState<Record<string,string>>({});
  const busy=action.pending;
  const unsettled=!!status.client_queue?.some(b=>b.client_project_id===project.id&&b.tasks.some(t=>['queued','running','attention','unknown'].includes(t.status)));
  const nodes=status.execution_nodes??[];
  const editable=project.enabled&&!project.issue;
- const dirty=name.trim()!==project.name||checks!==project.native_checks||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
+ const dirty=settingsChanged||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
  function close(){if(!dirty||window.confirm('Закрыть без сохранения изменений?'))onClose();}
  return <Dialog title="Настройки проекта" busy={busy} onClose={close} className="client-project-settings">
   <label>Название<input value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
   <div><span className="secondary">Рабочая папка</span><code className="client-code">{project.root}</code></div>
   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   {editable&&<>
-   <Switch label="Команды для проверки проекта" checked={checks} disabled={busy} onChange={setChecks}/>
-   <p className="secondary">Например, проверка синтаксиса или тесты. Каждый запуск нужно подтвердить вручную. Команды выполняются на этом устройстве в песочнице, без сети и изменений файлов проекта.</p>
-   <button className="unload" disabled={busy||!name.trim()||(name.trim()===project.name&&checks===project.native_checks)} onClick={async()=>{if(!await confirmAction('Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:checks});}}>Сохранить параметры</button>
+   <h3>Терминал и права на файлы</h3>
+   <label>Доступ к терминалу<select value={terminalMode} disabled={busy} onChange={e=>setTerminalMode(e.target.value as TerminalMode)}>
+    <option value="disabled">Запрещён</option><option value="ask_user" disabled={!status.native_checks_available}>Спрашивать пользователя</option>
+    <option value="ask_orchestrator" disabled>Спрашивать оркестратора (ещё недоступно)</option>
+    <option value="sandbox" disabled={!status.native_checks_available}>Автоматически в песочнице</option>
+    <option value="full_access" disabled>Полный доступ (заблокирован)</option>
+   </select></label>
+   <p className="secondary">Терминал работает на Client, без сети, записи и удаления файлов проекта. Временная папка песочницы доступна для вывода. Интерактивный ввод требует отдельного подтверждения.</p>
+   <Switch label="Запись и изменение файлов" checked={fileWrite} disabled={busy} onChange={value=>{setFileWrite(value);if(!value)setFileDelete(false);}}/>
+   <Switch label="Удаление файлов" checked={fileWrite&&fileDelete} disabled={busy||!fileWrite} onChange={setFileDelete}/>
+   <p className="secondary">Права относятся к защищённым файловым инструментам всех исполнителей. При любой блокировке сторонние MCP-вызовы отключаются. Разрешение записи всё равно позволяет заменить содержимое файла — это не защита от потери данных.</p>
+   <button className="unload" disabled={busy||!name.trim()||!settingsChanged} onClick={async()=>{if(!await confirmAction('Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_write:fileWrite,file_delete:fileWrite&&fileDelete});}}>Сохранить параметры</button>
    <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
    <label>Стратегия оркестрации<select value={project.orchestration_strategy??'balanced'} disabled={busy} onChange={e=>void action.perform('/local/project-orchestration',{client_project_id:project.id,strategy:e.target.value})}><option value="speed">Скорость</option><option value="balanced">Сбалансированная</option><option value="local_first">Приоритет Compute</option></select></label>
    <p className="secondary">{(project.orchestration_strategy??'balanced')==='speed'?'Минимум времени до готового результата. Только полезные параллельные ветки.':project.orchestration_strategy==='local_first'?'Предпочитать подходящие локальные модели; внешние ноды — для сложных задач и полезного параллелизма.':'Распределять самостоятельные компоненты по сильным сторонам нод без лишних чатов и задержек.'} Настройка относится к новым планам оркестратора и не меняет права нод.</p>
