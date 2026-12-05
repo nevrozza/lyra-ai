@@ -21,8 +21,12 @@ pub(super) struct Permissions {
     pub(super) terminal: TerminalMode,
     pub(super) file_write: bool,
     pub(super) file_delete: bool,
+    pub(super) terminal_root_approved:bool,
 }
 impl Permissions {
+    pub(super) fn terminal_writable(self,review:bool)->bool{
+        self.terminal.available()&&!review&&self.file_write&&self.file_delete&&self.terminal_root_approved
+    }
     pub(super) fn permits(self, name:&str)->bool {
         match name {
             "write"|"edit"|"mkdir"|"prepare_write"=>self.file_write,
@@ -62,8 +66,16 @@ mod tests {
             assert!(serde_json::from_value::<TerminalMode>(serde_json::json!(value)).is_err());
         }
     }
+    #[test]fn terminal_root_scope_requires_all_grants_and_nonreview(){
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true};
+        assert!(p.terminal_writable(false));assert!(!p.terminal_writable(true));
+        p.file_delete=false;assert!(!p.terminal_writable(false));p.file_delete=true;
+        p.file_write=false;assert!(!p.terminal_writable(false));p.file_write=true;
+        p.terminal_root_approved=false;assert!(!p.terminal_writable(false));p.terminal_root_approved=true;
+        assert!(!p.without_terminal().terminal_writable(false));
+    }
     #[test]fn file_locks_are_independent_but_delete_requires_write(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true};
         assert!(p.permits("write"));assert!(!p.permits("delete"));assert!(!p.permits("call_mcp_tool"));
         p.file_write=false;p.file_delete=true;
         for tool in ["write","edit","mkdir","prepare_write","delete","call_mcp_tool"]{assert!(!p.permits(tool));}

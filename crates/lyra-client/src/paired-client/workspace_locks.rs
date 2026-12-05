@@ -32,10 +32,23 @@ pub(super) fn project_lease(id:&str,shared:bool)->io::Result<Arc<ProjectLease>>{
     acquire(PROJECTS.get_or_init(Registry::default),&crate::data_directory().join("projects").canonicalize()?,id,shared)
 }
 
+impl ProjectLease {
+    /// Caller holds native's exclusive write lock, so no guarded mutation
+    /// can acquire another claim until this native process is reaped.
+    pub(super) fn check_native_write_claims(&self,owned:&BTreeSet<PathBuf>)->io::Result<()>{
+        let files=self.files.lock().map_err(|_|unavailable())?;
+        if files.iter().any(|path|!owned.contains(path)){
+            return Err(busy("WORKSPACE_BUSY: another worker holds file reservations; use a read-only check or wait for that worker"));
+        }
+        Ok(())
+    }
+}
+
 // Claims are session-owned, never node-owned: reconnect cannot inherit them.
 pub(super) struct FileClaims{lease:Arc<ProjectLease>,owned:BTreeSet<PathBuf>}
 impl FileClaims{
     pub(super) fn new(lease:Arc<ProjectLease>)->Self{Self{lease,owned:BTreeSet::new()}}
+    pub(super) fn owned_paths(&self)->BTreeSet<PathBuf>{self.owned.clone()}
     pub(super) fn claim(&mut self,path:&Path)->io::Result<bool>{
         let key=lyra_workspace::path_key(path);
         if self.owned.contains(&key){return Ok(false)}
@@ -81,8 +94,11 @@ mod tests{
         assert!(x.claim(Path::new("src/A.rs")).unwrap());assert!(!x.claim(Path::new("src/A.rs")).unwrap());
         assert!(y.claim(Path::new("src/a.rs")).is_err());assert!(y.claim(Path::new("src/A.rs/child")).is_err());
         assert!(y.claim(Path::new("src/B.rs")).unwrap());assert!(y.check_directory(Path::new("src")).is_ok());
-        let check=a.native.write().unwrap();assert!(b.native.try_read().is_err());drop(check);
+        let check=a.native.write().unwrap();assert!(b.native.try_read().is_err());
+        assert!(a.check_native_write_claims(&x.owned_paths()).is_err());
+        drop(check);
         drop(x);assert!(y.claim(Path::new("src/A.rs")).unwrap());
+        let check=b.native.write().unwrap();assert!(b.check_native_write_claims(&y.owned_paths()).is_ok());drop(check);
         drop(y);drop(a);drop(b);
         assert!(acquire(&other,d.path(),&id,false).is_ok());
     }
