@@ -295,6 +295,13 @@ mod tests{
         let run=run.unwrap();
         assert!(c.ensure_archive_idle(&p).is_err());
         assert!(c.delete_history(&p,&BTreeSet::from([id.clone()]),false).is_err());
+        let independent="d".repeat(32);
+        c.create(&p,&independent,"Independent").unwrap();
+        let selection=BTreeSet::from([independent.clone()]);
+        c.ensure_archive_selection_idle(&p,&selection,false).unwrap();
+        c.delete_history(&p,&selection,false).unwrap();
+        assert!(c.read(&p,Some(&independent)).is_err());
+        assert!(c.ensure_archive_idle(&p).is_err());
         let mut out=Output::default();out.text="Answer".into();out.finish_reason=Some("stop".into());
         c.finish(&run,Ok(out),false).unwrap();
         c.ensure_archive_idle(&p).unwrap();
