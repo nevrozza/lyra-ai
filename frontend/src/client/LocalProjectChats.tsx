@@ -60,7 +60,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const [knownProjects,setKnownProjects]=useState<Status['projects']>(status?.projects??[]);
  useEffect(()=>{if(status)setKnownProjects(status.projects);},[status?.projects]);
  const allProjects=status?.projects??knownProjects;
- const activeProject=allProjects.find(p=>p.enabled&&p.id===projectId)?.id??allProjects.find(p=>p.enabled)?.id;
+ const activeProject=allProjects.find(p=>p.enabled&&p.id===projectId)?.id??newestFirst(allProjects).find(p=>p.enabled)?.id;
  const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||p.id===activeProject||tree&&p.enabled),refetchInterval:visible&&(archiveView||p.id===activeProject||tree&&p.enabled)?2000:false as const,staleTime:0,retry:false}))});
  const summary=(p:string)=>treeQueries[allProjects.findIndex(row=>row.id===p)];
  function visibleRows(p:Status['projects'][number],result:ChatView|undefined){
