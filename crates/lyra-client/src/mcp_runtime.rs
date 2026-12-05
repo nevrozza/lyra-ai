@@ -18,7 +18,7 @@ struct State{epoch:u64,servers:BTreeMap<String,Verified>}
 #[derive(Default)]
 pub(super) struct Broker{state:Mutex<State>,operation:Mutex<()>}
 fn load(store:&Store)->io::Result<mcp_settings::Config>{
-    tokio::runtime::Handle::current().block_on(store.load())
+    store.load_blocking()
 }
 fn server_name(name:&str)->bool{
     !name.is_empty()&&name.len()<=128&&name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
@@ -148,6 +148,23 @@ impl Run{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[tokio::test]
+    async fn catalog_is_safe_inside_pi_reactor(){
+        tokio::task::spawn_blocking(||{
+            let dir=tempfile::tempdir().unwrap();
+            let store=Store::new(dir.path().join("mcp.json"));
+            let broker=Broker::default();
+            let run=broker.snapshot(&store).unwrap();
+            // The exact production boundary: synchronous guarded tool inside
+            // Handle::block_on on a blocking worker, not a Tokio worker.
+            tokio::runtime::Handle::current().block_on(async{
+                let result=run.catalog(&broker,&store).unwrap();
+                assert_eq!(result["servers"],json!([]));
+                std::fs::write(dir.path().join("mcp.json"),b"invalid").unwrap();
+                assert!(run.catalog(&broker,&store).is_err());
+            });
+        }).await.unwrap();
+    }
     #[test]fn exposure_uses_exact_override_and_disabled_denies_all(){
         let mut server:Server=serde_json::from_value(json!({"command":"test","exposure":"hidden","toolExposure":{"visible":"direct"}})).unwrap();
         assert!(exposed(&server,"visible"));assert!(!exposed(&server,"other"));
