@@ -160,7 +160,7 @@ fn relay_api(profile:Profile,model:&str,body:Value,check:&dyn Fn()->io::Result<(
             ("responses",body)
         },
     };
-    let mut reader=api_stream::open_sse_retry(&format!("{}/{path}",profile.base_url),&profile.api_key,body,stop,check)?;
+    let mut reader=api_stream::open_sse_retry(&format!("{}/{path}",profile.base_url),&profile.api_key,body,stop,check).map_err(|error|{api_stream::observe_rate_limit(&profile.node_id(),&error);error})?;
     check()?;
     consume(&mut reader)?;
     check()
