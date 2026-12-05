@@ -1208,7 +1208,13 @@ mod tests{
         use lyra_workspace::mcp_settings::Server;
         use super::super::task_queue::{Queue,ChatSend};
         tokio::task::spawn_blocking(||{
-            let fixture=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/tests/fixtures/godot-visual-contract.mjs").canonicalize().unwrap();
+            // Do not pass Windows canonicalize() verbatim \\?\ paths to
+            // Node's ESM CLI. Resolve from the known workspace instead.
+            let fixture=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("frontend/tests/fixtures/godot-visual-contract.mjs");
+            assert!(fixture.is_file());
+            let probe=std::process::Command::new("node").arg("--experimental-strip-types").arg(&fixture).arg("probe").output().unwrap();
+            assert!(probe.status.success(),"MCP fixture startup failed: {}",String::from_utf8_lossy(&probe.stderr));
+            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(),"ready");
             let server:Server=serde_json::from_value(json!({"command":"node","args":["--experimental-strip-types",fixture.to_str().unwrap(),"server"],"timeout":15})).unwrap();
             let mut connection=Connection::open(&server,deadline(&server),&||false).unwrap();
             let tools=connection.tools(deadline(&server),&||false).unwrap();

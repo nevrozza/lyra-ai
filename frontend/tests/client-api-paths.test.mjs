@@ -78,3 +78,12 @@ test('orchestrator attachment endpoints are exact owner POST paths',()=>{
   assert.equal(clientPathAllowed(path+'?id=x',true),false);
  }
 });
+
+test('ComfyUI diagnostics use only exact owner endpoints',()=>{
+ assert.equal(clientPathAllowed('/local/settings/comfyui',false),true);
+ assert.equal(clientPathAllowed('/local/settings/comfyui',true),true);
+ assert.equal(clientPathAllowed('/local/settings/comfyui/probe',true),true);
+ assert.equal(clientPathAllowed('/local/settings/comfyui/probe',false),false);
+ assert.equal(clientPathAllowed('/local/settings/comfyui/prompt',true),false);
+ assert.equal(clientPathAllowed('/local/settings/comfyui?port=8188',false),false);
+});

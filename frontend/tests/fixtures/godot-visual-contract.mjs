@@ -15,7 +15,9 @@ const pixels=Uint8Array.from([
 const frame=new photon.PhotonImage(pixels,4,3);
 const encoded=Buffer.from(frame.get_bytes()).toString('base64');
 frame.free();
-if(process.argv[2]==='server'){
+if(process.argv[2]==='probe'){
+ process.stdout.write('ready');
+}else if(process.argv[2]==='server'){
  const input=createInterface({input:process.stdin,crlfDelay:Infinity});
  let captures=0;
  for await(const line of input){
