@@ -22,3 +22,8 @@ export function projectTreeState(states:readonly string[],expanded=false):'busy'
  if(states.includes('queued'))return '';
  return states.includes('completed')?'done':'';
 }
+
+/** Persisted lists arrive in insertion order. Reverse a copy only for newest-first tree levels. */
+export function newestFirst<T>(rows:readonly T[]):T[]{
+ return [...rows].reverse();
+}
