@@ -184,9 +184,7 @@ impl Runtime {
         #[cfg(any(target_os="linux",target_os="macos"))]
         let publication=prepared.as_ref().and_then(|p|p.bridge.as_ref()).map(|b|b.endpoint());
         let worker = tokio::spawn(async move {
-            // Keep the native sandbox scratch directory alive until cleanup.
-            let _prepared = prepared;
-            supervise(launch, state_for_worker, stop_rx, input_rx, deadline).await;
+            supervise(launch, prepared, state_for_worker, stop_rx, input_rx, deadline).await;
         });
         self.sessions.insert(id, Session {
             state, logs, stop, stdin: allow_stdin.then_some(input), worker,
@@ -348,7 +346,7 @@ async fn feed(mut stdin: Option<ChildStdin>, mut rx: mpsc::Receiver<Option<Vec<u
 }
 
 async fn supervise(
-    launch: Launch, state: Arc<Mutex<Snapshot>>, mut stop: watch::Receiver<bool>,
+    launch: Launch, prepared: Option<sandbox::Prepared>, state: Arc<Mutex<Snapshot>>, mut stop: watch::Receiver<bool>,
     input: mpsc::Receiver<Option<Vec<u8>>>, deadline: Duration,
 ) {
     let Launch { mut child, tree, logs: _logs, stdout, stderr } = launch;
@@ -418,6 +416,11 @@ async fn supervise(
             },
         }
     }
+    // A settled snapshot is also a resource-lifetime barrier. Close and
+    // join the bridge/proxy and release native scratch before publishing it.
+    // Previously poll() could observe Stopped while Prepared still owned
+    // a listening socket. Keep the process tree and log drain ordering.
+    drop(prepared);
     if let Ok(mut snapshot) = state.lock() {
         snapshot.status = status;
         snapshot.exit_code = exit_code;
@@ -853,10 +856,15 @@ with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
         outside_listener.set_nonblocking(true).unwrap();tcp.set_nonblocking(true).unwrap();
         assert!(matches!(outside_listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
         assert!(matches!(tcp.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        let endpoint=runtime.session(id).unwrap().publication.clone().unwrap();
         runtime.stop(id).unwrap();assert_eq!(finished(&runtime,id).await.status,Status::Stopped);
         assert!(runtime.published_address(id).is_none());
+        assert!(!endpoint.alive.load(std::sync::atomic::Ordering::Acquire),
+            "terminal settled while the actual bridge worker was still alive");
+        assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err(),
+            "published port {addr} still accepts connections after terminal settlement");
         runtime.shutdown().await;
-        assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err());
+        assert!(!endpoint.alive.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[cfg(target_os="linux")]
@@ -944,10 +952,15 @@ PY"#;
                 assert_eq!(reply,[b"reply:".as_slice(),message].concat());
             }
         }).await.unwrap();
+        let endpoint=runtime.session(id).unwrap().publication.clone().unwrap();
         runtime.stop(id).unwrap();assert_eq!(finished(&runtime,id).await.status,Status::Stopped);
         assert!(runtime.published_address(id).is_none());
+        assert!(!endpoint.alive.load(std::sync::atomic::Ordering::Acquire),
+            "terminal settled while the actual bridge worker was still alive");
+        assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err(),
+            "published port {addr} still accepts connections after terminal settlement");
         runtime.shutdown().await;
-        assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err());
+        assert!(!endpoint.alive.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[cfg(target_os="linux")]
