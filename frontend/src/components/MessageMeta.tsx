@@ -1,4 +1,4 @@
-import {useState,useEffect,useRef,createContext,useContext} from 'react';
+import {useState,useEffect,useRef,createContext,useContext,useId,type ReactNode} from 'react';
 import type {Message} from '../api/types';
 export function CopyAction({text,label='Копировать'}:{text:string;label?:string}){
   const [status,setStatus]=useState(''),timer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
@@ -32,3 +32,16 @@ export function useHistoryDisclosure(id:string,initial?:boolean){
 }
 
 export function formatExecutionDuration(ms:number){const s=Math.floor(ms/1000);return ms<1000?Math.round(ms)+' мс':s<60?s+' с':s<3600?Math.floor(s/60)+' мин '+s%60+' с':Math.floor(s/3600)+' ч '+Math.floor(s%3600/60)+' мин '+s%60+' с';}
+
+/** Bounded, animated disclosure shared by streaming and saved reasoning. */
+export function ThinkingDisclosure({label,open,onOpenChange,children}:{label:string;open:boolean;onOpenChange(next:boolean):void;children:ReactNode}){
+ const id=useId();
+ return <div className="project-thinking" data-open={open}>
+  <button type="button" className="project-thinking-toggle" aria-expanded={open} aria-controls={id} onClick={()=>onOpenChange(!open)} title={open?'Свернуть размышления':'Раскрыть размышления'}>
+   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg><span>{label}</span>
+  </button>
+  <div id={id} className="project-thinking-disclosure" aria-hidden={!open} inert={!open}>
+   <div className="project-thinking-clip"><div className="project-thinking-scroll" tabIndex={open?0:-1} role="region" aria-label={label}>{children}</div></div>
+  </div>
+ </div>;
+}

@@ -3,13 +3,13 @@ import {modelLabel} from '../state/model-label';
 import type {Message,Delegation} from '../api/types';
 import {Markdown} from './Markdown';
 import {activityOpen} from '../state/history-layout';
-import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
+import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure,ThinkingDisclosure} from './MessageMeta';
 import {SavedTool,LiveToolPreview} from './ToolDetails';
 type LiveTool=NonNullable<Delegation['live_tools']>[number];
 
 const Thinking=memo(function Thinking({message,id,labels}:{message:Message;id:string;labels?:Record<string,string>}){
   const [open,setOpen]=useHistoryDisclosure(id,false);
-  return <details className="project-thinking" open={open} onToggle={e=>setOpen(e.currentTarget.open)}><summary>{message.model?'Размышления · '+modelLabel(message.model,labels):'Размышления модели'}</summary>{open&&<><p>{message.thinking}</p>{!message.text?.trim()&&<MessageUsage message={message}/>}</>}</details>;
+  return <ThinkingDisclosure label={message.model?'Размышления · '+modelLabel(message.model,labels):'Размышления модели'} open={!!open} onOpenChange={setOpen}><p>{message.thinking}</p>{!message.text?.trim()&&<MessageUsage message={message}/>}</ThinkingDisclosure>;
 });
 export const Activity=memo(function Activity({id,entries,working,labels,liveTools}:{id:string;entries:Message[];working:boolean;labels?:Record<string,string>;liveTools?:Record<string,LiveTool>}){
   const [manual,setManual]=useHistoryDisclosure(id);
