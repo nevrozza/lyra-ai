@@ -32,13 +32,14 @@ function ImageCard({asset,scope,index}:{asset:WorkImageAsset;scope:WorkImageScop
  </div>;
 }
 
-export function WorkImages({scope,assets,omitted}:{scope:WorkImageScope;assets:WorkImageAsset[];omitted?:boolean}){
+export function WorkImages({scope,assets,omitted,modelOmitted}:{scope:WorkImageScope;assets:WorkImageAsset[];omitted?:boolean;modelOmitted?:number}){
  const [page,setPage]=useState(0);
  const last=Math.max(0,Math.ceil(assets.length/PAGE_SIZE)-1);
  const current=Math.min(page,last);
  return <section aria-label="Изображения результата">
   <div className="work-image-grid">{assets.slice(current*PAGE_SIZE,(current+1)*PAGE_SIZE).map((asset,i)=><ImageCard key={scope.project_id+':'+scope.task_id+':'+(current*PAGE_SIZE+i)+':'+asset.id} asset={asset} scope={scope} index={current*PAGE_SIZE+i+1}/>)}</div>
   {last>0&&<div className="terminal-archive-controls"><button type="button" disabled={current===0} onClick={()=>setPage(current-1)}>Назад</button><span className="secondary">{current+1} / {last+1}</span><button type="button" disabled={current===last} onClick={()=>setPage(current+1)}>Далее</button></div>}
+  {!!modelOmitted&&<p className="tool-code-note">Не передано модели из-за размера: {modelOmitted}. Модель не видела эти изображения.</p>}
   {omitted&&<p className="tool-code-note">Часть изображений не удалось сохранить. Результат инструмента не запускался повторно.</p>}
  </section>;
 }

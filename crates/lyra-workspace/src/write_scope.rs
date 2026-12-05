@@ -129,6 +129,16 @@ impl Mutation {
 }
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
+/// Read-only media intake; does not increase guarded text or mutation limits.
+pub const SCOPED_IMAGE_FILE_LIMIT:usize=32*1024*1024;
+fn image_mime(bytes:&[u8])->Option<&'static str>{
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+            else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { Some("image/jpeg") }
+            else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { Some("image/gif") }
+            else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { Some("image/webp") }
+            else { None }
+}
+
 const READ_LIMIT: usize = 48 * 1024;
 // Client Pi has a 2 MiB per-result transport bound. Keep a separate,
 // smaller text and JSON budget for scoped worker reads.
@@ -213,7 +223,11 @@ impl FileVersions {
     /// Keep the existing local read semantics unchanged for Pi skills/context.
     pub fn read_scoped(&mut self, root: &crate::remote_fs::Root, request: &str) -> io::Result<serde_json::Value> {
         let input: ReadRequest = serde_json::from_str(request)?;
-        let (target, bytes) = root.read(&input.path, FILE_LIMIT as u64)?;
+        let limit=if input.for_delete{FILE_LIMIT}else{SCOPED_IMAGE_FILE_LIMIT};
+        let (target, bytes) = root.read(&input.path, limit as u64)?;
+        if bytes.len()>FILE_LIMIT&&image_mime(&bytes).is_none(){
+            return Err(reject_edit("FILE_TOO_LARGE","Non-image file exceeds the 4 MiB guarded file limit."))
+        }
         if input.for_delete {
             let size=bytes.len();
             let key=crate::path_key(&target);
@@ -240,11 +254,7 @@ impl FileVersions {
         let key = crate::path_key(target);
         let old_full = self.seen.get(&key).is_some_and(|old| old.full && old.bytes == bytes);
         // Keep ordinary image reads available; file edits themselves remain text-only.
-        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
-            else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { Some("image/jpeg") }
-            else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { Some("image/gif") }
-            else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { Some("image/webp") }
-            else { None };
+        let mime = image_mime(&bytes);
         if let Some(mime) = mime {
             return Ok(serde_json::json!({"image": STANDARD.encode(&bytes), "mime": mime}));
         }
@@ -662,6 +672,24 @@ mod tests {
         assert!(v.preflight_scoped(&root, a, "replace").is_err());
     }
 
+    #[test]
+    fn large_scoped_images_are_read_only_and_non_image_limit_is_unchanged() {
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().canonicalize().unwrap();
+        let root=crate::remote_fs::Root::capture(&path).unwrap();
+        let mut bytes=b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(FILE_LIMIT+1,0);
+        fs::write(path.join("frame.png"),&bytes).unwrap();
+        fs::write(path.join("large.txt"),vec![b'a';FILE_LIMIT+1]).unwrap();
+        let mut versions=FileVersions::default();
+        let image=versions.read_scoped(&root,r#"{"path":"frame.png"}"#).unwrap();
+        assert_eq!(image["mime"],"image/png");
+        assert!(image["image"].as_str().unwrap().len()>FILE_LIMIT);
+        assert!(versions.preflight_scoped(&root,Path::new("frame.png"),"replace").is_err());
+        assert!(versions.read_scoped(&root,r#"{"path":"frame.png","for_delete":true}"#).is_err());
+        let error=versions.read_scoped(&root,r#"{"path":"large.txt"}"#).unwrap_err();
+        assert_eq!(recoverable_edit_code(&error),Some("FILE_TOO_LARGE"));
+    }
     #[test]
     fn oversized_scoped_json_does_not_authorize_unseen_edits_and_can_retry() {
         let temp = tempfile::tempdir().unwrap();

@@ -129,6 +129,7 @@ pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static 
 pub(super) struct Capture{
     pub assets:Vec<ImageAsset>,
     pub omitted:bool,
+    pub model_omitted:usize,
 }
 
 /// Accept only the exact post-admission read/MCP envelope produced by
@@ -156,6 +157,72 @@ pub(super) fn capture(base:Option<&Path>,project:&str,name:&str,result:&Value)->
         }
     }
     out
+}
+
+
+const MODEL_RESULT_BUDGET:usize=1536*1024;
+const MODEL_METADATA_HEADROOM:usize=8192;
+
+/// Capture original bytes before trimming the private Pi RPC. This is not
+/// image resizing: oversized images remain available to the owner, and
+/// the model is explicitly told that it has not received their pixels.
+pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,result:&mut Value)->io::Result<Capture>{
+    use serde_json::json;
+    if result["ok"]!=true||!matches!(name,"read"|"call_mcp_tool"){return Ok(Capture::default())}
+    let mut captured=capture(base,project,name,result);
+    if name=="read"{
+        if result["image"].as_str().is_some_and(|data|data.len()>MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM){
+            let fields=result.as_object_mut().expect("guarded image result");
+            if let Some(asset)=captured.assets.first(){fields.insert("image_asset_id".into(),json!(&asset.id));}
+            captured.model_omitted=1;
+            fields.remove("image");
+            fields.remove("mime");
+            fields.insert("image_omitted_from_model".into(),json!(true));
+            fields.insert("text".into(),json!(if captured.assets.is_empty(){
+                "Image exceeds the model transport budget; original could not be saved in Work. Use a smaller authorized image if needed."
+            }else{
+                "Original image saved in Work, but its pixels exceed the model transport budget and were not delivered. Use a smaller authorized preview if needed. Do not claim to have seen the image."
+            }));
+        }
+        return Ok(captured)
+    }
+    let Some(payload)=result.get_mut("result").and_then(Value::as_object_mut)else{return Ok(captured)};
+    // Remove image bytes before sizing the textual envelope. Keep the
+    // order of admitted images; never convert their base64 into model text.
+    let images=payload.remove("images").and_then(|v|match v{Value::Array(a)=>Some(a),_=>None}).unwrap_or_default();
+    let original_count=images.len();
+    let base_size=serde_json::to_vec(&result)?.len();
+    if base_size>MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM{
+        let error=result["result"]["is_error"].clone();
+        let server=result["server"].clone();
+        let tool=result["name"].clone();
+        *result=json!({"ok":true,"server":server,"name":tool,"result":{"is_error":error,"result_omitted":true,
+            "note":"MCP call completed; non-image result exceeded the model transport budget. Do not replay."}});
+    }
+    let mut remaining=(MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM).saturating_sub(serde_json::to_vec(&result)?.len());
+    let mut delivered=Vec::new();
+    for image in images{
+        let Some(data)=image["data"].as_str()else{continue};
+        // The MCP normalizer admits only base64 and the four raster MIME
+        // types; its serialized overhead is safely below this allowance.
+        let cost=data.len().saturating_add(256);
+        if delivered.len()>=MAX_RESULT_IMAGES||cost>remaining{continue}
+        remaining-=cost;
+        delivered.push(image);
+    }
+    let omitted=original_count-delivered.len();
+    let payload=result["result"].as_object_mut().expect("normalized MCP result");
+    payload.insert("images".into(),json!(delivered));
+    captured.model_omitted=omitted;
+    if omitted>0{
+        payload.insert("images_omitted_from_model".into(),json!(omitted));
+        payload.insert("image_delivery_note".into(),json!(if captured.omitted{
+            "Some images exceeded the model transport budget or could not be stored. Undelivered pixels were not seen. Do not replay this MCP call."
+        }else{
+            "Originals are saved in Work; some images exceeded the model transport budget. Undelivered pixels were not seen. Do not replay this MCP call."
+        }));
+    }
+    Ok(captured)
 }
 
 #[cfg(test)]
@@ -197,6 +264,46 @@ mod tests{
         assert_eq!(capture.assets.len(),1);
         assert!(capture.omitted);
         assert_eq!(result["result"]["images"][0]["data"],PNG);
+    }
+    #[test]
+    fn large_original_is_saved_before_model_budget_is_applied(){
+        let base=tempfile::tempdir().unwrap();
+        let mut bytes=STANDARD.decode(PNG).unwrap();
+        bytes.resize(2*1024*1024,0);
+        let encoded=STANDARD.encode(&bytes);
+        let mut result=json!({"ok":true,"image":encoded,"mime":"image/png"});
+        let capture=prepare_visual_result(Some(base.path()),PROJECT,"read",&mut result).unwrap();
+        assert_eq!(capture.assets.len(),1);
+        assert!(result["image"].is_null());
+        assert_eq!(result["image_omitted_from_model"],true);
+        assert_eq!(capture.model_omitted,1);
+        assert!(result["text"].as_str().unwrap().contains("not delivered"));
+        assert_eq!(read_asset(base.path(),PROJECT,&capture.assets[0].id).unwrap().1,bytes);
+    }
+    #[test]
+    fn mcp_large_and_small_images_keep_originals_and_deliver_only_fitting_pixels(){
+        let base=tempfile::tempdir().unwrap();
+        let mut bytes=STANDARD.decode(PNG).unwrap();
+        bytes.resize(2*1024*1024,0);
+        let mut result=json!({"ok":true,"server":"godot","name":"capture","result":{"is_error":false,"text":["frame"],"images":[
+            {"mimeType":"image/png","data":STANDARD.encode(&bytes)},{"mimeType":"image/png","data":PNG}
+        ]}});
+        let capture=prepare_visual_result(Some(base.path()),PROJECT,"call_mcp_tool",&mut result).unwrap();
+        assert_eq!(capture.assets.len(),2);
+        assert_eq!(result["result"]["images"].as_array().unwrap().len(),1);
+        assert_eq!(result["result"]["images"][0]["data"],PNG);
+        assert_eq!(result["result"]["images_omitted_from_model"],1);
+        assert_eq!(capture.model_omitted,1);
+        assert_eq!(result["result"]["text"],json!(["frame"]));
+        assert!(serde_json::to_vec(&result).unwrap().len()<MODEL_RESULT_BUDGET);
+    }
+    #[test]
+    fn oversized_mcp_text_is_bounded_without_replaying(){
+        let mut result=json!({"ok":true,"server":"test","name":"read","result":{"is_error":false,"text":["x".repeat(2*1024*1024)],"images":[]}});
+        prepare_visual_result(None,PROJECT,"call_mcp_tool",&mut result).unwrap();
+        assert_eq!(result["ok"],true);
+        assert_eq!(result["result"]["result_omitted"],true);
+        assert!(serde_json::to_vec(&result).unwrap().len()<MODEL_RESULT_BUDGET);
     }
     #[test]
     fn owner_asset_read_checks_scope_identity_and_integrity(){

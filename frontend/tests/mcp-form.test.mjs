@@ -17,6 +17,6 @@ test('MCP access and per-server limits round trip without dropping settings',()=
  assert.deepEqual(buildServer(readFields(source)),source);
  assert.throws(()=>buildServer({...readFields(source),maxArgsKib:'17'}));
  assert.throws(()=>buildServer({...readFields(source),maxCalls:'0'}));
- assert.equal(buildServer({...readFields(source),maxResultKib:'1536'}).maxResultKib,1536);
- assert.throws(()=>buildServer({...readFields(source),maxResultKib:'1537'}));
+ assert.equal(buildServer({...readFields(source),maxResultKib:'49152'}).maxResultKib,49152);
+ assert.throws(()=>buildServer({...readFields(source),maxResultKib:'49153'}));
 });

@@ -8,16 +8,16 @@ use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,P
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
 const GUARDED_RESULT_LIMIT:usize=lyra_workspace::write_scope::SCOPED_READ_RESULT_LIMIT;
 
-// Leave room for the outer Pi RPC envelope under its 2 MiB result cap.
-// Larger originals will need an out-of-band media transport or preview.
-const GUARDED_IMAGE_INLINE_LIMIT:usize=1536*1024;
+// Admit the original only into the Client. Pi's separate inline budget
+// is enforced after the original is captured in the media store.
+const GUARDED_IMAGE_INTAKE_LIMIT:usize=lyra_workspace::write_scope::SCOPED_IMAGE_FILE_LIMIT.div_ceil(3)*4;
 fn guarded_image_result(value:Value)->Value{
     let valid=value["image"].as_str().zip(value["mime"].as_str())
-        .is_some_and(|(data,mime)|!data.is_empty()&&data.len()<=GUARDED_IMAGE_INLINE_LIMIT
+        .is_some_and(|(data,mime)|!data.is_empty()&&data.len()<=GUARDED_IMAGE_INTAKE_LIMIT
             &&matches!(mime,"image/png"|"image/jpeg"|"image/gif"|"image/webp"));
     if valid{json!({"ok":true,"result":value})}
     else{json!({"ok":false,"error":"IMAGE_RESULT_TOO_LARGE_OR_INVALID",
-        "message":"Image cannot fit in the current Pi inline transport. Use an authorized smaller preview or report the limitation.",
+        "message":"Image exceeds the Client intake limit or has an unsupported format.",
         "mutation_applied":false})}
 }
 
@@ -295,11 +295,11 @@ impl ProjectTools<'_,'_>{
         if let Err(error)=self.validate(&name,&args){
             return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false}))
         }
-        let result=self.execute(&name,args)?;
+        let mut result=self.execute(&name,args)?;
         if result["ok"]!=true{
             return Ok(json!({"ok":false,"error":result["error"],"message":result["message"].as_str().or_else(||result["error"].as_str()).unwrap_or("Guarded tool rejected"),"guidance":result["guidance"],"mutation_applied":result["mutation_applied"]}))
         }
-        let mut value=result.get("result").cloned().unwrap_or(result);
+        let mut value=match result.as_object_mut().and_then(|fields|fields.remove("result")){Some(value)=>value,None=>result};
         if !value.is_object(){value=json!({"result":value});}
         value["ok"]=json!(true);
         Ok(value)
@@ -443,7 +443,8 @@ mod tests{
         let result=guarded_image_result(image.clone());
         assert_eq!(result["ok"],true);
         assert_eq!(result["result"],image);
-        assert_eq!(guarded_image_result(json!({"image":"A".repeat(GUARDED_IMAGE_INLINE_LIMIT+1),"mime":"image/png"}))["ok"],false);
+        assert!(GUARDED_IMAGE_INTAKE_LIMIT>32*1024*1024);
+        assert_eq!(guarded_image_result(json!({"image":"A".repeat(2*1024*1024),"mime":"image/png"}))["ok"],true);
         assert_eq!(guarded_image_result(json!({"image":"AAAA","mime":"text/html"}))["ok"],false);
     }
     #[test]fn oversized_read_is_a_recoverable_tool_result(){

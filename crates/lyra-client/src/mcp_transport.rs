@@ -5,8 +5,8 @@ use lyra_workspace::{mcp_settings::Server,process_tree::Tree};
 use serde_json::{Value,json};
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,Command},runtime::Handle};
 const VERSION:&str="2025-03-26";
-// Leave room for JSON-RPC framing around a configured 1536 KiB result.
-const MAX_RESPONSE:usize=2*1024*1024;
+// Hard wire ceiling including JSON-RPC framing, independent of Pi.
+const MAX_RESPONSE:usize=lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024+1024*1024;
 const MAX_TOOLS:usize=512;
 const MAX_CATALOG:usize=1024*1024;
 fn error(s:&str)->io::Error{io::Error::other(s)}
@@ -303,8 +303,8 @@ pub(super) fn invoke_connected(connection:&mut Connection,expected:&Value,args:V
 fn inline_image(item:&Value,field:&str)->Option<Value>{
     let mime=item["mimeType"].as_str()?;
     let data=item[field].as_str()?;
-    if data.len()>lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024{return None}
-    lyra_protocol::client_link::valid_inline_image(&format!("data:{mime};base64,{data}"))
+    if data.len()>lyra_workspace::write_scope::SCOPED_IMAGE_FILE_LIMIT.div_ceil(3)*4{return None}
+    (matches!(mime,"image/png"|"image/jpeg"|"image/gif"|"image/webp")&&!data.is_empty()&&data.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'=')))
         .then(||json!({"mimeType":mime,"data":data}))
 }
 fn normalize_result(name:&str,result:&Value,limit:usize)->io::Result<Value>{
