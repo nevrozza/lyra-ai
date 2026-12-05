@@ -1080,10 +1080,10 @@ impl Queue {
     }
     pub(super) fn abandon_api(&self,id:&str,not_active:impl FnOnce(&str)->bool)->io::Result<()>{
         self.change(|d|{
-            for b in &mut d.batches{for (t,a) in b.tasks.iter_mut().zip(&b.input.tasks){
+            for b in &mut d.batches{for t in &mut b.tasks{
                 if t.id!=id{continue}
                 if !matches!(t.phase,Phase::Unknown|Phase::Attention){return Err(invalid("Only uncertain assignments may be abandoned after owner inspection"))}
-                if !not_active(&a.node_id){return Err(invalid("Client worker still active"))}
+                if !not_active(&t.id){return Err(invalid("Client worker still active"))}
                 t.phase=Phase::Failed;t.error=Some("Owner inspected the project and abandoned the uncertain assignment; changes were not rolled back".into());
                 return Ok(((),true))
             }}
@@ -1096,8 +1096,8 @@ impl Queue {
             if t.phase==Phase::Running{t.ui_tools=self.saved_previews(id);t.duration_ms=self.execution_duration(id);t.phase=Phase::Unknown;t.error=Some(error.into());Ok(((),true))}else{Ok(((),false))}
         })
     }
-    // The caller must hold an exclusive project lease throughout this operation
-    // and take its provider activity snapshot outside the queue lock.
+    // The caller must hold an exclusive project lease throughout this operation.
+    // Activity is checked by exact local assignment ID, not provider occupancy.
     // Recovery changes only the durable receipt; no worker is launched here.
     pub(super) fn resolve_message(&self,project:&str,chat:&str,request:&str,inspection:&str,not_active:impl FnOnce(&str)->bool)->io::Result<()>{
         let inspection=inspection.trim();
@@ -1118,7 +1118,7 @@ impl Queue {
             }
             if !matches!(t.phase,Phase::Unknown|Phase::Attention){return Err(invalid("Only unknown or attention Work messages can be resolved"))}
             if t.remote_project_id.is_some()||!t.remote_task_ids.is_empty(){return Err(invalid("Remote execution receipt requires owner resolution"))}
-            if !not_active(&b.input.tasks[index].node_id){return Err(invalid("Client worker still active; do not resolve"))}
+            if !not_active(&t.id){return Err(invalid("Client worker still active; do not resolve"))}
             t.recovery=Some(Recovery{source:"orchestrator".into(),inspection:inspection.into(),original_error:t.error.take()});
             t.phase=Phase::Failed;
             t.error=Some(format!("Orchestrator inspected the project and closed the uncertain message as failed. Changes were not rolled back. Inspection: {inspection}"));
@@ -1142,6 +1142,13 @@ impl Queue {
         if task.phase!=Phase::Running||task.remote_project_id.is_some()||!task.remote_task_ids.is_empty(){return Err(invalid("No local running assignment"))}
         let mut stops=self.stops.lock().map_err(|_|invalid("Work cancellation unavailable"))?;
         Ok(stops.entry(id.into()).or_insert_with(||Arc::new(AtomicBool::new(false))).clone())
+    }
+    // The local executor registers this flag before launching its blocking worker
+    // and clears it only after join and durable settlement. This deliberately
+    // fails closed on a poisoned lock. Other tasks on the same provider (and
+    // transient provider reservations during scheduling) are irrelevant.
+    pub(super) fn worker_inactive(&self,id:&str)->bool{
+        self.stops.lock().is_ok_and(|stops|!stops.contains_key(id))
     }
     pub(super) fn clear_stop(&self,id:&str){
         if let Ok(mut stops)=self.stops.lock(){stops.remove(id);}
@@ -1545,6 +1552,33 @@ mod tests{
         let view=q.read_chat(&p,Some(&chat)).unwrap();
         assert_eq!(view["turns"][0]["ui_tools"][0]["status"],"unknown");
         assert!(q.snapshot(None,None,true)[0]["tasks"][0]["result"].is_null());
+    }
+    #[test]fn recovery_checks_exact_worker_not_shared_provider(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();batch.parallel=true;
+        let p=batch.client_project_id.clone();let node=format!("api:{}","c".repeat(32));
+        for a in &mut batch.tasks{a.node_id=node.clone();a.after.clear();}
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let other=initial["tasks"][1]["chat_id"].as_str().unwrap().to_owned();
+        let projects=BTreeSet::from([p.clone()]);
+        let first=q.claim_api_slots(&node,&projects,&["test".into()],2,|_,_|true).unwrap().unwrap();
+        let second=q.claim_api_slots(&node,&projects,&["test".into()],2,|_,_|true).unwrap().unwrap();
+        let _first_stop=q.stop_flag(&first.id).unwrap();
+        let _second_stop=q.stop_flag(&second.id).unwrap();
+        q.unknown(&first.id,"worker interrupted").unwrap();
+        let note="Inspected the project; no automatic replay.";
+        assert!(q.abandon_api(&first.id,|id|q.worker_inactive(id)).is_err());
+        assert!(q.resolve_message(&p,&chat,&first.id,note,|id|q.worker_inactive(id)).is_err());
+        q.clear_stop(&first.id);
+        assert!(!q.worker_inactive(&second.id));
+        q.resolve_message(&p,&chat,&first.id,note,|id|q.worker_inactive(id)).unwrap();
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["status"],"failed");
+        assert_eq!(q.read_chat(&p,Some(&other)).unwrap()["turns"][0]["status"],"running");
+        q.unknown(&second.id,"worker interrupted").unwrap();
+        assert!(q.abandon_api(&second.id,|id|q.worker_inactive(id)).is_err());
+        q.clear_stop(&second.id);
+        q.abandon_api(&second.id,|id|q.worker_inactive(id)).unwrap();
     }
     #[test]fn orchestrator_recovery_is_scoped_terminal_and_durable(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
