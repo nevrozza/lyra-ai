@@ -437,7 +437,8 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     // Enabled servers were explicitly authorized in Client settings. Probe
     // without holding up desktop startup or blocking the async reactor.
     let startup_mcp=state.agent_settings.clone();
-    tokio::task::spawn_blocking(move||startup_mcp.mcp_runtime.probe_all(startup_mcp.mcp_store()));
+    let mcp_stop=stop_rx.clone();
+    let startup_mcp_task=tokio::task::spawn_blocking(move||startup_mcp.mcp_runtime.probe_all(startup_mcp.mcp_store(),&||*mcp_stop.borrow()));
     let parent = if desktop {
         // Only the private parent pipe can issue a browser launch ticket.
         // EOF asks the supervisor to drain, even if the tray crashes.
@@ -504,6 +505,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         } => Ok(()),
     };
     stop.send_replace(true);
+    let _=startup_mcp_task.await;
     let mut result=result;
     while let Some(joined) = supervisors.join_next().await {
         match joined {

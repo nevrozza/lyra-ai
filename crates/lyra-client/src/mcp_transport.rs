@@ -393,6 +393,23 @@ done"#;
             invoke_connected(&mut connection,&next[1],json!({}),deadline(&server),&||false,&||Ok(())).unwrap();
         }).await.unwrap();
     }
+    #[test]fn images_and_text_resources_are_bounded_and_not_raw_binary(){
+        let result=normalize_result("tools/call",&json!({"content":[
+            {"type":"text","text":"hello"},
+            {"type":"image","mimeType":"image/png","data":"YQ=="},
+            {"type":"image","mimeType":"text/html","data":"YQ=="},
+            {"type":"resource","resource":{"uri":"file:///a","mimeType":"text/plain","text":"resource body"}},
+            {"type":"resource_link","uri":"resource://foo","name":"foo"}
+        ]}),4096).unwrap();
+        assert_eq!(result["text"],json!(["hello","resource body"]));
+        assert_eq!(result["images"],json!([{"mimeType":"image/png","data":"YQ=="}]));
+        assert_eq!(result["resources"].as_array().unwrap().len(),2);
+        assert_eq!(result["non_text_omitted"],true);
+        assert_eq!(normalize_result("tools/call",&json!({"content":[{"type":"text","text":"large"}]}),8).unwrap()["result_omitted"],true);
+        let resources=normalize_result("resources/read",&json!({"contents":[{"uri":"resource://image","mimeType":"image/jpeg","blob":"YQ=="}]}),4096).unwrap();
+        assert_eq!(resources["images"][0]["mimeType"],"image/jpeg");
+        assert_eq!(normalize_result("resources/list",&json!({"resources":[],"nextCursor":"page2"}),4096).unwrap()["structured"]["nextCursor"],"page2");
+    }
     #[test]fn environment_references_do_not_execute_shell(){
         assert_eq!(expand("$(echo no)").unwrap(),"$(echo no)");
         assert!(expand("${").is_err());

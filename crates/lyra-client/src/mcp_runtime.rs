@@ -38,6 +38,9 @@ impl Broker{
     }
     fn current(&self,epoch:u64)->bool{self.state.lock().expect("MCP catalog lock").epoch==epoch}
     pub(super) fn probe(&self,store:&Store,name:&str,revision:&str)->io::Result<Value>{
+        self.probe_with_stop(store,name,revision,&||false)
+    }
+    fn probe_with_stop(&self,store:&Store,name:&str,revision:&str,stopped:&dyn Fn()->bool)->io::Result<Value>{
         if !server_name(name){return Err(invalid("Invalid MCP server name"))}
         let server=selected(store,revision,name)?;
         let epoch={
@@ -46,11 +49,11 @@ impl Broker{
             state.servers.remove(name);
             state.epoch
         };
-        let tools=match mcp_transport::discover(&server,&||!self.current(epoch)){
+        let tools=match mcp_transport::discover(&server,&||stopped()||!self.current(epoch)){
             Ok(tools)=>tools,
             Err(error)=>{
                 let mut state=self.state.lock().expect("MCP catalog lock");
-                if state.epoch==epoch{
+                if state.epoch==epoch&&!stopped()&&(state.servers.len()<MAX_SERVERS||state.servers.contains_key(name)){
                     state.servers.insert(name.to_owned(),Verified{revision:revision.into(),tools:Vec::new(),summary:json!({"name":name,"tools":[],"exposed":0,"error":error.to_string(),"note":"Verification failed"})});
                 }
                 return Err(error)
@@ -59,21 +62,49 @@ impl Broker{
         selected(store,revision,name)?;
         let direct=tools.iter().filter(|tool|exposed(&server,tool["name"].as_str().unwrap_or_default())).cloned().collect::<Vec<_>>();
         let mut state=self.state.lock().expect("MCP catalog lock");
-        if state.epoch!=epoch{return Err(invalid("MCP configuration changed during verification"))}
+        if state.epoch!=epoch||stopped(){return Err(invalid("MCP configuration changed or verification stopped"))}
         if state.servers.len()>=MAX_SERVERS&&!state.servers.contains_key(name){return Err(invalid("Verified MCP server limit reached"))}
         let summary=json!({"name":name,"tools":tools.iter().map(|tool|json!({"name":tool["name"],"exposed":exposed(&server,tool["name"].as_str().unwrap_or_default())})).collect::<Vec<_>>(),
             "exposed":direct.len(),"access":server.access,"note":"Verified on Client; calls follow the owner-selected server access policy."});
         state.servers.insert(name.to_owned(),Verified{revision:revision.into(),tools:direct,summary:summary.clone()});
         Ok(summary)
     }
-    pub(super) fn probe_all(&self,store:&Store){
+    pub(super) fn probe_all(&self,store:&Store,stopped:&(dyn Fn()->bool+Sync)){
         let Ok(config)=load(store) else{return};
         let revision=mcp_settings::revision(&config);
-        for (name,server) in config.mcp_servers {
-            if server.enabled&&server.access!=AccessMode::Disabled {
-                let _=self.probe(store,&name,&revision);
-            }
+        let names=config.mcp_servers.into_iter().filter(|(_,s)|s.enabled&&s.access!=AccessMode::Disabled).map(|(name,_)|name).take(MAX_SERVERS).collect::<Vec<_>>();
+        let handle=tokio::runtime::Handle::current();
+        // Bound startup fan-out. A slow or offline server does not block all
+        // other servers, nor the owner's dashboard or other Work sessions.
+        for batch in names.chunks(4){
+            if stopped(){break}
+            std::thread::scope(|scope|{
+                for name in batch{
+                    let handle=handle.clone();let revision=&revision;
+                    scope.spawn(move||{let _runtime=handle.enter();let _=self.probe_with_stop(store,name,revision,stopped);});
+                }
+            });
         }
+    }
+    pub(super) fn diagnostics(&self,store:&Store,run:Option<&Run>)->String{
+        let Ok(config)=load(store) else{return "Конфигурация MCP недоступна".into()};
+        if config.mcp_servers.is_empty(){return "MCP-серверы не настроены".into()}
+        let revision=mcp_settings::revision(&config);
+        let state=self.state.lock().expect("MCP catalog lock");
+        let mut lines=Vec::new();
+        for (name,server) in config.mcp_servers{
+            let row=if !server.enabled||server.access==AccessMode::Disabled{
+                format!("{name}: отключён")
+            }else if let Some(tools)=run.and_then(|r|r.entries.get(&name)){
+                let names=tools.iter().filter_map(|tool|tool["name"].as_str()).take(24).collect::<Vec<_>>();
+                format!("{name}: {} доступно ({})",tools.len(),names.join(", "))
+            }else if let Some(v)=state.servers.get(&name).filter(|v|v.revision==revision){
+                if v.summary["error"].is_string(){format!("{name}: ошибка проверки")}else{format!("{name}: нет доступных инструментов в этом Work")}
+            }else{format!("{name}: не проверен / проверяется")};
+            lines.push(row);
+        }
+        let text=lines.join("\n");
+        text[..text.floor_char_boundary(text.len().min(4096))].to_owned()
     }
     pub(super) fn view(&self,revision:&str)->Vec<Value>{
         self.state.lock().expect("MCP catalog lock").servers.values().filter(|v|v.revision==revision).map(|v|v.summary.clone()).collect()
@@ -82,12 +113,12 @@ impl Broker{
         let revision=mcp_settings::revision(&load(store)?);
         let state=self.state.lock().expect("MCP catalog lock");
         let entries=state.servers.iter().filter(|(_,v)|v.revision==revision&&!v.tools.is_empty()).map(|(name,v)|(name.clone(),v.tools.clone())).collect();
-        Ok(Run{epoch:state.epoch,revision,entries,connections:BTreeMap::new(),dirty:true,seen:BTreeSet::new(),calls:BTreeMap::new(),total_calls:0,closed:false})
+        Ok(Run{epoch:state.epoch,revision,entries,connections:BTreeMap::new(),dirty:true,seen:BTreeSet::new(),repeatable:BTreeSet::new(),calls:BTreeMap::new(),total_calls:0,closed:false})
     }
 }
 pub(super) struct Run{
     epoch:u64,revision:String,entries:BTreeMap<String,Vec<Value>>,
-    connections:BTreeMap<String,mcp_transport::Connection>,dirty:bool,seen:BTreeSet<String>,calls:BTreeMap<String,usize>,total_calls:usize,closed:bool,
+    connections:BTreeMap<String,mcp_transport::Connection>,dirty:bool,seen:BTreeSet<String>,repeatable:BTreeSet<String>,calls:BTreeMap<String,usize>,total_calls:usize,closed:bool,
 }
 impl Run{
     pub(super) fn available(&self)->bool{!self.entries.is_empty()&&!self.closed}
@@ -148,9 +179,10 @@ impl Run{
         // An explicitly read-only hint permits intentional repeated reads,
         // never automatic replay of a failed/uncertain invocation.
         let read_only=expected["annotations"]["readOnlyHint"]==true&&expected["annotations"]["destructiveHint"]!=true;
-        if !read_only&&!self.seen.insert(key){return Err(invalid("Repeated potentially effectful MCP call; do not retry"))}
+        if !self.seen.insert(key.clone())&&!(read_only&&self.repeatable.remove(&key)){return Err(invalid("Repeated potentially effectful or unsuccessful MCP call; do not retry"))}
         *count+=1;self.total_calls+=1;
         let result=self.invoke(broker,store,root,scope,name,tool,&expected,args,check_access);
+        if read_only&&result.as_ref().is_ok_and(|v|v["result"]["is_error"]==false&&v["result"]["result_omitted"]!=true){self.repeatable.insert(key);}
         self.dirty=true;
         // Any interrupted or refused invocation closes this run's MCP capability.
         // This is intentional: the model cannot rephrase a denied/uncertain call.
@@ -171,7 +203,7 @@ impl Run{
             if !broker.current(epoch){return Err(invalid("MCP configuration changed"))}
             Ok(())
         };
-        let pending=node_approval::begin_mcp(root,&summary,server.access,scope,&authorize)?;
+        let pending=node_approval::begin_mcp(root,&summary,server.access,u64::from(server.timeout.unwrap_or(30).clamp(1,mcp_settings::MAX_TIMEOUT_SECS)),scope,&authorize)?;
         let check=||{
             authorize()?;
             if pending.stopped(){return Err(invalid("MCP call stopped"))}
@@ -219,6 +251,18 @@ mod tests{
         let mut server:Server=serde_json::from_value(json!({"command":"test","exposure":"hidden","toolExposure":{"visible":"direct"}})).unwrap();
         assert!(exposed(&server,"visible"));assert!(!exposed(&server,"other"));
         server.enabled=false;assert!(!exposed(&server,"visible"));
+    }
+    #[test]fn disabled_policy_overrides_exposure(){
+        let server:Server=serde_json::from_value(json!({"command":"test","access":"disabled","toolExposure":{"visible":"direct"}})).unwrap();
+        assert!(!exposed(&server,"visible"));
+    }
+    #[test]fn diagnostics_does_not_disclose_command_or_credentials(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("mcp.json");
+        std::fs::write(&path,json!({"mcpServers":{"game":{"command":"secret-command","env":{"TOKEN":"secret-value"}}}}).to_string()).unwrap();
+        let store=Store::new(path);let broker=Broker::default();
+        let text=broker.diagnostics(&store,None);
+        assert!(text.contains("game"));assert!(!text.contains("secret"));
     }
     #[test]fn invalidation_revokes_prior_catalog(){
         let broker=Broker::default();

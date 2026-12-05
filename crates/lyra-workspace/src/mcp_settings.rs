@@ -283,6 +283,19 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn independent_access_modes_and_bounded_limits(){
+        let default:Server=serde_json::from_value(json!({"command":"node"})).unwrap();
+        assert_eq!(default.access,AccessMode::AskUser);
+        assert_eq!(default.calls_limit(),64);
+        assert_eq!(default.args_limit(),8192);
+        for access in ["disabled","ask_user","ask_orchestrator","allowed"]{
+            let s:Server=serde_json::from_value(json!({"command":"node","access":access,"maxCalls":512,"maxArgsKib":16,"maxResultKib":768})).unwrap();
+            assert!(s.validate().is_ok());assert_eq!(s.result_limit(),768*1024);
+        }
+        let s:Server=serde_json::from_value(json!({"command":"node","maxCalls":513})).unwrap();
+        assert!(s.validate().is_err());
+    }
     #[tokio::test]
     async fn replace_requires_current_revision() {
         let dir = tempfile::tempdir().unwrap();

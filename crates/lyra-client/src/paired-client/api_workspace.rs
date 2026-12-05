@@ -103,6 +103,7 @@ impl Access{
             }
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
+            let mcp_diagnostics=workspace.mcp_diagnostics();
             let native_checks=workspace.native_available();
             let terminal_max_secs=workspace.terminal_max_secs();
             let terminal_isolated_network=workspace.terminal_network_available();
@@ -131,7 +132,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},&mcp_diagnostics,
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
