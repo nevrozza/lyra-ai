@@ -75,6 +75,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
         .route("/local/work-send-images",post(work_send_images).layer(DefaultBodyLimit::max(45*1024*1024)))
+        .route("/local/chat-send-images",post(chat_send_images).layer(DefaultBodyLimit::max(45*1024*1024)))
+        .route("/local/chat-image",post(chat_image))
         .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/terminal-log",post(terminal_log))
         .route("/local/work-image",post(work_image))
@@ -791,6 +793,58 @@ async fn work_send_images(State(state):State<Shared>,Json(request):Json<ImageCha
         let result=state.queue.send_chat_with_images(input,authorized,Some(context),"implement",&request.images,Some(&crate::data_directory())).map_err(failed)?;
         conversation_view(&state,&project,result["chat_id"].as_str()).map(Json).map_err(failed)
     }).await.map_err(failed)?
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatImageSend{
+    input:task_queue::ChatSend,
+    images:Vec<crate::pi_runner::media_store::UserImage>,
+    quality:crate::pi_runner::media_store::ChatImageQuality,
+}
+async fn chat_send_images(State(state):State<Shared>,Json(request):Json<ChatImageSend>)->Result<Json<Value>,ApiError>{
+    use crate::pi_runner::media_store;
+    tokio::task::spawn_blocking(move||{
+        if request.images.is_empty()||request.images.len()>media_store::MAX_ATTACHMENTS{return Err(failed("Attach one to four images"))}
+        let manifest=media_store::attachment_manifest(&request.images).map_err(failed)?;
+        media_store::validate_chat_quality(&manifest,request.quality).map_err(failed)?;
+        let input=request.input;let project=input.project_id.clone();let quality=Some(request.quality);
+        let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+        let context=conversation_context(&state,&input,"chat").map_err(failed)?;
+        let result=if let Some(view)=state.text_chats.existing_images(&input,&manifest,quality).map_err(failed)?{Ok(view)}
+        else if task_queue::api_node(&input.node_id){
+            let (admission,_,_)=state.projects.api_access(&input.project_id,&input.node_id).map_err(failed)?;
+            let reservation=state.api_catalog.reserve(&input.node_id).ok_or_else(||failed("Selected API is busy or unavailable"))?;
+            state.text_chats.start_images(input,reservation,admission,context,&request.images,quality)
+        }else if super::webui_session::webui_node(&input.node_id){
+            let admission=state.projects.webui_access(&input.project_id,&input.node_id).map_err(failed)?;
+            let reservation=state.webui_session.reserve(&input.node_id,&input.model).map_err(failed)?;
+            state.text_chats.start_webui_images(input,reservation,admission,context,&request.images,quality)
+        }else{
+            let admission=node_access::Admission::capture_optional().map_err(failed)?.ok_or_else(||failed("Project execution is paused"))?;
+            let handle=compute_chat_handle(&state,&input).map_err(failed)?;
+            let (nodes,_)=state.queue.scheduling_snapshot();
+            if nodes.get(&input.node_id).is_some_and(|n|n["reserved"]==true||n["queued"].as_u64().unwrap_or(0)>0){
+                return Err(failed("Selected Compute has pending Work assignments"));
+            }
+            admission.check().map_err(failed)?;
+            state.text_chats.start_compute_images(input,handle,admission,context,&request.images,quality)
+        }.map_err(failed)?;
+        conversation_view(&state,&project,result["chat_id"].as_str()).map(Json).map_err(failed)
+    }).await.map_err(failed)?
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatImageInput{project_id:String,chat_id:String,request_id:String,image_id:String}
+async fn chat_image(State(state):State<Shared>,Json(input):Json<ChatImageInput>)->Result<Response,ApiError>{
+    let (local,_)=state.projects.view();
+    if !local.as_array().into_iter().flatten().any(|p|p["id"].as_str()==Some(input.project_id.as_str())){
+        return Err((StatusCode::NOT_FOUND,"Unknown local project".into()))
+    }
+    let (media,bytes)=tokio::task::spawn_blocking(move||state.text_chats.read_chat_image(&input.project_id,&input.chat_id,&input.request_id,&input.image_id))
+        .await.map_err(failed)?.map_err(|_|(StatusCode::NOT_FOUND,"Chat image unavailable".into()))?;
+    Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
+        (axum::http::header::CONTENT_DISPOSITION,"attachment"),
+        (axum::http::HeaderName::from_static("x-lyra-image-type"),media)],bytes).into_response())
 }
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
