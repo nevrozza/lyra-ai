@@ -1,18 +1,18 @@
 //! Windows native sandbox foundation. Test-only until project grants,
  //! restricted I/O and terminal lifecycle have been audited and integrated.
-use std::{ffi::OsStr,io,os::windows::ffi::OsStrExt,path::Path,ptr};
+use std::{ffi::OsStr,io,os::windows::{ffi::OsStrExt,io::AsRawHandle},path::Path,ptr};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, LocalFree, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, WAIT_OBJECT_0},
     Security::{EqualSid, FreeSid, GetTokenInformation, PSID, SECURITY_CAPABILITIES, TokenIsAppContainer, TokenAppContainerSid, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
         Authorization::ConvertSidToStringSidW,
         Isolation::{CreateAppContainerProfile,DeleteAppContainerProfile}},
     System::{
-        JobObjects::{AssignProcessToJobObject,CreateJobObjectW,SetInformationJobObject,
+        JobObjects::{AssignProcessToJobObject,CreateJobObjectW,SetInformationJobObject,QueryInformationJobObject,TerminateJobObject,JobObjectBasicAccountingInformation,JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
             JobObjectExtendedLimitInformation,JOBOBJECT_EXTENDED_LIMIT_INFORMATION,JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
         Threading::{CreateProcessW,DeleteProcThreadAttributeList,InitializeProcThreadAttributeList,
             UpdateProcThreadAttribute,GetExitCodeProcess,OpenProcessToken,ResumeThread,TerminateProcess,
             WaitForSingleObject,CREATE_NO_WINDOW,CREATE_SUSPENDED,CREATE_UNICODE_ENVIRONMENT,
-            EXTENDED_STARTUPINFO_PRESENT,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            EXTENDED_STARTUPINFO_PRESENT,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,STARTF_USESTDHANDLES,
             PROCESS_INFORMATION,STARTUPINFOEXW,LPPROC_THREAD_ATTRIBUTE_LIST},
     },
 };
@@ -89,13 +89,13 @@ struct Attributes{
     _storage:Vec<usize>, list:LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 impl Attributes{
-    fn new()->io::Result<Self>{
+    fn new(count:u32)->io::Result<Self>{
         let mut bytes=0;
-        unsafe{InitializeProcThreadAttributeList(ptr::null_mut(),1,0,&mut bytes);}
+        unsafe{InitializeProcThreadAttributeList(ptr::null_mut(),count,0,&mut bytes);}
         if bytes==0||bytes>65536{return Err(io::Error::other("Invalid process attribute size"))}
         let mut storage=vec![0usize;bytes.div_ceil(size_of::<usize>())];
         let list=storage.as_mut_ptr().cast();
-        check(unsafe{InitializeProcThreadAttributeList(list,1,0,&mut bytes)})?;
+        check(unsafe{InitializeProcThreadAttributeList(list,count,0,&mut bytes)})?;
         Ok(Self{_storage:storage,list})
     }
 }
@@ -129,14 +129,67 @@ fn verify_profile_sid(process:HANDLE,profile:&Profile)->io::Result<()>{
     }
     Ok(())
 }
-struct Child{job:Handle,process:Handle}
+// Child ends only: the parent retains the other ends, non-inheritable.
+// HANDLE_LIST is the entire inheritance allowlist, not a supplement to
+// ambient process handles. All objects are anonymous pipes.
+struct ChildStdio{
+    input:io::PipeReader,
+    output:io::PipeWriter,
+    error:io::PipeWriter,
+}
+struct HostStdio{
+    input:io::PipeWriter,
+    output:io::PipeReader,
+    error:io::PipeReader,
+}
+fn inheritable(handle:HANDLE,yes:bool)->io::Result<()>{
+    check(unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,if yes{HANDLE_FLAG_INHERIT}else{0})})
+}
+fn pipes()->io::Result<(HostStdio,ChildStdio)>{
+    let (input,host_input)=io::pipe()?;
+    let (host_output,output)=io::pipe()?;
+    let (host_error,error)=io::pipe()?;
+    for handle in [host_input.as_raw_handle(),host_output.as_raw_handle(),host_error.as_raw_handle()]{
+        inheritable(handle,false)?;
+    }
+    for handle in [input.as_raw_handle(),output.as_raw_handle(),error.as_raw_handle()]{
+        inheritable(handle,true)?;
+    }
+    Ok((HostStdio{input:host_input,output:host_output,error:host_error},ChildStdio{input,output,error}))
+}
+impl ChildStdio{
+    fn handles(&self)->[HANDLE;3]{[self.input.as_raw_handle(),self.output.as_raw_handle(),self.error.as_raw_handle()]}
+}
+struct Child{job:Handle,process:Option<Handle>}
 impl Child{
     fn wait(&self,timeout_ms:u32)->io::Result<u32>{
-        if unsafe{WaitForSingleObject(self.process.0,timeout_ms)}!=WAIT_OBJECT_0{
+        let process=self.process.as_ref().ok_or_else(||io::Error::other("Process handle already released"))?;
+        if unsafe{WaitForSingleObject(process.0,timeout_ms)}!=WAIT_OBJECT_0{
             return Err(io::Error::other("AppContainer child did not exit within deadline"))
         }
         let mut status=0;
-        check(unsafe{GetExitCodeProcess(self.process.0,&mut status)})?;
+        check(unsafe{GetExitCodeProcess(process.0,&mut status)})?;
+        Ok(status)
+    }
+    fn active_processes(&self)->io::Result<u32>{
+        let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        check(unsafe{QueryInformationJobObject(self.job.0,JobObjectBasicAccountingInformation,
+            ptr::from_mut(&mut info).cast(),size_of_val(&info) as u32,ptr::null_mut())})?;
+        Ok(info.ActiveProcesses)
+    }
+    fn stop_and_wait(&mut self,timeout:std::time::Duration)->io::Result<u32>{
+        let deadline=std::time::Instant::now()+timeout;
+        if self.active_processes()?!=0{
+            stage(unsafe{TerminateJobObject(self.job.0,1)},"TerminateJobObject")?;
+        }
+        // A terminated process can remain in job accounting until its
+        // outstanding handles are closed. Observe exit, then release ours.
+        let status=self.wait(timeout.as_millis().min(u32::MAX as u128-1) as u32)?;
+        drop(self.process.take());
+        while self.active_processes()?!=0{
+            if std::time::Instant::now()>=deadline{return Err(io::Error::other("Job did not drain before deadline"))}
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         Ok(status)
     }
 }
@@ -144,13 +197,16 @@ impl Drop for Child{
     fn drop(&mut self){
         // Kill the entire job on handle close; explicitly terminate the
         // main process first and wait briefly to bound profile cleanup.
-        unsafe{TerminateProcess(self.process.0,1);WaitForSingleObject(self.process.0,5000);}
+        if let Some(process)=self.process.as_ref(){unsafe{TerminateProcess(process.0,1);WaitForSingleObject(process.0,5000);}}
         let _=&self.job;
     }
 }
 // Only the fixed, test-owned executable and arguments are used in this
 // foundation. No caller-supplied project script or inherited host handles.
 fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16])->io::Result<Child>{
+    launch_scoped(profile,exe,command_line,cwd,environment,None)
+}
+fn launch_scoped(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&[u16],stdio:Option<ChildStdio>)->io::Result<Child>{
     if environment.len()<2||!environment.ends_with(&[0,0]){
         return Err(io::Error::other("Expected explicit double-NUL environment"))
     }
@@ -158,12 +214,19 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
     let cwd=wide(cwd)?;
     let mut line=wide(command_line)?;
     let mut caps=SECURITY_CAPABILITIES{AppContainerSid:profile.sid,Capabilities:ptr::null_mut(),CapabilityCount:0,Reserved:0};
-    let attrs=Attributes::new()?;
+    let mut inherited=stdio.as_ref().map(ChildStdio::handles);
+    let attrs=Attributes::new(if stdio.is_some(){2}else{1})?;
     check(unsafe{UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
         ptr::from_mut(&mut caps).cast(),size_of::<SECURITY_CAPABILITIES>(),ptr::null_mut(),ptr::null())})?;
     let mut startup=STARTUPINFOEXW::default();
     startup.StartupInfo.cb=size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList=attrs.list;
+    if let Some(handles)=inherited.as_mut(){
+        check(unsafe{UpdateProcThreadAttribute(attrs.list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_mut_ptr().cast(),size_of_val(handles),ptr::null_mut(),ptr::null_mut())})?;
+        startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput=handles[0];startup.StartupInfo.hStdOutput=handles[1];startup.StartupInfo.hStdError=handles[2];
+    }
 
     let job=unsafe{CreateJobObjectW(ptr::null(),ptr::null())};
     if job.is_null(){return Err(io::Error::last_os_error())}
@@ -172,15 +235,20 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     check(unsafe{SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32)})?;
     let mut info=PROCESS_INFORMATION::default();
-    stage(unsafe{CreateProcessW(exe.as_ptr(),line.as_mut_ptr(),ptr::null(),ptr::null(),0,
+    stage(unsafe{CreateProcessW(exe.as_ptr(),line.as_mut_ptr(),ptr::null(),ptr::null(),i32::from(stdio.is_some()),
         CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
         environment.as_ptr().cast(),cwd.as_ptr(),&startup.StartupInfo,&mut info)},"CreateProcessW(AppContainer)")?;
-    let child=Child{job,process:Handle(info.hProcess)};
+    // Close host copies of the child endpoints immediately; otherwise
+    // EOF cannot be observed by the parent or the payload.
+    drop(attrs);
+    drop(stdio);
+    let child=Child{job,process:Some(Handle(info.hProcess))};
     let thread=Handle(info.hThread);
     // Verify token and attach job BEFORE any payload instruction executes.
-    verify_appcontainer(child.process.0).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
-    verify_profile_sid(child.process.0,profile)?;
-    stage(unsafe{AssignProcessToJobObject(child.job.0,child.process.0)},"AssignProcessToJobObject")?;
+    let process=child.process.as_ref().unwrap().0;
+    verify_appcontainer(process).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
+    verify_profile_sid(process,profile)?;
+    stage(unsafe{AssignProcessToJobObject(child.job.0,process)},"AssignProcessToJobObject")?;
     if unsafe{ResumeThread(thread.0)}!=1{return Err(io::Error::other("Unexpected suspended-thread state"))}
     Ok(child)
 }
@@ -727,4 +795,193 @@ fn tree_crash_recovery(inherited:bool){
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     assert_eq!(recovery::fixture_object_snapshot(&outside).unwrap(),outside_acl);
     assert_eq!(recovery::fixture_object_snapshot(temp.path()).unwrap(),parent_acl);
+}
+
+
+#[test]
+#[ignore="fixed child payload for restricted terminal pipe fixture"]
+fn windows_terminal_pipe_child(){
+    use std::io::{Read,Write};
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    use windows_sys::Win32::{
+        System::Console::{GetStdHandle,STD_INPUT_HANDLE,STD_OUTPUT_HANDLE,STD_ERROR_HANDLE},
+        Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},
+    };
+    // Distinct exit codes remain observable even if all streams are broken.
+    for (which,code) in [(STD_INPUT_HANDLE,61),(STD_OUTPUT_HANDLE,62),(STD_ERROR_HANDLE,63)]{
+        let handle=unsafe{GetStdHandle(which)};
+        if handle.is_null()||handle==windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE||
+            unsafe{GetFileType(handle)}!=FILE_TYPE_PIPE{std::process::exit(code)}
+    }
+    let mut out=io::stdout().lock();
+    let mut err=io::stderr().lock();
+    if out.write_all(b"LYRA_STDOUT_READY\n").and_then(|_|out.flush()).is_err(){std::process::exit(64)}
+    if err.write_all(b"LYRA_STDERR_READY\n").and_then(|_|err.flush()).is_err(){std::process::exit(65)}
+    let mut input=Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err(){std::process::exit(66)}
+    assert_eq!(input,b"hello terminal\nsecond line\n");
+    out.write_all(b"LYRA_STDOUT_DONE\n").unwrap();out.flush().unwrap();
+    err.write_all(b"LYRA_STDERR_DONE\n").unwrap();err.flush().unwrap();
+    std::process::exit(42);
+}
+#[test]
+#[ignore="fixed negative handle-inheritance probe; may terminate with STATUS_INVALID_HANDLE"]
+fn windows_terminal_handle_probe(){
+    use std::io::Write;
+    use windows_sys::Win32::System::Threading::SetEvent;
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let sentinel=std::env::var("LYRA_PIPE_SENTINEL").unwrap().parse::<usize>().unwrap() as HANDLE;
+    // The marker must reach the host before the deliberate negative
+    // operation. On Windows invalid handles can raise STATUS_INVALID_HANDLE
+    // rather than returning FALSE. Isolate that behavior from the I/O test.
+    io::stdout().write_all(b"LYRA_HANDLE_PROBE_READY\n").unwrap();
+    io::stdout().flush().unwrap();
+    // A child handle with the same numeric value might refer to a different
+    // object; only the real parent event's state is the leak assertion.
+    let _=unsafe{SetEvent(sentinel)};
+    std::process::exit(42);
+}
+#[test]
+#[ignore="fixed child payload for terminal cancellation"]
+fn windows_terminal_stop_child(){
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    // Spawn a real descendant within the same AppContainer/job; do not
+    // request breakaway. Drop its handle while it is still running.
+    let descendant=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_terminal_descendant_child","--test-threads=1","--nocapture"])
+        .spawn().unwrap();
+    drop(descendant);
+    loop{std::thread::sleep(std::time::Duration::from_secs(1));}
+}
+#[test]
+#[ignore="fixed grandchild payload for terminal cancellation"]
+fn windows_terminal_descendant_child(){
+    use std::io::Write;
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    io::stdout().write_all(b"LYRA_STOP_READY\n").unwrap();
+    io::stdout().flush().unwrap();
+    loop{std::thread::sleep(std::time::Duration::from_secs(1));}
+}
+#[test]
+fn windows_appcontainer_foundation_terminal_pipes(){
+    use std::{fs,io::{Read,Write},path::PathBuf,sync::mpsc,time::Duration};
+    use windows_sys::Win32::System::Threading::{CreateEventW,SetEvent};
+    let temp=tempfile::Builder::new().prefix("lyra-ac-pipes-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.Pipes.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let runner=temp.path().join("runner");
+    fs::create_dir(&runner).unwrap();
+    let exe=runner.join("reader.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{}:(OI)(CI)RX",profile.sid_string().unwrap())]);
+    let event=unsafe{CreateEventW(ptr::null(),1,0,ptr::null())};
+    assert!(!event.is_null());
+    let event=Handle(event);
+    inheritable(event.0,false).unwrap();
+    let sentinel=(event.0 as usize).to_string();
+    let env=environment(&[
+        ("LOCALAPPDATA",local.as_os_str()),("LYRA_PIPE_SENTINEL",OsStr::new(&sentinel)),
+        ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+    ]).unwrap();
+    let start=|fixture:&str|{
+        let (host,stdio)=pipes().unwrap();
+        let line=format!("\"{}\" --ignored --exact windows_appcontainer::{fixture} --test-threads=1 --nocapture",exe.display());
+        let child=launch_scoped(&profile,&exe,OsStr::new(&line),&runner,&env,Some(stdio)).unwrap();
+        (child,host)
+    };
+    // Read one stream on each worker; require the live markers before
+    // sending stdin. Continue draining independently through EOF.
+    let drain=|mut reader:io::PipeReader,marker:&'static [u8]|{
+        let (ready_tx,ready)=mpsc::sync_channel(1);
+        let (done_tx,done)=mpsc::sync_channel(1);
+        std::thread::spawn(move||{
+            let mut all=Vec::new();let mut buf=[0u8;4096];let mut signaled=false;
+            let result=(||->io::Result<Vec<u8>>{
+                loop{
+                    let n=reader.read(&mut buf)?;
+                    if n==0{break}
+                    all.extend_from_slice(&buf[..n]);
+                    if all.len()>1024*1024{return Err(io::Error::other("fixture output limit"))}
+                    if !signaled&&all.windows(marker.len()).any(|w|w==marker){
+                        signaled=true;let _=ready_tx.send(());
+                    }
+                }
+                Ok(all)
+            })();
+            let _=done_tx.send(result);
+        });
+        (ready,done)
+    };
+    let (mut child,host)=start("windows_terminal_pipe_child");
+    let HostStdio{mut input,output,error}=host;
+    let (out_ready,out_done)=drain(output,b"LYRA_STDOUT_READY");
+    let (err_ready,err_done)=drain(error,b"LYRA_STDERR_READY");
+    let stdout_ready=out_ready.recv_timeout(Duration::from_secs(10));
+    let stderr_ready=err_ready.recv_timeout(Duration::from_secs(2));
+    if stdout_ready.is_err()||stderr_ready.is_err(){
+        let exit=child.wait(1000);
+        let stopped=child.stop_and_wait(Duration::from_secs(5));
+        drop(input);
+        let output=out_done.recv_timeout(Duration::from_secs(3))
+            .map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        let errors=err_done.recv_timeout(Duration::from_secs(3))
+            .map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        panic!("live terminal readiness: stdout {stdout_ready:?}, stderr {stderr_ready:?}; child exit {exit:?}; stop {stopped:?}; stdout {output:?}; stderr {errors:?} (61/62/63 invalid stdin/stdout/stderr, 64/65 output write failure, 66 input read failure)");
+    }
+    input.write_all(b"hello terminal\n").unwrap();
+    input.write_all(b"second line\n").unwrap();
+    drop(input);
+    assert_eq!(child.wait(10000).unwrap(),42);
+    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),42);
+    let out=out_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let err=err_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(out.windows(b"LYRA_STDOUT_DONE".len()).any(|w|w==b"LYRA_STDOUT_DONE"));
+    assert!(err.windows(b"LYRA_STDERR_DONE".len()).any(|w|w==b"LYRA_STDERR_DONE"));
+    assert!(!out.windows(b"LYRA_STDERR_READY".len()).any(|w|w==b"LYRA_STDERR_READY"));
+    assert!(!err.windows(b"LYRA_STDOUT_READY".len()).any(|w|w==b"LYRA_STDOUT_READY"));
+    drop(child);
+
+    // Independent negative probe: a denied handle operation must not
+    // interrupt the positive stream/EOF test above. Make the unrelated
+    // event inheritable only for this launch, not for the entire fixture.
+    inheritable(event.0,true).unwrap();
+    let (mut probe,host)=start("windows_terminal_handle_probe");
+    inheritable(event.0,false).unwrap();
+    let HostStdio{input,output,error}=host;
+    drop(input);
+    let (probe_ready,probe_done)=drain(output,b"LYRA_HANDLE_PROBE_READY");
+    let (_unused,probe_err)=drain(error,b"not expected");
+    probe_ready.recv_timeout(Duration::from_secs(10)).expect("handle probe did not reach negative operation");
+    let exit=probe.wait(5000).unwrap();
+    assert!(matches!(exit,42|0xc0000008),"unexpected handle probe exit {exit:#010x}");
+    assert_eq!(probe.stop_and_wait(Duration::from_secs(5)).unwrap(),exit);
+    probe_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    probe_err.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    // Even if SetEvent returned success on an unrelated child object, the
+    // deliberately inheritable real host event must remain unsignaled.
+    assert_eq!(unsafe{WaitForSingleObject(event.0,0)},258,"host sentinel event was signaled");
+    drop(probe);
+
+    let (mut child,host)=start("windows_terminal_stop_child");
+    let HostStdio{input,output,error}=host;
+    let (ready,done)=drain(output,b"LYRA_STOP_READY");
+    let (_unused,err_done)=drain(error,b"not expected");
+    if let Err(e)=ready.recv_timeout(Duration::from_secs(10)){
+        let exit=child.wait(1000);
+        let stopped=child.stop_and_wait(Duration::from_secs(5));
+        drop(input);
+        let output=done.recv_timeout(Duration::from_secs(3)).map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        let errors=err_done.recv_timeout(Duration::from_secs(3)).map(|r|r.map(|b|String::from_utf8_lossy(&b).into_owned()));
+        panic!("live cancellable process: {e}; child exit {exit:?}; stop {stopped:?}; stdout {output:?}; stderr {errors:?}");
+    }
+    assert!(child.active_processes().unwrap()>=2,"descendant did not join the job");
+    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),1);
+    assert_eq!(child.active_processes().unwrap(),0);
+    drop(input);
+    done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    err_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    // Prove the sentinel was a real working event, not an invalid handle.
+    assert_ne!(unsafe{SetEvent(event.0)},0);
+    assert_eq!(unsafe{WaitForSingleObject(event.0,0)},WAIT_OBJECT_0);
 }
