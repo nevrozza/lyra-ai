@@ -818,3 +818,195 @@ fn windows_appcontainer_foundation_integrity_label_recovery(){
     assert_eq!(read_label_fixture(&open_label_fixture(&other).unwrap()).unwrap(),medium);
     assert_eq!(fixture_object_snapshot(&other).unwrap(),outside_baseline);
 }
+
+
+// Test-only combined single-file grant. A single journal precedes both
+// security writes. A crash after either write must remain recoverable.
+// This deliberately excludes directory inheritance, deletion, replacement,
+// implicit integrity labels and any live workload during crash recovery.
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CombinedFixtureRecord{
+    version:u32,identity:Identity,sid:String,
+    dacl_before:Acl,dacl_after:Acl,inheritance:u16,
+    label_before:Acl,label_after:Acl,
+}
+fn open_combined_fixture(path:&Path)->io::Result<File>{
+    if path.canonicalize()?!=path{return Err(denied("Combined fixture target is not canonical"))}
+    // READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES.
+    let f=OpenOptions::new().access_mode(0x000e0080).share_mode(3)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    identity(&f)?;
+    Ok(f)
+}
+fn combined_fixture_acl(before:&Acl,sid_text:&str)->io::Result<Acl>{
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+    // Only the fresh AppContainer SID is permitted in this experiment.
+    if !sid_text.starts_with("S-1-15-2-")||sid_text=="S-1-15-2-1"||
+        sid_text=="S-1-15-2-2"||sid_text.len()>184||
+        !sid_text.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'S'|b'-')){
+        return Err(denied("Invalid fixture AppContainer SID"))
+    }
+    let mut sid=ptr::null_mut();
+    let wide=sid_text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+    if unsafe{ConvertStringSidToSidW(wide.as_ptr(),&mut sid)}==0{return Err(io::Error::last_os_error())}
+    let _sid=Local(sid);
+    let mask=FILE_GENERIC_READ|FILE_GENERIC_WRITE;
+    let after=before.grant_access(sid,mask)?;
+    before.verify_single_explicit_grant(&after,mask)?;
+    Ok(after)
+}
+fn combined_fixture_state(file:&File,r:&CombinedFixtureRecord)->io::Result<u8>{
+    if identity(file)?!=r.identity{return Err(denied("Combined recovery identity changed"))}
+    let (dacl,flags)=Acl::read_state(file,false)?;
+    if flags!=r.inheritance{return Err(denied("Combined recovery inheritance changed"))}
+    let label=read_label_fixture(file)?;
+    if dacl==r.dacl_before&&label==r.label_before{Ok(0)}
+    else if dacl==r.dacl_after&&label==r.label_before{Ok(1)}
+    else if dacl==r.dacl_after&&label==r.label_after{Ok(2)}
+    else{Err(denied("Combined recovery security state independently changed"))}
+}
+fn require_combined_fixture_state(file:&File,r:&CombinedFixtureRecord,state:u8)->io::Result<()>{
+    if combined_fixture_state(file,r)?!=state{return Err(denied("Unexpected combined grant phase"))}
+    Ok(())
+}
+fn grant_combined_fixture(path:&Path,lock:&JournalLock,sid:&str,mut after_phase:impl FnMut(u8))->io::Result<()>{
+    let file=open_combined_fixture(path)?;
+    let (dacl_before,inheritance)=Acl::read_state(&file,false)?;
+    let label_before=label_fixture_sddl("S:(ML;;NW;;;ME)")?;
+    if read_label_fixture(&file)?!=label_before{return Err(denied("Unsupported original label; no grant applied"))}
+    let dacl_after=combined_fixture_acl(&dacl_before,sid)?;
+    let r=CombinedFixtureRecord{version:1,identity:identity(&file)?,sid:sid.to_owned(),
+        dacl_before,dacl_after,inheritance,label_before,label_after:label_fixture_sddl("S:(ML;;NW;;;LW)")?};
+    let encoded=serde_json::to_vec(&r).map_err(io::Error::other)?;
+    if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized combined journal"))}
+    lock.publish(&encoded)?;
+    require_combined_fixture_state(&file,&r,0)?;
+    after_phase(0);
+    require_combined_fixture_state(&file,&r,0)?;
+    r.dacl_after.set(&file)?;
+    require_combined_fixture_state(&file,&r,1)?;
+    after_phase(1);
+    require_combined_fixture_state(&file,&r,1)?;
+    write_label_fixture(&file,&r.label_after)?;
+    require_combined_fixture_state(&file,&r,2)?;
+    after_phase(2);
+    Ok(())
+}
+// Fixture recovery may run only after the known grant-only child exits
+// or after the exact sandbox job has been drained. No general crash
+// recovery or untrusted journal support is implied by this entry point.
+fn recover_combined_fixture(path:&Path,lock:&JournalLock,mut after_phase:impl FnMut(u8))->io::Result<()>{
+    let r:CombinedFixtureRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
+    if r.version!=1||r.label_before!=label_fixture_sddl("S:(ML;;NW;;;ME)")?||
+        r.label_after!=label_fixture_sddl("S:(ML;;NW;;;LW)")?||
+        r.dacl_after!=combined_fixture_acl(&r.dacl_before,&r.sid)?{
+        return Err(denied("Invalid combined recovery journal"))
+    }
+    let file=open_combined_fixture(path)?;
+    let state=combined_fixture_state(&file,&r)?;
+    // Restore the integrity boundary before revoking the DACL entry.
+    if state==2{
+        write_label_fixture(&file,&r.label_before)?;
+        require_combined_fixture_state(&file,&r,1)?;
+        after_phase(1);
+    }
+    if state>=1{
+        require_combined_fixture_state(&file,&r,1)?;
+        r.dacl_before.set(&file)?;
+        require_combined_fixture_state(&file,&r,0)?;
+        after_phase(0);
+    }
+    require_combined_fixture_state(&file,&r,0)?;
+    fs::remove_file(&lock.path)
+}
+#[test]
+#[ignore="fixed grant-only or restore-only host subprocess, no sandbox launched"]
+fn windows_combined_grant_crash_child(){
+    let path=PathBuf::from(std::env::var_os("LYRA_COMBINED_TARGET").unwrap());
+    let journal=PathBuf::from(std::env::var_os("LYRA_COMBINED_JOURNAL").unwrap());
+    let phase=std::env::var("LYRA_COMBINED_PHASE").unwrap().parse::<u8>().unwrap();
+    let lock=JournalLock::acquire(&journal).unwrap();
+    let interrupt=|current:u8|{if current==phase{std::process::exit(77)}};
+    if std::env::var("LYRA_COMBINED_MODE").unwrap()=="grant"{
+        let sid=std::env::var("LYRA_COMBINED_SID").unwrap();
+        grant_combined_fixture(&path,&lock,&sid,interrupt).unwrap();
+    }else{
+        recover_combined_fixture(&path,&lock,interrupt).unwrap();
+    }
+    panic!("Expected simulated interruption");
+}
+#[test]
+fn windows_appcontainer_foundation_combined_grant_recovery(){
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("original.txt");
+    let other=temp.path().join("outside.txt");
+    let journal=temp.path().join("combined.json");
+    fs::write(&path,b"original").unwrap();
+    fs::write(&other,b"outside").unwrap();
+    let path=path.canonicalize().unwrap();
+    let other=other.canonicalize().unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let result=std::process::Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
+    assert!(result.status.success());
+    let csv=String::from_utf8_lossy(&result.stdout);
+    let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
+    fixture_protect(&path,user).unwrap();
+    let medium=label_fixture_sddl("S:(ML;;NW;;;ME)").unwrap();
+    write_label_fixture(&open_label_fixture(&path).unwrap(),&medium).unwrap();
+    let before=fixture_object_snapshot(&path).unwrap();
+    let outside_before=fixture_object_snapshot(&other).unwrap();
+    // An unused synthetic package SID is sufficient for the grant-only
+    // crash fixture: no process with this SID is ever started.
+    let sid="S-1-15-2-184111239-282736421-384873293-489546521-578421311-689321547-781521337";
+    let run=|mode:&str,phase:u8|{
+        let result=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","windows_acl_recovery::windows_combined_grant_crash_child","--test-threads=1"])
+            .env("LYRA_COMBINED_TARGET",&path).env("LYRA_COMBINED_JOURNAL",&journal)
+            .env("LYRA_COMBINED_SID",sid).env("LYRA_COMBINED_PHASE",phase.to_string()).env("LYRA_COMBINED_MODE",mode)
+            .output().unwrap();
+        assert_eq!(result.status.code(),Some(77),"combined {mode} phase {phase}: {}; {}",
+            String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+        assert!(journal.is_file());
+    };
+    let restore=||{
+        let lock=JournalLock::acquire(&journal).unwrap();
+        recover_combined_fixture(&path,&lock,|_|{}).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(fixture_object_snapshot(&path).unwrap(),before);
+        assert_eq!(read_label_fixture(&open_label_fixture(&path).unwrap()).unwrap(),medium);
+    };
+    for phase in 0..=2{
+        run("grant",phase);
+        {
+            let lock=JournalLock::acquire(&journal).unwrap();
+            let r:CombinedFixtureRecord=serde_json::from_slice(&load_data(&lock.path).unwrap()).unwrap();
+            assert_eq!(combined_fixture_state(&open_combined_fixture(&path).unwrap(),&r).unwrap(),phase);
+        }
+        restore();
+    }
+    for phase in [1,0]{
+        run("grant",2);
+        run("restore",phase);
+        restore();
+    }
+    // A foreign label change must preserve the journal and DACL, not
+    // trigger a partial rollback of an unrecognized state.
+    run("grant",2);
+    let saved=fs::read(&journal).unwrap();
+    let granted=fixture_object_snapshot(&path).unwrap();
+    let different=label_fixture_sddl("S:(ML;;NWNR;;;LW)").unwrap();
+    write_label_fixture(&open_label_fixture(&path).unwrap(),&different).unwrap();
+    {
+        let lock=JournalLock::acquire(&journal).unwrap();
+        assert!(recover_combined_fixture(&path,&lock,|_|panic!("Conflict mutated security")).is_err());
+    }
+    assert_eq!(fs::read(&journal).unwrap(),saved);
+    assert_eq!(fixture_object_snapshot(&path).unwrap(),granted);
+    assert_eq!(read_label_fixture(&open_label_fixture(&path).unwrap()).unwrap(),different);
+    write_label_fixture(&open_label_fixture(&path).unwrap(),&label_fixture_sddl("S:(ML;;NW;;;LW)").unwrap()).unwrap();
+    restore();
+    assert_eq!(fs::read(&path).unwrap(),b"original");
+    assert_eq!(fs::read(&other).unwrap(),b"outside");
+    assert_eq!(fixture_object_snapshot(&other).unwrap(),outside_before);
+}
