@@ -67,7 +67,8 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
 // is transactional. Do not retry successful categories after a later error.
 async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->Result<Json<Value>,Error>{
     let Restore{backup,projects,agents,skills,mcp}=input;
-    if backup.format!=FORMAT||backup.version!=VERSION{return Err(bad("Неподдерживаемый формат архива"))}
+    if backup.format!=FORMAT||backup.version!=VERSION||backup.projects.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
+    if projects.iter().any(|input|!backup.projects.contains(&input.project)){return Err(bad("Выбранный проект отсутствует в архиве"))}
     if agents&&backup.agents.is_none()||skills&&backup.skills.is_none()||mcp&&backup.mcp.is_none(){return Err(bad("В архиве отсутствует выбранный раздел"))}
     if let Some(a)=backup.agents.as_ref().filter(|_|agents){
         if a.global.len()>MAX_AGENTS||a.global.contains('\0'){return Err(bad("Некорректный AGENTS.md"))}
@@ -84,6 +85,7 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
     }
     if let Some(mut incoming)=backup.mcp.filter(|_|mcp){
         sanitize(&mut incoming);
+        settings.mcp_runtime.invalidate();
         let result=settings.mcp.update(move|current|{
             let mut count=0;
             for (name,server) in incoming.mcp_servers{

@@ -771,6 +771,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portable_skills_roundtrip_binary_and_never_overwrite_existing(){
+        let base=tempfile::tempdir().unwrap();
+        let source=Store::new(base.path().join("source"));
+        let target=Store::new(base.path().join("target"));
+        let manifest="---\nname: custom\ndescription: Portable skill\n---\nInstructions";
+        source.upload(vec![UploadedFile{path:"SKILL.md".into(),data:STANDARD.encode(manifest)},UploadedFile{path:"assets/data.bin".into(),data:STANDARD.encode([0u8,255,42])}]).unwrap();
+        let names=target.import_portable(source.export_portable().unwrap()).unwrap();
+        assert_eq!(names,vec!["custom".to_owned()]);
+        assert_eq!(fs::read(target.directory.join("custom/assets/data.bin")).unwrap(),vec![0,255,42]);
+        assert!(!target.enabled("custom").unwrap());
+        target.set_enabled("custom",true).unwrap();
+        assert!(target.import_portable(source.export_portable().unwrap()).unwrap().is_empty());
+        assert!(target.enabled("custom").unwrap());
+    }
+
+    #[test]
     fn reads_bundled_role_skill_bodies_with_windows_line_endings() {
         for manifest in [IMPLEMENT, FIX, REVIEW] {
             let normalized = manifest.replace("\r\n", "\n");

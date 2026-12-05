@@ -310,7 +310,7 @@ impl Registry {
 }
 
 /// Source paths are display hints only; they are never granted on import.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PortableProject {
     pub(super) id: String,
@@ -324,7 +324,7 @@ pub(super) struct PortableProject {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectImport {
-    project: PortableProject,
+    pub(super) project: PortableProject,
     roots: Vec<PathBuf>,
 }
 
@@ -834,7 +834,7 @@ impl Live {
         let mut source_ids = BTreeSet::new();
         for input in imports {
             let project = input.project;
-            if !source_ids.insert(project.id) || input.roots.is_empty() || input.roots.len()>MAX_ADDITIONAL_ROOTS+1 {
+            if project.id.len()!=32 || !project.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) || !source_ids.insert(project.id) || input.roots.is_empty() || project.additional_roots.len()>MAX_ADDITIONAL_ROOTS || input.roots.len()>project.additional_roots.len()+1 {
                 return Err(invalid("Invalid imported project selection or roots"));
             }
             let name = project.name.trim();
@@ -939,6 +939,32 @@ impl Live {
 #[cfg(test)]
 mod hub_policy_tests {
     use super::*;
+    #[test]
+    fn portable_project_remaps_selected_roots_without_old_authority(){
+        let base=tempfile::tempdir().unwrap();
+        let data=base.path().join("data");
+        fs::create_dir_all(data.join("projects")).unwrap();
+        let primary=base.path().join("new-primary");
+        let extra=base.path().join("new-extra");
+        fs::create_dir(&primary).unwrap();
+        fs::create_dir(&extra).unwrap();
+        let live=Live::open(data).unwrap();
+        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed};
+        let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()]}]).unwrap();
+        assert_eq!(result.len(),1);
+        assert_ne!(result[0],source.id);
+        let local=live.local.lock().unwrap();
+        let e=&local.registry.entries[0];
+        assert_eq!(e.root,primary.canonicalize().unwrap());
+        assert_eq!(e.additional_roots[0].root,extra.canonicalize().unwrap());
+        assert!(!e.file_write&&!e.file_delete&&!e.native_checks&&!e.terminal_root_approved);
+        assert!(e.worker_nodes.is_empty()&&e.api_grants.is_empty()&&!e.parallel_allowed);
+        assert_eq!(e.orchestration_strategy,OrchestrationStrategy::Speed);
+        drop(local);
+        assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary]}]).is_err());
+        assert_eq!(live.export_portable(&result).unwrap().len(),1);
+        assert!(live.export_portable(&[]).unwrap().is_empty());
+    }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();
         let base=d.path().canonicalize().unwrap();

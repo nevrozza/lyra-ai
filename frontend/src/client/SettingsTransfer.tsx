@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {Dialog} from '../components/Dialog';
 import {clientRequest,clientOwnerWritable} from './api';
-import {useClientAction} from './state';
+import {clientQueries,useClientAction} from './state';
 import type {Status} from './types';
 
 type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string};
@@ -68,8 +68,9 @@ export function SettingsTransfer({status}:{status?:Status}){
     const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean)}));
     const reply=await clientRequest<{results:Result[]}>('/local/settings-transfer/import',{backup:archive,projects:imports,...selection});
     setResults(reply.results);
+    await clientQueries.invalidateQueries({queryKey:['client-owner']});
     // Do not allow a second application of already imported project templates.
-    if(reply.results.some(r=>r.section==='projects'&&r.ok))setProjects([]);
+    if(reply.results.some(r=>r.section==='projects'&&r.ok)){setProjects([]);setArchive(old=>old?{...old,projects:[]}:old);}
     setSelection(old=>({...old,...Object.fromEntries(reply.results.filter(r=>r.ok&&sections.includes(r.section as Section)).map(r=>[r.section,false]))}));
    }
   }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
@@ -87,7 +88,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     {sections.map(section=><label key={section}><input type="checkbox" checked={selection[section]} disabled={busy||(importing&&archive?.[section]==null)} onChange={e=>setSelection(old=>({...old,[section]:e.target.checked}))}/>{names[section]}</label>)}
     <p className="secondary">Ключи API, авторизация, pairing и активная работа не переносятся. MCP env и headers исключены; проверь команды, аргументы, URL и содержимое скиллов на наличие секретов перед передачей файла.</p>
     {importing&&<p className="secondary">Новые MCP и скиллы будут отключены до проверки. Существующие одноимённые записи не заменяются. AGENTS.md и Code Mode заменяются с локальной резервной копией.</p>}
-    <strong>Проекты</strong>
+    <div className="react-composer-actions"><strong>Проекты</strong><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects(available.map(p=>p.id))}>Выбрать все</button><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects([])}>Снять все</button></div>
     <p className="secondary">{importing?'Сними галочку, чтобы пропустить проект. Укажи новые пути вручную или через системный диалог. Пустые дополнительные пути не импортируются.':'Отметь нужные проекты. Переносятся их названия и структура папок, но не файлы, история чатов или очереди.'}</p>
     {available.map(p=><div className="client-item" key={p.id}>
      <label><input type="checkbox" checked={projects.includes(p.id)} disabled={busy||!!pick} onChange={e=>setProjects(old=>e.target.checked?[...old,p.id]:old.filter(id=>id!==p.id))}/>{p.name}{p.archived?' · Архив':''}</label>
