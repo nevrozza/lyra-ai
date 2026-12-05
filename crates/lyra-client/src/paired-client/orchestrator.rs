@@ -10,6 +10,7 @@ use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,LazyLock,atomic::{At
 #[path="orchestrator_history.rs"]
 mod history_codec;
 use history_codec::Record;
+use crate::pi_runner::media_store::{self,ImageAsset,UserImage};
 
 const MAX_HISTORY:usize=4*1024*1024;
 const MAX_ROUNDS:usize=128;
@@ -82,7 +83,7 @@ fn summaries(sessions:&Sessions,project:&str)->Value{
 pub(super) enum Action{
     List{project_id:String},
     Read{project_id:String,chat_id:String},
-    Start{project_id:String,chat_id:String,node_id:String,model:String,prompt:String,request_id:String},
+    Start{project_id:String,chat_id:String,node_id:String,model:String,prompt:String,request_id:String,#[serde(default)] images:Vec<UserImage>},
     Stop{project_id:String,chat_id:String},
     Clear{project_id:String,chat_id:String},
 }
@@ -98,6 +99,14 @@ fn check(state:&StateData,project:&str,node:&str,model:&str)->Result<(),String>{
     Ok(())
 }
 pub(super) async fn owner(State(state):State<Shared>,Json(action):Json<Action>)->Result<Json<Value>,ApiError>{
+    if matches!(&action,Action::Start{images,..} if !images.is_empty()){return Err(failed("Use the dedicated image submission endpoint"))}
+    owner_action(state,action)
+}
+pub(super) async fn owner_images(State(state):State<Shared>,Json(action):Json<Action>)->Result<Json<Value>,ApiError>{
+    if !matches!(&action,Action::Start{images,..} if !images.is_empty()){return Err(failed("Expected an image submission"))}
+    tokio::task::spawn_blocking(move||owner_action(state,action)).await.map_err(failed)?
+}
+fn owner_action(state:Shared,action:Action)->Result<Json<Value>,ApiError>{
     let (project,chat)=match &action{
         Action::List{project_id}=>(project_id.clone(),None),
         Action::Read{project_id,chat_id}|Action::Start{project_id,chat_id,..}|Action::Stop{project_id,chat_id}|Action::Clear{project_id,chat_id}=>(project_id.clone(),Some(chat_id.clone())),
@@ -121,13 +130,14 @@ pub(super) async fn owner(State(state):State<Shared>,Json(action):Json<Action>)-
             if let Err(e)=save_sessions(&store_path(),sessions){if let Some(s)=removed{sessions.insert(key,s);}return Err(failed(e))}
             Ok(Json(Session::default().view()))
         }
-        Action::Start{node_id,model,prompt,request_id,..}=>{
+        Action::Start{node_id,model,prompt,request_id,images,..}=>{
+            let attachments=media_store::attachment_manifest(&images).map_err(failed)?;
             if prompt.trim().is_empty()||prompt.len()>64*1024||request_id.is_empty()||request_id.len()>80||!request_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){return Err(failed("Invalid prompt or request identity"))}
             // Idempotency is tied to the original turn, not the current
             // model or node (which may have changed since that turn).
             if let Some(s)=sessions.get(&key){
                 if let Some(old)=s.turns.iter().find(|t|t["id"]==request_id){
-                    if old["prompt"]!=prompt||old["node_id"].as_str().unwrap_or(&s.node)!=node_id||old["model"].as_str().unwrap_or(&s.model)!=model{return Err(failed("Request identity already used"))}
+                    if old["image_attachments"].as_array().cloned().unwrap_or_default()!=serde_json::to_value(&attachments).map_err(failed)?.as_array().cloned().unwrap_or_default()||old["prompt"]!=prompt||old["node_id"].as_str().unwrap_or(&s.node)!=node_id||old["model"].as_str().unwrap_or(&s.model)!=model{return Err(failed("Request identity already used"))}
                     return Ok(Json(s.view()))
                 }
             }
@@ -149,13 +159,23 @@ pub(super) async fn owner(State(state):State<Shared>,Json(action):Json<Action>)-
                     history.push(Record::runtime(json!({"status":"legacy interrupted turn","turn":t})));
                 }
             }
-            history.push(Record::user(&prompt));
+            let mut model_prompt=prompt.clone();
+            if !attachments.is_empty(){
+                model_prompt.push_str("\n\nOwner attached original images. You have metadata only, not pixels. Delegate visual analysis to a Vision-capable worker using send_chat_message.orchestrator_image_ids. These IDs belong to this orchestration chat: ");
+                model_prompt.push_str(&attachments.iter().map(|a|a.id()).collect::<Vec<_>>().join(", "));
+            }
+            history.push(Record::user(&model_prompt));
             let encoded=history_codec::encode(&history);
             if serde_json::to_vec(&encoded).map_err(failed)?.len()>MAX_HISTORY{return Err(failed("Orchestrator context limit reached; history preserved. Start another chat."))}
+            if !images.is_empty(){
+                // Keep originals outside durable orchestration transcripts.
+                // No provider receives the original until explicitly delegated.
+                media_store::save_attachments(&crate::data_directory(),&project,&images).map_err(failed)?;
+            }
             let flag=Arc::new(AtomicBool::new(false));
             s.node=node_id.clone();s.model=model.clone();s.stop=Some(flag.clone());s.updated_at=now();
             s.history=encoded;
-            s.turns.push(json!({"id":request_id,"node_id":node_id,"model":model,"prompt":prompt,"status":"running","text":"","activity":[]}));
+            s.turns.push(json!({"id":request_id,"node_id":node_id,"model":model,"prompt":prompt,"image_attachments":attachments,"status":"running","text":"","activity":[]}));
             let initial=s.view();
             if let Err(e)=save_sessions(&store_path(),sessions){
                 if let Some(s)=previous{sessions.insert(key,s);}else{sessions.remove(&key);}
@@ -187,6 +207,65 @@ pub(super) async fn owner(State(state):State<Shared>,Json(action):Json<Action>)-
             Ok(Json(initial))
         }
     }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OrchestratorImageInput{project_id:String,orchestrator_chat_id:String,request_id:String,image_id:String}
+pub(super) async fn owner_image(State(state):State<Shared>,Json(input):Json<OrchestratorImageInput>)->Result<axum::response::Response,ApiError>{
+    use axum::response::IntoResponse;
+    super::known_project(&state,&input.project_id).map_err(failed)?;
+    if !valid_chat(&input.orchestrator_chat_id){return Err(failed("Invalid orchestrator chat identity"))}
+    let (media,bytes)=tokio::task::spawn_blocking(move||->std::io::Result<_>{
+        let guard=SESSIONS.lock().map_err(|_|std::io::Error::other("Orchestrator history unavailable"))?;
+        let sessions=guard.as_ref().map_err(|_|std::io::Error::other("Orchestrator history unavailable"))?;
+        let session=sessions.get(&chat_key(&input.project_id,&input.orchestrator_chat_id)).ok_or_else(||std::io::Error::other("Unknown orchestrator chat"))?;
+        let turn=session.turns.iter().find(|t|t["id"]==input.request_id).ok_or_else(||std::io::Error::other("Unknown orchestrator message"))?;
+        if !turn["image_attachments"].as_array().into_iter().flatten().any(|a|a["id"]==input.image_id){
+            return Err(std::io::Error::other("Image not attached to this message"))
+        }
+        media_store::read_asset(&crate::data_directory(),&input.project_id,&input.image_id)
+    }).await.map_err(failed)?.map_err(|_|(axum::http::StatusCode::NOT_FOUND,"Orchestrator image unavailable".into()))?;
+    Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
+        (axum::http::header::CONTENT_DISPOSITION,"attachment"),
+        (axum::http::HeaderName::from_static("x-lyra-image-type"),media)],bytes).into_response())
+}
+
+fn selected_attachments(session:&Session,ids:&[String])->Result<Vec<ImageAsset>,String>{
+    if ids.is_empty()||ids.len()>media_store::MAX_ATTACHMENTS{return Err("Select one to four attached image IDs".into())}
+    let mut assets=Vec::new();
+    for id in ids{
+        let asset=session.turns.iter().flat_map(|t|t["image_attachments"].as_array().into_iter().flatten())
+            .find(|a|a["id"].as_str()==Some(id.as_str())).ok_or("Image not attached to this orchestrator chat")?;
+        assets.push(serde_json::from_value::<ImageAsset>(asset.clone()).map_err(|_|"Invalid saved attachment")?);
+    }
+    media_store::validate_delegated_images(&assets).map_err(|e|e.to_string())?;
+    Ok(assets)
+}
+fn local_image_schema(list:&mut Value){
+    for tool in list["tools"].as_array_mut().into_iter().flatten(){
+        if tool["name"]!="send_chat_message"{continue}
+        if let Some(fields)=tool["inputSchema"]["properties"].as_object_mut(){
+            // The internal model never needs to emit image bytes.
+            fields.remove("images");
+            fields.insert("orchestrator_image_ids".into(),json!({"type":"array","maxItems":4,"minItems":1,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"},"description":"Explicit original image IDs attached by the owner in THIS orchestration chat. Mutually exclusive with image_refs. Worker can request quality via read_image_quality."}));
+        }
+    }
+}
+async fn delegate_local_images(state:&Shared,project:&str,key:&str,mut args:Value)->Result<Value,String>{
+    let fields=args.as_object_mut().ok_or("Invalid image delegation arguments")?;
+    let ids:Vec<String>=serde_json::from_value(fields.remove("orchestrator_image_ids").ok_or("Missing image IDs")?).map_err(|_|"Invalid image IDs")?;
+    if fields.contains_key("images")||fields.contains_key("image_refs"){return Err("Use only orchestrator_image_ids for these attachments".into())}
+    let send:super::MessageSend=serde_json::from_value(args).map_err(|e|e.to_string())?;
+    let (state,project,key)=(state.clone(),project.to_owned(),key.to_owned());
+    tokio::task::spawn_blocking(move||{
+        let assets={
+            let guard=SESSIONS.lock().map_err(|_|"Orchestrator state unavailable")?;
+            let session=guard.as_ref().map_err(|e|e.clone())?.get(&key).ok_or("Unknown orchestrator chat")?;
+            selected_attachments(session,&ids)?
+        };
+        for asset in &assets{media_store::read_asset(&crate::data_directory(),&project,asset.id()).map_err(|_|"Saved image unavailable")?;}
+        super::send_mcp_work_with_assets(&state,send,Some(assets))
+    }).await.map_err(|e|e.to_string())?
 }
 fn update(key:&str,f:impl FnOnce(&mut Session)){
     if let Ok(mut guard)=SESSIONS.lock(){if let Ok(sessions)=guard.as_mut(){if let Some(s)=sessions.get_mut(key){f(s)}}}
@@ -303,7 +382,8 @@ fn asks_orchestrator(state:&StateData,project:&str)->bool{
         ||state.agent_settings.mcp_store().load_blocking().is_ok_and(|config|config.mcp_servers.values().any(|s|s.enabled&&s.access==lyra_workspace::mcp_settings::AccessMode::AskOrchestrator))
 }
 async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcript:Vec<Record>,recovery:bool,switched:bool,flag:&Arc<AtomicBool>)->Result<(),String>{
-    let list=rpc(&state,"tools/list",json!({})).await?;
+    let mut list=rpc(&state,"tools/list",json!({})).await?;
+    local_image_schema(&mut list);
     if schemas(&list,Protocol::Compatible).is_empty(){return Err("No MCP orchestration tools advertised".into())}
     let guide=lyra_protocol::orchestrator_skill::read("lyra://orchestrator/SKILL.md").ok_or("Missing embedded Lyra skill")?;
     let text=guide["contents"][0]["text"].as_str().ok_or("Invalid embedded Lyra skill")?;
@@ -342,6 +422,7 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
         for call in &out.calls{
             if !ids.insert(call.id.clone()){return Err("Duplicate tool call ID; no replay".into())}
             let args:Value=serde_json::from_str(&call.arguments).map_err(|_|"Invalid MCP arguments")?;
+            if call.name=="send_chat_message"&&args.get("images").is_some(){return Err("Built-in orchestration must delegate saved image IDs, not raw image bytes".into())}
             batch.push((call,args));
         }
         if !out.text.is_empty(){transcript.push(Record::assistant(&out.text));}
@@ -359,6 +440,13 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
                 json!({"isError":true,"content":[{"type":"text","text":"This project or an enabled MCP server requires orchestrator approval. A single-slot orchestrator node cannot also host its waiting worker. Choose another eligible node or ask the owner to configure at least two slots."}]})
             }else if call.name=="inspect"&&!execution_nodes(&state).as_array().into_iter().flatten().any(|row|row["id"]==args["node_id"]&&visible_node(row,project)){
                 json!({"isError":true,"content":[{"type":"text","text":"Node not granted to this project"}]})
+            }else if call.name=="send_chat_message"&&args.get("orchestrator_image_ids").is_some(){
+                // Resolve only attachments in this owner-selected session.
+                let result=delegate_local_images(&state,project,key,args).await;
+                match result{
+                    Ok(value)=>json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]}),
+                    Err(error)=>json!({"isError":true,"content":[{"type":"text","text":error}]}),
+                }
             }else{
                 let future=rpc(&state,"tools/call",json!({"name":call.name,"arguments":args}));
                 let reply=if matches!(call.name.as_str(),"await_chat_group"|"await_chat_message"){
@@ -384,6 +472,18 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn orchestrator_attachments_are_scoped_and_schema_uses_ids(){
+        let id="a".repeat(64);
+        let mut session=Session::default();
+        session.turns.push(json!({"id":"one","image_attachments":[{"id":id,"mime_type":"image/png","byte_size":42}]}));
+        assert_eq!(selected_attachments(&session,&[id.clone()]).unwrap()[0].id(),id);
+        assert!(selected_attachments(&Session::default(),&[id.clone()]).is_err());
+        assert!(selected_attachments(&session,&[id.clone(),id]).is_err());
+        let mut list=json!({"tools":[{"name":"send_chat_message","inputSchema":{"properties":{"images":{},"image_refs":{}}}}]});
+        local_image_schema(&mut list);
+        assert!(list["tools"][0]["inputSchema"]["properties"].get("images").is_none());
+        assert_eq!(list["tools"][0]["inputSchema"]["properties"]["orchestrator_image_ids"]["maxItems"],4);
+    }
     #[test]fn history_survives_restart_without_replaying_running_turns(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("history.json");
         let mut sessions=Sessions::new();
