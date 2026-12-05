@@ -154,8 +154,21 @@ def run():
                     process.kill()
                     process.wait()
 
+def probe():
+    # Test the real unprivileged namespace creation AND nftables capability.
+    # No transport, project, public network request or host firewall mutation.
+    rules = firewall(host_routes())
+    program = """
+import subprocess, sys
+subprocess.run(['/usr/sbin/ip','link','set','lo','up'],check=True,timeout=2)
+subprocess.run(['/usr/sbin/nft','-f','-'],input=sys.argv[1].encode('ascii'),check=True,timeout=2)
+"""
+    subprocess.run([UNSHARE,"--user","--map-current-user","--keep-caps","--net",
+                    PYTHON,"-I","-S","-c",program,rules],check=True,timeout=5)
+    return 0
+
 try:
-    code=run()
+    code=probe() if sys.argv[1:]==["--probe"] else run()
 except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
     print("LYRA_NETWORK_UNAVAILABLE:",error,file=sys.stderr,flush=True)
     code=125

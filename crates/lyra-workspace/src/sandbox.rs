@@ -93,10 +93,25 @@ pub fn publication_address_valid(address:std::net::Ipv4Addr)->bool{
 pub fn publication_available()->bool{
     isolated_network_available()&&Path::new("/usr/bin/python3").is_file()
 }
-/// Tool presence is an advisory only; actual namespace/firewall setup must
-/// succeed before any workload is released.
+/// Tool presence alone is insufficient on distributions restricting user
+/// namespaces (e.g. Ubuntu AppArmor). Probe the actual namespace/firewall
+/// setup once per Client process, without running any project code.
 pub fn internet_available()->bool{
-    isolated_network_available()&&["/usr/bin/python3","/usr/bin/unshare","/usr/bin/slirp4netns","/usr/sbin/ip","/usr/sbin/nft"].iter().all(|p|Path::new(p).is_file())
+    if !isolated_network_available()||!["/usr/bin/python3","/usr/bin/unshare","/usr/bin/slirp4netns","/usr/sbin/ip","/usr/sbin/nft"].iter().all(|p|Path::new(p).is_file()){return false}
+    #[cfg(target_os="linux")]
+    {
+        static AVAILABLE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        return *AVAILABLE.get_or_init(||{
+            std::process::Command::new("/usr/bin/python3")
+                .args(["-I","-S","-c",include_str!("terminal_internet.py"),"--probe"])
+                .env_clear().env("PATH","/usr/bin:/usr/sbin:/bin:/sbin")
+                .current_dir("/")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status().is_ok_and(|s|s.success())
+        })
+    }
+    #[cfg(not(target_os="linux"))]
+    false
 }
 pub fn isolated_network_available()->bool{
     cfg!(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")))&&backend().is_ok()

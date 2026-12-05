@@ -715,6 +715,16 @@ PY"#;
     #[tokio::test]
     #[ignore = "requires unprivileged user namespaces, nftables, slirp4netns and public network access"]
     async fn native_terminal_public_internet_blocks_private_destinations(){
+        // CI on a kernel that supports the unprivileged namespace must run
+        // the positive end-to-end test. Restrictive hosts must fail closed;
+        // never turn a transport/runtime failure into a skipped success.
+        if !sandbox::internet_available(){
+            assert!(sandbox::Policy::default().internet().is_err());
+            assert!(std::env::var_os("LYRA_REQUIRE_INTERNET_TEST").is_none(),
+                "Required native internet namespace/firewall probe failed");
+            eprintln!("Verified fail-closed internet admission: host does not permit the required namespace/firewall");
+            return
+        }
         let (_data,_project,mut runtime)=runtime();
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port=listener.local_addr().unwrap().port();
@@ -732,8 +742,8 @@ for address, port in [('10.0.2.2',{port}),('169.254.169.254',80),('192.168.1.1',
         except TimeoutError:
             pass
 # Public DNS and a real TLS handshake use normal application sockets.
-with socket.create_connection(('example.com',443),timeout=10) as raw:
-    with ssl.create_default_context().wrap_socket(raw,server_hostname='example.com') as tls:
+with socket.create_connection(('github.com',443),timeout=10) as raw:
+    with ssl.create_default_context().wrap_socket(raw,server_hostname='github.com') as tls:
         assert tls.version()
 print('public-internet-ok')
 PY"#);
