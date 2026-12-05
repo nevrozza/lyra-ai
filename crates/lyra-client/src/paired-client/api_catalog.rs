@@ -24,6 +24,7 @@ pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(s
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>,#[serde(default)] max_slots:BTreeMap<String,usize>}
 impl Data{fn slots(&self,id:&str)->usize{self.max_slots.get(id).copied().unwrap_or(1)}}
+impl Profile{pub(super) fn node_id(&self)->String{format!("api:{}",self.id)}}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Add{ name:String,#[serde(default)] base_url:String,#[serde(default)] api_key:String,#[serde(default)] protocol:Protocol }
@@ -68,7 +69,7 @@ impl Catalog{
         let id=parse_id(id).ok()?.to_owned();
         let mut s=self.state.lock().expect("API catalog");
         let max_slots=s.data.slots(&id);
-        if s.active(&id)>=max_slots||s.probing.contains(&id){return None}
+        if s.active(&id)>=max_slots||s.probing.contains(&id)||super::api_stream::cooldown_seconds(&format!("api:{id}"))>0{return None}
         let profile=s.data.profiles.iter().find(|p|p.id==id)?.clone();
         let models=s.models.get(&id)?.clone();
         if models.is_empty(){return None}
@@ -89,7 +90,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"free_slots":if s.probing.contains(&p.id){0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -140,7 +141,7 @@ impl Catalog{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
         if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
-        if s.assignments(id)>=s.data.slots(id)||s.probing.contains(id){return Err(invalid("API connection has no free slots"))}
+        if s.assignments(id)>=s.data.slots(id)||s.probing.contains(id)||super::api_stream::cooldown_seconds(&profile.node_id())>0{return Err(invalid("API connection has no free slots or is rate limited"))}
         s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options)
     }
     pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
