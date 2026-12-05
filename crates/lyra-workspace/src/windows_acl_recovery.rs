@@ -4,8 +4,8 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::{ffi::O
 use serde::{Deserialize,Serialize};
 use windows_sys::Win32::{
     Foundation::LocalFree,
-    Security::{ACL,GetSecurityDescriptorControl,IsValidAcl,PSID,SE_DACL_PROTECTED,DACL_SECURITY_INFORMATION,
-        Authorization::{GetSecurityInfo,SetSecurityInfo,SetEntriesInAclW,SE_FILE_OBJECT,EXPLICIT_ACCESS_W,GRANT_ACCESS,TRUSTEE_IS_SID,TRUSTEE_IS_UNKNOWN,ConvertStringSidToSidW}},
+    Security::{ACL,GetSecurityDescriptorControl,GetSecurityDescriptorDacl,IsValidAcl,PSID,SE_DACL_PROTECTED,DACL_SECURITY_INFORMATION,PROTECTED_DACL_SECURITY_INFORMATION,
+        Authorization::{GetSecurityInfo,SetSecurityInfo,SetEntriesInAclW,SE_FILE_OBJECT,EXPLICIT_ACCESS_W,GRANT_ACCESS,TRUSTEE_IS_SID,TRUSTEE_IS_UNKNOWN,ConvertStringSidToSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW}},
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS,FILE_GENERIC_READ,FILE_GENERIC_EXECUTE,MoveFileExW,MOVEFILE_WRITE_THROUGH},
 };
 const MAX_JOURNAL:u64=1024*1024;
@@ -404,6 +404,38 @@ pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path)->io::Result<()>{
         if Acl::read(&p.file)?!=e.before{return Err(denied("Tree restoration verification failed"))}
     }
     fs::remove_file(&lock.path)
+}
+
+// Fixture preparation ONLY: explicitly construct a protected DACL with
+// a single non-inheriting host ACE. icacls /grant:r can leave other ACEs
+// or merge flags, so it cannot establish this test's exact precondition.
+// Never invoke this helper on registered project trees.
+pub(super) fn fixture_protect(path:&Path,user:&str)->io::Result<()>{
+    if !user.starts_with("S-1-")||!user.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'S'|b'-')){
+        return Err(denied("Invalid fixture user SID"))
+    }
+    let file=open_object(&path.canonicalize()?,fs::metadata(path)?.is_dir())?;
+    let text=format!("D:P(A;;FA;;;{user})");
+    let wide=text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let mut sd=ptr::null_mut();
+    if unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(),1,&mut sd,ptr::null_mut())}==0{
+        return Err(io::Error::last_os_error())
+    }
+    let _sd=Local(sd);
+    let mut present=0;
+    let mut defaulted=0;
+    let mut acl=ptr::null_mut();
+    if unsafe{GetSecurityDescriptorDacl(sd,&mut present,&mut acl,&mut defaulted)}==0{
+        return Err(io::Error::last_os_error())
+    }
+    if present==0{return Err(denied("Fixture DACL missing"))}
+    let expected=unsafe{Acl::capture(acl)}?;
+    expected.directory_is_noninheriting()?;
+    status(unsafe{SetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+        ptr::null_mut(),ptr::null_mut(),acl,ptr::null_mut())})?;
+    if Acl::read(&file)?!=expected{return Err(denied("Fixture protected DACL verification failed"))}
+    Ok(())
 }
 
 pub(super) fn tree_snapshot(roots:&[PathBuf],journal:&Path)->io::Result<Vec<(PathBuf,Vec<u8>)>>{
