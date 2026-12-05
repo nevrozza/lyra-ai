@@ -189,12 +189,13 @@ impl JobTreeSession{
         Ok(status)
     }
 }
-fn job_active(job:&Handle)->io::Result<u32>{
+fn job_accounting(job:&Handle)->io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>{
     let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     check(unsafe{QueryInformationJobObject(job.0,JobObjectBasicAccountingInformation,
         ptr::from_mut(&mut info).cast(),size_of_val(&info) as u32,ptr::null_mut())})?;
-    Ok(info.ActiveProcesses)
+    Ok(info)
 }
+fn job_active(job:&Handle)->io::Result<u32>{Ok(job_accounting(job)?.ActiveProcesses)}
 struct Child{job:Handle,process:Option<Handle>}
 impl Child{
     fn wait(&self,timeout_ms:u32)->io::Result<u32>{
@@ -696,7 +697,7 @@ fn windows_acl_tree_reader(){
     for (index,root) in roots.iter().enumerate(){
         let dir=root.join("nested");
         let target=dir.join("allowed.txt");
-        if mode=="granted"||mode=="live"{
+        if mode=="granted"||mode=="live"||mode=="guardian-dynamic"{
             assert!(fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name()=="nested"));
             assert!(fs::read_dir(&dir).unwrap().any(|e|e.unwrap().file_name()=="allowed.txt"));
             assert_eq!(fs::read(&target).unwrap(),if index==0{b"first".as_slice()}else{b"second".as_slice()});
@@ -712,14 +713,24 @@ fn windows_acl_tree_reader(){
     let outside=std::env::var_os("LYRA_TREE_OUTSIDE").unwrap();
     let journal=std::env::var_os("LYRA_TREE_JOURNAL").unwrap();
     for private in [outside,journal]{assert!(fs::read(&private).is_err());}
-    if mode=="live"{
-        // Parent has already demonstrated read access to both roots.
-        // A real descendant remains alive in the same job; its output
-        // marker proves that both job members reached running state.
-        let descendant=std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored","--exact","windows_appcontainer::windows_terminal_descendant_child","--test-threads=1","--nocapture"])
-            .spawn().unwrap();
-        drop(descendant);
+    if mode=="live"||mode=="guardian-dynamic"{
+        let spawn=||{
+            let descendant=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored","--exact","windows_appcontainer::windows_terminal_descendant_child","--test-threads=1","--nocapture"])
+                .spawn().unwrap();
+            drop(descendant);
+        };
+        // Prove actual project access before the first descendant.
+        spawn();
+        if mode=="guardian-dynamic"{
+            // The guardian pins an initial census before explicitly
+            // permitting further process creation in this fixture.
+            let mut gate=String::new();
+            io::stdin().read_line(&mut gate).unwrap();
+            assert_eq!(gate.trim(),"expand");
+            spawn();
+            spawn();
+        }
         loop{std::thread::sleep(std::time::Duration::from_secs(1));}
     }
     std::process::exit(42);
@@ -1229,7 +1240,7 @@ fn windows_guardian_supervisor(){
         ("LOCALAPPDATA",local.as_os_str()),
         ("LYRA_TREE_FIRST",first.as_os_str()),("LYRA_TREE_SECOND",second.as_os_str()),
         ("LYRA_TREE_JOURNAL",journal.as_os_str()),("LYRA_TREE_OUTSIDE",outside.as_os_str()),
-        ("LYRA_TREE_MODE",OsStr::new("live")),
+        ("LYRA_TREE_MODE",OsStr::new("guardian-dynamic")),
         ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
     ]).unwrap();
     let command=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_tree_reader --test-threads=1 --nocapture",exe.display());
@@ -1238,21 +1249,33 @@ fn windows_guardian_supervisor(){
     let _child=launch_in_job(sid.0,job,&exe,OsStr::new(&command),&runner,&env,Some(stdio),|pid|{
         main_pid=pid;Ok(())
     }).unwrap();
-    let HostStdio{input:_input,output,error:_error}=host;
-    // The fixed payload creates exactly one descendant after proving
-    // actual read access to both roots. Preserve the pipe handles until
-    // the guardian forcibly terminates this supervisor.
+    let HostStdio{mut input,output,error:_error}=host;
+    let mut descendants=Vec::new();
     for line in BufReader::new(output).lines(){
         let line=line.unwrap();
         if let Some((_,pid))=line.split_once("LYRA_STOP_READY PID="){
             let pid=pid.trim().parse::<u32>().unwrap();
-            println!("LYRA_GUARDIAN_READY={main_pid},{pid}");
-            io::stdout().flush().unwrap();
-            std::thread::sleep(Duration::from_secs(30));
-            panic!("guardian did not terminate supervisor");
+            assert!(!descendants.contains(&pid));
+            descendants.push(pid);
+            if descendants.len()==1{
+                println!("LYRA_GUARDIAN_READY={main_pid},{pid}");
+                io::stdout().flush().unwrap();
+                // Do not start the next generation until the guardian
+                // has retained handles to the initial generation.
+                let mut gate=String::new();
+                io::stdin().read_line(&mut gate).unwrap();
+                assert_eq!(gate.trim(),"expand");
+                writeln!(input,"expand").unwrap();
+                input.flush().unwrap();
+            }else if descendants.len()==3{
+                println!("LYRA_GUARDIAN_EXPANDED={},{}",descendants[1],descendants[2]);
+                io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                panic!("guardian did not terminate supervisor");
+            }
         }
     }
-    panic!("payload did not reach running descendant");
+    panic!("payload did not reach expected dynamic descendants");
 }
 
 // Query the complete bounded job membership rather than assuming that a
@@ -1286,12 +1309,58 @@ fn guardian_image(process:&Handle)->io::Result<String>{
     String::from_utf16(&buffer[..length as usize]).map_err(io::Error::other)
 }
 
+// Keep every verified handle until the termination wait. A PID census
+// alone cannot account for a short-lived member that escaped observation.
+// TotalProcesses counts all lifetime associations, including failures;
+// requiring equality is deliberately conservative, not a way to infer
+// death from a counter. Unknown associations block automatic recovery.
+fn guardian_coverage(job:&Handle,observed:usize)->io::Result<()>{
+    let total=job_accounting(job)?.TotalProcesses as usize;
+    if total!=observed{return Err(io::Error::other(format!(
+        "Guardian lacks complete lifetime process coverage: {observed} handles, {total} associations; retain journal")))}
+    Ok(())
+}
+fn guardian_pin_members(job:&Handle,profile:&Profile,payloads:&[u32],processes:&mut Vec<(u32,Handle)>)->io::Result<Vec<u32>>{
+    use windows_sys::Win32::System::Threading::{OpenProcess,PROCESS_SYNCHRONIZE,PROCESS_QUERY_LIMITED_INFORMATION};
+    let members=guardian_job_pids(job)?;
+    if !payloads.iter().all(|pid|members.contains(pid)){return Err(io::Error::other("Missing expected payload in job"))}
+    let conhost=std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(||io::Error::other("Missing SystemRoot"))?).join(r"System32\conhost.exe");
+    for &pid in &members{
+        if processes.iter().any(|(known,_)|*known==pid){continue}
+        if processes.len()>=64{return Err(io::Error::other("Guardian lifetime process handle budget exceeded"))}
+        let raw=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
+        if raw.is_null(){return Err(io::Error::last_os_error())}
+        let process=Handle(raw);
+        let mut member=0;
+        check(unsafe{IsProcessInJob(process.0,job.0,&mut member)})?;
+        if member==0{return Err(io::Error::other("Census PID is not in the exact private job"))}
+        let image=guardian_image(&process)?;
+        eprintln!("guardian job member {pid}: {image}; payload={}",payloads.contains(&pid));
+        let sid=verify_profile_sid(process.0,profile.sid);
+        if payloads.contains(&pid){sid?;}
+        else if let Err(error)=sid{
+            if !image.eq_ignore_ascii_case(&conhost.to_string_lossy()){
+                return Err(io::Error::other(format!("unexpected non-container job member {pid}: {image}: {error}")))
+            }
+        }
+        processes.push((pid,process));
+    }
+    for pid in payloads{
+        let (_,process)=processes.iter().find(|(known,_)|known==pid).ok_or_else(||io::Error::other("Missing pinned payload"))?;
+        verify_profile_sid(process.0,profile.sid)?;
+        if unsafe{WaitForSingleObject(process.0,0)}!=258{return Err(io::Error::other("Expected payload is not alive"))}
+    }
+    if guardian_job_pids(job)?!=members{return Err(io::Error::other("Membership changed during fixture census"))}
+    guardian_coverage(job,processes.len())?;
+    Ok(members)
+}
+
 fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool){
     use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio},sync::mpsc,time::{Duration,Instant}};
     use crate::windows_acl_recovery as recovery;
     use windows_sys::Win32::{
         Foundation::{DuplicateHandle,DUPLICATE_SAME_ACCESS},
-        System::Threading::{GetCurrentProcess,OpenProcess,PROCESS_SYNCHRONIZE,PROCESS_QUERY_LIMITED_INFORMATION},
+        System::Threading::GetCurrentProcess,
     };
     struct Supervisor(std::process::Child);
     impl Drop for Supervisor{
@@ -1316,52 +1385,43 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     // it in this process. No job reference is passed to the AppContainer.
     let mut stdin=supervisor.0.stdin.take().unwrap();
     writeln!(stdin,"{}",remote as usize).unwrap();
-    drop(stdin);
+    stdin.flush().unwrap();
     let stdout=supervisor.0.stdout.take().unwrap();
-    let (tx,rx)=mpsc::sync_channel(1);
+    let (tx,rx)=mpsc::sync_channel(2);
     std::thread::spawn(move||{
         for line in BufReader::new(stdout).lines(){
             let Ok(line)=line else{break};
             if let Some((_,pids))=line.split_once("LYRA_GUARDIAN_READY="){
-                let _=tx.send(pids.to_owned());break
+                if tx.send((false,pids.to_owned())).is_err(){break}
+            }else if let Some((_,pids))=line.split_once("LYRA_GUARDIAN_EXPANDED="){
+                let _=tx.send((true,pids.to_owned()));break
             }
         }
     });
-    let pids=rx.recv_timeout(Duration::from_secs(20)).expect("guardian supervisor did not reach running payload");
-    let (first,second)=pids.split_once(',').unwrap();
-    let pids=[first.parse::<u32>().unwrap(),second.parse::<u32>().unwrap()];
+    let parse_pair=|pids:&str|{
+        let (first,second)=pids.split_once(',').unwrap();
+        [first.parse::<u32>().unwrap(),second.parse::<u32>().unwrap()]
+    };
+    let (expanded,initial)=rx.recv_timeout(Duration::from_secs(20)).expect("guardian supervisor did not reach running payload");
+    assert!(!expanded);
+    let mut pids=parse_pair(&initial).to_vec();
     assert_ne!(pids[0],pids[1]);
-    // The fixed payload creates two known live processes, but Windows
-    // can also associate console infrastructure with this private job.
-    // Enumerate, pin and inspect ALL members. Do not waive the SID check
-    // for the two payloads, and fail closed on unknown external images.
-    let members=guardian_job_pids(&job).unwrap();
-    assert!(pids.iter().all(|pid|members.contains(pid)),"missing payload: expected {pids:?}, members {members:?}");
-    let conhost=std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\conhost.exe");
     let mut processes=Vec::new();
-    for &pid in &members{
-        let raw=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
-        assert!(!raw.is_null(),"open job member {pid}: {}",io::Error::last_os_error());
-        let process=Handle(raw);
-        let mut member=0;
-        check(unsafe{IsProcessInJob(process.0,job.0,&mut member)}).unwrap();
-        assert_ne!(member,0,"PID {pid} no longer belongs to the exact job");
-        let image=guardian_image(&process).unwrap();
-        eprintln!("guardian job member {pid}: {image}; payload={}",pids.contains(&pid));
-        let sid=verify_profile_sid(process.0,profile.sid);
-        if pids.contains(&pid){
-            sid.unwrap();
-            assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258,"payload {pid} is not alive");
-        }else if let Err(error)=sid{
-            // A system console host can have a different token. The
-            // exception is restricted to that image in the OS directory,
-            // already verified to belong to the exact private job.
-            assert!(image.eq_ignore_ascii_case(&conhost.to_string_lossy()),
-                "unexpected non-container job member {pid}: {image}: {error}");
-        }
-        processes.push((pid,process));
-    }
-    assert_eq!(guardian_job_pids(&job).unwrap(),members,"fixed fixture membership changed during inspection");
+    let initial_members=guardian_pin_members(&job,profile,&pids,&mut processes).unwrap();
+    let initial_count=processes.len();
+    // Incomplete historical coverage is explicitly rejected even if a
+    // later PID list or accounting query would report no live members.
+    assert!(guardian_coverage(&job,initial_count-1).is_err());
+    writeln!(stdin,"expand").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let (expanded,additional)=rx.recv_timeout(Duration::from_secs(20)).expect("guardian payload did not expand");
+    assert!(expanded);
+    for pid in parse_pair(&additional){assert!(!pids.contains(&pid));pids.push(pid);}
+    let members=guardian_pin_members(&job,profile,&pids,&mut processes).unwrap();
+    assert!(initial_members.iter().all(|pid|members.contains(pid)));
+    assert!(processes.len()>=initial_count+2,"new descendants were not pinned");
+    eprintln!("guardian tracked growth: {initial_count} -> {} members",processes.len());
     let granted=recovery::tree_snapshot(roots,journal,inherited).unwrap();
     assert!(journal.exists());
     assert_eq!(recovery::recover_tree(roots,journal,inherited).unwrap_err().raw_os_error(),Some(32));
@@ -1369,7 +1429,7 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     supervisor.0.kill().unwrap();
     supervisor.0.wait().unwrap();
     // Guardian still owns the job, so kill-on-close has NOT fired for
-    // the two known payloads. Extra infrastructure may exit on its own.
+    // the four known payloads. Extra infrastructure may exit on its own.
     let remaining=guardian_job_pids(&job).unwrap();
     assert!(pids.iter().all(|pid|remaining.contains(pid)),"payload disappeared after supervisor death");
     assert!(remaining.iter().all(|pid|members.contains(pid)),"untracked member after supervisor death: {remaining:?}");
@@ -1384,11 +1444,22 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
         assert_eq!(unsafe{WaitForSingleObject(process.0,remaining.as_millis() as u32)},WAIT_OBJECT_0,
             "job member {pid} did not terminate; retain journal");
     }
+    // Keep the historical count after releasing handles for Windows job
+    // accounting. A late association, even if it already exited and is
+    // absent from the PID list, must still block automatic restoration.
+    let observed=processes.len();
+    guardian_coverage(&job,observed).unwrap();
     drop(processes);
     while job_active(&job).unwrap()!=0||!guardian_job_pids(&job).unwrap().is_empty(){
         assert!(Instant::now()<deadline,"job accounting or PID list did not drain; retain journal");
         std::thread::sleep(Duration::from_millis(10));
     }
+    guardian_coverage(&job,observed).unwrap();
+    // Even an empty job is insufficient evidence if a historical
+    // association lacks a verified, waited process handle.
+    assert!(guardian_coverage(&job,observed-1).is_err());
+    assert!(journal.exists());
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
     lease.restore().unwrap();
     assert!(!journal.exists());
 }
