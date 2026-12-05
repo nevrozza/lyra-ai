@@ -64,7 +64,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
     <option value="ask_orchestrator" disabled={!status.native_checks_available}>Спрашивать оркестратора</option>
     <option value="sandbox" disabled={!status.native_checks_available}>Можно в песочнице</option>
    </select></label>
-   <p className="secondary">Все разрешённые режимы используют обязательную песочницу Client. В ней доступна только выбранная папка проекта для изменений, если разрешены запись и удаление. Сеть и изменения вне проекта запрещены. Интерактивный ввод требует явного разрешения.</p>
+   <p className="secondary">Для Compute, API и Open WebUI в режиме Work действуют одинаковые правила терминала. Все разрешённые режимы используют обязательную песочницу Client. В ней доступна только выбранная папка проекта для изменений, если разрешены запись и удаление. Сеть и изменения вне проекта запрещены. Интерактивный ввод требует явного разрешения.</p>
    <Switch label="Запись и изменение файлов" checked={fileWrite} disabled={busy} onChange={value=>{setFileWrite(value);if(!value)setFileDelete(false);}}/>
    <Switch label="Удаление файлов" checked={fileWrite&&fileDelete} disabled={busy||!fileWrite} onChange={setFileDelete}/>
    <p className="secondary">При любой блокировке файловых операций терминал становится read-only: нельзя обойти запрет удаления через shell. Разрешённые изменения можно делать файловыми инструментами. Review всегда read-only. Сторонние MCP-вызовы при блокировках отключаются.</p>

@@ -2,7 +2,7 @@
 //! and use the mandatory offline project sandbox. A dedicated reactor keeps I/O
 //! running while the synchronous Pi tool bridge is waiting for inference.
 use std::{
-    collections::BTreeSet, io, path::PathBuf, sync::{Arc, mpsc}, thread, time::Duration,
+    collections::BTreeSet, io, path::PathBuf, sync::{Arc, mpsc, atomic::{AtomicBool, Ordering}}, thread, time::Duration,
 };
 use lyra_workspace::terminal::{Runtime, Status, Stream};
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ pub(super) struct Terminal {
 impl Terminal {
     pub(super) fn new(
         root: PathBuf, guard: Root, lease: Arc<ProjectLease>,
-        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>, workspace_writable:bool,
+        admission: Admission, compute: Option<lyra_protocol::client_link::Handle>, stop:Arc<AtomicBool>, workspace_writable:bool,
     ) -> io::Result<Self> {
         let (tx, rx) = async_mpsc::unbounded_channel();
         let (ready, result) = mpsc::sync_channel(1);
@@ -47,7 +47,7 @@ impl Terminal {
                 Err(error) => { let _ = ready.send(Err(error)); return; }
             };
             if ready.send(Ok(())).is_err() { return; }
-            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute,root,workspace_writable));
+            reactor.block_on(serve(runtime, rx, guard, lease, admission, compute,stop,root,workspace_writable));
         })?;
         match result.recv() {
             Ok(Ok(())) => Ok(Self { tx: Some(tx), worker: Some(worker) }),
@@ -77,16 +77,21 @@ impl Drop for Terminal {
     }
 }
 
+// The durable queue's flag is shared with the inference worker. No remote
+// connection is required to stop local native processes.
+fn task_or_link_stopped(stop:&AtomicBool,compute:Option<&lyra_protocol::client_link::Handle>)->bool{
+    stop.load(Ordering::Acquire)||compute.is_some_and(|handle|*handle.closed().borrow())
+}
+
 async fn serve(
     mut runtime: Runtime, mut rx: async_mpsc::UnboundedReceiver<Message>,
     guard: Root, lease: Arc<ProjectLease>, admission: Admission,
-    compute: Option<lyra_protocol::client_link::Handle>,root:PathBuf,workspace_writable:bool,
+    compute: Option<lyra_protocol::client_link::Handle>,stop:Arc<AtomicBool>,root:PathBuf,workspace_writable:bool,
 ) {
     // At most one native process per project lease (including other workers'
     // guarded mutations and legacy native checks). Release only after cleanup.
     let mut active: Option<(u64, Pending, std::sync::RwLockWriteGuard<'_, ()>)> = None;
-    let revoked = || admission.revoked() || guard.check().is_err()
-        || compute.as_ref().is_some_and(|handle| *handle.closed().borrow());
+    let revoked = || task_or_link_stopped(&stop,compute.as_ref()) || admission.revoked() || guard.check().is_err();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         if let Some((id, pending, _lock)) = active.as_ref() {
@@ -116,6 +121,7 @@ async fn serve(
                             let snapshot = runtime.start_native(&command, &policy,
                                 Duration::from_secs(timeout_secs), stdin)?;
                             active = Some((snapshot.id, pending, lock));
+                            if revoked(){let _=runtime.stop(snapshot.id);return Err(invalid("Terminal workspace revoked during launch"))}
                             let mut value=serde_json::to_value(snapshot)?;
                             value["workspace_writable"]=json!(workspace_writable);
                             Ok(value)
@@ -149,4 +155,16 @@ async fn serve(
     runtime.shutdown().await;
     drop(runtime);
     drop(active);
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn external_terminal_observes_task_cancellation_without_compute(){
+        let queue_stop=Arc::new(AtomicBool::new(false));
+        let terminal_stop=queue_stop.clone();
+        assert!(!task_or_link_stopped(&terminal_stop,None));
+        queue_stop.store(true,Ordering::Release);
+        assert!(task_or_link_stopped(&terminal_stop,None));
+    }
 }
