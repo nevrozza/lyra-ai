@@ -28,7 +28,7 @@ export function ApiChat({connection,webui=false}:{connection:ApiConnection;statu
  const viewport=useRef<HTMLDivElement>(null),follow=useRef(true);
  useLayoutEffect(()=>{const el=viewport.current;if(el&&follow.current&&el.clientHeight>0)el.scrollTop=el.scrollHeight;},[last?.output.text,last?.output.reasoning,last?.status,turns.length]);
  const model=chat?.model??(connection.models?.includes(selected)?selected:connection.models?.[0]??'');
- const busy=active(last)||!!connection.chat_active||!!connection.assignment_active;
+ const busy=active(last)||!!connection.chat_active||(connection.free_slots!==undefined?connection.free_slots===0:!!connection.assignment_active);
  async function perform(action:Record<string,unknown>){
   if(lock.current)return false;lock.current=true;setPending(true);setError('');
   try{
