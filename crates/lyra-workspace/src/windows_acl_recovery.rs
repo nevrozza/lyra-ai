@@ -6,7 +6,7 @@ use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{ACL,GetSecurityDescriptorControl,IsValidAcl,PSID,SE_DACL_PROTECTED,DACL_SECURITY_INFORMATION,
         Authorization::{GetSecurityInfo,SetSecurityInfo,SetEntriesInAclW,SE_FILE_OBJECT,EXPLICIT_ACCESS_W,GRANT_ACCESS,TRUSTEE_IS_SID,TRUSTEE_IS_UNKNOWN,ConvertStringSidToSidW}},
-    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,MoveFileExW,MOVEFILE_WRITE_THROUGH},
+    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS,FILE_GENERIC_READ,FILE_GENERIC_EXECUTE,MoveFileExW,MOVEFILE_WRITE_THROUGH},
 };
 const MAX_JOURNAL:u64=1024*1024;
 fn denied(s:&str)->io::Error{io::Error::new(io::ErrorKind::PermissionDenied,s)}
@@ -18,24 +18,28 @@ impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(sel
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 struct Identity{volume:u32,high:u32,low:u32,birth_high:u32,birth_low:u32}
-fn identity(file:&File)->io::Result<Identity>{
+fn object_identity(file:&File,directory:bool)->io::Result<Identity>{
     let mut i=BY_HANDLE_FILE_INFORMATION::default();
     if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut i)}==0{return Err(io::Error::last_os_error())}
-    if i.dwFileAttributes&0x410!=0||i.nNumberOfLinks!=1||!file.metadata()?.is_file(){
-        return Err(denied("Recovery target must be an unlinked regular file, not a reparse point"))
+    let meta=file.metadata()?;
+    if i.dwFileAttributes&0x400!=0||meta.is_dir()!=directory||
+        (!directory&&(!meta.is_file()||i.nNumberOfLinks!=1)){
+        return Err(denied("Recovery object is a reparse point, linked file or unexpected type"))
     }
     Ok(Identity{volume:i.dwVolumeSerialNumber,high:i.nFileIndexHigh,low:i.nFileIndexLow,
         birth_high:i.ftCreationTime.dwHighDateTime,birth_low:i.ftCreationTime.dwLowDateTime})
 }
-fn open(path:&Path)->io::Result<File>{
+fn identity(file:&File)->io::Result<Identity>{object_identity(file,false)}
+fn open_object(path:&Path,directory:bool)->io::Result<File>{
     if path.canonicalize()?!=path{return Err(denied("Recovery target is not canonical"))}
     // READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES; no data write, no
     // DELETE, no share-delete. All ACL operations use this exact handle.
     let f=OpenOptions::new().access_mode(0x00060080).share_mode(3)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    identity(&f)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0}).open(path)?;
+    object_identity(&f,directory)?;
     Ok(f)
 }
+fn open(path:&Path)->io::Result<File>{open_object(path,false)}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 struct Acl(Vec<u8>);
 impl Acl{
@@ -83,10 +87,11 @@ impl Acl{
         if control & (SE_DACL_PROTECTED as u16)==0{return Err(denied("Only protected file DACLs supported by recovery fixture"))}
         unsafe{Self::capture(dacl)}
     }
-    fn grant_read(&self,sid:PSID)->io::Result<Self>{
+    fn grant_read(&self,sid:PSID)->io::Result<Self>{self.grant_access(sid,FILE_GENERIC_READ)}
+    fn grant_access(&self,sid:PSID,mask:u32)->io::Result<Self>{
         let mut old=self.aligned()?;
         let mut access=EXPLICIT_ACCESS_W::default();
-        access.grfAccessPermissions=FILE_GENERIC_READ;
+        access.grfAccessPermissions=mask;
         access.grfAccessMode=GRANT_ACCESS;
         access.grfInheritance=0;
         access.Trustee.TrusteeForm=TRUSTEE_IS_SID;
@@ -96,6 +101,22 @@ impl Acl{
         status(unsafe{SetEntriesInAclW(1,&access,old.as_mut_ptr().cast(),&mut new)})?;
         let _new=Local(new.cast());
         unsafe{Self::capture(new)}
+    }
+    fn directory_is_noninheriting(&self)->io::Result<()>{
+        // Refuse existing inheritable ACEs on directories: SetSecurityInfo
+        // may otherwise propagate ACEs outside the explicit manifest.
+        self.aligned()?;
+        let mut offset=8;
+        let count=u16::from_le_bytes([self.0[4],self.0[5]]);
+        for _ in 0..count{
+            if offset+4>self.0.len(){return Err(denied("Invalid ACE"))}
+            let flags=self.0[offset+1];
+            if flags&0x0b!=0{return Err(denied("Directory has inheritable or inherit-only ACEs"))}
+            let size=u16::from_le_bytes([self.0[offset+2],self.0[offset+3]]) as usize;
+            if size<4||offset+size>self.0.len(){return Err(denied("Invalid ACE size"))}
+            offset+=size;
+        }
+        Ok(())
     }
     fn set(&self,file:&File)->io::Result<()>{
         let mut bytes=self.aligned()?;
@@ -170,11 +191,14 @@ fn open_journal(path:&Path)->io::Result<File>{
     identity(&file)?;
     Ok(file)
 }
-fn load(path:&Path)->io::Result<Record>{
+fn load_data(path:&Path)->io::Result<Vec<u8>>{
     let mut data=Vec::new();
     open_journal(path)?.take(MAX_JOURNAL+1).read_to_end(&mut data)?;
     if data.len() as u64>MAX_JOURNAL{return Err(denied("Oversized recovery journal"))}
-    let r:Record=serde_json::from_slice(&data).map_err(io::Error::other)?;
+    Ok(data)
+}
+fn load(path:&Path)->io::Result<Record>{
+    let r:Record=serde_json::from_slice(&load_data(path)?).map_err(io::Error::other)?;
     if r.version!=1{return Err(denied("Unknown recovery version"))}
     r.before.aligned()?;r.after.aligned()?;
     Ok(r)
@@ -255,4 +279,134 @@ fn windows_appcontainer_foundation_journal_lock_and_publication(){
     let lock=JournalLock::acquire(&journal).unwrap();
     assert!(lock.path.is_file());
     drop(lock);
+}
+
+
+// Test-only, bounded read-only transaction. All objects must already have
+// protected DACLs; directory ACEs must not inherit. Never turn a live tree
+// into this restricted shape by rewriting its permissions.
+const MAX_TREE_OBJECTS:usize=256;
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreeEntry{path:PathBuf,directory:bool,identity:Identity,before:Acl,after:Acl}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreeRecord{version:u32,roots:Vec<PathBuf>,entries:Vec<TreeEntry>}
+struct Pinned{path:PathBuf,directory:bool,file:File,identity:Identity,acl:Acl}
+
+fn collect_tree(roots:&[PathBuf],journal:&Path)->io::Result<(Vec<PathBuf>,Vec<Pinned>)>{
+    if roots.is_empty()||roots.len()>8{return Err(denied("Expected one to eight roots"))}
+    let mut roots=roots.to_vec();roots.sort();
+    let journal_parent=journal.parent().ok_or_else(||denied("Missing journal parent"))?.canonicalize()?;
+    let journal_key=crate::path_key(&journal_parent);
+    let mut keys=Vec::new();
+    for root in &roots{
+        if root.canonicalize()?!=*root||root.parent().is_none(){return Err(denied("Tree root must be a dedicated canonical directory"))}
+        let key=crate::path_key(root);
+        if crate::paths_overlap(&key,&journal_key)||keys.iter().any(|k|crate::paths_overlap(k,&key)){
+            return Err(denied("Overlapping tree roots or journal directory"))
+        }
+        keys.push(key);
+    }
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+    let mut pinned=Vec::new();
+    for root in &roots{
+        let guard=crate::remote_fs::Root::capture(root)?;
+        let mut pending=vec![(root.clone(),true)];
+        while let Some((path,directory))=pending.pop(){
+            if pinned.len()>=MAX_TREE_OBJECTS||std::time::Instant::now()>=deadline{return Err(denied("Tree recovery inspection budget exceeded"))}
+            guard.check()?;
+            if path!=*root{
+                let relative=path.strip_prefix(root).map_err(|_|denied("Tree path outside root"))?;
+                guard.resolve(relative,directory)?;
+            }
+            let file=open_object(&path,directory)?;
+            let id=object_identity(&file,directory)?;
+            // Reject volume crossings and duplicate identities, even if a
+            // different spelling or root were supplied.
+            if let Some(parent)=pinned.iter().find(|p:&&Pinned|p.path==*root){
+                if parent.identity.volume!=id.volume{return Err(denied("Tree crosses volume"))}
+            }
+            if pinned.iter().any(|p:&Pinned|p.identity==id){return Err(denied("Duplicate tree object identity"))}
+            let acl=Acl::read(&file)?;
+            if directory{acl.directory_is_noninheriting()?;}
+            pinned.push(Pinned{path:path.clone(),directory,file,identity:id,acl});
+            if directory{
+                for entry in fs::read_dir(&path)?{
+                    if pending.len()+pinned.len()>=MAX_TREE_OBJECTS{return Err(denied("Tree recovery object budget exceeded"))}
+                    let entry=entry?;
+                    let meta=fs::symlink_metadata(entry.path())?;
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes()&0x400!=0||(!meta.is_dir()&&!meta.is_file()){
+                        return Err(denied("Tree contains reparse point or special object"))
+                    }
+                    pending.push((entry.path(),meta.is_dir()));
+                }
+            }
+        }
+        guard.check()?;
+    }
+    pinned.sort_by(|a,b|a.path.cmp(&b.path));
+    Ok((roots,pinned))
+}
+
+pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,mut after_apply:impl FnMut(usize))->io::Result<()>{
+    let lock=JournalLock::acquire(journal)?;
+    let (roots,pinned)=collect_tree(roots,&lock.path)?;
+    let mut sid=ptr::null_mut();
+    let mut wide=sid_text.encode_utf16().collect::<Vec<_>>();wide.push(0);
+    if unsafe{ConvertStringSidToSidW(wide.as_ptr(),&mut sid)}==0{return Err(io::Error::last_os_error())}
+    let _sid=Local(sid);
+    let mut entries=Vec::new();
+    for p in &pinned{
+        let mask=FILE_GENERIC_READ|if p.directory{FILE_GENERIC_EXECUTE}else{0};
+        let after=p.acl.grant_access(sid,mask)?;
+        if p.directory{after.directory_is_noninheriting()?;}
+        if after==p.acl{return Err(denied("Tree read grant did not change DACL"))}
+        entries.push(TreeEntry{path:p.path.clone(),directory:p.directory,identity:p.identity.clone(),before:p.acl.clone(),after});
+    }
+    let record=TreeRecord{version:2,roots,entries};
+    let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
+    if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized tree journal"))}
+    lock.publish(&encoded)?;
+    for (i,(p,entry)) in pinned.iter().zip(&record.entries).enumerate(){
+        if object_identity(&p.file,p.directory)?!=entry.identity||Acl::read(&p.file)?!=entry.before{
+            return Err(denied("Tree object changed before grant"))
+        }
+        entry.after.set(&p.file)?;
+        after_apply(i+1);
+    }
+    Ok(())
+}
+
+pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path)->io::Result<()>{
+    let lock=JournalLock::acquire(journal)?;
+    let record:TreeRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
+    if record.version!=2||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
+    let (roots,pinned)=collect_tree(roots,&lock.path)?;
+    if roots!=record.roots||pinned.len()!=record.entries.len(){return Err(denied("Recovery tree manifest changed"))}
+    // Validate the entire manifest before touching any object. A conflicting
+    // object keeps the complete journal; never blindly overwrite its ACL.
+    for (p,e) in pinned.iter().zip(&record.entries){
+        e.before.aligned()?;e.after.aligned()?;
+        if e.directory{e.before.directory_is_noninheriting()?;e.after.directory_is_noninheriting()?;}
+        if p.path!=e.path||p.directory!=e.directory||p.identity!=e.identity||
+            (p.acl!=e.before&&p.acl!=e.after){
+            return Err(denied("Tree recovery conflict: identity or DACL changed"))
+        }
+    }
+    for (p,e) in pinned.iter().zip(&record.entries).rev(){
+        let current=Acl::read(&p.file)?;
+        if current==e.after{e.before.set(&p.file)?;}
+        else if current!=e.before{return Err(denied("Tree DACL changed during recovery"))}
+    }
+    for (p,e) in pinned.iter().zip(&record.entries){
+        if Acl::read(&p.file)?!=e.before{return Err(denied("Tree restoration verification failed"))}
+    }
+    fs::remove_file(&lock.path)
+}
+
+pub(super) fn tree_snapshot(roots:&[PathBuf],journal:&Path)->io::Result<Vec<(PathBuf,Vec<u8>)>>{
+    let (_,pinned)=collect_tree(roots,journal)?;
+    Ok(pinned.into_iter().map(|p|(p.path,p.acl.0)).collect())
 }
