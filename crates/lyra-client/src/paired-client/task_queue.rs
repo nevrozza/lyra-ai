@@ -578,6 +578,9 @@ impl Queue {
     /// An owner preview is only available for an image actually referenced
     /// by this exact project/task. Deleted history cannot authorize retrieval.
     pub(super) fn read_work_image(&self,project:&str,task:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+        self.with_work_image_reference(project,task,id,||crate::pi_runner::media_store::read_asset(&crate::data_directory(),project,id))
+    }
+    fn with_work_image_reference<T>(&self,project:&str,task:&str,id:&str,read:impl FnOnce()->io::Result<T>)->io::Result<T>{
         if !project_id(project)||!project_id(task)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
             return Err(invalid("Invalid Work image identity"))
         }
@@ -592,7 +595,11 @@ impl Queue {
         let in_saved=if in_live||referenced(&task.ui_tools){true}else{referenced(&read_history(&self.history_dir,&task.id)?.ui_tools)};
         if !in_saved{return Err(invalid("Image not referenced by Work history"))}
         drop(live);
-        crate::pi_runner::media_store::read_asset(&crate::data_directory(),project,id)
+        // Keep the queue lock through the bounded read so deletion cannot
+        // race with an accepted reference.
+        let result=read();
+        drop(data);
+        result
     }
     pub(super) fn read_terminal_archive(&self,task:&str,launch:&str,stream:lyra_workspace::terminal::Stream,offset:u64)->io::Result<Value>{
         let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
@@ -1481,6 +1488,27 @@ mod tests{
         assert_eq!(terminal["archive_id"],"a".repeat(32));assert_eq!(terminal["archive_task"],work.id);
         assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
         assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
+    }
+    #[test]fn work_image_reference_is_scoped_to_live_and_saved_task(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let image="a".repeat(64);let other="b".repeat(64);
+        let rows=vec![json!({"id":"frame","kind":"tool","name":"call_mcp_tool","phase":"returned","status":"ok","image_assets":[{"id":image,"mime_type":"image/png","byte_size":42}]})];
+        q.publish_work_preview(&work.id,&node,"","",&[],&rows,None,None);
+        assert!(q.with_work_image_reference(&p,&work.id,&image,||Ok(())).is_ok());
+        assert!(q.with_work_image_reference(&p,&work.id,&other,|| -> io::Result<()> {panic!("unreferenced read")}).is_err());
+        assert!(q.with_work_image_reference(&"d".repeat(32),&work.id,&image,||Ok(())).is_err());
+        assert!(q.with_work_image_reference(&p,&"e".repeat(32),&image,||Ok(())).is_err());
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        assert!(q.with_work_image_reference(&p,&work.id,&image,||Ok(())).is_ok());
+        let remaining=q.snapshot(Some(&p),None,false);
+        for b in remaining.as_array().unwrap(){for t in b["tasks"].as_array().unwrap(){if t["status"]=="queued"{q.cancel(t["id"].as_str().unwrap()).unwrap();}}}
+        q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),true).unwrap();
+        assert!(q.with_work_image_reference(&p,&work.id,&image,||Ok(())).is_err());
     }
     #[test]fn completed_terminal_archive_survives_queue_restart_and_chat_delete_is_scoped(){
         use lyra_workspace::terminal::{Snapshot,Status,Stream,LogState};
