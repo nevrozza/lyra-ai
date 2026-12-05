@@ -462,6 +462,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_deadline_is_bounded_and_stoppable_without_waiting_an_hour() {
+        let (_data,_project,mut runtime)=runtime();
+        assert!(runtime.validate_start(Duration::from_secs(3601)).is_err());
+        assert!(runtime.validate_start(Duration::ZERO).is_err());
+        assert!(runtime.validate_start(Duration::from_secs(3600)).is_ok());
+        let id=start(&mut runtime,"sleep 30",false,Duration::from_secs(3600));
+        assert_eq!(runtime.poll(id).unwrap().status,Status::Running);
+        runtime.stop(id).unwrap();
+        assert_eq!(finished(&runtime,id).await.status,Status::Stopped);
+    }
+
+    #[tokio::test]
     async fn stop_timeout_and_stdin_denial() {
         let (_data, _project, mut runtime) = runtime();
         let stopped = start(&mut runtime, "sleep 30", false, Duration::from_secs(10));

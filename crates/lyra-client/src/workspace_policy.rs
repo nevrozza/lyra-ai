@@ -2,6 +2,10 @@
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
+pub(super) const TERMINAL_DEFAULT_SECS:u64=300;
+pub(super) const TERMINAL_LONG_SECS:u64=3600;
+pub(super) const TERMINAL_POLL_MAX_MS:u64=30_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum TerminalMode {
@@ -22,8 +26,12 @@ pub(super) struct Permissions {
     pub(super) file_write: bool,
     pub(super) file_delete: bool,
     pub(super) terminal_root_approved:bool,
+    pub(super) terminal_long_commands:bool,
 }
 impl Permissions {
+    pub(super) fn terminal_max_secs(self,review:bool)->u64{
+        if self.terminal.available()&&self.terminal_long_commands&&!review{TERMINAL_LONG_SECS}else{TERMINAL_DEFAULT_SECS}
+    }
     pub(super) fn terminal_writable(self,review:bool)->bool{
         self.terminal.available()&&!review&&self.file_write&&self.file_delete&&self.terminal_root_approved
     }
@@ -69,8 +77,19 @@ mod tests {
             assert!(serde_json::from_value::<TerminalMode>(serde_json::json!(value)).is_err());
         }
     }
+    #[test]fn long_terminal_grant_is_owner_scoped_and_review_remains_bounded(){
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false};
+        assert_eq!(p.terminal_max_secs(false),TERMINAL_DEFAULT_SECS);
+        p.terminal_long_commands=true;
+        for mode in [TerminalMode::AskUser,TerminalMode::AskOrchestrator,TerminalMode::Sandbox]{
+            p.terminal=mode;assert_eq!(p.terminal_max_secs(false),TERMINAL_LONG_SECS);
+            assert_eq!(p.terminal_max_secs(true),TERMINAL_DEFAULT_SECS);
+        }
+        p.terminal=TerminalMode::Disabled;
+        assert_eq!(p.terminal_max_secs(false),TERMINAL_DEFAULT_SECS);
+    }
     #[test]fn terminal_root_scope_requires_all_grants_and_nonreview(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false};
         assert!(p.terminal_writable(false));assert!(!p.terminal_writable(true));
         p.file_delete=false;assert!(!p.terminal_writable(false));p.file_delete=true;
         p.file_write=false;assert!(!p.terminal_writable(false));p.file_write=true;
@@ -79,7 +98,7 @@ mod tests {
     }
     #[test]fn terminal_capability_depends_on_owner_and_local_backend_only(){
         for mode in [TerminalMode::Disabled,TerminalMode::AskUser,TerminalMode::AskOrchestrator,TerminalMode::Sandbox]{
-            let p=Permissions{terminal:mode,file_write:true,file_delete:true,terminal_root_approved:true};
+            let p=Permissions{terminal:mode,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false};
             let mut probed=false;
             assert_eq!(p.native_backend(||{probed=true;Ok("local-sandbox")}),mode.available().then_some("local-sandbox"));
             assert_eq!(probed,mode.available());
@@ -87,7 +106,7 @@ mod tests {
         }
     }
     #[test]fn file_locks_are_independent_but_delete_requires_write(){
-        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true};
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true,terminal_long_commands:false};
         assert!(p.permits("write"));assert!(!p.permits("delete"));assert!(!p.permits("call_mcp_tool"));
         p.file_write=false;p.file_delete=true;
         for tool in ["write","edit","mkdir","prepare_write","delete","call_mcp_tool"]{assert!(!p.permits(tool));}

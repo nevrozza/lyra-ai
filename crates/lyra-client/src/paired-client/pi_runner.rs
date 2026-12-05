@@ -17,7 +17,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -59,6 +59,7 @@ impl Prepared{
             .env("LYRA_PI_CLIENT_MCP",if cap.mcp&&!cap.review{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_CODE_MODE",if cap.work&&!cap.review&&cap.code_mode{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
+            .env("LYRA_PI_TERMINAL_LONG",if cap.work&&cap.native_checks&&!cap.review&&cap.terminal_long_commands{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_BUILDS","0")
             .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review&&!cap.deny_write{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_DENY_WRITE",if cap.deny_write{"1"}else{"0"})

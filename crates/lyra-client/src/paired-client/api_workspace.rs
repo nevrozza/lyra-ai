@@ -102,11 +102,12 @@ impl Access{
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
             let native_checks=workspace.native_available();
+            let terminal_max_secs=workspace.terminal_max_secs();
             let native_rule=if native_checks{
                 let access=if workspace.terminal_writable(){
                     "The terminal can create, modify, move and delete files inside the exact approved project folder. Use it for normal builds, tests, generators and project operations; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
                 }else{"The terminal is read-only for project files (owner grants, migration or Review); use temporary scratch and the permitted guarded file tools instead."};
-                format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches are offline and governed by the owner-selected approval policy. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Never retry denied or uncertain operations. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
+                format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches are offline and governed by the owner-selected approval policy. Default command timeout is 300 seconds; this project permits up to {terminal_max_secs} seconds per command. For slow commands use terminal_poll with wait_ms=30000 instead of busy polling; the wait returns early on exit or cancellation. Commands remain attached to this task and cannot survive its completion. Stop watchers after verification; do not start a detached service. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Never retry denied or uncertain operations. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
             }else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed.".to_owned()};
             let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             if !permissions.file_write {instructions.push_str("\nProject owner disabled file writes and deletions. Do not attempt mutations.");}
@@ -120,7 +121,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete},
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS},
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
@@ -176,15 +177,15 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
 fn valid_native_args(args:&Value)->bool{
     fields(args,&["command"],&[])&&args["command"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000&&!s.contains('\0'))
 }
-fn valid_terminal_args(name:&str,args:&Value,review:bool)->bool {
+fn valid_terminal_args(name:&str,args:&Value,review:bool,max_secs:u64)->bool {
     let id=||args["id"].as_u64().is_some_and(|v|v>0);
     match name {
         "terminal_exec"=>fields(args,&["command"],&["stdin","timeout_secs"])&&
             args["command"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000&&!s.contains('\0'))&&
             args.get("stdin").is_none_or(|v|v.as_bool().is_some_and(|b|!review||!b))&&
-            args.get("timeout_secs").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=300).contains(&n))),
+            args.get("timeout_secs").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=max_secs.min(if review{super::workspace_policy::TERMINAL_DEFAULT_SECS}else{super::workspace_policy::TERMINAL_LONG_SECS})).contains(&n))),
         "terminal_list"=>fields(args,&[],&[]),
-        "terminal_poll"=>fields(args,&["id"],&["wait_ms"])&&id()&&args.get("wait_ms").is_none_or(|v|v.as_u64().is_some_and(|n|n<=1000)),
+        "terminal_poll"=>fields(args,&["id"],&["wait_ms"])&&id()&&args.get("wait_ms").is_none_or(|v|v.as_u64().is_some_and(|n|n<=super::workspace_policy::TERMINAL_POLL_MAX_MS)),
         "terminal_read"=>fields(args,&["id","stream"],&["offset","limit"])&&id()&&matches!(args["stream"].as_str(),Some("stdout"|"stderr"))&&
             args.get("offset").is_none_or(|v|v.as_u64().is_some())&&args.get("limit").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=4096).contains(&n))),
         "terminal_stdin"=>!review&&id()&&((fields(args,&["id","text"],&[])&&args["text"].as_str().is_some_and(|s|s.len()<=4096))||
@@ -213,7 +214,7 @@ impl ProjectTools<'_,'_>{
         if name.starts_with("terminal_"){
             self.check()?;
             if self.receipt.is_some()||!self.workspace.native_available()||
-                (self.native_closed&&name=="terminal_exec")||!valid_terminal_args(&name,&args,self.review){
+                (self.native_closed&&name=="terminal_exec")||!valid_terminal_args(&name,&args,self.review,self.workspace.terminal_max_secs()){
                 return Ok(json!({"ok":false,"message":"Terminal operation is unavailable or invalid"}))
             }
             if name=="terminal_exec"&&self.workspace.terminal_writable(){self.prepared.clear();}
@@ -407,15 +408,20 @@ mod tests{
         assert!(recoverable_file_error(&invalid("EDIT_NOT_FOUND: untyped error")).is_none());
     }
     #[test]fn terminal_args_are_scoped_and_bounded(){
-        assert!(valid_terminal_args("terminal_exec",&json!({"command":"cargo check","stdin":false}),false));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","cwd":"/"}),false));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","stdin":true}),true));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","timeout_secs":301}),false));
-        assert!(valid_terminal_args("terminal_read",&json!({"id":1,"stream":"stderr","offset":0}),true));
-        assert!(!valid_terminal_args("terminal_read",&json!({"id":1,"stream":"stdout","limit":4097}),false));
-        assert!(!valid_terminal_args("terminal_stdin",&json!({"id":1,"text":"hi","eof":true}),false));
-        assert!(valid_terminal_args("terminal_stdin",&json!({"id":1,"eof":true}),false));
-        assert!(!valid_terminal_args("terminal_stdin",&json!({"id":1,"text":"hi"}),true));
+        assert!(valid_terminal_args("terminal_exec",&json!({"command":"cargo check","stdin":false}),false,300));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","cwd":"/"}),false,300));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","stdin":true}),true,300));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","timeout_secs":301}),false,300));
+        assert!(valid_terminal_args("terminal_exec",&json!({"command":"cargo build","timeout_secs":3600}),false,3600));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"cargo build","timeout_secs":3601}),false,3600));
+        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"cargo build","timeout_secs":301}),true,3600));
+        assert!(valid_terminal_args("terminal_poll",&json!({"id":1,"wait_ms":30000}),false,300));
+        assert!(!valid_terminal_args("terminal_poll",&json!({"id":1,"wait_ms":30001}),false,300));
+        assert!(valid_terminal_args("terminal_read",&json!({"id":1,"stream":"stderr","offset":0}),true,300));
+        assert!(!valid_terminal_args("terminal_read",&json!({"id":1,"stream":"stdout","limit":4097}),false,300));
+        assert!(!valid_terminal_args("terminal_stdin",&json!({"id":1,"text":"hi","eof":true}),false,300));
+        assert!(valid_terminal_args("terminal_stdin",&json!({"id":1,"eof":true}),false,300));
+        assert!(!valid_terminal_args("terminal_stdin",&json!({"id":1,"text":"hi"}),true,300));
     }
     #[test]fn native_checks_accept_only_exact_command_and_never_api_schema(){
         assert!(valid_native_args(&json!({"command":"cargo check"})));
