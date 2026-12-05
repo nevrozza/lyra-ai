@@ -366,7 +366,6 @@ struct TurnGuard{
     // of effectful calls to reject ambiguous exact replays across rounds.
     effectful:BTreeSet<(String,[u8;32])>,
     rejected_replays:BTreeSet<String>,
-    active_root:Option<String>,
     pending:BTreeMap<String,(String,Value)>,
     code_parent:Option<(String,usize)>,
     finished:bool,
@@ -377,7 +376,6 @@ fn call_id(s:&str)->bool{
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
         "read"|"ls"|"load_skill"|"finish_task"=>true,
-        "select_project_root"=>cap.multi_root,
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
@@ -389,25 +387,14 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         _=>false,
     }
 }
-#[test]
-fn root_selection_is_advertised_only_for_multi_root_work(){
-    assert!(!allowed_tool("select_project_root",Capabilities{work:true,..Default::default()}));
-    assert!(!allowed_tool("select_project_root",Capabilities{multi_root:true,..Default::default()}));
-    assert!(allowed_tool("select_project_root",Capabilities{work:true,multi_root:true,..Default::default()}));
-    assert!(allowed_tool("select_project_root",Capabilities{work:true,multi_root:true,review:true,..Default::default()}));
-}
 fn effectful_tool(name:&str)->bool{
     matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
 }
 fn file_mutation(name:&str)->bool{matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context")}
-fn effect_fingerprint(name:&str,args:&Value,root:Option<&str>)->io::Result<[u8;32]>{
+fn effect_fingerprint(name:&str,args:&Value)->io::Result<[u8;32]>{
     use sha2::{Digest,Sha256};
     let mut hash=Sha256::new();
     hash.update(name.as_bytes());hash.update([0]);
-    // Group context and external MCP effects are not scoped to a root.
-    if matches!(name,"write"|"edit"|"mkdir"|"delete"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget"){
-        hash.update(root.unwrap_or("primary").as_bytes());hash.update([0]);
-    }
     hash.update(serde_json::to_vec(args)?);
     Ok(hash.finalize().into())
 }
@@ -475,7 +462,7 @@ impl TurnGuard{
             if serde_json::to_vec(args)?.len()>MAX_TOOL_BYTES{return Err(reject_batch("Tool arguments exceed 2 MiB"))}
             if batch.contains_key(id){return Err(reject_batch("Duplicate tool call ID within the same inference round"))}
             if effectful_tool(name){
-                let key=(id.to_owned(),effect_fingerprint(name,args,self.active_root.as_deref())?);
+                let key=(id.to_owned(),effect_fingerprint(name,args)?);
                 if self.effectful.contains(&key){replays.insert(id.to_owned());}
                 else{effects.insert(key);}
             }
@@ -497,8 +484,8 @@ impl TurnGuard{
             _=>return Err(invalid("Unconfirmed Pi tool round: missing or unsuccessful assistant outcome")),
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
-        if batch.len()!=1&&has(&["select_project_root","finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
-            return Err(reject_batch("Root selection, completion, MCP, native checks and Code Mode require separate tool rounds"))
+        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
+            return Err(reject_batch("Completion, MCP, native checks and Code Mode require separate tool rounds"))
         }
         if has(&["prepare_write"])&&has(&["write","edit"]){
             return Err(reject_batch("prepare_write must precede mutation generation in a separate round"))
@@ -591,7 +578,7 @@ impl TurnGuard{
         let (name,args)=self.pending.remove(id).expect("matched pending tool");
         let replay=self.rejected_replays.remove(id);
         if !replay&&effectful_tool(&name){
-            self.effectful.remove(&(id.to_owned(),effect_fingerprint(&name,&args,self.active_root.as_deref())?));
+            self.effectful.remove(&(id.to_owned(),effect_fingerprint(&name,&args)?));
         }
         Ok(true)
     }
@@ -732,11 +719,6 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     (spec.check)()?;
                     if serde_json::to_vec(&result)?.len()>MAX_TOOL_BYTES{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
-                    if name=="select_project_root"&&result["ok"]==true{
-                        let selected=result["root_id"].as_str().ok_or_else(||invalid("Missing selected root ID"))?;
-                        if args["root_id"].as_str()!=Some(selected){return Err(invalid("Selected root differs from confirmed call"))}
-                        guard.active_root=Some(selected.to_owned());
-                    }
                     if name=="finish_task"&&result["ok"]==true{guard.finished=true;}
                     let loop_signal=tool_loop.observe(&name,&args,&result);
                     if loop_signal==Signal::Warn||text_warning{
@@ -1173,27 +1155,16 @@ mod tests{
         let malformed=tool_turn(vec![tool_call("call_1","read",json!("invalid"))]);
         assert!(g.assistant(&malformed,cap).unwrap_err().to_string().contains("JSON object"));
     }
-    #[test]fn root_switch_is_standalone_and_replays_are_root_scoped(){
+    #[test]fn multi_root_paths_distinguish_replays_without_selection(){
         let cap=Capabilities{work:true,multi_root:true,..Default::default()};
-        let mut g=TurnGuard::default();g.start_round().unwrap();
-        let selection=json!({"root_id":"primary"});
-        let select=tool_call("s","select_project_root",selection.clone());
-        let args=json!({"path":"same.txt","content":"same"});
-        let write=tool_call("w","write",args.clone());
-        assert!(g.assistant(&tool_turn(vec![select.clone(),write.clone()]),cap).is_err());
-        assert!(g.pending.is_empty());
-        g.assistant(&tool_turn(vec![select]),cap).unwrap();
-        assert_eq!(g.authorize(&tool_rpc("s","select_project_root",selection)).unwrap(),("select_project_root".to_owned(),false));
-        // A successful Client response sets active_root, not an unexecuted proposal.
-        g.active_root=Some("primary".into());
+        assert!(!allowed_tool("select_project_root",cap));
+        let mut g=TurnGuard::default();
         for (root,replayed) in [("primary",false),("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",false),("primary",true)]{
-            g.active_root=Some(root.into());
+            let args=json!({"path":format!("{root}/same.txt"),"content":"same"});
             g.start_round().unwrap();
-            g.assistant(&tool_turn(vec![write.clone()]),cap).unwrap();
-            assert_eq!(g.authorize(&tool_rpc("w","write",args.clone())).unwrap(),("write".to_owned(),replayed));
+            g.assistant(&tool_turn(vec![tool_call("w","write",args.clone())]),cap).unwrap();
+            assert_eq!(g.authorize(&tool_rpc("w","write",args)).unwrap(),("write".to_owned(),replayed));
         }
-        let external=json!({"revision":1,"text":"same"});
-        assert_eq!(effect_fingerprint("update_group_context",&external,Some("primary")).unwrap(),effect_fingerprint("update_group_context",&external,Some("extra")).unwrap());
     }
     #[test]fn client_tool_round_preserves_reservations_and_review_boundary(){
         let cap=Capabilities{work:true,mcp:true,..Default::default()};

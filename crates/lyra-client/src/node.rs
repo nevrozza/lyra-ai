@@ -30,10 +30,7 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
 pub(super) struct Workspace<'a> {
     root: &'a Path,
     root_guard: super::remote_fs::Root,
-    primary_root: &'a Path,
-    primary_guard: super::remote_fs::Root,
     additional_roots:&'a [super::projects::PinnedRoot],
-    selected_root:Option<String>,
     versions: FileVersions,
     lease: Option<Arc<ProjectLease>>,
     claims: Option<FileClaims>,
@@ -41,7 +38,6 @@ pub(super) struct Workspace<'a> {
     permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
     terminal: Option<super::terminal_session::Terminal>,
-    parked_terminals: std::collections::BTreeMap<String,super::terminal_session::Terminal>,
     terminal_observer:Option<super::terminal_session::Observer>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a Arc<std::sync::atomic::AtomicBool>,
@@ -57,18 +53,35 @@ fn approved_root<'a>(primary:&'a Path,primary_guard:&super::remote_fs::Root,addi
     Ok((extra.root.as_path(),extra.guard.duplicate(&extra.root)?))
 }
 
+// Multi-root paths are unambiguous: every guarded path starts with an
+// advertised root ID. No active-root state or implicit parent traversal.
+fn split_project_path(path:&str,multi:bool)->io::Result<(&str,&str)>{
+    if !multi{return Ok(("primary",path))}
+    let (id,relative)=path.split_once('/').ok_or_else(||invalid("Use root ID followed by / and the relative path"))?;
+    if relative.is_empty(){return Err(invalid("Expected a relative path (use . to list the root)"))}
+    Ok((id,relative))
+}
+
 impl<'a> Workspace<'a> {
     pub(super) fn multi_root(&self)->bool{!self.additional_roots.is_empty()}
-    pub(super) fn root_selected(&self)->bool{self.selected_root.is_some()}
     pub(super) fn root_options(&self)->Value{
-        let name=|p:&Path|p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let mut roots=vec![json!({"id":"primary","name":name(self.primary_root)})];
-        roots.extend(self.additional_roots.iter().map(|r|json!({"id":r.id,"name":name(&r.root)})));
+        let describe=|id:&str,path:&Path|{
+            let terminal=if cfg!(target_os="linux"){
+                if id=="primary"{"/workspace".to_owned()}else{format!("/workspaces/{id}")}
+            }else{path.to_string_lossy().into_owned()};
+            json!({"id":id,"name":path.file_name().unwrap_or_default().to_string_lossy(),"terminal_path":terminal})
+        };
+        let mut roots=vec![describe("primary",self.root)];
+        roots.extend(self.additional_roots.iter().map(|r|describe(&r.id,&r.root)));
         json!(roots)
     }
-    pub(super) fn receipt_path(&self,path:&str)->String{
-        if self.multi_root(){format!("{}/{}",self.selected_root.as_deref().unwrap_or("unselected"),path)}else{path.to_owned()}
+    fn extra_guards(&self)->io::Result<Vec<(String,std::path::PathBuf,super::remote_fs::Root)>>{
+        self.additional_roots.iter().map(|r|Ok((r.id.clone(),r.root.clone(),r.guard.duplicate(&r.root)?))).collect()
     }
+    fn extra_policy(&self)->io::Result<Vec<(String,std::path::PathBuf,String)>>{
+        self.additional_roots.iter().map(|r|Ok((r.id.clone(),r.root.clone(),r.guard.identity()?))).collect()
+    }
+    fn extra_paths(&self)->Vec<std::path::PathBuf>{self.additional_roots.iter().map(|r|r.root.clone()).collect()}
     fn project_instructions(guard:&super::remote_fs::Root)->io::Result<String>{
         let bytes=match guard.read(Path::new("AGENTS.md"),48*1024){
             Ok((_,bytes))=>bytes,
@@ -76,29 +89,6 @@ impl<'a> Workspace<'a> {
             Err(error)=>return Err(error),
         };
         String::from_utf8(bytes).map_err(|_|invalid("Remote AGENTS.md is not UTF-8"))
-    }
-    pub(super) fn select_root(&mut self,id:&str)->io::Result<Value>{
-        self.check()?;
-        if !self.multi_root(){return Err(invalid("Single-root project does not support root selection"))}
-        if self.terminal_active()?{return Err(invalid("TERMINAL_ACTIVE: collect or stop the active command before switching roots"))}
-        let (root,guard)=approved_root(self.primary_root,&self.primary_guard,self.additional_roots,id)?;
-        if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
-        let text=Self::project_instructions(&guard)?;
-        self.admission.check()?;guard.check()?;
-        // Never move a terminal runtime to a different directory. Only an
-        // inactive runtime can be parked; session IDs and logs stay root-local.
-        if self.selected_root.as_deref()!=Some(id){
-            if let Some(terminal)=self.terminal.take(){
-                let old=self.selected_root.as_ref().expect("terminal requires selected root");
-                self.parked_terminals.insert(old.clone(),terminal);
-            }
-            self.terminal=self.parked_terminals.remove(id);
-        }
-        // Byte versions are absolute-path keyed. Drop read authority on
-        // selection, but retain unresolved conflicts and project-wide claims.
-        self.versions.invalidate_reads();
-        self.root=root;self.root_guard=guard;self.selected_root=Some(id.to_owned());
-        Ok(json!({"root_id":id,"project_agents_md":text,"message":"Active root selected. Paths and terminal session IDs are relative to this root. Reread files and prepare writes after selecting a root; select another approved root in a separate tool round when needed."}))
     }
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
@@ -114,7 +104,6 @@ impl<'a> Workspace<'a> {
     pub(super) fn seal(&mut self){
         self.native_backend=None;
         drop(self.terminal.take());
-        self.parked_terminals.clear();
         self.mcp_run=None;
         self.agent_context=None;
         drop(self.claims.take());
@@ -124,8 +113,8 @@ impl<'a> Workspace<'a> {
         if self.lease.is_none(){return Err(invalid("Workspace sealed after finish_task"))}
         check_compute(self.compute)?;
         self.admission.check()?;
-        self.primary_guard.check()?;
         self.root_guard.check()?;
+        for extra in self.additional_roots{extra.guard.check()?;}
         if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
         Ok(())
     }
@@ -164,10 +153,10 @@ impl<'a> Workspace<'a> {
                 }
             };
             let workspace_writable=self.terminal_writable();
-            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,isolated_network,publication,internet,lan,self.permissions.terminal,&self.terminal_scope, || self.check())?;
+            let pending = super::node_approval::begin_terminal(self.root,&self.extra_paths(), command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,isolated_network,publication,internet,lan,self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
-                self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
+                self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,self.extra_guards()?,
                     self.lease.as_ref().ok_or_else(||invalid("Workspace sealed"))?.clone(),self.admission.clone(),self.compute.cloned(),self.disconnected.clone(),workspace_writable,self.terminal_observer.clone())?);
             }
             let owned=self.claims.as_ref().ok_or_else(||invalid("Workspace sealed"))?.owned_paths();
@@ -196,8 +185,8 @@ impl<'a> Workspace<'a> {
             return Err(invalid("Expected a nonempty native command (max 4000 bytes)"));
         }
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
-        let policy = super::sandbox::Policy::default();
-        let pending = super::node_approval::begin_terminal(self.root, script, backend,
+        let policy = super::sandbox::Policy::default().with_additional_projects(self.root,self.extra_policy()?)?;
+        let pending = super::node_approval::begin_terminal(self.root,&self.extra_paths(), script, backend,
             self.mode == Some(true), false,300,false,false,None,false,None,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
@@ -212,14 +201,16 @@ impl<'a> Workspace<'a> {
         // because local Pi can call this while driving an async runtime.
         let admission=self.admission;let guard=&self.root_guard;
         let disconnected=self.disconnected;let compute=self.compute;
+        let extras=self.additional_roots;
         let cancelled = || {
-            pending.stopped() || check_compute(compute).is_err() || admission.revoked() || guard.check().is_err() || disconnected.load(std::sync::atomic::Ordering::Acquire)
+            pending.stopped() || check_compute(compute).is_err() || admission.revoked() || guard.check().is_err() || extras.iter().any(|r|r.guard.check().is_err()) || disconnected.load(std::sync::atomic::Ordering::Acquire)
         };
         // Native reads bypass the per-file RPC guards. Inspect the tree
         // after owner approval, close to actual execution, and remain
         // cancellable throughout preparation.
         let _native=self.lease.as_ref().expect("checked open workspace").native.try_write().map_err(|_|invalid("WORKSPACE_BUSY: another guarded operation is active; continue independent work before retrying the check"))?;
         self.root_guard.check_native_tree(&cancelled)?;
+        for extra in extras{extra.guard.check_native_tree(&cancelled)?;}
         let root=self.root;
         std::thread::scope(|scope|scope.spawn(||lyra_workspace::command::run_native_check(&crate::data_directory(),root,script,&policy,cancelled))
             .join().map_err(|_|io::Error::other("Native command supervisor failed"))?)
@@ -228,7 +219,14 @@ impl<'a> Workspace<'a> {
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.check()?;
         if !self.permits(request["tool"].as_str().unwrap_or_default()){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
-        if !self.root_selected()&&!matches!(request["tool"].as_str(),Some("hello"|"instructions"|"status"|"load_skill"|"set_session_mode")){return Err(invalid("Select an approved project root before using project tools"))}
+        if matches!(request["tool"].as_str(),Some("ls"|"read"|"prepare_write"|"write"|"edit"|"mkdir"|"delete")){
+            let path=request["path"].as_str().ok_or_else(||invalid("Expected project path"))?;
+            if self.multi_root()&&request["tool"]=="ls"&&path=="."{return Ok(json!({"roots":self.root_options()}))}
+            let (id,relative)=split_project_path(path,self.multi_root())?;
+            let (root,guard)=approved_root(self.root,&self.root_guard,self.additional_roots,id)?;
+            let mut scoped=request.clone();scoped["path"]=json!(relative);
+            return self.execute_scoped_file(root,&guard,&scoped)
+        }
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
@@ -273,34 +271,6 @@ impl<'a> Workspace<'a> {
             Some("status") => Ok(json!({
                 "unresolved_conflicts": self.versions.unresolved_conflicts(),
             })),
-            Some("ls") => {
-                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
-                #[cfg(unix)]
-                {
-                    let relative = if request["path"].as_str() == Some(".") { None }
-                        else { Some(relative_path(request)?) };
-                    self.root_guard.list(relative)
-                }
-                #[cfg(not(unix))]
-                {
-                let target = if request["path"].as_str() == Some(".") {
-                    self.root.to_path_buf()
-                } else {
-                    self.root_guard.resolve(relative_path(request)?, true)?
-                };
-                let mut entries = Vec::new();
-                let mut truncated = false;
-                for entry in fs::read_dir(target)? {
-                    let entry = entry?;
-                    if entries.len() == 1000 { truncated = true; break; }
-                    let kind = entry.file_type()?;
-                    entries.push(json!({"name": entry.file_name().to_string_lossy(),
-                        "type": if kind.is_symlink() { "symlink" } else if kind.is_dir() { "directory" } else if kind.is_file() { "file" } else { "other" }}));
-                }
-                self.root_guard.check()?;
-                Ok(json!({"entries": entries, "truncated": truncated}))
-                }
-            }
             Some("instructions") => {
                 let review=self.mode==Some(true);
                 let role=match (review,request["role"].as_str()){
@@ -317,7 +287,7 @@ impl<'a> Workspace<'a> {
                     if !review{self.mcp_run=settings.mcp_runtime.snapshot(settings.mcp_store()).ok();}
                 }
                 let context=self.agent_context.as_ref().expect("agent context");
-                let text=if self.root_selected(){Self::project_instructions(&self.root_guard)?}else{String::new()};
+                let text=Self::project_instructions(&self.root_guard)?;
                 Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog,"mcp_available":self.mcp_available()}))
             }
             Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
@@ -337,10 +307,47 @@ impl<'a> Workspace<'a> {
                 self.mcp_run=Some(run);
                 result
             }
+            _ => Err(invalid("Unsupported Node tool; shell and skill copying are not exposed")),
+        }
+    }
+
+    fn execute_scoped_file(&mut self,root:&Path,guard:&super::remote_fs::Root,request:&Value)->io::Result<Value>{
+        #[cfg(unix)]
+        let _=root;
+        guard.check()?;
+        match request["tool"].as_str(){
+            Some("ls") => {
+                let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
+                #[cfg(unix)]
+                {
+                    let relative = if request["path"].as_str() == Some(".") { None }
+                        else { Some(relative_path(request)?) };
+                    guard.list(relative)
+                }
+                #[cfg(not(unix))]
+                {
+                let target = if request["path"].as_str() == Some(".") {
+                    root.to_path_buf()
+                } else {
+                    guard.resolve(relative_path(request)?, true)?
+                };
+                let mut entries = Vec::new();
+                let mut truncated = false;
+                for entry in fs::read_dir(target)? {
+                    let entry = entry?;
+                    if entries.len() == 1000 { truncated = true; break; }
+                    let kind = entry.file_type()?;
+                    entries.push(json!({"name": entry.file_name().to_string_lossy(),
+                        "type": if kind.is_symlink() { "symlink" } else if kind.is_dir() { "directory" } else if kind.is_file() { "file" } else { "other" }}));
+                }
+                guard.check()?;
+                Ok(json!({"entries": entries, "truncated": truncated}))
+                }
+            }
             Some("read") => {
                 let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
                 relative_path(request)?;
-                self.versions.read_scoped(&self.root_guard, &request.to_string())
+                self.versions.read_scoped(guard, &request.to_string())
             }
             Some("prepare_write") => {
                 if self.mode != Some(false) { return Err(invalid("Work session required")); }
@@ -349,11 +356,11 @@ impl<'a> Workspace<'a> {
                 let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
                 let _operation=self.lease.as_ref().expect("checked open workspace").mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
                 self.admission.check()?;
-                let target=self.root_guard.resolve(relative,false)?;
+                let target=guard.resolve(relative,false)?;
                 let newly=match self.claims.as_mut().expect("checked open workspace").claim(&target){
                     Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}
                 };
-                if let Err(error)=self.versions.preflight_scoped(&self.root_guard,relative,intent){
+                if let Err(error)=self.versions.preflight_scoped(guard,relative,intent){
                     if newly{self.claims.as_mut().expect("checked open workspace").release(&target);}
                     return Err(error)
                 }
@@ -366,10 +373,10 @@ impl<'a> Workspace<'a> {
                 let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
                 let _operation=self.lease.as_ref().expect("checked open workspace").mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
                 self.check()?;
-                let target=self.root_guard.resolve(relative,directory)?;
+                let target=guard.resolve(relative,directory)?;
                 let newly=match self.claims.as_mut().expect("checked open workspace").claim(&target){Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}};
                 let admission=self.admission;let compute=self.compute;let disconnected=self.disconnected;
-                let result=self.versions.delete_scoped(&self.root_guard,relative,directory,||{
+                let result=self.versions.delete_scoped(guard,relative,directory,||{
                     check_compute(compute)?;admission.check()?;
                     if disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
                     Ok(())
@@ -385,7 +392,7 @@ impl<'a> Workspace<'a> {
                 let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native check active; work elsewhere"))?;
                 let _operation=self.lease.as_ref().expect("checked open workspace").mutation.lock().map_err(|_|invalid("Workspace lock unavailable"))?;
                 self.admission.check()?;
-                let target=self.root_guard.resolve(relative,directory)?;
+                let target=guard.resolve(relative,directory)?;
                 let claim=if directory{self.claims.as_ref().expect("checked open workspace").check_directory(&target).map(|_|false)}else{self.claims.as_mut().expect("checked open workspace").claim(&target)};
                 let newly=match claim{
                     Ok(newly)=>newly,Err(error)=>{self.versions.conflict(&target,&error);return Err(error)}
@@ -395,7 +402,7 @@ impl<'a> Workspace<'a> {
                     let admission = self.admission;
                     let disconnected = self.disconnected;
                     let compute=self.compute;
-                    mutate_scoped(&self.root_guard, &mut self.versions, &request.to_string(), || {
+                    mutate_scoped(guard, &mut self.versions, &request.to_string(), || {
                         check_compute(compute)?;
                         admission.check()?;
                         if disconnected.load(std::sync::atomic::Ordering::Acquire) {
@@ -407,14 +414,14 @@ impl<'a> Workspace<'a> {
                 #[cfg(not(unix))]
                 let result={
                     mutate_with_resolver(
-                        self.root, &[], |_, _| Err(invalid("Remote skill copying is not available")), &mut self.versions, &request.to_string(),
+                        root, &[], |_, _| Err(invalid("Remote skill copying is not available")), &mut self.versions, &request.to_string(),
                         |_| {
                             check_compute(self.compute)?;
                             self.admission.check()?;
                             if self.disconnected.load(std::sync::atomic::Ordering::Acquire) {
                                 return Err(invalid("NODE_DISCONNECTED: remote mutation cancelled"));
                             }
-                            self.root_guard.resolve(relative, directory)?;
+                            guard.resolve(relative, directory)?;
                             Ok(true)
                         }, |_| {},
                     )
@@ -425,7 +432,7 @@ impl<'a> Workspace<'a> {
                 }
                 Ok(json!({}))
             }
-            _ => Err(invalid("Unsupported Node tool; shell and skill copying are not exposed")),
+            _=>Err(invalid("Unsupported scoped file operation")),
         }
     }
 }
@@ -571,7 +578,7 @@ fn reject_system_locations(root_key:&Path)->io::Result<()>{
 #[cfg(test)]
 mod host_boundary_tests{
     use super::*;
-    #[test]fn approved_root_selection_is_pinned_and_reversible(){
+    #[test]fn approved_roots_are_independent(){
         let d=tempfile::tempdir().unwrap();
         let base=d.path().canonicalize().unwrap();
         let primary=base.join("primary");let extra=base.join("extra");
@@ -587,6 +594,10 @@ mod host_boundary_tests{
         }
         assert!(approved_root(&primary,&guard,&roots,"unknown").is_err());
         assert!(approved_root(&primary,&guard,&roots,extra.to_str().unwrap()).is_err());
+        assert_eq!(split_project_path("primary/same.txt",true).unwrap(),("primary","same.txt"));
+        assert_eq!(split_project_path("primary/.",true).unwrap(),("primary","."));
+        assert!(split_project_path("same.txt",true).is_err());
+        assert_eq!(split_project_path("src/a",false).unwrap(),("primary","src/a"));
     }
     #[cfg(unix)]
     #[test]fn refuses_os_and_device_projects(){
@@ -637,8 +648,8 @@ fn with_local_workspace<T>(
     // Missing native isolation disables native tools, not guarded file Work.
     // Launch still revalidates the native policy, pinned directory and grant.
     let root_guard=pinned.duplicate(root)?;
-    let mut workspace=Workspace{root,root_guard,primary_root:root,primary_guard:pinned,additional_roots,selected_root:additional_roots.is_empty().then(||"primary".to_owned()),versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,permissions,terminal_scope,terminal:None,parked_terminals:Default::default(),terminal_observer:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+    let mut workspace=Workspace{root,root_guard,additional_roots,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
+        native_backend,permissions,terminal_scope,terminal:None,terminal_observer:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }

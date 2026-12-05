@@ -112,13 +112,13 @@ impl Access{
             let lan_description=terminal_lan.map(|e|e.to_string()).unwrap_or_else(||"none".into());
             let native_rule=if native_checks{
                 let access=if workspace.terminal_writable(){
-                    "The terminal can create, modify, move and delete files inside the exact approved project folder. Use it for normal builds, tests, generators and project operations; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
+                    "The terminal can create, modify, move and delete files inside all approved project folders. Use it for normal builds, tests, generators and project operations; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
                 }else{"The terminal is read-only for project files (owner grants, migration or Review); use temporary scratch and the permitted guarded file tools instead."};
                 format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches are governed by the owner-selected approval policy; host networking is blocked. Internet available: {terminal_internet}. Request internet=true only if the command requires public internet (e.g. ordinary Gradle, Cargo, npm, or pip). Each such request requires owner approval. With no grant, dependency downloads fail; do not bypass the policy. IPv4 TCP/UDP and DNS only; no private or locally routed destinations, and no combined port publication. No separate package download tool. Owner-configured LAN TCP endpoint: {lan_description}. If advertised, lan=true requests only that exact destination, with separate owner approval. It does not grant public internet unless internet=true is also granted. Never use an approved service as a proxy to other destinations. Cannot combine LAN with port publication. Isolated loopback available: {terminal_isolated_network}. If advertised, request isolated_network=true only for tests that start and connect to a server within the same command. Separate commands cannot share that network. Port publication available: {terminal_publication}. If advertised, request isolated_network=true and publish_port=<one TCP port 1024..65535> to expose an application to the owner-selected Client interface, subject to explicit owner approval. Bind the app to 127.0.0.1 inside the sandbox. Never expose credentials or unsafe services. Publication ends with the command; it never enables outbound host or internet access. Default command timeout is 300 seconds; this project permits up to {terminal_max_secs} seconds per command. For slow commands use terminal_poll with wait_ms=30000 instead of busy polling; the wait returns early on exit or cancellation. Commands remain attached to this task and cannot survive its completion. Stop watchers after verification; do not start a detached service. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Never retry denied or uncertain operations. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
             }else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed.".to_owned()};
             let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             let multi_root=workspace.multi_root();
-            if multi_root{instructions.push_str(&format!("\nThis project has multiple approved roots: {}. Before any filesystem, Code Mode, terminal or MCP operation, call select_project_root alone with exactly one listed root ID (primary or an opaque ID). The tool returns that root's AGENTS.md, project data rather than permissions. You may select another approved root in the same Work message, only in a standalone tool round and after collecting or stopping active commands. All paths and terminal session IDs refer to the current root; to retrieve an earlier terminal session select its root again. Reread files and prepare writes after every selection. Do not traverse outside the selected root or attempt cross-root shell commands. Include root ID when reporting changed paths.",workspace.root_options()));}
+            if multi_root{instructions.push_str(&format!("\nAll these project roots are available at once: {}. For guarded file tools and Code Mode, use root ID followed by / and relative path, including primary. List . to discover all roots; list primary/. or <root ID>/. for a root's contents. Use exact root-qualified paths for reading, preparation and mutation. Before modifying a secondary root, read its AGENTS.md if present. Terminal commands start in the primary root and can use all advertised terminal_path values in a single command. Never access a non-approved root. No root selection tool is needed.",workspace.root_options()));}
             if !permissions.file_write {instructions.push_str("\nProject owner disabled file writes and deletions. Do not attempt mutations.");}
             else if !permissions.file_delete {instructions.push_str("\nProject owner disabled file deletion. Do not attempt deletion or simulate it by overwriting contents.");}
             let group_context=self.group.is_some();
@@ -145,7 +145,7 @@ struct ProjectTools<'a,'b>{
     workspace:&'a mut node::Workspace<'b>,review:bool,prepared:BTreeMap<String,String>,receipt:Option<Value>,mutations:BTreeSet<String>,native_closed:bool,group:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 fn validate_path(path:&str,root_allowed:bool)->bool{
-    if root_allowed&&path=="."{return true}
+    if root_allowed&&(path=="."||path.strip_suffix("/.").is_some_and(|id|id=="primary"||id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))){return true}
     !path.is_empty()&&path.len()<=1024&&!path.contains(['\\',':','\0','\r','\n'])&&
         path.split('/').all(|part|!part.is_empty()&&part!="."&&part!=".."&&!part.eq_ignore_ascii_case(".git"))&&
         Path::new(path).components().all(|c|matches!(c,Component::Normal(_)))
@@ -224,15 +224,6 @@ impl ProjectTools<'_,'_>{
             },
             _=>return Err(invalid("Unexpected Client Pi capability")),
         };
-        if name=="select_project_root"{
-            self.check()?;
-            if self.receipt.is_some()||!fields(&args,&["root_id"],&[])||!args["root_id"].as_str().is_some_and(|id|id=="primary"||id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){return Ok(json!({"ok":false,"message":"Invalid project root selection","mutation_applied":false}))}
-            return match self.workspace.select_root(args["root_id"].as_str().unwrap()){
-                Ok(mut value)=>{self.prepared.clear();value["ok"]=json!(true);Ok(value)},
-                Err(error)=>Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
-            };
-        }
-        if !self.workspace.root_selected()&&!matches!(name.as_str(),"load_skill"|"read_group_context"|"update_group_context"|"finish_task"){return Ok(json!({"ok":false,"message":"Select an approved project root first","mutation_applied":false}))}
         if name.starts_with("terminal_"){
             self.check()?;
             if self.receipt.is_some()||!self.workspace.native_available()||
@@ -336,7 +327,6 @@ impl ProjectTools<'_,'_>{
         }
         if name=="finish_task"{
             self.check()?;
-            if args["status"]=="completed"&&!self.workspace.root_selected(){return Ok(json!({"ok":false,"message":"Select an approved root before completing Work"}))}
             if args["status"]=="completed" && self.workspace.terminal_active()? {
                 return Ok(json!({"ok":false,"error":"TERMINAL_ACTIVE","message":"Collect or stop active terminal sessions before reporting completion."}))
             }
@@ -370,7 +360,7 @@ impl ProjectTools<'_,'_>{
         self.check()?;
         match result{
             Ok(value)=>{
-                if matches!(name,"write"|"edit"|"mkdir"|"delete"){self.mutations.insert(self.workspace.receipt_path(&path));}
+                if matches!(name,"write"|"edit"|"mkdir"|"delete"){self.mutations.insert(path.clone());}
                 if name=="prepare_write"{self.prepared.insert(path,intent.expect("validated intent"));}
                 if value.get("image").is_some(){return Ok(json!({"ok":false,"error":"Text-only API tools do not return images"}))}
                 if serde_json::to_vec(&value)?.len()>GUARDED_RESULT_LIMIT{
@@ -483,6 +473,8 @@ mod tests{
             assert!(validate_args("read",&json!({"path":path}),false).is_err(),"{path}");
         }
         assert!(validate_args("ls",&json!({"path":"."}),true).is_ok());
+        assert!(validate_args("ls",&json!({"path":"primary/."}),true).is_ok());
+        assert!(validate_args("read",&json!({"path":"primary/../outside"}),true).is_err());
         assert!(validate_args("write",&json!({"path":"a","content":"x"}),true).is_err());
         assert!(validate_args("read",&json!({"path":"a","tool":"write"}),false).is_err());
         assert!(validate_args("edit",&json!({"path":"a","edits":[{"oldText":"x","newText":"y"}]}),false).is_ok());

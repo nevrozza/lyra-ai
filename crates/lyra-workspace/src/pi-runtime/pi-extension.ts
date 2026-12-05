@@ -79,21 +79,6 @@ export default async function (pi) {
     let earlierMessages = [];
     let promptTimestamp;
     const guardedDescriptions = new Map();
-    if (multiRoot) {
-        const name = "select_project_root";
-        const description = "Choose an approved root ID before project operations or switch to another approved root in the same Work message. Call alone, with no active terminal command. Returns the selected root's AGENTS.md. File paths and terminal session IDs refer to the current root. Reread files and prepare writes after selection.";
-        guardedDescriptions.set(name, description);
-        pi.registerTool({
-            name, label:"Choose project root", description, parameters:Type.Object({root_id:Type.String({minLength:1,maxLength:32})}), executionMode:"sequential", ...directOnly,
-            async execute(id,args,signal,_onUpdate,ctx) {
-                const value=await ctx.ui.input("lyra:remote-file",JSON.stringify({...args,tool:name,tool_call_id:id}),{signal});
-                if(value===undefined)throw new Error("Client did not return root selection");
-                const result=JSON.parse(value);
-                if(!result.ok)throw new Error(value);
-                return {content:[{type:"text",text:value}],details:result};
-            },
-        });
-    }
     if (guardedWrite && !remote) {
         const path = Type.String({ description: "Exact file path, relative to the primary working folder or absolute" });
         const definitions = [
@@ -143,7 +128,7 @@ export default async function (pi) {
         }
     }
     if (remote && !textOnly) {
-        const path = Type.String({ description: "Relative path within the remote workspace; no absolute paths or parent traversal" });
+        const path = Type.String({ description: multiRoot ? "Root ID / relative path, e.g. primary/src/main.rs. Use . to list all roots or primary/. to list one root. No parent traversal." : "Relative path within the remote workspace; no absolute paths or parent traversal" });
         const definitions = [
             ["read", "Read a remote file, recording its version. For a whole-file read, pass only path: omit offset and limit. The reader returns up to 128 KiB of text and explicitly indicates any continuation. If GUARDED_RESULT_TOO_LARGE is returned, retry with a smaller line range; the rejected read does not record a new file version. Only specify a range for targeted inspection or continue at the returned offset when needed. Do not reread already returned ranges without a reason. Set for_delete=true to inspect a file including binary data without returning contents; only authorizes deletion, not editing.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based starting line; omit for a whole-file read unless continuing a truncated result." })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Only for an intentionally bounded range. Omit for a whole-file read." })), for_delete:Type.Optional(Type.Boolean()) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
@@ -253,7 +238,7 @@ export default async function (pi) {
         });
     }
     const terminalTools = nativeChecks && !textOnly ? [
-        ["terminal_exec", "Start one sandboxed native command inside the exact approved project root. Project writes and deletes are available only when allowed by the owner; Review and locked projects are read-only. Returns session id after approval. Default timeout is 300 seconds; longer deadlines are available only with the project owner grant. All commands are stopped at task end; no detached services. No host network or unrestricted fallback. If internet is advertised, internet=true requests ordinary filtered public network access for this command and requires owner approval; otherwise downloads are offline. If lan is advertised, lan=true requests the exact owner-configured private IPv4 TCP endpoint; never selects an arbitrary destination. If isolated_network is advertised, true enables private loopback. If publish_port is advertised, requesting a single sandbox port together with isolated_network=true allows an inbound bridge only after explicit owner approval. Optional stdin requires an explicit grant. Do not replay denied or uncertain commands.",
+        ["terminal_exec", "Start one sandboxed native command with access to all owner-approved project roots. Project writes and deletes are available only when allowed by the owner; Review and locked projects are read-only. Returns session id after approval. Default timeout is 300 seconds; longer deadlines are available only with the project owner grant. All commands are stopped at task end; no detached services. No host network or unrestricted fallback. If internet is advertised, internet=true requests ordinary filtered public network access for this command and requires owner approval; otherwise downloads are offline. If lan is advertised, lan=true requests the exact owner-configured private IPv4 TCP endpoint; never selects an arbitrary destination. If isolated_network is advertised, true enables private loopback. If publish_port is advertised, requesting a single sandbox port together with isolated_network=true allows an inbound bridge only after explicit owner approval. Optional stdin requires an explicit grant. Do not replay denied or uncertain commands.",
             Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:terminalMaxSecs})),...(isolatedNetwork?{isolated_network:Type.Optional(Type.Boolean())}:{}),...(terminalPublication?{publish_port:Type.Optional(Type.Integer({minimum:1024,maximum:65535}))}:{}),...(terminalInternet?{internet:Type.Optional(Type.Boolean())}:{}),...(terminalLan?{lan:Type.Optional(Type.Boolean())}:{})})],
         ["terminal_poll", "Get terminal status, exit code and available log byte counts. Use wait_ms=30000 for slow commands. Returns early on exit or cancellation; avoid busy polling.",
             Type.Object({id:Type.Integer({minimum:1}),wait_ms:Type.Optional(Type.Integer({minimum:0,maximum:30000}))})],
@@ -378,7 +363,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(multiRoot ? ["select_project_root"] : []), ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(fileWrite ? ["write", "edit", "mkdir"] : []), ...(fileDelete ? ["delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(fileWrite ? ["write", "edit", "mkdir"] : []), ...(fileDelete ? ["delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();

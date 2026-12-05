@@ -620,6 +620,38 @@ else:
         assert!(other_runtime.list().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox"]
+    async fn native_terminal_all_project_roots_share_scope(){
+        let (data,project,mut runtime)=runtime();
+        let other=tempfile::tempdir().unwrap();
+        let primary=project.path().canonicalize().unwrap();
+        let extra=other.path().canonicalize().unwrap();
+        let id="a".repeat(32);
+        let identity=crate::remote_fs::Root::capture(&extra).unwrap().identity().unwrap();
+        let grants=vec![(id.clone(),extra.clone(),identity)];
+        let path=if cfg!(target_os="linux"){format!("/workspaces/{id}")}else{extra.to_string_lossy().into_owned()};
+        let quote=|p:&str|format!("'{}'",p.replace('\'',"'\\''"));
+        let quoted=quote(&path);
+        fs::write(extra.join("source"),b"second").unwrap();
+        let private=data.path().canonicalize().unwrap().join("sentinel");
+        fs::write(&private,b"untouched").unwrap();
+        let private=quote(&private.to_string_lossy());
+        let policy=sandbox::Policy::project(&primary).unwrap().with_additional_projects(&primary,grants.clone()).unwrap();
+        let script=format!("set -e; test \"$(cat {quoted}/source)\" = second; mkdir -p {quoted}/nested; cp {quoted}/source result; printf both > {quoted}/nested/result; if (printf no > {private}) 2>/dev/null; then exit 91; fi");
+        let run=runtime.start_native(&script,&policy,Duration::from_secs(10),false).unwrap().id;
+        assert_eq!(finished(&runtime,run).await.exit_code,Some(0));
+        assert_eq!(fs::read(primary.join("result")).unwrap(),b"second");
+        assert_eq!(fs::read(extra.join("nested/result")).unwrap(),b"both");
+        let readonly=sandbox::Policy::default().with_additional_projects(&primary,grants).unwrap();
+        let script=format!("test \"$(cat {quoted}/source)\" = second || exit 92; if (printf no > {quoted}/source) 2>/dev/null; then exit 93; fi; if (printf no > result) 2>/dev/null; then exit 94; fi");
+        let run=runtime.start_native(&script,&readonly,Duration::from_secs(10),false).unwrap().id;
+        assert_eq!(finished(&runtime,run).await.exit_code,Some(0));
+        assert_eq!(fs::read(extra.join("source")).unwrap(),b"second");
+        assert_eq!(fs::read(primary.join("result")).unwrap(),b"second");
+        assert_eq!(fs::read(data.path().join("sentinel")).unwrap(),b"untouched");
+    }
+
     #[cfg(target_os="linux")]
     #[tokio::test]
     #[ignore = "requires a working unprivileged native OS sandbox and Python 3"]
