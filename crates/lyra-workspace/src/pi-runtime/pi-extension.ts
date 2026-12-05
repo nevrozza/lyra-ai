@@ -35,12 +35,24 @@ export default async function (pi) {
         });
     }
     const clientImageQuality = remote && !textOnly && process.env.LYRA_PI_CLIENT_IMAGE_QUALITY === "1";
+    const chatImageQuality = remote && textOnly ? process.env.LYRA_PI_CHAT_IMAGE_QUALITY : undefined;
     let imageResizer;
-    if(clientImageQuality){
+    if(clientImageQuality || chatImageQuality){
         try{
             const sdk=await import("@earendil-works/pi-coding-agent");
             if(typeof sdk.resizeImage==="function")imageResizer=sdk.resizeImage;
         }catch{/* An older runtime may not expose the resizer. Report exact fallback quality. */}
+    }
+    if(chatImageQuality){
+        const {createHash}=await import("node:crypto");
+        pi.on("input",async(event,ctx)=>{
+            const prepared=await chatVisualPrompt(event.text,event.images,chatImageQuality,imageResizer,ctx.model?.input?.includes("image")===true);
+            const hashes=prepared.images.map(image=>createHash("sha256").update("data:"+image.mimeType+";base64,"+image.data).digest("hex"));
+            // The host checks these exact image URLs before any egress.
+            // No base64 or user text is emitted in the diagnostic.
+            ctx.ui.notify("lyra:chat-images-prepared:"+JSON.stringify(hashes));
+            return {action:"transform",text:prepared.text,images:prepared.images};
+        });
     }
     // Photon is an installed dependency of Pi. Resolve only the fixed
     // package inside the protected runtime, never an agent-supplied path.
@@ -455,7 +467,7 @@ export default async function (pi) {
             // result being persisted. Represent that as an unknown outcome in
             // model context only; never execute or fabricate a successful result.
             if (!textOnly) messages = interruptedToolContext(messages, promptTimestamp);
-            return { messages: conversationContext(messages, promptTimestamp, textOnly) };
+            return { messages: conversationContext(messages, promptTimestamp, textOnly, !!chatImageQuality) };
         });
     }
     pi.on("agent_end", (_event, ctx) => {
@@ -499,9 +511,15 @@ function interruptedToolContext(messages, promptTimestamp) {
     return repaired ?? messages;
 }
 
-function conversationContext(messages, promptTimestamp, textOnly) {
+function conversationContext(messages, promptTimestamp, textOnly, allowCurrentImages=false) {
     const conversation = textOnly ? messages.flatMap(message => {
         if (["system", "compactionSummary", "branchSummary"].includes(message.role)) return [message];
+        // Only the current explicitly attached user prompt may contain
+        // image blocks. Previous Chat history stays text-only.
+        if(allowCurrentImages&&message.role==="user"&&message.timestamp===promptTimestamp&&Array.isArray(message.content)){
+            const content=message.content.filter(block=>block.type==="text"||block.type==="image");
+            return [{...message,content}];
+        }
         const text = textMessage(message);
         return text ? [text] : [];
     }) : messages;

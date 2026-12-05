@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {guardedVisualContent,guardedQualityContent} from '../../crates/lyra-workspace/src/pi-runtime/guarded-images.ts';
+import {guardedVisualContent,guardedQualityContent,chatVisualPrompt} from '../../crates/lyra-workspace/src/pi-runtime/guarded-images.ts';
 
 test('guarded read returns image blocks rather than text',()=>{
  const result={ok:true,image:'aW1hZ2U=',mime:'image/png'};
@@ -110,4 +110,20 @@ test('text-only model receives honest omission metadata and no pixels',async()=>
  assert.equal(metadata(blocks).image_id,IMAGE_ID);
  assert.equal(metadata(blocks).delivery,'omitted');
  assert.match(metadata(blocks).reason,/text only/);
+});
+
+test('direct Chat image delivery keeps selected quality and order without raw bytes in metadata',async()=>{
+ const images=[{type:'image',data:ORIGINAL,mimeType:'image/png'},{type:'image',data:'AA==',mimeType:'image/png'}];
+ const result=await chatVisualPrompt('Inspect',images,'high',async(bytes,mime,options)=>{
+  assert.equal(options.maxWidth,2560);
+  return bytes.length===1?null:{data:SMALL,mimeType:mime,originalWidth:3000,originalHeight:2000,width:1500,height:1000};
+ });
+ assert.ok(result.text.startsWith('Inspect'));
+ assert.match(result.text,/"delivery":"compressed"/);
+ assert.match(result.text,/"delivery":"omitted"/);
+ assert.ok(!result.text.includes(ORIGINAL));
+ assert.deepEqual(result.images,[{type:'image',data:SMALL,mimeType:'image/png'}]);
+ const original=await chatVisualPrompt('Inspect',images,'original',()=>{throw Error('must not resize')});
+ assert.deepEqual(original.images,images);
+ assert.match(original.text,/"delivery":"original"/);
 });

@@ -424,3 +424,5 @@
 .work-attachment-draft-item img { width:48px; height:48px; object-fit:contain; border-radius:4px; }
 .work-attachment-draft-item span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
 .work-user-images { align-self:flex-end; width:min(100%,520px); margin-left:auto; }
+
+.work-attachment-quality { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; }

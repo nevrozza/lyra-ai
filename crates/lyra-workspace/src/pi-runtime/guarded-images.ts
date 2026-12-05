@@ -151,3 +151,22 @@ export async function guardedQualityContent(name,result,resize,canSee=true,loadC
     if(summaries.length)summary.result.image_quality_guidance="Image metadata is ordered as returned; image blocks are the non-omitted entries in that order. Compressed images may lose detail. Use read_image_quality with an image_id and high or original when needed or requested. For static PNG, original with a region requests 1:1 pixels. Do not replay MCP to obtain higher quality. Providers may apply additional processing.";
     return [{type:"text",text:JSON.stringify(summary)},...blocks];
 }
+
+
+// User Chat has no tools. Select quality before the first inference;
+// explicitly describe the pixels supplied, including any omissions.
+export async function chatVisualPrompt(text,images,quality,resize,canSee=true){
+    if(!Object.hasOwn(QUALITY_PROFILES,quality)||!Array.isArray(images)||images.length<1||images.length>4)throw new Error("Invalid Chat image prompt");
+    const delivered=[],metadata=[];
+    let remaining=8*1024*1024;
+    for(const [index,image] of images.entries()){
+        const prepared=await prepareQualityImage(image,quality,remaining,resize,canSee);
+        metadata.push({attachment:index+1,...prepared.metadata});
+        if(prepared.block){
+            remaining-=prepared.block.data.length;
+            delivered.push(prepared.block);
+        }
+    }
+    const note=JSON.stringify({attachments:metadata,guidance:"Image blocks correspond to non-omitted attachments in order. A compressed image may lose detail; an omitted image was not seen. Original is byte-identical at Lyra's boundary; providers may process it. Chat has no tools; if more detail is required, ask the user to attach the original again with High or Original quality, or switch to Work."});
+    return {text:text+"\n\nLyra attachment delivery metadata:\n"+note,images:delivered};
+}

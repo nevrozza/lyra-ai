@@ -51,6 +51,8 @@ export interface TerminalPreview {
 }
 export interface WorkImageAsset {id:string;mime_type:string;byte_size:number}
 export interface WorkImageScope {project_id:string;task_id:string}
+export interface ChatImageScope {project_id:string;chat_id:string;request_id:string}
+export type ImageScope=WorkImageScope|ChatImageScope;
 export interface ToolTrace {
   id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;generation_ms?:number;execution_ms?:number;wire_stream?:ToolWireStream;
   write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;read_requests?:ReadRequestTrace[];terminal?:TerminalPreview;image_assets?:WorkImageAsset[];image_assets_omitted?:boolean;image_model_omitted?:number;image_scope?:WorkImageScope;
