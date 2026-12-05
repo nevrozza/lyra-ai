@@ -543,8 +543,9 @@ fn macos_local_available()->bool{
             std::os::unix::fs::symlink(&host_path,local.path().join("alias.sock"))?;
             let scratch=tempfile::tempdir()?;
             let scratch_path=scratch.path().canonicalize()?;
-            let script=r#""$LYRA_PROBE_PYTHON" -I -S - <<'PY'
-import os, socket
+            // System Bash 3.2 can spool heredocs outside TMPDIR. Keep
+            // the trusted fixture in the already authorized scratch instead.
+            let fixture=r#"import os, socket
 def denied(address, family):
     try:
         with socket.socket(family, socket.SOCK_STREAM) as s:
@@ -569,7 +570,9 @@ with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
 denied(os.environ['LYRA_PROBE_HOST_SOCKET'],socket.AF_UNIX)
 denied(os.path.join(root,'alias.sock'),socket.AF_UNIX)
 denied(('127.0.0.1',int(os.environ['LYRA_PROBE_TCP_PORT'])),socket.AF_INET)
-PY"#;
+"#;
+            fs::write(scratch_path.join("probe.py"),fixture)?;
+            let script=r#""$LYRA_PROBE_PYTHON" -I -S "$HOME/probe.py""#;
             let mut command=platform_command(&scratch_path,&scratch_path,script,&[],&[],false,true,None,false,None,None,Some(local.path()))?.into_std();
             command.current_dir(&scratch_path).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("HOME",&scratch_path).env("TMPDIR",&scratch_path)
