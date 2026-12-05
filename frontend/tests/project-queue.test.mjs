@@ -14,18 +14,22 @@ test('project queue uses stable local identity, never remote numeric IDs',()=>{
  assert.deepEqual(projectBatches(batches,'unknown'),[]);
 });
 
-test('tree animates only running or stopping work and only collapsed parents',()=>{
- assert.equal(projectTreeState(['queued']),'');
- assert.equal(projectTreeState(['completed','queued']),'');
+test('tree statuses prioritize errors, active work, queue and completion; expanded parents hide duplicates',()=>{
+ assert.equal(projectTreeState(['queued']),'queued');
+ assert.equal(projectTreeState(['completed','queued']),'queued');
  assert.equal(projectTreeState(['running']),'busy');
  assert.equal(projectTreeState(['queued','running']),'busy');
  assert.equal(projectTreeState(['stopping']),'busy');
- assert.equal(projectTreeState(['running'],true),'');
- assert.equal(projectTreeState(['stopping'],true),'');
- assert.equal(projectTreeState(['completed'],true),'done');
- assert.equal(projectTreeState(['failed'],true),'error');
+ assert.equal(projectTreeState(['running','failed','queued']),'error');
+ assert.equal(projectTreeState(['unknown','running']),'error');
+ assert.equal(projectTreeState(['attention']),'error');
+ assert.equal(projectTreeState(['completed']),'done');
  assert.equal(projectTreeState(['cancelled']),'error');
+ assert.equal(projectTreeState(['context_full']),'error');
  assert.equal(projectTreeState([]),'');
+ for(const status of ['running','stopping','queued','completed','failed','unknown','attention']){
+  assert.equal(projectTreeState([status],true),'');
+ }
 });
 
 test('new projects, root chats and groups come first, but grouped chats append',()=>{
