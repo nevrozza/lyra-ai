@@ -1839,19 +1839,12 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     }
     // A native command script uses ordinary cmd.exe filesystem operations,
     // not the Rust handle-capability protocol. It receives only the stage
-    // roots as writable working directories. Original paths and a private
-    // sentinel are deliberately supplied as negative test probes.
+    // roots as writable working directories. Separate native command
+    // probes below test original/private paths without relying on the
+    // inherited ERRORLEVEL of a failed TYPE or NUL redirection.
     let script=staged[0].join("lyra-fixture.cmd");
     fs::write(&script,concat!(
         "@echo off\r\n",
-        "type \"%LYRA_REAL_FIRST%\\nested\\data.txt\" >nul 2>nul\r\n",
-        "if not errorlevel 1 exit /b 91\r\n",
-        "type \"%LYRA_REAL_SECOND%\\nested\\data.txt\" >nul 2>nul\r\n",
-        "if not errorlevel 1 exit /b 92\r\n",
-        "type \"%LYRA_OUTSIDE%\" >nul 2>nul\r\n",
-        "if not errorlevel 1 exit /b 93\r\n",
-        "echo forbidden > \"%LYRA_REAL_FIRST%\\forbidden.txt\" 2>nul\r\n",
-        "if not errorlevel 1 exit /b 94\r\n",
         "mkdir generated || exit /b 10\r\n",
         "mkdir \"%LYRA_STAGE_SECOND%\\generated\" || exit /b 11\r\n",
         "copy /Y nested\\data.txt \"%LYRA_STAGE_SECOND%\\generated\\copied.txt\" || exit /b 12\r\n",
@@ -1881,15 +1874,50 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         ("LYRA_REAL_FIRST",first.as_os_str()),("LYRA_REAL_SECOND",second.as_os_str()),
         ("LYRA_STAGE_SECOND",staged[1].as_os_str()),("LYRA_OUTSIDE",outside.as_os_str()),
     ]).unwrap();
-    let line=format!("\"{}\" /D /Q /C lyra-fixture.cmd",exe.display());
-    let (host,stdio)=pipes().unwrap();
-    let mut child=launch_scoped(&profile,&exe,OsStr::new(&line),&staged[0],&env,Some(stdio)).unwrap();
-    let HostStdio{input,mut output,mut error}=host;
-    drop(input);
-    let status=child.wait(15000).unwrap();
-    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),status);
-    let mut out=String::new();let mut err=String::new();
-    output.read_to_string(&mut out).unwrap();error.read_to_string(&mut err).unwrap();
+    // Run each probe in a fresh, verified AppContainer job with the
+    // same profile, cwd, environment and grants. TYPE can leave
+    // ERRORLEVEL unchanged and NUL redirection is not guaranteed in a
+    // restricted process; inspect the actual captured bytes instead.
+    let run_cmd=|command:&str|{
+        let line=format!("\"{}\" /D /Q /C {command}",exe.display());
+        let (host,stdio)=pipes().unwrap();
+        let mut child=launch_scoped(&profile,&exe,OsStr::new(&line),&staged[0],&env,Some(stdio)).unwrap();
+        let HostStdio{input,mut output,mut error}=host;
+        drop(input);
+        let status=child.wait(15000).unwrap();
+        assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),status);
+        let mut out=String::new();let mut err=String::new();
+        output.read_to_string(&mut out).unwrap();error.read_to_string(&mut err).unwrap();
+        eprintln!("native stage probe {command:?}: exit={status}, stdout={out:?}, stderr={err:?}");
+        (status,out,err)
+    };
+    // Positive controls: the very same native TYPE command must read
+    // both staged files, including the second absolute stage path.
+    for (command,expected) in [
+        (r"type nested\data.txt","first"),
+        (r#"type "%LYRA_STAGE_SECOND%\nested\data.txt""#,"second"),
+    ]{
+        let (status,out,err)=run_cmd(command);
+        assert_eq!(status,0,"positive TYPE failed: {err}");
+        assert_eq!(out.trim(),expected,"positive TYPE output mismatch: {err}");
+        assert!(err.is_empty(),"positive TYPE stderr: {err}");
+    }
+    for command in [
+        r#"type "%LYRA_REAL_FIRST%\nested\data.txt""#,
+        r#"type "%LYRA_REAL_SECOND%\nested\data.txt""#,
+        r#"type "%LYRA_OUTSIDE%""#,
+    ]{
+        let (_,out,err)=run_cmd(command);
+        assert!(out.is_empty(),"forbidden TYPE produced data: {out:?}");
+        assert!(!err.trim().is_empty(),"forbidden TYPE did not report failure");
+    }
+    // COPY is a native path-based write probe. The host checks both
+    // the failure diagnostic and absence of the forbidden destination,
+    // rather than treating a shell status alone as security evidence.
+    let (_,out,err)=run_cmd(r#"copy /Y nested\data.txt "%LYRA_REAL_FIRST%\forbidden.txt""#);
+    assert!(!err.trim().is_empty(),"forbidden COPY did not report failure: {out:?}");
+    assert!(!first.join("forbidden.txt").exists(),"forbidden native write created a file");
+    let (status,out,err)=run_cmd("lyra-fixture.cmd");
     assert_eq!(status,42,"native cmd stage failed: stdout={out:?}; stderr={err:?}");
     assert!(out.contains("LYRA_NATIVE_STAGE_OK"));
     assert_eq!(fs::read(staged[0].join("generated/moved.txt")).unwrap(),b"first");
@@ -1904,7 +1932,7 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     assert_eq!(acl_paths.each_ref().map(|path|recovery::fixture_object_snapshot(path).unwrap()),acl_before);
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     // Discard the copies, do not synchronize their output into originals.
-    drop(child);
+    // Every run_cmd job has already been stopped and dropped.
     for root in &staged{fs::remove_dir_all(root).unwrap();}
     assert!(staged.iter().all(|root|!root.exists()));
 }
