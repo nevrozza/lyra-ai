@@ -330,11 +330,26 @@ fn block_dependants(data:&mut Data)->bool{
     changed
 }
 
-fn archive_idle(data:&Data,project:&str)->io::Result<()>{
-    if data.batches.iter().any(|b|b.input.client_project_id==project&&b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))){
-        return Err(invalid("Finish or resolve active project messages before changing the archive"))
+// A graph is the minimum safe deletion unit for checking active work:
+// removing one receipt can reindex retained turns and change dependencies.
+// Unrelated graphs and standalone conversations must not block each other.
+fn archive_idle(data:&Data,project:&str,chats:&BTreeSet<String>,groups:&BTreeSet<String>,whole:bool)->io::Result<()>{
+    let batches:BTreeSet<&str>=data.chats.iter().filter(|c|c.project==project&&(chats.contains(&c.id)||c.group_id.as_ref().is_some_and(|g|groups.contains(g))))
+        .flat_map(|c|c.turns.iter().map(|t|t.batch_id.as_str())).collect();
+    if data.batches.iter().any(|b|b.input.client_project_id==project&&(whole||groups.contains(&b.input.batch_id)||batches.contains(b.input.batch_id.as_str()))&&b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))){
+        return Err(invalid("Finish or resolve active messages in the selected conversation or its execution graph before changing the archive"))
     }
     Ok(())
+}
+fn archive_selection(data:&Data,project:&str,group:Option<&str>,chat:Option<&str>,children_only:bool)->(BTreeSet<String>,BTreeSet<String>){
+    let groups=data.groups.iter().filter(|g|g.project==project&&chat.is_none()&&group.is_none_or(|id|g.id==id)&&(!children_only||group.is_none()&&g.archived)).map(|g|g.id.clone()).collect::<BTreeSet<_>>();
+    let mut groups=groups;
+    if !children_only{if let Some(id)=group{groups.insert(id.to_owned());}}
+    let chats=data.chats.iter().filter(|c|c.project==project&&(
+        chat==Some(c.id.as_str())||chat.is_none()&&group.is_none_or(|id|c.group_id.as_deref()==Some(id))&&
+        (!children_only||c.archived||c.group_id.as_ref().is_some_and(|g|groups.contains(g)))
+    )).map(|c|c.id.clone()).collect();
+    (chats,groups)
 }
 fn save(path:&Path,data:&Data)->io::Result<()>{
     if serde_json::to_vec(data)?.len()>MAX_BYTES{return Err(invalid("Client queue storage is full"))}
@@ -664,11 +679,16 @@ impl Queue {
     // Chat and Work submission. Check durable states again under this lock.
     pub(super) fn ensure_archive_idle(&self,project:&str)->io::Result<()>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
-        archive_idle(&d,project)
+        archive_idle(&d,project,&BTreeSet::new(),&BTreeSet::new(),true)
+    }
+    pub(super) fn ensure_archive_selection_idle(&self,project:&str,chats:&BTreeSet<String>,groups:&BTreeSet<String>,whole:bool)->io::Result<()>{
+        let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        archive_idle(&d,project,chats,groups,whole)
     }
     pub(super) fn set_archive(&self,project:&str,group:Option<&str>,chat:Option<&str>,archived:bool,children_only:bool)->io::Result<()>{
         self.change(|d|{
-            archive_idle(d,project)?;
+            let (chats,groups)=archive_selection(d,project,group,chat,children_only);
+            archive_idle(d,project,&chats,&groups,false)?;
             if let Some(id)=chat{
                 let c=d.chats.iter_mut().find(|c|c.project==project&&c.id==id).ok_or_else(||invalid("Unknown conversation"))?;
                 c.archived=archived;
@@ -693,7 +713,7 @@ impl Queue {
     // messages; their terminal states are preserved, never redispatched.
     pub(super) fn delete_history(&self,project:&str,chats:&BTreeSet<String>,groups:&BTreeSet<String>,whole:bool)->io::Result<()>{
         self.change(|d|{
-            archive_idle(d,project)?;
+            archive_idle(d,project,chats,groups,whole)?;
             if whole{
                 d.deleted_chats.retain(|(p,_)|p!=project);
                 d.deleted_groups.retain(|(p,_)|p!=project);
@@ -1386,6 +1406,29 @@ mod tests{
         assert!(q.claim(&pc,&BTreeMap::from([(p,7)])).unwrap().is_none());
         q.abandon_api(&work.id,|_|true).unwrap();
         let view=q.snapshot(None,None,false);assert_eq!(view[0]["tasks"][0]["status"],"failed");assert_eq!(view[0]["tasks"][1]["status"],"blocked");
+    }
+    #[test]fn unrelated_conversations_can_be_archived_and_deleted_during_active_graph(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let first=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let standalone="d".repeat(32);
+        q.create_chat(&p,&standalone,"Independent").unwrap();
+        q.create_group(&p,"independent","Independent group").unwrap();
+        q.set_archive(&p,None,Some(&standalone),true,false).unwrap();
+        q.set_archive(&p,None,Some(&standalone),false,false).unwrap();
+        q.set_archive(&p,None,Some(&standalone),true,false).unwrap();
+        q.delete_history(&p,&BTreeSet::from([standalone.clone()]),&BTreeSet::new(),false).unwrap();
+        q.set_archive(&p,Some("independent"),None,true,false).unwrap();
+        q.delete_history(&p,&BTreeSet::new(),&BTreeSet::from(["independent".into()]),false).unwrap();
+        assert!(q.read_chat(&p,Some(&standalone)).is_err());
+        assert!(q.ensure_archive_idle(&p).is_err());
+        assert!(q.set_archive(&p,Some("test"),None,true,false).is_err());
+        assert!(q.set_archive(&p,None,Some(&first),true,false).is_err());
+        assert!(q.delete_history(&p,&BTreeSet::from([first]),&BTreeSet::new(),false).is_err());
+        q.record_api(&work.id,&node,true,json!({"text":"first"}),None).unwrap();
+        assert!(q.claim_pi(&node,&BTreeSet::from([p]),&["test".into()],|_,_|true).unwrap().is_some());
     }
     #[test]fn archive_preserves_history_and_deletion_cannot_replay_group(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
