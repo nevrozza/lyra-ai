@@ -343,7 +343,10 @@ async fn supervise(
                 biased;
                 _ = stop.wait_for(|requested| *requested) => (Status::Stopped, None, None),
                 result = tokio::time::timeout(deadline, child.wait()) => match result {
-                    Ok(Ok(exit)) => (Status::Exited, exit.code(), None),
+                    Ok(Ok(exit)) => {
+                        let error=if exit.code().is_none(){Some(format!("Process terminated without an exit code: {exit}"))}else{None};
+                        (Status::Exited, exit.code(), error)
+                    },
                     Ok(Err(err)) => (Status::IoError, None, Some(err.to_string())),
                     Err(_) => (Status::TimedOut, None, None),
                 }
@@ -510,12 +513,7 @@ mod tests {
         #[cfg(target_os="linux")]
         {
             script.push_str(r#"
-                grep -Eq '^NoNewPrivs:[[:space:]]*1 {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(Runtime::new(dir.path(), dir.path()).is_err());
-    }
-}
- /proc/self/status || exit 96
+                grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || exit 96
                 test ! -e /dev/sda && test ! -e /dev/nvme0n1 && test ! -e /dev/mem || exit 97
                 python3 -c 'import socket, errno
 try:

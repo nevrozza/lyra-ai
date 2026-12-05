@@ -317,7 +317,21 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 (allow process-info* (target same-sandbox))
 (allow sysctl-read)
 (allow file-read-metadata)
+; Executable mappings and the root directory entry are required by dyld.
+; Mapping permission is limited to the same project/scratch/toolchain roots
+; already exposed for reading. It never grants file writes or host IPC.
+(allow file-map-executable
+    (subpath (param "WORKSPACE"))
+    (subpath (param "SCRATCH"))
+    (subpath "/System")
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/opt/homebrew")
+    (subpath "/Library/Developer")
+    (subpath "/private/var/db/dyld"))
 (allow file-read*
+    (literal "/")
     (subpath (param "WORKSPACE"))
     (subpath (param "SCRATCH"))
     (subpath "/System")
@@ -330,7 +344,8 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     (literal "/private/etc/localtime")
     (literal "/dev/null")
     (literal "/dev/urandom")
-    (literal "/dev/random"))
+    (literal "/dev/random")
+    (literal "/dev/zero"))
 (allow file-write* (subpath (param "SCRATCH")))
 (allow file-write-data (literal "/dev/null"))
 "#;
