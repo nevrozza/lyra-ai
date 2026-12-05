@@ -92,15 +92,18 @@ fn busy_node(s:&State,node:&str)->bool{
 }
 impl Chats{
     pub(super) fn ensure_archive_idle(&self,project:&str)->io::Result<()>{
+        self.ensure_archive_selection_idle(project,&BTreeSet::new(),true)
+    }
+    pub(super) fn ensure_archive_selection_idle(&self,project:&str,chats:&BTreeSet<String>,whole:bool)->io::Result<()>{
         let s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
-        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){
-            return Err(invalid("Finish active Chat messages and resolve storage errors before changing the archive"))
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(whole||chats.contains(&c.id))&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){
+            return Err(invalid("Finish active messages in the selected chats and resolve storage errors before changing the archive"))
         }
         Ok(())
     }
     pub(super) fn delete_history(&self,project:&str,chats:&BTreeSet<String>,whole:bool)->io::Result<()>{
         let mut s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
-        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){return Err(invalid("Project has active text generation"))}
+        if s.storage_failed||s.data.chats.iter().any(|c|c.project==project&&(whole||chats.contains(&c.id))&&(s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running))){return Err(invalid("Selected chats have active text generation or storage errors"))}
         let mut next=s.data.clone();
         next.chats.retain(|c|c.project!=project||(!whole&&!chats.contains(&c.id)));
         if next.chats.len()!=s.data.chats.len(){self.commit(&mut s,next)?;}
@@ -292,6 +295,13 @@ mod tests{
         let run=run.unwrap();
         assert!(c.ensure_archive_idle(&p).is_err());
         assert!(c.delete_history(&p,&BTreeSet::from([id.clone()]),false).is_err());
+        let independent="d".repeat(32);
+        c.create(&p,&independent,"Independent").unwrap();
+        let selection=BTreeSet::from([independent.clone()]);
+        c.ensure_archive_selection_idle(&p,&selection,false).unwrap();
+        c.delete_history(&p,&selection,false).unwrap();
+        assert!(c.read(&p,Some(&independent)).is_err());
+        assert!(c.ensure_archive_idle(&p).is_err());
         let mut out=Output::default();out.text="Answer".into();out.finish_reason=Some("stop".into());
         c.finish(&run,Ok(out),false).unwrap();
         c.ensure_archive_idle(&p).unwrap();
