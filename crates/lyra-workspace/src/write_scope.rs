@@ -130,6 +130,24 @@ impl Mutation {
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const READ_LIMIT: usize = 48 * 1024;
+// Client Pi has a 2 MiB per-result transport bound. Keep a separate,
+// smaller text and JSON budget for scoped worker reads.
+const SCOPED_READ_LIMIT: usize = 128 * 1024;
+pub const SCOPED_READ_RESULT_LIMIT: usize = 256 * 1024;
+
+#[derive(Debug)]
+struct ScopedReadResultTooLarge;
+
+impl std::fmt::Display for ScopedReadResultTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Guarded read result exceeds 256 KiB after JSON encoding")
+    }
+}
+impl std::error::Error for ScopedReadResultTooLarge {}
+
+pub fn scoped_read_result_too_large(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<ScopedReadResultTooLarge>())
+}
 const VERSION_BUDGET: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
@@ -202,7 +220,7 @@ impl FileVersions {
             }
             return Ok(serde_json::json!({"text":format!("File inspected for deletion ({size} bytes). This does not authorize edits or replacement.")}))
         }
-        self.render_read(input, &target, bytes)
+        self.render_read(input, &target, bytes, SCOPED_READ_LIMIT, Some(SCOPED_READ_RESULT_LIMIT))
     }
 
     pub fn read(&mut self, root: &Path, request: &str) -> io::Result<serde_json::Value> {
@@ -210,10 +228,10 @@ impl FileVersions {
         let path = if input.path.is_absolute() { input.path.clone() } else { root.join(&input.path) };
         let target = path.canonicalize()?;
         let bytes = read_bytes(&target)?;
-        self.render_read(input, &target, bytes)
+        self.render_read(input, &target, bytes, READ_LIMIT, None)
     }
 
-    fn render_read(&mut self, input: ReadRequest, target: &Path, bytes: Vec<u8>) -> io::Result<serde_json::Value> {
+    fn render_read(&mut self, input: ReadRequest, target: &Path, bytes: Vec<u8>, text_limit: usize, result_limit: Option<usize>) -> io::Result<serde_json::Value> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let key = crate::path_key(target);
         let old_full = self.seen.get(&key).is_some_and(|old| old.full && old.bytes == bytes);
@@ -239,9 +257,9 @@ impl FileVersions {
         let mut count = 0;
         let mut partial_line = false;
         for line in lines.by_ref().take(max_lines) {
-            if output.len() + line.len() > READ_LIMIT {
+            if output.len() + line.len() > text_limit {
                 if count == 0 {
-                    output.push_str(&line[..line.floor_char_boundary(READ_LIMIT)]);
+                    output.push_str(&line[..line.floor_char_boundary(text_limit)]);
                     partial_line = true;
                 }
                 // The unreturned line must be included on the next read.
@@ -259,8 +277,16 @@ impl FileVersions {
         } else if more {
             output.push_str(&format!("\n[More text available: read with offset={}.]", start + count + 1));
         }
+        let result = serde_json::json!({"text": output});
+        // Never grant a new read version for text the caller cannot receive.
+        // In particular, do not upgrade a failed whole-file read to full.
+        if let Some(limit) = result_limit {
+            if serde_json::to_vec(&result)?.len() > limit {
+                return Err(io::Error::other(ScopedReadResultTooLarge));
+            }
+        }
         self.remember(target, bytes, full || old_full);
-        Ok(serde_json::json!({"text": output}))
+        Ok(result)
     }
 
     /// Delete one explicitly named file or empty directory with the same
@@ -613,6 +639,45 @@ mod tests {
         v.preflight_scoped(&root,Path::new("new.txt"),"create").unwrap();
         assert!(!path.join("new.txt").exists());
     }
+    #[test]
+    fn scoped_read_accepts_larger_text_and_keeps_replacement_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let root = crate::remote_fs::Root::capture(&path).unwrap();
+        let source = "abcdef\n".repeat(14000);
+        fs::write(path.join("a"), &source).unwrap();
+        let mut v = FileVersions::default();
+        let a = Path::new("a");
+        let result = v.read_scoped(&root, r#"{"path":"a"}"#).unwrap();
+        assert_eq!(result["text"].as_str(), Some(source.as_str()));
+        v.preflight_scoped(&root, a, "replace").unwrap();
+        let source = "abcdef\n".repeat(30000);
+        fs::write(path.join("a"), &source).unwrap();
+        let result = v.read_scoped(&root, r#"{"path":"a"}"#).unwrap();
+        assert!(result["text"].as_str().unwrap().contains("[More text available: read with offset="));
+        assert!(v.preflight_scoped(&root, a, "replace").is_err());
+    }
+
+    #[test]
+    fn oversized_scoped_json_does_not_authorize_unseen_edits_and_can_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let root = crate::remote_fs::Root::capture(&path).unwrap();
+        let source = "\u{0001}\n".repeat(45000);
+        fs::write(path.join("a"), &source).unwrap();
+        let mut v = FileVersions::default();
+        let a = Path::new("a");
+        let error = v.read_scoped(&root, r#"{"path":"a"}"#).unwrap_err();
+        assert!(scoped_read_result_too_large(&error));
+        assert!(v.preflight_scoped(&root, a, "edit").unwrap_err().to_string().contains("READ_REQUIRED"));
+        assert!(v.preflight_scoped(&root, a, "replace").is_err());
+        let result = v.read_scoped(&root, r#"{"path":"a","offset":1,"limit":100}"#).unwrap();
+        assert!(result["text"].as_str().unwrap().contains("offset=101"));
+        v.preflight_scoped(&root, a, "edit").unwrap();
+        assert!(v.preflight_scoped(&root, a, "replace").is_err());
+        assert_eq!(fs::read_to_string(path.join("a")).unwrap(), source);
+    }
+
     fn change(root: &Path, versions: &mut FileVersions, request: &str) -> io::Result<()> {
         mutate(root, &[], versions, request, |_| Ok(true), |_| {})
     }
