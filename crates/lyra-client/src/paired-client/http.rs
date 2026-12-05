@@ -1092,19 +1092,8 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
 }
 
 async fn abandon_api_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
-    let active=active_external_workers(&state);
-    state.queue.abandon_api(&input.task_id,|node|!active.contains(node)).map_err(failed)?;
+    state.queue.abandon_api(&input.task_id,|id|state.queue.worker_inactive(id)).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn active_external_workers(state:&StateData)->BTreeSet<String>{
-    // Snapshot outside the queue lock: catalog/chat admission can lock the
-    // queue while holding its own state lock.
-    let mut active=state.api_catalog.view().as_array().into_iter().flatten().filter(|row|row["assignment_active"]==true)
-        .filter_map(|row|row["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-    let webui=state.webui_session.view();
-    if webui["project_active"]==true{if let Some(id)=webui["node_id"].as_str(){active.insert(id.into());}}
-    active
 }
 
 async fn cancel_client_assignment(State(state):State<Shared>,Json(input):Json<QueueTask>)->Result<StatusCode,ApiError>{
@@ -1479,9 +1468,8 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                 // exclusive lease for the whole project. This also excludes
                 // an active guarded session in a different Client process.
                 let _lease=super::workspace_locks::project_lease(&input.client_project_id,false).map_err(|e|format!("Cannot resolve while the project has active guarded work: {e}"))?;
-                let active=active_external_workers(state);
                 state.projects.check_approved(&input.client_project_id).map_err(|e|e.to_string())?;
-                state.queue.resolve_message(&input.client_project_id,&input.chat_id,&input.message_id,&input.inspection,|node|!active.contains(node)).map_err(|e|e.to_string())?;
+                state.queue.resolve_message(&input.client_project_id,&input.chat_id,&input.message_id,&input.inspection,|id|state.queue.worker_inactive(id)).map_err(|e|e.to_string())?;
                 message_state(state,&MessageScope{client_project_id:input.client_project_id,chat_id:input.chat_id,message_id:input.message_id,timeout_seconds:None})
             },
             "cancel_chat_message"=>{
