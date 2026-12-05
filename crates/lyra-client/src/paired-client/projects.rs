@@ -859,6 +859,27 @@ impl Live {
 #[cfg(test)]
 mod hub_policy_tests {
     use super::*;
+    #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
+        let d=tempfile::tempdir().unwrap();
+        let base=d.path().canonicalize().unwrap();
+        let mut a:Entry=serde_json::from_value(json!({"id":"a".repeat(32),"name":"A","root":base.join("a"),"identity":"primary","enabled":true,"native_checks":false})).unwrap();
+        let b:Entry=serde_json::from_value(json!({"id":"b".repeat(32),"name":"B","root":base.join("b"),"identity":"other","enabled":false,"native_checks":false})).unwrap();
+        assert!(a.additional_roots.is_empty());
+        let extra=AdditionalRoot{id:"c".repeat(32),root:base.join("c"),identity:"extra".into()};
+        a.additional_roots.push(extra.clone());
+        let mut registry=Registry{entries:vec![a,b],explicit_compute_grants:false};
+        assert!(registry.validate().is_ok());
+        let restored:Registry=serde_json::from_value(serde_json::to_value(&registry).unwrap()).unwrap();
+        assert_eq!(restored.entries[0].additional_roots,vec![extra.clone()]);
+        registry.entries[0].additional_roots[0].root=base.join("a").join("nested");
+        assert!(registry.validate().is_err());
+        registry.entries[0].additional_roots[0].root=base.join("b").join("nested");
+        assert!(registry.validate().is_err());
+        registry.entries[0].additional_roots[0]=extra.clone();
+        let mut duplicate=extra;duplicate.root=base.join("different");
+        registry.entries[0].additional_roots.push(duplicate);
+        assert!(registry.validate().is_err());
+    }
     #[test]fn legacy_projects_keep_existing_permissions(){
         let mut e:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":true})).unwrap();
         assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_write:true,file_delete:true,terminal_root_approved:false,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None});

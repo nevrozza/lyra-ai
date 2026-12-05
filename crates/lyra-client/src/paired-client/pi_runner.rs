@@ -388,6 +388,13 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         _=>false,
     }
 }
+#[test]
+fn root_selection_is_advertised_only_for_multi_root_work(){
+    assert!(!allowed_tool("select_project_root",Capabilities{work:true,..Default::default()}));
+    assert!(!allowed_tool("select_project_root",Capabilities{multi_root:true,..Default::default()}));
+    assert!(allowed_tool("select_project_root",Capabilities{work:true,multi_root:true,..Default::default()}));
+    assert!(allowed_tool("select_project_root",Capabilities{work:true,multi_root:true,review:true,..Default::default()}));
+}
 fn effectful_tool(name:&str)->bool{
     matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
 }

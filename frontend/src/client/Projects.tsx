@@ -41,6 +41,24 @@ export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreate
 export function ProjectSettingsDialog({status,project,onClose}:{status:Status;project:Project;onClose():void}){
  const action=useClientAction('projects');
  const [name,setName]=useState(project.name);
+ const initialRoots=(project.additional_roots??[]).map(r=>r.root);
+ const [rootDrafts,setRootDrafts]=useState(initialRoots);
+ const [newRoot,setNewRoot]=useState('');
+ const rootPicker=useClientAction('folder-picker');
+ const [rootPickId,setRootPickId]=useState<string>();
+ const rootLauncher=status.launcher;
+ useEffect(()=>{
+   if(!rootPickId||!rootLauncher)return;
+   if(rootLauncher.folder?.id===rootPickId){
+     const path=rootLauncher.folder.path;
+     if(path!==null)setNewRoot(path);
+     setRootPickId(undefined);
+   }else if(!rootLauncher.pending)setRootPickId(undefined);
+ },[rootLauncher,rootPickId]);
+ const rootPicking=rootPicker.pending||!!rootPickId;
+ const rootsChanged=JSON.stringify(initialRoots)!==JSON.stringify(rootDrafts);
+ const rootPending=newRoot.trim()!=='';
+ const addRoot=()=>{const path=newRoot.trim();if(path&&path!==project.root&&!rootDrafts.includes(path)&&rootDrafts.length<7){setRootDrafts([...rootDrafts,path]);setNewRoot('');}};
  const originalMode=project.terminal_mode??(project.native_checks?'ask_user':'disabled');
  const [terminalMode,setTerminalMode]=useState<TerminalMode>(originalMode);
  const [fileWrite,setFileWrite]=useState(project.file_write??true),[fileDelete,setFileDelete]=useState(project.file_delete??true);
@@ -57,17 +75,30 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const validLan=(value:string)=>{const a=value.split('.');if(a.length!==4||a.some(x=>!/^\d{1,3}$/.test(x)||String(Number(x))!==x||Number(x)>255))return false;const [x,y]=a.map(Number);return x===10||x===172&&y>=16&&y<=31||x===192&&y===168;};
  const publishValid=!isolatedNetwork||publishMode!=='lan'||validLan(publishAddress);
  const confirmTerminalRoot=terminalMode!=='disabled'&&fileWrite&&fileDelete&&!project.terminal_root_approved;
- const settingsChanged=confirmTerminalRoot||lanEndpoint!==(project.terminal_lan??'')||internet!==(project.terminal_internet??false)||publishAddress!==initialPublish||isolatedNetwork!==(project.terminal_isolated_network??false)||longCommands!==(project.terminal_long_commands??false)||name.trim()!==project.name||terminalMode!==originalMode||fileWrite!==(project.file_write??true)||(fileWrite&&fileDelete)!==(project.file_delete??true);
+ const settingsChanged=rootsChanged||confirmTerminalRoot||lanEndpoint!==(project.terminal_lan??'')||internet!==(project.terminal_internet??false)||publishAddress!==initialPublish||isolatedNetwork!==(project.terminal_isolated_network??false)||longCommands!==(project.terminal_long_commands??false)||name.trim()!==project.name||terminalMode!==originalMode||fileWrite!==(project.file_write??true)||(fileWrite&&fileDelete)!==(project.file_delete??true);
  const [drafts,setDrafts]=useState<Record<string,string>>({});
  const busy=action.pending;
  const unsettled=!!status.client_queue?.some(b=>b.client_project_id===project.id&&b.tasks.some(t=>['queued','running','attention','unknown'].includes(t.status)));
  const nodes=status.execution_nodes??[];
  const editable=project.enabled&&!project.issue;
- const dirty=settingsChanged||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
+ const dirty=rootPending||settingsChanged||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
  function close(){if(!dirty||window.confirm('Закрыть без сохранения изменений?'))onClose();}
  return <Dialog title="Настройки проекта" busy={busy} onClose={close} className="client-project-settings">
   <label>Название<input value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
-  <div><span className="secondary">Рабочая папка</span><code className="client-code">{project.root}</code></div>
+  <div><span className="secondary">Основная папка</span><code className="client-code">{project.root}</code></div>
+  <div className="react-editor-body">
+   <h3>Дополнительные папки</h3>
+   {rootDrafts.map((root,i)=><div className="client-item" key={root}><code className="client-code">{root}</code>{editable&&<button type="button" className="unload" disabled={busy||rootPicking} onClick={()=>setRootDrafts(rootDrafts.filter((_,index)=>index!==i))}>Убрать доступ</button>}</div>)}
+   {editable&&rootDrafts.length<7&&<div className="react-editor-body">
+     <label>Папка на этом устройстве<input value={newRoot} disabled={busy||rootPicking} onChange={e=>setNewRoot(e.target.value)} placeholder="Абсолютный путь"/></label>
+     <div className="react-composer-actions">
+       {rootLauncher?.available&&<button type="button" className="unload" disabled={busy||rootPicking||rootLauncher.pending} onClick={async()=>{const result=await rootPicker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setRootPickId(result.data.id);}}>{rootPicking?'Выбери папку…':'Выбрать папку…'}</button>}
+       <button type="button" className="unload" disabled={busy||rootPicking||!rootPending||newRoot.trim()===project.root||rootDrafts.includes(newRoot.trim())} onClick={addRoot}>Добавить папку</button>
+     </div>
+   </div>}
+   {rootPicker.error&&<p className="settings-feedback" data-error="true">{rootPicker.error}</p>}
+   <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта и доступ разрешённых нод распространяются на добавленные папки. В каждом Work-сообщении исполнитель выбирает одну папку; терминал и файловые инструменты работают только в ней. Удаление доступа не удаляет файлы.</p>
+  </div>
   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   {editable&&<>
    <h3>Терминал и права на файлы</h3>
@@ -76,7 +107,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
     <option value="ask_orchestrator" disabled={!status.native_checks_available}>Спрашивать оркестратора</option>
     <option value="sandbox" disabled={!status.native_checks_available}>Можно в песочнице</option>
    </select></label>
-   <p className="secondary">Для Compute, API и Open WebUI в режиме Work действуют одинаковые правила терминала. Все разрешённые режимы используют обязательную песочницу Client. В ней доступна только выбранная папка проекта для изменений, если разрешены запись и удаление. Сеть и изменения вне проекта запрещены. Интерактивный ввод требует явного разрешения.</p>
+   <p className="secondary">Для Compute, API и Open WebUI в режиме Work действуют одинаковые правила терминала. Все разрешённые режимы используют обязательную песочницу Client. В ней доступен только выбранный для Work корень проекта для изменений, если разрешены запись и удаление. Сеть и изменения вне проекта запрещены. Интерактивный ввод требует явного разрешения.</p>
    <Switch label="Длительные команды (до 1 часа)" checked={longCommands} disabled={busy||terminalMode==='disabled'} onChange={setLongCommands} help="По умолчанию команда работает до 5 минут. Допускает продолжительные сборки и проверки, но не снимает песочницу. При завершении или отмене задачи процессы останавливаются. Review — до 5 минут."/>
    <Switch label="Доступ в интернет" checked={internet} disabled={busy||terminalMode==='disabled'||(!status.terminal_internet_available&&!internet)} onChange={setInternet} help={status.terminal_internet_available?'Обычные команды Gradle, Maven, npm, Cargo и другие смогут обращаться к публичной сети после подтверждения запуска. Без разрешения загрузки не работают. Частные адреса и локальные маршруты блокируются.':'На этом устройстве защищённый интернет пока недоступен.'}/>
    <label>Исходящее подключение к локальной сети<input value={lan} placeholder="Запрещено (например, 192.168.1.100:5432)" maxLength={21} disabled={busy||terminalMode==='disabled'||(!status.terminal_internet_available&&!project.terminal_lan)} onChange={e=>setLan(e.target.value)}/></label>
@@ -94,7 +125,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    <Switch label="Удаление файлов" checked={fileWrite&&fileDelete} disabled={busy||!fileWrite} onChange={setFileDelete}/>
    <p className="secondary">При любой блокировке файловых операций терминал становится read-only: нельзя обойти запрет удаления через shell. Разрешённые изменения можно делать файловыми инструментами. Review всегда read-only. Сторонние MCP-вызовы при блокировках отключаются.</p>
    {confirmTerminalRoot&&<p className="secondary">Этот проект был зарегистрирован до расширения терминала. Однократно подтверди доступ к уже выбранной папке, чтобы команды могли создавать, изменять и удалять файлы внутри неё.</p>}
-   <button className="unload" disabled={busy||!name.trim()||!settingsChanged||!publishValid||!lanValid} onClick={async()=>{if(!await confirmAction(confirmTerminalRoot?'Разрешить терминалу создавать, изменять и удалять файлы во всей выбранной папке проекта? Системная песочница останется включённой.':'Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_write:fileWrite,file_delete:fileWrite&&fileDelete,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_isolated_network:isolatedNetwork,terminal_publish_address:publishAddress,terminal_internet:internet,terminal_lan:lanEndpoint});}}>{confirmTerminalRoot?'Сохранить и подтвердить папку':'Сохранить параметры'}</button>
+   <button className="unload" disabled={busy||rootPicking||rootPending||!name.trim()||!settingsChanged||!publishValid||!lanValid} onClick={async()=>{if(!await confirmAction(rootsChanged?'Сохранить список папок? Разрешённые ноды получат доступ к добавленным папкам с текущими правами проекта. Удалённые из списка папки больше не будут доступны. Изменение может остановить текущие сессии.':confirmTerminalRoot?'Разрешить терминалу создавать, изменять и удалять файлы во всей выбранной папке проекта? Системная песочница останется включённой.':'Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_write:fileWrite,file_delete:fileWrite&&fileDelete,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_isolated_network:isolatedNetwork,terminal_publish_address:publishAddress,terminal_internet:internet,terminal_lan:lanEndpoint,...(rootsChanged?{additional_roots:rootDrafts}:{})});}}>{confirmTerminalRoot?'Сохранить и подтвердить папку':'Сохранить параметры'}</button>
    <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
    <label>Стратегия оркестрации<select value={project.orchestration_strategy??'balanced'} disabled={busy} onChange={e=>void action.perform('/local/project-orchestration',{client_project_id:project.id,strategy:e.target.value})}><option value="speed">Скорость</option><option value="balanced">Сбалансированная</option><option value="local_first">Приоритет Compute</option></select></label>
    <p className="secondary">{(project.orchestration_strategy??'balanced')==='speed'?'Минимум времени до готового результата. Только полезные параллельные ветки.':project.orchestration_strategy==='local_first'?'Предпочитать подходящие локальные модели; внешние ноды — для сложных задач и полезного параллелизма.':'Распределять самостоятельные компоненты по сильным сторонам нод без лишних чатов и задержек.'} Настройка относится к новым планам оркестратора и не меняет права нод.</p>
