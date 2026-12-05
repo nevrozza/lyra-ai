@@ -26,10 +26,11 @@ const MIME_TYPES = new Set(["image/png","image/jpeg","image/gif","image/webp"]);
 const byteSize = data => Math.floor(data.length*3/4)-(data.endsWith("==")?2:data.endsWith("=")?1:0);
 const validImage = (data,mime) => typeof data==="string" && data.length>0 && MIME_TYPES.has(mime);
 
-async function prepareQualityImage(image,quality,budget,resize) {
+async function prepareQualityImage(image,quality,budget,resize,canSee) {
     const {data,mimeType,lyra_image_id:id}=image;
     const metadata={image_id:id??null,requested_quality:quality,original_mime:mimeType,original_bytes:typeof data==="string"?byteSize(data):null};
     const omitted=reason=>({metadata:{...metadata,delivery:"omitted",reason}});
+    if(!canSee)return omitted("This model is configured for text only. Enable image input for a vision-capable model or delegate visual analysis. No pixels were delivered.");
     if(!validImage(data,mimeType))return omitted("Unsupported image data.");
     const maxBytes=Math.min(budget,QUALITY_PROFILES[quality].maxBytes);
     if(quality==="original"){
@@ -60,11 +61,11 @@ function qualityNote(metadata){
         "The original was not saved; requesting higher quality by ID is unavailable."});
 }
 
-export async function guardedQualityContent(name,result,resize){
+export async function guardedQualityContent(name,result,resize,canSee=true){
     if((name==="read"||name==="read_image_quality")&&typeof result.image==="string"){
         const quality=result.lyra_quality??"preview";
         if(!Object.hasOwn(QUALITY_PROFILES,quality))return [{type:"text",text:"Unsupported image quality."}];
-        const prepared=await prepareQualityImage({data:result.image,mimeType:result.mime,lyra_image_id:result.lyra_image_id},quality,QUALITY_PROFILES[quality].maxBytes,resize);
+        const prepared=await prepareQualityImage({data:result.image,mimeType:result.mime,lyra_image_id:result.lyra_image_id},quality,QUALITY_PROFILES[quality].maxBytes,resize,canSee);
         return [{type:"text",text:qualityNote(prepared.metadata)},...(prepared.block?[prepared.block]:[])];
     }
     if(name!=="call_mcp_tool"||!Array.isArray(result.result?.images))return undefined;
@@ -72,7 +73,7 @@ export async function guardedQualityContent(name,result,resize){
     let remaining=DEFAULT_RESULT_IMAGES;
     const summaries=[],blocks=[];
     for(const image of payload.images){
-        const prepared=await prepareQualityImage(image,"preview",remaining,resize);
+        const prepared=await prepareQualityImage(image,"preview",remaining,resize,canSee);
         summaries.push(prepared.metadata);
         if(prepared.block){remaining-=prepared.block.data.length;blocks.push(prepared.block);}
     }
