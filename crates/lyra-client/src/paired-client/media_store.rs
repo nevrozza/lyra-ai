@@ -129,6 +129,7 @@ pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static 
 pub(super) struct Capture{
     pub assets:Vec<ImageAsset>,
     pub omitted:bool,
+    pub model_omitted:usize,
 }
 
 /// Accept only the exact post-admission read/MCP envelope produced by
@@ -168,10 +169,12 @@ const MODEL_METADATA_HEADROOM:usize=8192;
 pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,result:&mut Value)->io::Result<Capture>{
     use serde_json::json;
     if result["ok"]!=true||!matches!(name,"read"|"call_mcp_tool"){return Ok(Capture::default())}
-    let captured=capture(base,project,name,result);
+    let mut captured=capture(base,project,name,result);
     if name=="read"{
         if result["image"].as_str().is_some_and(|data|data.len()>MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM){
             let fields=result.as_object_mut().expect("guarded image result");
+            if let Some(asset)=captured.assets.first(){fields.insert("image_asset_id".into(),json!(&asset.id));}
+            captured.model_omitted=1;
             fields.remove("image");
             fields.remove("mime");
             fields.insert("image_omitted_from_model".into(),json!(true));
@@ -196,7 +199,7 @@ pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,re
         *result=json!({"ok":true,"server":server,"name":tool,"result":{"is_error":error,"result_omitted":true,
             "note":"MCP call completed; non-image result exceeded the model transport budget. Do not replay."}});
     }
-    let mut remaining=MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM-serde_json::to_vec(&result)?.len();
+    let mut remaining=(MODEL_RESULT_BUDGET-MODEL_METADATA_HEADROOM).saturating_sub(serde_json::to_vec(&result)?.len());
     let mut delivered=Vec::new();
     for image in images{
         let Some(data)=image["data"].as_str()else{continue};
@@ -210,6 +213,7 @@ pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,re
     let omitted=original_count-delivered.len();
     let payload=result["result"].as_object_mut().expect("normalized MCP result");
     payload.insert("images".into(),json!(delivered));
+    captured.model_omitted=omitted;
     if omitted>0{
         payload.insert("images_omitted_from_model".into(),json!(omitted));
         payload.insert("image_delivery_note".into(),json!(if captured.omitted{
@@ -272,6 +276,7 @@ mod tests{
         assert_eq!(capture.assets.len(),1);
         assert!(result["image"].is_null());
         assert_eq!(result["image_omitted_from_model"],true);
+        assert_eq!(capture.model_omitted,1);
         assert!(result["text"].as_str().unwrap().contains("not delivered"));
         assert_eq!(read_asset(base.path(),PROJECT,&capture.assets[0].id).unwrap().1,bytes);
     }
@@ -288,6 +293,7 @@ mod tests{
         assert_eq!(result["result"]["images"].as_array().unwrap().len(),1);
         assert_eq!(result["result"]["images"][0]["data"],PNG);
         assert_eq!(result["result"]["images_omitted_from_model"],1);
+        assert_eq!(capture.model_omitted,1);
         assert_eq!(result["result"]["text"],json!(["frame"]));
         assert!(serde_json::to_vec(&result).unwrap().len()<MODEL_RESULT_BUDGET);
     }
