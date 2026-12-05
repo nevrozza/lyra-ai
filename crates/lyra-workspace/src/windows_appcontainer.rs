@@ -1255,6 +1255,37 @@ fn windows_guardian_supervisor(){
     panic!("payload did not reach running descendant");
 }
 
+// Query the complete bounded job membership rather than assuming that a
+// console workload has exactly as many OS processes as payloads.
+fn guardian_job_pids(job:&Handle)->io::Result<Vec<u32>>{
+    use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
+    const MAX_MEMBERS:usize=64;
+    #[repr(C)]
+    struct PidList{assigned:u32,listed:u32,pids:[usize;MAX_MEMBERS]}
+    let mut list=PidList{assigned:0,listed:0,pids:[0;MAX_MEMBERS]};
+    stage(unsafe{QueryInformationJobObject(job.0,JobObjectBasicProcessIdList,
+        ptr::from_mut(&mut list).cast(),size_of_val(&list) as u32,ptr::null_mut())},"QueryInformationJobObject(PID list)")?;
+    if list.assigned!=list.listed||list.listed as usize>MAX_MEMBERS{
+        return Err(io::Error::other("Incomplete or oversized guardian job membership"))
+    }
+    let mut pids=Vec::new();
+    for &pid in &list.pids[..list.listed as usize]{
+        let pid=u32::try_from(pid).map_err(io::Error::other)?;
+        if pid==0||pids.contains(&pid){return Err(io::Error::other("Invalid or duplicate job PID"))}
+        pids.push(pid);
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+fn guardian_image(process:&Handle)->io::Result<String>{
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let mut buffer=vec![0u16;32768];
+    let mut length=buffer.len() as u32;
+    stage(unsafe{QueryFullProcessImageNameW(process.0,0,buffer.as_mut_ptr(),&mut length)},"QueryFullProcessImageNameW")?;
+    if length==0||length as usize>buffer.len(){return Err(io::Error::other("Invalid process image length"))}
+    String::from_utf16(&buffer[..length as usize]).map_err(io::Error::other)
+}
+
 fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool){
     use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio},sync::mpsc,time::{Duration,Instant}};
     use crate::windows_acl_recovery as recovery;
@@ -1300,41 +1331,62 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     let (first,second)=pids.split_once(',').unwrap();
     let pids=[first.parse::<u32>().unwrap(),second.parse::<u32>().unwrap()];
     assert_ne!(pids[0],pids[1]);
-    // This fixed fixture has exactly two processes and cannot spawn more
-    // after readiness. Real arbitrary commands need a stronger admission
-    // and process-tracking protocol; job accounting alone is insufficient.
-    assert_eq!(job_active(&job).unwrap(),2);
-    let processes=pids.map(|pid|{
-        let process=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
-        assert!(!process.is_null(),"open known job member: {}",io::Error::last_os_error());
-        let process=Handle(process);
+    // The fixed payload creates two known live processes, but Windows
+    // can also associate console infrastructure with this private job.
+    // Enumerate, pin and inspect ALL members. Do not waive the SID check
+    // for the two payloads, and fail closed on unknown external images.
+    let members=guardian_job_pids(&job).unwrap();
+    assert!(pids.iter().all(|pid|members.contains(pid)),"missing payload: expected {pids:?}, members {members:?}");
+    let conhost=std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\conhost.exe");
+    let mut processes=Vec::new();
+    for &pid in &members{
+        let raw=unsafe{OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid)};
+        assert!(!raw.is_null(),"open job member {pid}: {}",io::Error::last_os_error());
+        let process=Handle(raw);
         let mut member=0;
         check(unsafe{IsProcessInJob(process.0,job.0,&mut member)}).unwrap();
-        assert_ne!(member,0);
-        verify_profile_sid(process.0,profile.sid).unwrap();
-        assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258);
-        process
-    });
+        assert_ne!(member,0,"PID {pid} no longer belongs to the exact job");
+        let image=guardian_image(&process).unwrap();
+        eprintln!("guardian job member {pid}: {image}; payload={}",pids.contains(&pid));
+        let sid=verify_profile_sid(process.0,profile.sid);
+        if pids.contains(&pid){
+            sid.unwrap();
+            assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258,"payload {pid} is not alive");
+        }else if let Err(error)=sid{
+            // A system console host can have a different token. The
+            // exception is restricted to that image in the OS directory,
+            // already verified to belong to the exact private job.
+            assert!(image.eq_ignore_ascii_case(&conhost.to_string_lossy()),
+                "unexpected non-container job member {pid}: {image}: {error}");
+        }
+        processes.push((pid,process));
+    }
+    assert_eq!(guardian_job_pids(&job).unwrap(),members,"fixed fixture membership changed during inspection");
     let granted=recovery::tree_snapshot(roots,journal,inherited).unwrap();
     assert!(journal.exists());
     assert_eq!(recovery::recover_tree(roots,journal,inherited).unwrap_err().raw_os_error(),Some(32));
     // Real abrupt Client death, not normal Rust unwinding.
     supervisor.0.kill().unwrap();
     supervisor.0.wait().unwrap();
-    // Guardian still owns the job, so kill-on-close has NOT fired.
-    assert_eq!(job_active(&job).unwrap(),2);
-    for process in &processes{assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258);}
+    // Guardian still owns the job, so kill-on-close has NOT fired for
+    // the two known payloads. Extra infrastructure may exit on its own.
+    let remaining=guardian_job_pids(&job).unwrap();
+    assert!(pids.iter().all(|pid|remaining.contains(pid)),"payload disappeared after supervisor death");
+    assert!(remaining.iter().all(|pid|members.contains(pid)),"untracked member after supervisor death: {remaining:?}");
+    for (pid,process) in &processes{
+        if pids.contains(pid){assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258,"payload {pid} exited early");}
+    }
     assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
     check(unsafe{TerminateJobObject(job.0,1)}).unwrap();
     let deadline=Instant::now()+Duration::from_secs(10);
-    for process in &processes{
+    for (pid,process) in &processes{
         let remaining=deadline.saturating_duration_since(Instant::now());
         assert_eq!(unsafe{WaitForSingleObject(process.0,remaining.as_millis() as u32)},WAIT_OBJECT_0,
-            "known sandbox process did not terminate; retain journal");
+            "job member {pid} did not terminate; retain journal");
     }
     drop(processes);
-    while job_active(&job).unwrap()!=0{
-        assert!(Instant::now()<deadline,"job accounting did not drain; retain journal");
+    while job_active(&job).unwrap()!=0||!guardian_job_pids(&job).unwrap().is_empty(){
+        assert!(Instant::now()<deadline,"job accounting or PID list did not drain; retain journal");
         std::thread::sleep(Duration::from_millis(10));
     }
     lease.restore().unwrap();
