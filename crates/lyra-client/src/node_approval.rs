@@ -166,6 +166,17 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
     check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
     begin_inner(workspace,script,backend,output_dirs,&[],review,false,None,false,false,None,false,None,Route::Owner,None,check_access)
 }
+pub(super) fn begin_mcp(workspace:&Path,script:&str,access:lyra_workspace::mcp_settings::AccessMode,scope:&TerminalScope,
+    check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
+    use lyra_workspace::mcp_settings::AccessMode;
+    let route=match access {
+        AccessMode::Disabled=>return Err(invalid("MCP access disabled")),
+        AccessMode::AskUser=>Route::Owner,
+        AccessMode::AskOrchestrator=>Route::Orchestrator,
+        AccessMode::Allowed=>Route::Automatic,
+    };
+    begin_inner(workspace,script,"mcp",&[],&[],false,false,None,false,false,None,false,None,route,Some(scope),check_access)
+}
 pub(super) fn begin_terminal(workspace:&Path,additional_project_roots:&[PathBuf],script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,lan:Option<std::net::SocketAddrV4>,mode:TerminalMode,scope:&TerminalScope,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
     if review&&(workspace_writable||isolated_network||publication.is_some()||internet||lan.is_some()){return Err(invalid("Review cannot grant writable terminal access"))}

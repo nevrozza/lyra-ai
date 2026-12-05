@@ -1,8 +1,9 @@
 export type Exposure = 'direct' | 'hidden';
+export type McpAccess = 'disabled' | 'ask_user' | 'ask_orchestrator' | 'allowed';
 export interface McpServer {
   type?: 'stdio' | 'http' | 'streamable-http'; command?: string; args?: string[]; cwd?: string;
   env?: Record<string,string>; url?: string; headers?: Record<string,string>;
-  description?: string; timeout?: number; enabled?: boolean; exposure?: Exposure; toolExposure?: Record<string,Exposure>;
+  description?: string; timeout?: number; access?: McpAccess; maxCalls?: number; maxArgsKib?: number; maxResultKib?: number; enabled?: boolean; exposure?: Exposure; toolExposure?: Record<string,Exposure>;
 }
 export interface McpConfig {mcpServers:Record<string,McpServer>}
 const normalized = (name:string)=>name.replace(/-/g,'_').toLowerCase();
@@ -37,13 +38,13 @@ export function safeEndpoint(server:McpServer){
 
 export interface ServerFields {
   transport:'stdio'|'http'|'streamable-http'; enabled:boolean; exposure:Exposure;
-  description:string; timeout:string; command:string; cwd:string; url:string;
+  description:string; timeout:string; access?:McpAccess; maxCalls?:string; maxArgsKib?:string; maxResultKib?:string; command:string; cwd:string; url:string;
   args:string[]; env:[string,string][]; headers:[string,string][]; tools:[string,Exposure][];
 }
 export function readFields(server:McpServer):ServerFields{
   return {transport:server.url!=null?(server.type==='http'?'http':'streamable-http'):'stdio',
     enabled:server.enabled!==false,exposure:server.exposure??'direct',
-    description:server.description??'',timeout:server.timeout==null?'':String(server.timeout),
+    description:server.description??'',timeout:server.timeout==null?'':String(server.timeout),access:server.access,maxCalls:server.maxCalls==null?'':String(server.maxCalls),maxArgsKib:server.maxArgsKib==null?'':String(server.maxArgsKib),maxResultKib:server.maxResultKib==null?'':String(server.maxResultKib),
     command:server.command??'',cwd:server.cwd??'',url:server.url??'',
     args:server.args??[],env:Object.entries(server.env??{}),headers:Object.entries(server.headers??{}),tools:Object.entries(server.toolExposure??{})};
 }
@@ -60,6 +61,12 @@ function pairMap<T extends string>(rows:[string,T][],foldCase=false):Record<stri
 export function buildServer(fields:ServerFields):McpServer{
   const server:McpServer={type:fields.transport,enabled:fields.enabled,exposure:fields.exposure};
   if(fields.description)server.description=fields.description;
+  if(fields.access)server.access=fields.access;
+  for(const [key,max] of [['maxCalls',512],['maxArgsKib',16],['maxResultKib',768]] as const){
+    const raw=fields[key];if(!raw)continue;
+    const value=Number(raw);if(!/^\d+$/.test(raw)||!Number.isInteger(value)||value<1||value>max)throw new Error(`Лимит ${key}: от 1 до ${max}.`);
+    server[key]=value;
+  }
   if(fields.timeout){
     const value=Number(fields.timeout);
     if(!/^\d+$/.test(fields.timeout)||!Number.isInteger(value)||value<1||value>4294967295)throw new Error('Таймаут должен быть положительным целым числом.');

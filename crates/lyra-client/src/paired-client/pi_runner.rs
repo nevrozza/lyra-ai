@@ -752,7 +752,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
-                        if file_preview(&name)||name=="terminal_exec"&&result["ok"]!=true{
+                        if name=="list_mcp_tools"&&result["ok"]==true{
+                            let names=result["result"]["servers"].as_array().into_iter().flatten().flat_map(|server|server["tools"].as_array().into_iter().flatten().filter_map(move|tool|Some(format!("{} / {}",server["name"].as_str()?,tool["name"].as_str()?)))).collect::<Vec<_>>().join("\n");
+                            let (output,clipped)=preview_text(&names,4096);row["result"]=json!(if clipped{format!("{output}\n…")}else{output.to_owned()});
+                        }else if file_preview(&name)||name=="terminal_exec"&&result["ok"]!=true{
                             let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
                             let (output,clipped)=preview_text(output,4096);
                             if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}

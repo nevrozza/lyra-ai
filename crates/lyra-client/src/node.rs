@@ -306,7 +306,7 @@ impl<'a> Workspace<'a> {
                 }
                 let settings=super::agent_settings::current()?;
                 let mut run=self.mcp_run.take().expect("MCP run");
-                let result=run.call(&settings.mcp_runtime,settings.mcp_store(),self.root,request,&||self.check());
+                let result=run.call(&settings.mcp_runtime,settings.mcp_store(),self.root,&self.terminal_scope,request,&||self.check());
                 self.mcp_run=Some(run);
                 result
             }

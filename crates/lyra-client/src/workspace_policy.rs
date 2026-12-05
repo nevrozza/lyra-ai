@@ -57,9 +57,8 @@ impl Permissions {
         match name {
             "write"|"edit"|"mkdir"|"prepare_write"=>self.file_write,
             "delete"=>self.file_write&&self.file_delete,
-            // External MCP tools are not confined to the project. They cannot
-            // safely be used to circumvent either owner-selected file lock.
-            "list_mcp_tools"|"call_mcp_tool"=>self.file_write&&self.file_delete,
+            // MCP has a separate owner-selected server access policy.
+            "list_mcp_tools"|"call_mcp_tool"=>true,
             _=>true,
         }
     }
@@ -134,9 +133,9 @@ mod tests {
     }
     #[test]fn file_locks_are_independent_but_delete_requires_write(){
         let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:false,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
-        assert!(p.permits("write"));assert!(!p.permits("delete"));assert!(!p.permits("call_mcp_tool"));
+        assert!(p.permits("write"));assert!(!p.permits("delete"));assert!(p.permits("call_mcp_tool"));
         p.file_write=false;p.file_delete=true;
-        for tool in ["write","edit","mkdir","prepare_write","delete","call_mcp_tool"]{assert!(!p.permits(tool));}
-        assert!(p.permits("read"));assert!(p.permits("ls"));
+        for tool in ["write","edit","mkdir","prepare_write","delete"]{assert!(!p.permits(tool));}
+        assert!(p.permits("read"));assert!(p.permits("ls"));assert!(p.permits("call_mcp_tool"));
     }
 }

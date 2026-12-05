@@ -160,7 +160,7 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
         if review{return Err(invalid("MCP is not authorized in Review"))}
         let valid=if name=="list_mcp_tools"{fields(args,&[],&["server","offset"])&&args.get("server").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|n<=8192))}else{
-            fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=8*1024
+            fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=lyra_workspace::mcp_settings::MAX_ARGS_KIB*1024
         };
         return if valid{Ok(())}else{Err(invalid("Invalid Client MCP arguments"))}
     }
@@ -351,7 +351,7 @@ impl ProjectTools<'_,'_>{
                 Err(error) if name=="list_mcp_tools"=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
                 Err(error)=>return Err(error),
             };
-            if serde_json::to_vec(&result)?.len()>47*1024{
+            if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{800*1024}{
                 if name=="list_mcp_tools"{return Ok(json!({"ok":false,"message":"MCP catalog exceeds tool budget","mutation_applied":false}))}
                 return Err(invalid("MCP result exceeds tool budget; do not replay"))
             }

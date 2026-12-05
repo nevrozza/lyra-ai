@@ -191,15 +191,17 @@ fn read_http(reader:impl Read,media:&str,id:u64,deadline:Instant,cancelled:&dyn 
     }
 }
 enum Transport{Local(Local),Http(Http)}
-pub(super) struct Connection{transport:Transport,next:u64}
+pub(super) struct Connection{transport:Transport,next:u64,has_tools:bool,has_resources:bool,result_limit:usize}
 impl Connection{
     pub(super) fn open(server:&Server,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Self>{
         remaining(deadline,cancelled)?;
         let transport=if server.url.is_some(){Transport::Http(Http::new(server)?)}else{Transport::Local(stdio_wait(Local::start(server),deadline,cancelled)?)};
-        let mut connection=Self{transport,next:1};
+        let mut connection=Self{transport,next:1,has_tools:false,has_resources:false,result_limit:server.result_limit()};
         let init=connection.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"lyra-client","version":"1"}}),deadline,cancelled)?;
         let version=init["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).ok_or_else(||error("Unsupported MCP protocol version"))?;
-        if init["capabilities"].get("tools").is_none(){return Err(error("MCP server does not advertise tools"))}
+        connection.has_tools=init["capabilities"].get("tools").is_some();
+        connection.has_resources=init["capabilities"].get("resources").is_some();
+        if !connection.has_tools&&!connection.has_resources{return Err(error("MCP server does not advertise tools or resources"))}
         if let Transport::Http(http)=&mut connection.transport{http.version=version.to_owned();}
         connection.exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}),None,deadline,cancelled)?;
         Ok(connection)
@@ -216,8 +218,21 @@ impl Connection{
         let id=self.next;self.next=self.next.checked_add(1).ok_or_else(||error("MCP request ID exhausted"))?;
         self.exchange(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),Some(id),deadline,cancelled)
     }
+    fn resource_tools(&self)->Vec<Value>{
+        if !self.has_resources{return Vec::new()}
+        // Slash is excluded from external tool names, so these virtual
+        // catalog entries cannot shadow an actual server tool.
+        let mut tools=Vec::new();
+        for (name,description,schema) in [
+            ("resources/list","List MCP resources; pass nextCursor as cursor for the next page.",json!({"type":"object","properties":{"cursor":{"type":"string"}},"additionalProperties":false})),
+            ("resources/templates/list","List MCP resource URI templates; use cursor for the next page.",json!({"type":"object","properties":{"cursor":{"type":"string"}},"additionalProperties":false})),
+            ("resources/read","Read one MCP resource by its advertised URI.",json!({"type":"object","properties":{"uri":{"type":"string"}},"required":["uri"],"additionalProperties":false})),
+        ]{tools.push(json!({"name":name,"description":description,"inputSchema":schema,"annotations":{"readOnlyHint":true,"destructiveHint":false}}));}
+        tools
+    }
     pub(super) fn tools(&mut self,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
-        let mut tools=Vec::new();let mut names=BTreeSet::new();let mut cursors=BTreeSet::new();let mut cursor=None::<String>;
+        let mut tools=self.resource_tools();if !self.has_tools{return Ok(tools)}
+        let mut names=BTreeSet::new();let mut cursors=BTreeSet::new();let mut cursor=None::<String>;
         let mut bytes=0usize;
         for _ in 0..16{
             let params=cursor.as_ref().map_or_else(||json!({}),|c|json!({"cursor":c}));
@@ -229,7 +244,10 @@ impl Connection{
                 let schema=tool.get("inputSchema").filter(|v|v.is_object()&&v["type"]=="object").ok_or_else(||error("Invalid MCP input schema"))?;
                 let desc=tool.get("description").and_then(Value::as_str).unwrap_or("");
                 if desc.len()>4096||serde_json::to_vec(schema)?.len()>16*1024{return Err(error("MCP tool metadata exceeds limit"))}
-                let item=json!({"name":name,"description":desc,"inputSchema":schema});
+                let mut item=json!({"name":name,"description":desc,"inputSchema":schema});
+                if let Some(hint)=tool["annotations"]["readOnlyHint"].as_bool(){
+                    item["annotations"]=json!({"readOnlyHint":hint,"destructiveHint":tool["annotations"]["destructiveHint"].as_bool().unwrap_or(!hint)});
+                }
                 bytes+=serde_json::to_vec(&item)?.len();
                 tools.push(item);
                 if tools.len()>MAX_TOOLS||bytes>MAX_CATALOG{return Err(error("MCP catalog exceeds limit"))}
@@ -247,8 +265,8 @@ impl Connection{
     }
 }
 pub(super) fn deadline(server:&Server)->Instant{
-    // Client runtime uses seconds, bounded to 60s for the entire session.
-    Instant::now()+Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,60)))
+    // Each request, including discovery, has a bounded configured deadline.
+    Instant::now()+Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,lyra_workspace::mcp_settings::MAX_TIMEOUT_SECS)))
 }
 pub(super) fn discover(server:&Server,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
     let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
@@ -265,22 +283,49 @@ pub(super) fn invoke_connected(connection:&mut Connection,expected:&Value,args:V
     // Check the exact saved configuration and approval immediately before the
     // side-effecting request, after all potentially slow discovery.
     authorize()?;remaining(end,cancelled)?;
-    let result=connection.rpc("tools/call",json!({"name":expected["name"],"arguments":args}),end,cancelled)
-        .map_err(|_|error("MCP_CALL_UNCERTAIN: tool may have executed; do not retry automatically"))?;
-    // Only bounded text and structured JSON are returned. Never forward raw
-    // media/resources, session tokens or transport errors to the model.
-    let mut text=Vec::new();let mut omitted=false;
-    if let Some(items)=result["content"].as_array(){
-        for item in items{
-            if item["type"]=="text"{
-                if let Some(value)=item["text"].as_str(){text.push(value);}
-                else{omitted=true;}
-            }else{omitted=true;}
+    let name=expected["name"].as_str().ok_or_else(||error("Invalid MCP name"))?;
+    let result=if matches!(name,"resources/list"|"resources/templates/list"|"resources/read"){
+        let valid=if name=="resources/read"{
+            args.as_object().is_some_and(|v|v.len()==1)&&args["uri"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=4096)
+        }else{
+            args.as_object().is_some_and(|v|v.is_empty()||v.len()==1&&v.get("cursor").and_then(Value::as_str).is_some_and(|s|s.len()<=2048))
+        };
+        if !valid{return Err(error("Invalid MCP resource arguments"))}
+        connection.rpc(name,args,end,cancelled)?
+    }else{
+        connection.rpc("tools/call",json!({"name":name,"arguments":args}),end,cancelled)
+            .map_err(|_|error("MCP_CALL_UNCERTAIN: tool may have executed; do not retry automatically"))?
+    };
+    normalize_result(name,&result,connection.result_limit)
+}
+fn inline_image(item:&Value,field:&str)->Option<Value>{
+    let mime=item["mimeType"].as_str()?;
+    let data=item[field].as_str()?;
+    if data.len()>lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024{return None}
+    lyra_protocol::client_link::valid_inline_image(&format!("data:{mime};base64,{data}"))
+        .then(||json!({"mimeType":mime,"data":data}))
+}
+fn normalize_result(name:&str,result:&Value,limit:usize)->io::Result<Value>{
+    let mut text=Vec::new();let mut images=Vec::new();let mut resources=Vec::new();let mut omitted=false;
+    let items=if name=="resources/read"{result["contents"].as_array()}else{result["content"].as_array()};
+    for item in items.into_iter().flatten(){
+        match item["type"].as_str(){
+            Some("text")=>{if let Some(value)=item["text"].as_str(){text.push(value.to_owned())}else{omitted=true}},
+            Some("image")=>{if let Some(image)=inline_image(item,"data"){images.push(image)}else{omitted=true}},
+            Some("resource")|None if item["resource"].is_object()||name=="resources/read"=>{
+                let resource=if item["resource"].is_object(){&item["resource"]}else{item};
+                resources.push(json!({"uri":resource["uri"],"mimeType":resource["mimeType"]}));
+                if let Some(value)=resource["text"].as_str(){text.push(value.to_owned())}
+                else if let Some(image)=inline_image(resource,"blob"){images.push(image)}else{omitted=true}
+            },
+            Some("resource_link")=>resources.push(json!({"uri":item["uri"],"name":item["name"],"mimeType":item["mimeType"],"description":item["description"]})),
+            _=>omitted=true,
         }
     }
-    let result=json!({"is_error":result["isError"]==true,"text":text,"structured":result.get("structuredContent"),"non_text_omitted":omitted});
-    if serde_json::to_vec(&result)?.len()>24*1024{
-        return Ok(json!({"is_error":result["is_error"],"result_omitted":true,"note":"MCP call returned but result exceeded limit; do not replay"}))
+    let structured=if matches!(name,"resources/list"|"resources/templates/list"){Some(result)}else{result.get("structuredContent")};
+    let result=json!({"is_error":result["isError"]==true,"text":text,"structured":structured,"images":images,"resources":resources,"non_text_omitted":omitted});
+    if serde_json::to_vec(&result)?.len()>limit{
+        return Ok(json!({"is_error":result["is_error"],"result_omitted":true,"note":"MCP call returned but result exceeded configured limit; do not replay"}))
     }
     Ok(result)
 }
