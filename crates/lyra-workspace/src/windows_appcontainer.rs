@@ -25,6 +25,30 @@ fn wide(s:impl AsRef<OsStr>)->io::Result<Vec<u16>>{
 fn check(ok:i32)->io::Result<()>{
     if ok==0{Err(io::Error::last_os_error())}else{Ok(())}
 }
+fn stage(ok:i32,name:&str)->io::Result<()>{
+    check(ok).map_err(|e|io::Error::new(e.kind(),format!("{name}: {e}")))
+}
+fn environment(entries:&[(&str,&OsStr)])->io::Result<Vec<u16>>{
+    // Windows expects a case-insensitively sorted UTF-16 environment.
+    // Only the explicit allowlist is serialized, not the parent environment.
+    let mut entries=entries.to_vec();
+    entries.sort_by_key(|(name,_)|name.to_ascii_uppercase());
+    let mut block=Vec::new();
+    let mut previous=String::new();
+    for (name,value) in entries{
+        let key=name.to_ascii_uppercase();
+        if key.is_empty()||key==previous||key.contains('=')||key.contains('\0'){
+            return Err(io::Error::other("Invalid or duplicate environment name"))
+        }
+        previous=key;
+        let value=wide(value)?;
+        block.extend(name.encode_utf16());
+        block.push('=' as u16);
+        block.extend(value);
+    }
+    block.push(0);
+    Ok(block)
+}
 struct Handle(HANDLE);
 impl Drop for Handle{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
 struct Profile{ name:Vec<u16>,sid:PSID }
@@ -129,24 +153,32 @@ fn launch(profile:&Profile,exe:&Path,command_line:&OsStr,cwd:&Path,environment:&
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     check(unsafe{SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32)})?;
     let mut info=PROCESS_INFORMATION::default();
-    check(unsafe{CreateProcessW(exe.as_ptr(),line.as_mut_ptr(),ptr::null(),ptr::null(),0,
+    stage(unsafe{CreateProcessW(exe.as_ptr(),line.as_mut_ptr(),ptr::null(),ptr::null(),0,
         CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
-        environment.as_ptr().cast(),cwd.as_ptr(),&startup.StartupInfo,&mut info)})?;
+        environment.as_ptr().cast(),cwd.as_ptr(),&startup.StartupInfo,&mut info)},"CreateProcessW(AppContainer)")?;
     let child=Child{job,process:Handle(info.hProcess)};
     let thread=Handle(info.hThread);
     // Verify token and attach job BEFORE any payload instruction executes.
-    verify_appcontainer(child.process.0)?;
-    check(unsafe{AssignProcessToJobObject(child.job.0,child.process.0)})?;
+    verify_appcontainer(child.process.0).map_err(|e|io::Error::other(format!("Verify AppContainer token: {e}")))?;
+    stage(unsafe{AssignProcessToJobObject(child.job.0,child.process.0)},"AssignProcessToJobObject")?;
     if unsafe{ResumeThread(thread.0)}!=1{return Err(io::Error::other("Unexpected suspended-thread state"))}
     Ok(child)
 }
 
+#[test]
+fn windows_environment_is_sorted_and_explicit(){
+    let block=environment(&[("z",OsStr::new("last")),("LOCALAPPDATA",OsStr::new(r"C:\Users\Test\AppData\Local")),("A",OsStr::new("first"))]).unwrap();
+    let decoded=String::from_utf16(&block).unwrap();
+    assert_eq!(decoded,"A=first\0LOCALAPPDATA=C:\\Users\\Test\\AppData\\Local\0z=last\0\0");
+    assert!(environment(&[("a",OsStr::new("one")),("A",OsStr::new("two"))]).is_err());
+}
 #[test]
 #[ignore="fixed child payload, launched only by windows_appcontainer_foundation"]
 fn windows_appcontainer_child_fixture(){
     let root=std::env::var_os("LYRA_TEST_ROOT").expect("fixture root");
     let outside=std::env::var_os("LYRA_TEST_OUTSIDE").expect("outside sentinel");
     let root=Path::new(&root);
+    assert!(std::env::var_os("LOCALAPPDATA").is_some(),"Windows did not provide AppContainer LOCALAPPDATA");
     verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
     assert_eq!(std::fs::read(root.join("allowed.txt")).unwrap(),b"allowed");
     assert!(std::fs::write(root.join("allowed.txt"),b"unexpected").is_err());
@@ -181,15 +213,19 @@ fn windows_appcontainer_foundation(){
     assert!(result.status.success(),"fixture ACL: {}",String::from_utf8_lossy(&result.stderr));
     let listener=TcpListener::bind("127.0.0.1:0").unwrap();
     let host=listener.local_addr().unwrap().to_string();
-    let mut env=Vec::new();
-    for (key,value) in [("LYRA_TEST_HOST",OsStr::new(&host)),("LYRA_TEST_OUTSIDE",outside.as_os_str()),
-        ("LYRA_TEST_ROOT",granted.as_os_str()),("SystemRoot",system.as_os_str())]{
-        env.extend(OsStr::new(key).encode_wide());
-        env.push('=' as u16);
-        env.extend(value.encode_wide());
-        env.push(0);
-    }
-    env.push(0);
+    // The Windows AppContainer process creator requires LOCALAPPDATA to
+    // locate its package profile. Windows redirects LOCALAPPDATA/TMP/TEMP
+    // for the new container. Do not copy arbitrary host variables or secrets.
+    let local=std::env::var_os("LOCALAPPDATA").expect("Windows AppContainer launcher requires LOCALAPPDATA");
+    assert!(Path::new(&local).is_absolute());
+    let env=environment(&[
+        ("LOCALAPPDATA",local.as_os_str()),
+        ("LYRA_TEST_HOST",OsStr::new(&host)),
+        ("LYRA_TEST_OUTSIDE",outside.as_os_str()),
+        ("LYRA_TEST_ROOT",granted.as_os_str()),
+        ("SystemRoot",system.as_os_str()),
+        ("WINDIR",system.as_os_str()),
+    ]).unwrap();
     let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_appcontainer_child_fixture --test-threads=1",exe.display());
     let child=launch(&profile,&exe,OsStr::new(&line),&granted,&env).unwrap();
     assert_eq!(child.wait(30000).unwrap(),42,"native fixture failed or did not run");
