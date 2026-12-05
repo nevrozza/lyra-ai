@@ -172,6 +172,56 @@ impl Root {
         check_budget()
     }
 
+    // Candidate Windows native preflight, deliberately test-only until
+    // grant/revocation and runtime integration are ready. Unlike Unix,
+    // reject all reparse points (including directory junctions).
+    // This is a bounded preflight, NOT an atomic snapshot against host
+    // writers or permission to apply recursive ACLs to a live project.
+    #[cfg(all(windows,test))]
+    pub(crate) fn inspect_windows_native_tree(&self,cancelled:&impl Fn()->bool)->io::Result<()>{
+        const MAX_ENTRIES:usize=100_000;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+        let budget=||->io::Result<()>{
+            if cancelled(){return Err(denied("NODE_CANCELLED: Windows native inspection stopped"))}
+            if std::time::Instant::now()>=deadline{return Err(denied("Windows native inspection exceeded time budget"))}
+            Ok(())
+        };
+        budget()?;
+        self.check()?;
+        let root_meta=self.handle.metadata()?;
+        let mut pending=vec![self.path.clone()];
+        let mut count=0usize;
+        while let Some(dir)=pending.pop(){
+            budget()?;
+            self.check()?;
+            let relative=dir.strip_prefix(&self.path).map_err(|_|denied("Windows inspection escaped root"))?;
+            // Validate every existing component. The root itself is pinned.
+            if !relative.as_os_str().is_empty(){self.resolve(relative,true)?;}
+            let handle=open_directory(&dir)?;
+            check_handle(&handle,&self.handle)?;
+            for item in fs::read_dir(&dir)?{
+                count+=1;
+                if count>MAX_ENTRIES{return Err(denied("Windows native inspection exceeds 100000 entries"))}
+                if count%128==0{budget()?;}
+                let path=item?.path();
+                let meta=fs::symlink_metadata(&path)?;
+                check_metadata(&meta,&root_meta)?;
+                let relative=path.strip_prefix(&self.path).map_err(|_|denied("Windows inspection escaped root"))?;
+                self.resolve(relative,meta.is_dir())?;
+                if meta.is_dir(){
+                    let child=open_directory(&path)?;
+                    check_handle(&child,&self.handle)?;
+                    pending.push(path);
+                }else{
+                    let child=open_file(&path)?;
+                    check_handle(&child,&self.handle)?;
+                }
+            }
+        }
+        self.check()?;
+        budget()
+    }
+
     #[cfg(not(unix))]
     pub fn check_native_tree(&self, _: &impl Fn() -> bool) -> io::Result<()> {
         Err(denied("Native remote workspace checks require the Unix sandbox"))
