@@ -121,12 +121,11 @@ impl Runtime {
         deadline: Duration, allow_stdin: bool,
     ) -> io::Result<Snapshot> {
         self.validate_start(deadline)?;
-        // A terminal launch must never accept a host-local adapter or
-        // writable policy by accident. There is no unrestricted mode.
-        // Future build-output grants must have a separate reviewed boundary.
+        // No host-local adapter, arbitrary output grants or unrestricted
+        // fallback. The policy may grant exactly the pinned project root.
         sandbox::backend()?;
-        if policy.writable() || policy.requires_approval() {
-            return Err(invalid("Terminal requires the mandatory read-only project sandbox"));
+        if !policy.output_dirs().is_empty() || policy.requires_approval() {
+            return Err(invalid("Terminal requires a mandatory project-scoped sandbox"));
         }
         let mut prepared = sandbox::prepare(&self.data, &self.workspace, script, policy)?;
         let launch = self.launch(&mut prepared.command, allow_stdin)?;
@@ -532,6 +531,48 @@ else:
         assert_eq!(snapshot.exit_code,Some(0),"host boundary failed: {snapshot:?}; stdout={out:?}; stderr={err:?}");
         assert_eq!(out.text,"host-boundary-ok");
         assert_eq!(fs::read(&private).unwrap(),b"private\n");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox"]
+    async fn native_terminal_writable_project_stays_inside_root() {
+        let (data, project, mut runtime)=runtime();
+        let private=data.path().canonicalize().unwrap().join("sentinel");
+        fs::write(&private,b"untouched\n").unwrap();
+        fs::write(project.path().join("source.txt"),b"before\n").unwrap();
+        std::os::unix::fs::symlink(&private,project.path().join("outside-link")).unwrap();
+        let root=project.path().canonicalize().unwrap();
+        let policy=sandbox::Policy::project(&root).unwrap();
+        let quote=|p:&Path|format!("'{}'",p.to_str().unwrap().replace('\'',"'\\''"));
+        let script=format!(r#"
+            test "$(cat source.txt)" = before || exit 80
+            printf after > source.txt || exit 81
+            mkdir -p arbitrary/nested || exit 82
+            printf artifact > arbitrary/nested/result || exit 83
+            mv arbitrary/nested/result arbitrary/nested/renamed || exit 84
+            rm arbitrary/nested/renamed || exit 85
+            if (printf changed > {private}) 2>/dev/null; then exit 86; fi
+            if (printf changed > outside-link) 2>/dev/null; then exit 87; fi
+            if (cat {private} >/dev/null) 2>/dev/null; then exit 88; fi
+            if (printf changed > ../outside-sentinel) 2>/dev/null; then exit 89; fi
+            printf writable-project-ok
+        "#,private=quote(&private));
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(10),false).unwrap().id;
+        let snapshot=finished(&runtime,id).await;
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(snapshot.exit_code,Some(0),"{snapshot:?}; {out:?}; {err:?}");
+        assert_eq!(out.text,"writable-project-ok");
+        assert_eq!(fs::read(root.join("source.txt")).unwrap(),b"after");
+        assert!(root.join("arbitrary/nested").is_dir());
+        assert!(!root.join("arbitrary/nested/renamed").exists());
+        assert_eq!(fs::read(&private).unwrap(),b"untouched\n");
+        // A previously authorized writable policy cannot be reused for a
+        // different root, even if both directories are otherwise valid.
+        let other=tempfile::tempdir().unwrap();
+        let mut other_runtime=Runtime::new(data.path(),other.path()).unwrap();
+        assert!(other_runtime.start_native("printf no",&policy,Duration::from_secs(1),false).is_err());
+        assert!(other_runtime.list().unwrap().is_empty());
     }
 
     #[test]

@@ -21,12 +21,13 @@ pub fn backend() -> io::Result<&'static str> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox not installed or unsupported on this OS"))
 }
 
-/// Persistent output roots are chosen by the owner at Node startup, not by
-/// the agent. The default remains read-only. Only serial Node builds may use
-/// these grants; review and ordinary local native checks remain read-only.
+/// The default remains read-only. A Client may bind full project write
+/// access to an exact owner-authorized canonical root. The older scoped
+/// output-directory policy is separate and is not accepted by Client terminal.
 #[derive(Clone, Default)]
 pub struct Policy {
     roots: Vec<PathBuf>,
+    project: Option<(PathBuf,String)>,
     #[cfg(windows)]
     windows: Option<WindowsRunner>,
 }
@@ -95,6 +96,7 @@ impl Policy {
         }
         let policy = Self {
             roots: Vec::new(),
+            project:None,
             #[cfg(windows)]
             windows: windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?,
         };
@@ -114,7 +116,28 @@ impl Policy {
         { false }
     }
 
-    pub fn writable(&self) -> bool { !self.roots.is_empty() }
+    /// Only call this for the exact root already authorized by the owner.
+    /// No arbitrary external paths and no host-wide access are granted.
+    pub fn project(workspace:&Path)->io::Result<Self>{
+        backend()?;
+        let root=workspace.canonicalize()?;
+        if root!=workspace||root.parent().is_none(){return Err(denied("Expected a dedicated canonical project root"))}
+        let guard=crate::remote_fs::Root::capture(&root)?;
+        Ok(Self{project:Some((root,guard.identity()?)),..Self::default()})
+    }
+
+    pub fn project_writable(&self)->bool{self.project.is_some()}
+    pub fn writable(&self) -> bool { self.project_writable()||!self.roots.is_empty() }
+
+    fn check_project(&self,workspace:&Path)->io::Result<()>{
+        if let Some((root,identity))=&self.project{
+            if root!=workspace||!self.roots.is_empty(){return Err(denied("Writable project policy is bound to another root"))}
+            let guard=crate::remote_fs::Root::capture(root)?;
+            if &guard.identity()?!=identity{return Err(denied("Writable project root was replaced"))}
+            guard.check_native_tree(&||false)?;
+        }
+        Ok(())
+    }
 
     pub fn output_dirs(&self) -> &[PathBuf] { &self.roots }
 
@@ -258,14 +281,15 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     let scratch_path = scratch.path().canonicalize()?;
     #[cfg(target_os = "linux")]
     reject_nested_mounts(&workspace, &workspace)?;
+    policy.check_project(&workspace)?;
     let roots = policy.resolve(&workspace)?;
     #[cfg(windows)]
-    debug_assert!(roots.is_empty());
+    debug_assert!(roots.is_empty()&&!policy.project_writable());
     #[cfg(windows)]
     let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
         .command(&workspace, script)?;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots)?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,policy.project_writable())?;
     command.current_dir(&workspace).env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LANG", "C").env("LC_ALL", "C")
@@ -292,7 +316,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf]) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool) -> io::Result<Command> {
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
     // process and descendants inherit Seatbelt. This is intentionally narrower
@@ -355,6 +379,12 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     };
     // Only numeric parameter names are inserted into the policy text.
     let mut profile = PROFILE.to_owned();
+    if project_writable{
+        profile.push_str("\n(allow file-write* (subpath (param \"WORKSPACE\")))\n");
+        // Preserve the registered directory itself. Its children can be
+        // edited, created, moved and deleted; its parent is outside scope.
+        profile.push_str("\n(deny file-write-unlink (literal (param \"WORKSPACE\")))\n");
+    }
     for index in 0..roots.len() {
         profile.push_str(&format!("\n(allow file-write* (subpath (param \"OUTPUT_{index}\")))\n"));
     }
@@ -371,9 +401,9 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf]) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
-    // mount namespace with the real project mounted read-only at /workspace.
+    // mount namespace with only the exact authorized project mounted at /workspace.
     // A private PID namespace contains descendants, and a private network
     // namespace has no access to the host network.
     let mut command = Command::new("/usr/bin/bwrap");
@@ -391,7 +421,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime"] {
         if Path::new(path).is_file() { command.args(["--ro-bind", path, path]); }
     }
-    command.arg("--ro-bind").arg(workspace).arg("/workspace");
+    command.arg(if project_writable{"--bind"}else{"--ro-bind"}).arg(workspace).arg("/workspace");
     for root in roots {
         let relative = root.strip_prefix(workspace).map_err(|_| denied("Output root escaped workspace"))?;
         command.arg("--bind").arg(root).arg(Path::new("/workspace").join(relative));
@@ -469,6 +499,7 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool) -> io::Result<()> {
             libc::SYS_setresuid, libc::SYS_setresgid, libc::SYS_setfsuid, libc::SYS_setfsgid,
             libc::SYS_setgroups, libc::SYS_capset,
             libc::SYS_acct, libc::SYS_settimeofday, libc::SYS_clock_settime,
+            libc::SYS_mknodat,
         ] {
             emit(JEQ,0,1,syscall as u32);
             emit(RET,0,0,EPERM);
@@ -496,6 +527,6 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf]) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
