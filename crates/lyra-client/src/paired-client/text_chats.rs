@@ -142,6 +142,12 @@ impl Chats{
         snapshot.validate(project)?;
         Ok(snapshot)
     }
+    pub(super) fn ensure_import_empty(&self,target:&str)->io::Result<()>{
+        let state=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
+        if state.storage_failed{return Err(invalid("Text chat storage failed; restart Client and inspect history"))}
+        if state.data.chats.iter().any(|c|c.project==target){return Err(invalid("Destination already has Chat history"))}
+        Ok(())
+    }
     pub(super) fn import_portable(&self,source:&str,target:&str,mut text:PortableText,chat_ids:&BTreeMap<String,String>)->io::Result<()>{
         text.validate(source)?;
         let mut s=self.state.lock().map_err(|_|invalid("Text chats unavailable"))?;
@@ -416,7 +422,10 @@ mod tests{
         chats.finish(&run.unwrap(),Err(invalid("settled failure")),false).unwrap();
         let history=chats.export_portable(&source).unwrap();
         let history=serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+        assert!(dest.ensure_import_empty(&target).is_ok());
         dest.import_portable(&source,&target,history,&BTreeMap::from([(id,new_chat.clone())])).unwrap();
+        assert!(dest.ensure_import_empty(&target).is_err());
+        assert!(dest.ensure_import_empty(&source).is_ok());
         assert_eq!(dest.read(&target,Some(&new_chat)).unwrap()["turns"][0]["prompt"],"Inspect");
         drop(dest);
         assert_eq!(Chats::open(other.path()).unwrap().read(&target,Some(&new_chat)).unwrap()["turns"][0]["request_id"],"one");

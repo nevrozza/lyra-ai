@@ -502,6 +502,31 @@ impl Queue {
 
     /// The new project is already registered by the owner. Fresh task/chat
     /// IDs prevent collisions even when restoring into the source Client.
+    pub(super) fn ensure_import_empty(&self,target:&str)->io::Result<()>{
+        fn occupied(data:&Data,target:&str)->bool{
+            data.batches.iter().any(|b|b.input.client_project_id==target)||data.chats.iter().any(|c|c.project==target)||data.groups.iter().any(|g|g.project==target)||
+                data.deleted_chats.iter().any(|(p,_)|p==target)||data.deleted_groups.iter().any(|(p,_)|p==target)
+        }
+        let lock=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if occupied(&lock,target){return Err(invalid("Destination already has Work history"))}
+        // A failed directory fsync can leave a newer file on disk than in
+        // memory. Refuse retry until the owner has inspected/restarted.
+        match fs::symlink_metadata(&self.path){
+            Ok(meta)=>{
+                if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_BYTES as u64{return Err(invalid("Invalid client queue file"))}
+                #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0||meta.nlink()!=1{return Err(invalid("Unsafe client queue permissions"))}}
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return Err(invalid("Unsafe client queue reparse point"))}}
+                let mut bytes=Vec::new();fs::File::open(&self.path)?.take(MAX_BYTES as u64+1).read_to_end(&mut bytes)?;
+                if bytes.len()>MAX_BYTES{return Err(invalid("Queue storage is full"))}
+                let durable:Data=serde_json::from_slice(&bytes)?;
+                if occupied(&durable,target){return Err(invalid("Destination has durable Work history; restart and inspect before retry"))}
+            }
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e),
+        }
+        Ok(())
+    }
+
     pub(super) fn import_portable(&self,source:&str,target:&str,mut work:PortableWork,chat_ids:&BTreeMap<String,String>)->io::Result<()>{
         work.validate(source)?;
         if !project_id(target){return Err(invalid("Invalid destination project"))}
@@ -1497,7 +1522,14 @@ mod tests{
         let portable:PortableWork=serde_json::from_slice(&serde_json::to_vec(&portable).unwrap()).unwrap();
         let ids=portable.chat_names().enumerate().map(|(i,(id,_))|(id.to_owned(),format!("{:032x}",i+1))).collect::<BTreeMap<_,_>>();
         let new_chat=ids[&old_chat].clone();
+        assert!(dest.ensure_import_empty(&target).is_ok());
         dest.import_portable(&source,&target,portable,&ids).unwrap();
+        assert!(dest.ensure_import_empty(&target).is_err());
+        // Simulate a durable commit whose in-memory publication was lost.
+        let durable=dest.data.lock().unwrap().clone();
+        *dest.data.lock().unwrap()=Data::default();
+        assert!(dest.ensure_import_empty(&target).is_err());
+        *dest.data.lock().unwrap()=durable;
         let view=dest.read_chat(&target,Some(&new_chat)).unwrap();
         assert_eq!(view["turns"][0]["status"],"completed");
         assert_eq!(view["turns"][0]["text"],"confirmed answer");
