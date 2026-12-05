@@ -3,7 +3,7 @@
 use std::{collections::{BTreeMap,BTreeSet},io,path::{Component,Path,PathBuf},sync::{Arc,atomic::AtomicBool}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
-use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,ProjectLease},node_access::Admission,remote_fs,workspace_policy::Permissions};
+use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,ProjectLease},node_access::Admission,remote_fs,workspace_policy::{Permissions,TerminalScope}};
 
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
 const GUARDED_RESULT_LIMIT:usize=lyra_workspace::write_scope::SCOPED_READ_RESULT_LIMIT;
@@ -40,7 +40,7 @@ pub(super) struct Scope{pub project_id:String,pub mode:Mode}
 
 pub(super) struct Access{
     admission:Admission,
-    root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,group:Option<(Arc<task_queue::Queue>,String,String)>,
+    root:PathBuf,guard:remote_fs::Root,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,task:String,group:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 impl Access{
     pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,task:&str,api:&str,scope:&Scope)->io::Result<Self>{
@@ -48,13 +48,13 @@ impl Access{
         let lease=queue.admit_assignment_workspace(task,api,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
         let permissions=projects.permissions_for(&scope.project_id,&admission)?.without_terminal();
-        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,group:None})
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),group:None})
     }
-    pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,node:&str,scope:&Scope)->io::Result<Self>{
+    pub(super) fn acquire_compute(projects:&projects::Live,queue:&task_queue::Queue,task:&str,node:&str,scope:&Scope)->io::Result<Self>{
         let (admission,root,guard,permissions)=projects.compute_work_access(&scope.project_id,node)?;
         let lease=queue.admit_workspace(node,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
-        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,group:None})
+        Ok(Self{admission,root,guard,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),group:None})
     }
     pub(super) fn with_group(mut self,queue:Arc<task_queue::Queue>,project:&str,group:Option<String>)->Self{
         self.group=group.map(|id|(queue,project.to_owned(),id));self
@@ -88,11 +88,12 @@ impl Access{
             Target::Webui(reservation)=>reservation.pi_context_tokens(model),
         };
         let permissions=if workspace_link.is_some(){self.permissions}else{self.permissions.without_terminal()};
-        node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),permissions,|workspace|{
+        let terminal_scope=TerminalScope{project:project.to_owned(),group:self.group.as_ref().map(|(_,_,group)|group.clone()),task:self.task};
+        node::with_pi_workspace(&self.root,self.guard,&self.admission,self.lease,stop,review,workspace_link.as_ref(),permissions,terminal_scope,|workspace|{
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
             let native_checks=workspace.native_available();
-            let native_rule=if native_checks{"Use terminal_exec for offline read-only checks with temporary scratch, then terminal_poll and terminal_read (bounded pages) to collect the exit code and relevant logs. The project terminal policy determines whether launches require exact owner approval or run automatically in the same read-only sandbox. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; use terminal_forget only after collecting needed evidence from a completed session, because it removes that session’s logs. Do not retry denied, stopped or uncertain commands. Never use native execution to edit project files."}else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed."};
+            let native_rule=if native_checks{"Use terminal_exec for offline read-only checks with temporary scratch, then terminal_poll and terminal_read (bounded pages) to collect the exit code and relevant logs. The project terminal policy determines whether launches require exact owner approval, an orchestrator decision (which may escalate to the owner), or run automatically in the same read-only sandbox. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; use terminal_forget only after collecting needed evidence from a completed session, because it removes that session’s logs. Do not retry denied, stopped or uncertain commands. Never use native execution to edit project files."}else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed."};
             let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never bypass guards with shell or indirect writes. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             if !permissions.file_write {instructions.push_str("\nProject owner disabled file writes and deletions. Do not attempt mutations.");}
             else if !permissions.file_delete {instructions.push_str("\nProject owner disabled file deletion. Do not attempt deletion or simulate it by overwriting contents.");}

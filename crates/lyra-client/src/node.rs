@@ -35,6 +35,7 @@ pub(super) struct Workspace<'a> {
     claims: Option<FileClaims>,
     native_backend: Option<&'static str>,
     permissions:super::workspace_policy::Permissions,
+    terminal_scope:super::workspace_policy::TerminalScope,
     terminal: Option<super::terminal_session::Terminal>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a std::sync::atomic::AtomicBool,
@@ -83,7 +84,7 @@ impl Workspace<'_> {
                 return Err(invalid("Invalid terminal command or deadline"));
             }
             if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
-            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, self.permissions.terminal==super::workspace_policy::TerminalMode::Sandbox&&!stdin, || self.check())?;
+            let pending = super::node_approval::begin_terminal(self.root, command, backend, self.mode == Some(true), stdin, timeout_secs, self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,
@@ -115,7 +116,7 @@ impl Workspace<'_> {
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default();
         let pending = super::node_approval::begin_terminal(self.root, script, backend,
-            self.mode == Some(true), false,300,self.permissions.terminal==super::workspace_policy::TerminalMode::Sandbox, || {
+            self.mode == Some(true), false,300,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
@@ -458,14 +459,16 @@ pub(super) fn with_pi_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
     compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
+    terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,compute,if compute.is_some(){permissions}else{permissions.without_terminal()},run)
+    with_local_workspace(root,pinned,admission,lease,stop,review,compute,if compute.is_some(){permissions}else{permissions.without_terminal()},terminal_scope,run)
 }
 fn with_local_workspace<T>(
     root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&std::sync::atomic::AtomicBool,review:bool,
     compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
+    terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
     admission.check()?;check_compute(compute)?;
@@ -476,7 +479,7 @@ fn with_local_workspace<T>(
     }else{None};
     let root_guard=pinned.duplicate(root)?;
     let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,permissions,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+        native_backend,permissions,terminal_scope,terminal:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }

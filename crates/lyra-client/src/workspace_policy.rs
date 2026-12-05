@@ -38,6 +38,12 @@ impl Permissions {
         self.terminal=TerminalMode::Disabled;self
     }
 }
+#[derive(Clone, Debug)]
+pub(super) struct TerminalScope {
+    pub(super) project:String,
+    pub(super) group:Option<String>,
+    pub(super) task:String,
+}
 #[derive(Clone)]
 pub(super) struct WorkspaceProfile {
     pub(super) root: PathBuf,

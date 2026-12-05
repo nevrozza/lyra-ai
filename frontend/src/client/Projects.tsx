@@ -60,11 +60,11 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    <h3>Терминал и права на файлы</h3>
    <label>Доступ к терминалу<select value={terminalMode} disabled={busy} onChange={e=>setTerminalMode(e.target.value as TerminalMode)}>
     <option value="disabled">Запрещён</option><option value="ask_user" disabled={!status.native_checks_available}>Спрашивать пользователя</option>
-    <option value="ask_orchestrator" disabled>Спрашивать оркестратора (ещё недоступно)</option>
+    <option value="ask_orchestrator" disabled={!status.native_checks_available}>Спрашивать оркестратора</option>
     <option value="sandbox" disabled={!status.native_checks_available}>Автоматически в песочнице</option>
     <option value="full_access" disabled>Полный доступ (заблокирован)</option>
    </select></label>
-   <p className="secondary">Терминал работает на Client, без сети, записи и удаления файлов проекта. Временная папка песочницы доступна для вывода. Интерактивный ввод требует отдельного подтверждения.</p>
+   <p className="secondary">Терминал работает на Client, без сети, записи и удаления файлов проекта. Временная папка песочницы доступна для вывода. Интерактивный ввод требует явного разрешения. Оркестратор может разрешить, отклонить или передать запрос пользователю.</p>
    <Switch label="Запись и изменение файлов" checked={fileWrite} disabled={busy} onChange={value=>{setFileWrite(value);if(!value)setFileDelete(false);}}/>
    <Switch label="Удаление файлов" checked={fileWrite&&fileDelete} disabled={busy||!fileWrite} onChange={setFileDelete}/>
    <p className="secondary">Права относятся к защищённым файловым инструментам всех исполнителей. При любой блокировке сторонние MCP-вызовы отключаются. Разрешение записи всё равно позволяет заменить содержимое файла — это не защита от потери данных.</p>
