@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 mod crypto;
 
 const FORMAT:&str="lyra-client-settings";
-const VERSION:u32=4;
+const VERSION:u32=5;
 const IMAGE_BUDGET:usize=48*1024*1024;
 const BODY_LIMIT:usize=96*1024*1024;
 
@@ -104,7 +104,7 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
             Some(public)
         }else{None};
         let _admission=crate::http::CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
-        let projects=state.projects.export_portable(&input.project_ids).map_err(bad)?;
+        let mut projects=state.projects.export_portable(&input.project_ids).map_err(bad)?;
         let mut history=BTreeMap::new();
         if input.history{
             let base=crate::data_directory();
@@ -122,6 +122,11 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
             }
         }
         drop(_admission);
+        if !projects.is_empty(){
+            let nodes=crate::http::execution_nodes(&state);
+            let labels=nodes.as_array().into_iter().flatten().filter_map(|row|Some((row["id"].as_str()?.to_owned(),row["name"].as_str()?.to_owned()))).collect::<BTreeMap<_,_>>();
+            for project in &mut projects{project.annotate_nodes(&labels);}
+        }
         let connections=if input.connections{
             let mut hints=crate::connection_hints::read(&crate::data_directory()).map_err(failed)?;
             let mut endpoints=state.controllers.iter().filter_map(|c|c.view.borrow().endpoint).collect::<Vec<_>>();
@@ -145,7 +150,7 @@ async fn export(State(state):State<Arc<StateData>>,Json(input):Json<Selection>)-
 // is transactional. Do not retry successful categories after a later error.
 async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->Result<Json<Value>,Error>{
     let Restore{mut backup,projects,agents,skills,mcp,history,connections,password}=input;
-    if backup.format!=FORMAT||!matches!(backup.version,1|2|3|VERSION)||backup.projects.len()>64||backup.history.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
+    if backup.format!=FORMAT||!matches!(backup.version,1|2|3|4|VERSION)||backup.projects.len()>64||backup.history.len()>64{return Err(bad("Неподдерживаемый формат архива"))}
     if projects.iter().any(|input|!backup.projects.contains(&input.project)){return Err(bad("Выбранный проект отсутствует в архиве"))}
     if agents&&backup.agents.is_none()||skills&&backup.skills.is_none()||mcp&&backup.mcp.is_none()||connections&&backup.connections.is_none(){return Err(bad("В архиве отсутствует выбранный раздел"))}
     if let Some(a)=backup.agents.as_ref().filter(|_|agents){

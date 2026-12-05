@@ -74,6 +74,9 @@ struct Entry {
     api_grants:BTreeSet<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     webui_work_grant:Option<String>,
+    // Inert source preferences. Never consulted by permissions or scheduling.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    imported_preferences:Option<PortablePreferences>,
 }
 
 fn file_permission_default()->bool{true}
@@ -208,6 +211,7 @@ impl Registry {
             if entry.webui_work_grant.as_ref().is_some_and(|id|!super::webui_session::webui_node(id)||!entry.api_grants.contains(id)){return Err(invalid("Invalid native Work grant"))}
             if entry.node_duties.len() > MAX_DUTY_NODES { return Err(invalid("Too many saved node duties")); }
             for (id,text) in &entry.node_duties { validate_duties(id,text)?; }
+            if let Some(prefs)=&entry.imported_preferences{prefs.validate()?;}
             if !entry.root.is_absolute() || entry.root.to_str().is_none() || entry.identity.is_empty()
                 || entry.identity.len() > 256 {
                 return Err(invalid("Invalid or overlapping registered projects"));
@@ -259,7 +263,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None });
             Ok(id)
         }
     }
@@ -275,6 +279,7 @@ impl Registry {
     pub(super) fn view(&self) -> serde_json::Value {
         serde_json::Value::Array(self.entries.iter().map(|entry| serde_json::json!({
             "id": entry.id, "name": entry.name, "root": entry.root,
+            "imported_preferences":entry.imported_preferences,
             "additional_roots":entry.additional_roots.iter().map(|r|json!({"id":r.id,"root":r.root})).collect::<Vec<_>>(),
             "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":entry.terminal_isolated_network,"terminal_publish_address":entry.terminal_publish_address,"terminal_internet":entry.terminal_internet,"terminal_lan":entry.terminal_lan,"file_write":entry.permissions().file_write,"file_delete":entry.permissions().file_delete, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
@@ -309,6 +314,67 @@ impl Registry {
     }
 }
 
+/// A portable review template, not an authority. The old addresses and
+/// node identities are advisory; the owner must use the normal grant and
+/// sandbox settings controls on the destination Client.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PortablePreferences {
+    terminal_mode:TerminalMode,
+    file_write:bool,
+    file_delete:bool,
+    terminal_long_commands:bool,
+    terminal_isolated_network:bool,
+    terminal_publish_address:Option<std::net::Ipv4Addr>,
+    terminal_internet:bool,
+    terminal_lan:Option<std::net::SocketAddrV4>,
+    nodes:Vec<PortableNodePreference>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableNodePreference {
+    source_id:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    name:Option<String>,
+    duties:String,
+    granted:bool,
+    webui_work:bool,
+}
+impl PortablePreferences {
+    fn from_entry(entry:&Entry)->Self{
+        let permissions=entry.permissions();
+        let ids:BTreeSet<_>=entry.node_duties.keys().chain(entry.worker_nodes.iter()).chain(entry.api_grants.iter()).collect();
+        Self{
+            terminal_mode:permissions.terminal,file_write:permissions.file_write,file_delete:permissions.file_delete,
+            terminal_long_commands:permissions.terminal_long_commands,terminal_isolated_network:permissions.terminal_isolated_network,
+            terminal_publish_address:permissions.terminal_publish_address,terminal_internet:permissions.terminal_internet,terminal_lan:permissions.terminal_lan,
+            nodes:ids.into_iter().map(|id|PortableNodePreference{
+                source_id:id.clone(),name:None,duties:entry.node_duties.get(id).cloned().unwrap_or_default(),
+                granted:entry.worker_nodes.contains(id)||entry.api_grants.contains(id),
+                webui_work:entry.webui_work_grant.as_ref()==Some(id),
+            }).collect(),
+        }
+    }
+    fn validate(&self)->io::Result<()>{
+        // Source records can contain old node IDs (including removed nodes).
+        // Keep a finite bound while allowing disjoint grants and duties.
+        let mut ids=BTreeSet::new();
+        if self.nodes.len()>MAX_DUTY_NODES*2||self.file_delete&&!self.file_write||
+            self.terminal_publish_address.is_some_and(|a|!lyra_workspace::sandbox::publication_address_valid(a))||
+            self.terminal_lan.is_some_and(|a|!lyra_workspace::sandbox::lan_endpoint_valid(a)){
+            return Err(invalid("Invalid portable project preferences"))
+        }
+        for node in &self.nodes{
+            validate_duties(&node.source_id,&node.duties)?;
+            if !ids.insert(&node.source_id)||node.webui_work&&(!node.granted||!super::webui_session::webui_node(&node.source_id))||
+                node.name.as_ref().is_some_and(|n|n.is_empty()||n.len()>512||n.chars().any(char::is_control)){
+                return Err(invalid("Invalid portable node preferences"))
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Source paths are display hints only; they are never granted on import.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,13 +386,27 @@ pub(super) struct PortableProject {
     archived: bool,
     parallel_allowed: bool,
     orchestration_strategy: OrchestrationStrategy,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    preferences:Option<PortablePreferences>,
+}
+impl PortableProject{
+    pub(super) fn annotate_nodes(&mut self,labels:&BTreeMap<String,String>){
+        if let Some(prefs)=&mut self.preferences{
+            for node in &mut prefs.nodes{
+                if node.name.is_none(){node.name=labels.get(&node.source_id).filter(|n|!n.is_empty()&&n.len()<=512&&!n.chars().any(char::is_control)).cloned();}
+            }
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectImport {
     pub(super) project: PortableProject,
     roots: Vec<PathBuf>,
+    #[serde(default="keep_imported_preferences")]
+    keep_preferences:bool,
 }
+fn keep_imported_preferences()->bool{true}
 
 const MAX_PENDING: usize = 16;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
@@ -817,6 +897,7 @@ impl Live {
                 id:entry.id.clone(), name:entry.name.clone(), root:entry.root.to_string_lossy().into_owned(),
                 additional_roots:entry.additional_roots.iter().map(|r|r.root.to_string_lossy().into_owned()).collect(),
                 archived:!entry.enabled, parallel_allowed:entry.parallel_allowed, orchestration_strategy:entry.orchestration_strategy,
+                preferences:Some(entry.imported_preferences.clone().unwrap_or_else(||PortablePreferences::from_entry(entry))),
             });
         }
         if result.len()!=ids.len() { return Err(invalid("Unknown selected project")); }
@@ -834,6 +915,7 @@ impl Live {
         let mut source_ids = BTreeSet::new();
         for input in imports {
             let project = input.project;
+            if let Some(prefs)=&project.preferences{prefs.validate()?;}
             if project.id.len()!=32 || !project.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) || !source_ids.insert(project.id) || input.roots.is_empty() || project.additional_roots.len()>MAX_ADDITIONAL_ROOTS || input.roots.len()>project.additional_roots.len()+1 {
                 return Err(invalid("Invalid imported project selection or roots"));
             }
@@ -851,6 +933,7 @@ impl Live {
             entry.file_write = false;
             entry.file_delete = false;
             entry.terminal_root_approved = false;
+            if input.keep_preferences{entry.imported_preferences=project.preferences;}
             for path in input.roots.iter().skip(1) {
                 let root = node::validate_root(path)?;
                 let guard = remote_fs::Root::capture(&root)?;
@@ -865,6 +948,14 @@ impl Live {
         local.registry = next;
         self.updates.send_replace(Arc::new(approved));
         Ok(ids)
+    }
+
+    pub(super) fn dismiss_imported_preferences(&self,id:&str)->io::Result<()>{
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        let entry=next.entries.iter_mut().find(|e|e.id==id).ok_or_else(||invalid("Unknown local project"))?;
+        entry.imported_preferences=None;
+        next.save(&self.data)?;local.registry=next;Ok(())
     }
 
     /// Direct local owner action, independent of the MCP credential.
@@ -949,8 +1040,8 @@ mod hub_policy_tests {
         fs::create_dir(&primary).unwrap();
         fs::create_dir(&extra).unwrap();
         let live=Live::open(data).unwrap();
-        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed};
-        let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()]}]).unwrap();
+        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed,preferences:None};
+        let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()],keep_preferences:true}]).unwrap();
         assert_eq!(result.len(),1);
         assert_ne!(result[0],source.id);
         let local=live.local.lock().unwrap();
@@ -961,9 +1052,44 @@ mod hub_policy_tests {
         assert!(e.worker_nodes.is_empty()&&e.api_grants.is_empty()&&!e.parallel_allowed);
         assert_eq!(e.orchestration_strategy,OrchestrationStrategy::Speed);
         drop(local);
-        assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary]}]).is_err());
+        assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary],keep_preferences:true}]).is_err());
         assert_eq!(live.export_portable(&result).unwrap().len(),1);
         assert!(live.export_portable(&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn portable_preferences_remain_inert_until_owner_review(){
+        let base=tempfile::tempdir().unwrap();
+        let data=base.path().join("data");
+        fs::create_dir_all(data.join("projects")).unwrap();
+        let root=base.path().join("new");fs::create_dir(&root).unwrap();
+        let other=base.path().join("other");fs::create_dir(&other).unwrap();
+        let live=Live::open(data.clone()).unwrap();
+        let source:PortableProject=serde_json::from_value(json!({
+            "id":"a".repeat(32),"name":"Game","root":"C:/old","additional_roots":[],"archived":false,
+            "parallel_allowed":true,"orchestration_strategy":"balanced",
+            "preferences":{"terminal_mode":"sandbox","file_write":true,"file_delete":true,
+                "terminal_long_commands":true,"terminal_isolated_network":true,"terminal_publish_address":"127.0.0.1",
+                "terminal_internet":true,"terminal_lan":null,"nodes":[{"source_id":format!("pc:{}","a".repeat(64)),
+                    "name":"Source Compute","duties":"Build game","granted":true,"webui_work":false}]}
+        })).unwrap();
+        let id=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![root],keep_preferences:true}]).unwrap().remove(0);
+        let skipped=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![other],keep_preferences:false}]).unwrap().remove(0);
+        {
+            let local=live.local.lock().unwrap();
+            let entry=local.registry.entries.iter().find(|e|e.id==id).unwrap();
+            assert_eq!(entry.permissions().terminal,TerminalMode::Disabled);
+            assert!(!entry.file_write&&!entry.file_delete&&!entry.terminal_root_approved&&!entry.terminal_internet);
+            assert!(entry.worker_nodes.is_empty()&&entry.api_grants.is_empty()&&entry.node_duties.is_empty());
+            assert_eq!(entry.imported_preferences,source.preferences);
+            assert!(local.registry.entries.iter().find(|e|e.id==skipped).unwrap().imported_preferences.is_none());
+        }
+        assert_eq!(live.export_portable(&[id.clone()]).unwrap()[0].preferences,source.preferences);
+        drop(live);
+        let reopened=Live::open(data).unwrap();
+        assert_eq!(reopened.local.lock().unwrap().registry.entries.iter().find(|e|e.id==id).unwrap().imported_preferences,source.preferences);
+        reopened.dismiss_imported_preferences(&id).unwrap();
+        let local=reopened.local.lock().unwrap();
+        assert!(local.registry.entries.iter().find(|e|e.id==id).unwrap().imported_preferences.is_none());
     }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();

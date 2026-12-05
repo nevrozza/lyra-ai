@@ -77,6 +77,8 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const confirmTerminalRoot=terminalMode!=='disabled'&&fileWrite&&fileDelete&&!project.terminal_root_approved;
  const settingsChanged=rootsChanged||confirmTerminalRoot||lanEndpoint!==(project.terminal_lan??'')||internet!==(project.terminal_internet??false)||publishAddress!==initialPublish||isolatedNetwork!==(project.terminal_isolated_network??false)||longCommands!==(project.terminal_long_commands??false)||name.trim()!==project.name||terminalMode!==originalMode||fileWrite!==(project.file_write??true)||(fileWrite&&fileDelete)!==(project.file_delete??true);
  const [drafts,setDrafts]=useState<Record<string,string>>({});
+ const [nodeTargets,setNodeTargets]=useState<Record<string,string>>({});
+ const prefs=project.imported_preferences;
  const busy=action.pending;
  const unsettled=!!status.client_queue?.some(b=>b.client_project_id===project.id&&b.tasks.some(t=>['queued','running','attention','unknown'].includes(t.status)));
  const nodes=status.execution_nodes??[];
@@ -101,6 +103,41 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
   </div>
   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   {editable&&<>
+   {prefs&&<details className="client-item" open>
+    <summary><strong>Перенесённые настройки проекта</strong></summary>
+    <div className="react-editor-body">
+     <p className="secondary">Это сохранённый шаблон, а не действующие разрешения. Подставь нужные параметры, проверь их и сохрани обычным способом. Сетевые адреса с другого устройства не включаются автоматически.</p>
+     <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Песочница'})[prefs.terminal_mode]}. Запись: {prefs.file_write?'да':'нет'}. Удаление: {prefs.file_delete?'да':'нет'}. Интернет: {prefs.terminal_internet?'да':'нет'}.</p>
+     {prefs.terminal_publish_address&&<p className="secondary">Старый адрес публикации: <code>{prefs.terminal_publish_address}</code></p>}
+     {prefs.terminal_lan&&<p className="secondary">Старый LAN: <code>{prefs.terminal_lan}</code></p>}
+     <button type="button" className="unload" disabled={busy} onClick={()=>{
+      const mode=status.native_checks_available?prefs.terminal_mode:'disabled';
+      setTerminalMode(mode);setFileWrite(prefs.file_write);setFileDelete(prefs.file_write&&prefs.file_delete);
+      setLongCommands(mode!=='disabled'&&prefs.terminal_long_commands);
+      setIsolatedNetwork(mode!=='disabled'&&!!status.terminal_isolated_network_available&&prefs.terminal_isolated_network);
+      setInternet(mode!=='disabled'&&!!status.terminal_internet_available&&prefs.terminal_internet);
+     }}>Подставить параметры файлов и терминала</button>
+     {prefs.nodes.map(source=>{
+      const kind=source.source_id.startsWith('pc:')?'computer':source.source_id.startsWith('webui:')?'webui':'api';
+      const choices=nodes.filter(n=>n.kind===kind);
+      const target=choices.find(n=>n.id===nodeTargets[source.source_id]);
+      const access=source.granted?(kind==='webui'?(source.webui_work?'Chat + Work':'Chat'):'Разрешено'):'Запрещено';
+      return <div key={source.source_id} className="react-editor-body">
+       <strong>{source.name??source.source_id}</strong><span className="secondary">Прежний доступ: {access}</span>
+       {source.duties&&<p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{source.duties}</p>}
+       <label>Нода на этом Client<select disabled={busy} value={target?.id??''} onChange={e=>setNodeTargets(old=>({...old,[source.source_id]:e.target.value}))}><option value="">Не переносить / выбрать позже</option>{choices.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
+       <button className="unload" type="button" disabled={busy||!target||!source.duties} onClick={()=>{if(target)setDrafts(old=>({...old,[target.id]:source.duties}));}}>Подставить обязанности ноды</button>
+       {target&&source.granted&&<button type="button" className="unload" disabled={busy} onClick={async()=>{
+        if(!await confirmAction(kind==='computer'?'Разрешить выбранной Compute-ноде доступ к новым папкам проекта?':'Разрешить выбранному внешнему провайдеру передачу данных и '+access+' для новых папок проекта?'))return;
+        if(kind==='webui')await action.perform('/local/webui-project-mode',{client_project_id:project.id,node_id:target.id,mode:source.webui_work?'work':'chat'});
+        else if(kind==='computer')await action.perform('/local/worker-grant',{client_project_id:project.id,node_id:target.id,enabled:true});
+        else await action.perform('/local/api-project-grant',{client_project_id:project.id,api_id:target.id,enabled:true});
+       }}>Подтвердить прежний доступ для выбранной ноды</button>}
+      </div>;
+     })}
+     <button type="button" className="unload" disabled={busy} onClick={async()=>{if(await confirmAction('Удалить сохранённый шаблон? Уже применённые настройки и доступы останутся.'))await action.perform('/local/project-imported-preferences/dismiss',{client_project_id:project.id});}}>Удалить шаблон после проверки</button>
+    </div>
+   </details>}
    <h3>Терминал и права на файлы</h3>
    <label>Доступ к терминалу<select value={terminalMode} disabled={busy} onChange={e=>setTerminalMode(e.target.value as TerminalMode)}>
     <option value="disabled">Нельзя</option><option value="ask_user" disabled={!status.native_checks_available}>Спрашивать</option>

@@ -2,10 +2,10 @@ import {useEffect,useRef,useState} from 'react';
 import {Dialog} from '../components/Dialog';
 import {clientRequest,clientOwnerWritable} from './api';
 import {clientQueries,useClientAction} from './state';
-import type {Status} from './types';
+import type {Status,PortableProjectPreferences} from './types';
 import {exportPortableUi,importPortableUi,parsePortableUi,type PortableUi} from './portable-ui';
 
-type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string};
+type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string;preferences?:PortableProjectPreferences|null};
 type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown;secrets?:unknown;ui?:PortableUi};
 type Section='agents'|'skills'|'mcp'|'connections'|'ui';
 type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string};
@@ -14,7 +14,7 @@ const sections:Section[]=['agents','skills','mcp','connections','ui'];
 const limit=96*1024*1024;
 function parseArchive(text:string):Archive{
  const a=JSON.parse(text) as Archive;
- if(!a||a.format!=='lyra-client-settings'||![1,2,3,4].includes(a.version)||!Array.isArray(a.projects)||a.projects.length>64)throw new Error('Неподдерживаемый архив Lyra Client.');
+ if(!a||a.format!=='lyra-client-settings'||![1,2,3,4,5].includes(a.version)||!Array.isArray(a.projects)||a.projects.length>64)throw new Error('Неподдерживаемый архив Lyra Client.');
  if(a.history!=null&&(typeof a.history!=='object'||Array.isArray(a.history)||Object.keys(a.history).length>64))throw new Error('Некорректная история проектов.');
  if(a.ui!==undefined)a.ui=parsePortableUi(a.ui);
  const ids=new Set<string>();
@@ -30,6 +30,7 @@ export function SettingsTransfer({status}:{status?:Status}){
  const [selection,setSelection]=useState<Record<Section,boolean>>({agents:true,skills:true,mcp:true,connections:true,ui:true});
  const [projects,setProjects]=useState<string[]>([]);
  const [history,setHistory]=useState(true);
+ const [keepPreferences,setKeepPreferences]=useState(true);
  const [includeSecrets,setIncludeSecrets]=useState(false),[password,setPassword]=useState(''),[repeatPassword,setRepeatPassword]=useState('');
  const [reloadUi,setReloadUi]=useState(false);
  function clearPassword(){setPassword('');setRepeatPassword('');setIncludeSecrets(false);}
@@ -58,7 +59,7 @@ export function SettingsTransfer({status}:{status?:Status}){
   try{
    if(file.size>limit)throw new Error('Архив превышает 96 МиБ.');
    const a=parseArchive(await file.text());
-   setArchive(a);setProjects(a.projects.map(p=>p.id));
+   setArchive(a);setProjects(a.projects.map(p=>p.id));setKeepPreferences(true);
    setIncludeSecrets(a.secrets!=null&&(a.connections!=null||a.mcp!=null));
    setHistory(Object.keys(a.history??{}).length>0);setProjectNames(Object.fromEntries(a.projects.map(p=>[p.id,p.name])));
    setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null,ui:a.ui!==undefined});
@@ -80,7 +81,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     const link=document.createElement('a');link.href=url;link.download='lyra-client-settings.lyra';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     clearPassword();setMode(undefined);
    }else if(archive){
-    const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean)}));
+    const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean),keep_preferences:keepPreferences}));
     const {ui:portableUi,...backup}=archive;
     const reply=await clientRequest<{results:Result[]}>('/local/settings-transfer/import',{backup,projects:imports,...serverSelection,history,password:secretPassword});
     if(ui&&portableUi){try{const count=importPortableUi(localStorage,portableUi);reply.results.push({section:'ui',ok:true,count});setReloadUi(true);}catch(e){reply.results.push({section:'ui',ok:false,error:e instanceof Error?e.message:String(e)});}}
@@ -119,6 +120,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     <p className="secondary">{importing?'Сними галочку, чтобы пропустить проект. Укажи новые пути вручную или через системный диалог. Пустые дополнительные пути не импортируются.':'Отметь нужные проекты. Файлы проекта и активные очереди не переносятся.'}</p>
     <label><input type="checkbox" checked={history} disabled={busy||!projects.length||(importing&&!projects.some(id=>Object.prototype.hasOwnProperty.call(archive?.history??{},id)))} onChange={e=>setHistory(e.target.checked)}/>Переносить историю Chat и Work, группы, контекст и изображения выбранных проектов</label>
     {history&&!importing&&<p className="secondary">Заверши активные и неопределённые задачи выбранных проектов перед экспортом. История содержит личные данные и не шифруется; полный журнал терминала не включается.</p>}
+    {importing&&archive?.projects.some(p=>p.preferences)&&<><label><input type="checkbox" checked={keepPreferences} disabled={busy} onChange={e=>setKeepPreferences(e.target.checked)}/>Сохранить прежние права и обязанности нод для проверки</label><p className="secondary">Настройки появятся в каждом импортированном проекте как шаблон. Разрешения не выдаются до твоего подтверждения.</p></>}
     {available.map(p=><div className="client-item" key={p.id}>
      <label><input type="checkbox" checked={projects.includes(p.id)} disabled={busy||!!pick} onChange={e=>setProjects(old=>e.target.checked?[...old,p.id]:old.filter(id=>id!==p.id))}/>{p.name}{p.archived?' · Архив':''}{importing&&Object.prototype.hasOwnProperty.call(archive?.history??{},p.id)?' · Есть история':''}</label>
      {importing&&projects.includes(p.id)&&[p.root,...(p as ProjectTemplate).additional_roots].map((old,i)=><div key={i} className="react-editor-body">
