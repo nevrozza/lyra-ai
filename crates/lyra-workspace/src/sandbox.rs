@@ -29,6 +29,7 @@ pub struct Policy {
     roots: Vec<PathBuf>,
     project: Option<(PathBuf,String)>,
     isolated_network:bool,
+    internet:bool,
     publication:Option<Publication>,
     #[cfg(windows)]
     windows: Option<WindowsRunner>,
@@ -92,6 +93,11 @@ pub fn publication_address_valid(address:std::net::Ipv4Addr)->bool{
 pub fn publication_available()->bool{
     isolated_network_available()&&Path::new("/usr/bin/python3").is_file()
 }
+/// Tool presence is an advisory only; actual namespace/firewall setup must
+/// succeed before any workload is released.
+pub fn internet_available()->bool{
+    isolated_network_available()&&["/usr/bin/python3","/usr/bin/unshare","/usr/bin/slirp4netns","/usr/sbin/ip","/usr/sbin/nft"].iter().all(|p|Path::new(p).is_file())
+}
 pub fn isolated_network_available()->bool{
     cfg!(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")))&&backend().is_ok()
 }
@@ -114,6 +120,7 @@ impl Policy {
             roots: Vec::new(),
             project:None,
             isolated_network:false,
+            internet:false,
             publication:None,
             #[cfg(windows)]
             windows: windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?,
@@ -149,8 +156,12 @@ impl Policy {
         if !isolated_network_available()||self.requires_approval()||!self.roots.is_empty(){return Err(denied("Isolated terminal networking unavailable"))}
         self.isolated_network=true;Ok(self)
     }
+    pub fn internet(mut self)->io::Result<Self>{
+        if !internet_available()||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native internet unavailable"))}
+        self.internet=true;Ok(self)
+    }
     pub fn publish(mut self,publication:Publication)->io::Result<Self>{
-        if !publication_available()||!self.isolated_network||!publication_address_valid(publication.address)||publication.port<1024||self.requires_approval(){return Err(denied("Invalid or unavailable terminal port publication"))}
+        if self.internet||!publication_available()||!self.isolated_network||!publication_address_valid(publication.address)||publication.port<1024||self.requires_approval(){return Err(denied("Invalid or unavailable terminal port publication"))}
         self.publication=Some(publication);Ok(self)
     }
     pub fn project_writable(&self)->bool{self.project.is_some()}
@@ -318,7 +329,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
         .command(&workspace, script)?;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots,policy.project_writable(),policy.isolated_network,policy.publication)?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet)?;
     #[cfg(target_os="linux")]
     let bridge=policy.publication.map(|p|crate::terminal_port::Bridge::start(&scratch_path,p.address)).transpose()?;
     command.current_dir(&workspace).env_clear()
@@ -347,8 +358,8 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool, publication:Option<Publication>) -> io::Result<Command> {
-    if isolated_network||publication.is_some(){return Err(denied("Isolated terminal networking unavailable on macOS"))}
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool) -> io::Result<Command> {
+    if internet||isolated_network||publication.is_some(){return Err(denied("Isolated terminal networking unavailable on macOS"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
     // process and descendants inherit Seatbelt. This is intentionally narrower
@@ -433,18 +444,30 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool, publication:Option<Publication>) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with only the exact authorized project mounted at /workspace.
     // A private PID namespace contains descendants, and a private network
     // namespace has no access to the host network.
-    let mut command = Command::new("/usr/bin/bwrap");
+    let mut command = if internet{
+        let mut wrapper=Command::new("/usr/bin/python3");
+        wrapper.args(["-I","-S","-c",include_str!("terminal_internet.py"),"/usr/bin/bwrap"]);
+        wrapper
+    }else{Command::new("/usr/bin/bwrap")};
     command.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
         "--proc", "/proc", "--dev", "/dev", "--dir", "/etc", "--dir", "/tmp"]);
     // Do not allow setuid executables or file capabilities to grant new
     // privileges, including when a project contains its own executable.
     // A host that needs a privileged bubblewrap must fail closed instead.
-    add_seccomp_policy(&mut command, true,isolated_network)?;
+    if internet{
+        // Retain only the separately created and filtered private namespace.
+        // Never run this flag with a plain host-side Bubblewrap invocation.
+        command.arg("--share-net");
+        let resolver=scratch.join("network-resolv.conf");
+        fs::write(&resolver,b"nameserver 10.0.2.3\noptions timeout:2 attempts:2\n")?;
+        command.arg("--ro-bind").arg(resolver).arg("/etc/resolv.conf");
+    }
+    add_seccomp_policy(&mut command, true,isolated_network||internet)?;
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         if Path::new(path).exists() {
             command.args(["--ro-bind", path, path]);
@@ -583,7 +606,7 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool,isolated_network:bool
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool, _:bool, _:Option<Publication>) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool, _:bool, _:Option<Publication>, _:bool) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
 
