@@ -1773,3 +1773,138 @@ fn windows_appcontainer_foundation_scoped_file_capability(){
     let revoked=start("revoked",None);
     assert_eq!(revoked.wait(10000).unwrap(),42);
 }
+
+
+// Experiment only: writable copies are placed in private disposable
+// directories, NEVER in the selected original project directories.
+// No writeback or automatic merge is permitted by this fixture.
+fn materialize_stage_fixture(destination:&Path,entries:&[(std::path::PathBuf,Option<Vec<u8>>)]) -> io::Result<()>{
+    use std::{fs,io::Write};
+    fs::create_dir(destination)?;
+    // The manifest is host-generated and sorted; nevertheless validate
+    // every relative path against the fresh destination before creation.
+    let root=destination.canonicalize()?;
+    for (relative,bytes) in entries{
+        let target=crate::write_scope::resolve(&root,relative,bytes.is_none())?;
+        if !target.starts_with(&root){return Err(io::Error::other("Staged path escaped destination"))}
+        if let Some(bytes)=bytes{
+            let mut file=fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+            file.write_all(bytes)?;
+        }else{fs::create_dir(target)?;}
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_appcontainer_foundation_staged_native_workspace(){
+    use std::{fs,io::Read,path::PathBuf,time::Duration};
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    let temp=tempfile::Builder::new().prefix("lyra-ac-stage-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.Stage.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let first=temp.path().join("original-first");
+    let second=temp.path().join("original-second");
+    let private=temp.path().join("private");
+    let stage_parent=temp.path().join("staging");
+    for dir in [&first,&second,&private,&stage_parent]{fs::create_dir(dir).unwrap();}
+    for dir in [&first,&second]{fs::create_dir(dir.join("nested")).unwrap();}
+    fs::write(first.join("nested/data.txt"),b"first").unwrap();
+    fs::write(second.join("nested/data.txt"),b"second").unwrap();
+    fs::write(second.join("nested/keep.txt"),b"keep").unwrap();
+    fs::create_dir(first.join("empty")).unwrap();
+    let outside=private.join("sentinel.txt");
+    fs::write(&outside,b"outside").unwrap();
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    // Reject links before a stage exists; do not read external targets.
+    let alias=first.join("alias.txt");
+    fs::hard_link(&outside,&alias).unwrap();
+    assert!(roots[0].stage_snapshot_fixture().is_err());
+    fs::remove_file(alias).unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let junction=first.join("junction");
+    let result=std::process::Command::new(system.join(r"System32\cmd.exe"))
+        .args(["/D","/C","mklink","/J"]).arg(&junction).arg(&private).output().unwrap();
+    assert!(result.status.success(),"junction fixture: {}; {}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(roots[0].stage_snapshot_fixture().is_err());
+    fs::remove_dir(&junction).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(),b"outside");
+
+    let originals=roots.each_ref().map(|root|root.stage_snapshot_fixture().unwrap());
+    let acl_paths=[first.clone(),second.clone(),first.join("nested"),second.join("nested"),
+        first.join("nested/data.txt"),second.join("nested/data.txt"),second.join("nested/keep.txt"),outside.clone()];
+    let acl_before=acl_paths.each_ref().map(|path|recovery::fixture_object_snapshot(path).unwrap());
+    let staged=[stage_parent.join("first"),stage_parent.join("second")];
+    for (destination,entries) in staged.iter().zip(&originals){
+        materialize_stage_fixture(destination,entries).unwrap();
+        assert_eq!(Root::capture(&destination.canonicalize().unwrap()).unwrap().stage_snapshot_fixture().unwrap(),*entries);
+    }
+    // A native command script uses ordinary cmd.exe filesystem operations,
+    // not the Rust handle-capability protocol. It receives only the stage
+    // roots as writable working directories. Original paths and a private
+    // sentinel are deliberately supplied as negative test probes.
+    let script=staged[0].join("lyra-fixture.cmd");
+    fs::write(&script,concat!(
+        "@echo off\r\n",
+        "type \"%LYRA_REAL_FIRST%\\nested\\data.txt\" >nul 2>nul\r\n",
+        "if not errorlevel 1 exit /b 91\r\n",
+        "type \"%LYRA_REAL_SECOND%\\nested\\data.txt\" >nul 2>nul\r\n",
+        "if not errorlevel 1 exit /b 92\r\n",
+        "type \"%LYRA_OUTSIDE%\" >nul 2>nul\r\n",
+        "if not errorlevel 1 exit /b 93\r\n",
+        "echo forbidden > \"%LYRA_REAL_FIRST%\\forbidden.txt\" 2>nul\r\n",
+        "if not errorlevel 1 exit /b 94\r\n",
+        "mkdir generated || exit /b 10\r\n",
+        "mkdir \"%LYRA_STAGE_SECOND%\\generated\" || exit /b 11\r\n",
+        "copy /Y nested\\data.txt \"%LYRA_STAGE_SECOND%\\generated\\copied.txt\" || exit /b 12\r\n",
+        "move /Y \"%LYRA_STAGE_SECOND%\\generated\\copied.txt\" generated\\moved.txt || exit /b 13\r\n",
+        "echo changed>nested\\data.txt\r\n",
+        "if errorlevel 1 exit /b 14\r\n",
+        "echo result>\"%LYRA_STAGE_SECOND%\\generated\\result.txt\"\r\n",
+        "if errorlevel 1 exit /b 15\r\n",
+        "del /Q \"%LYRA_STAGE_SECOND%\\nested\\keep.txt\" || exit /b 16\r\n",
+        "rmdir empty || exit /b 17\r\n",
+        "echo LYRA_NATIVE_STAGE_OK\r\n",
+        "exit /b 42\r\n",
+    )).unwrap();
+    let sid=profile.sid_string().unwrap();
+    for root in &staged{
+        // Only disposable stage copies receive low integrity and Modify.
+        // Never normalize the originals or their parent directories.
+        fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)L","/T","/L"]);
+        fixture_acl(&system,root,&["/grant",&format!("*{sid}:(OI)(CI)M"),"/T","/L"]);
+        fixture_acl(&system,root,&["/deny",&format!("*{sid}:(D)"),"/L"]);
+    }
+    let exe=system.join(r"System32\cmd.exe");
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let env=environment(&[
+        ("LOCALAPPDATA",local.as_os_str()),("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+        ("ComSpec",exe.as_os_str()),
+        ("LYRA_REAL_FIRST",first.as_os_str()),("LYRA_REAL_SECOND",second.as_os_str()),
+        ("LYRA_STAGE_SECOND",staged[1].as_os_str()),("LYRA_OUTSIDE",outside.as_os_str()),
+    ]).unwrap();
+    let line=format!("\"{}\" /D /Q /C lyra-fixture.cmd",exe.display());
+    let (host,stdio)=pipes().unwrap();
+    let mut child=launch_scoped(&profile,&exe,OsStr::new(&line),&staged[0],&env,Some(stdio)).unwrap();
+    let HostStdio{input,mut output,mut error}=host;
+    drop(input);
+    let status=child.wait(15000).unwrap();
+    assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),status);
+    let mut out=String::new();let mut err=String::new();
+    output.read_to_string(&mut out).unwrap();error.read_to_string(&mut err).unwrap();
+    assert_eq!(status,42,"native cmd stage failed: stdout={out:?}; stderr={err:?}");
+    assert!(out.contains("LYRA_NATIVE_STAGE_OK"));
+    assert_eq!(fs::read(staged[0].join("generated/moved.txt")).unwrap(),b"first");
+    assert_eq!(fs::read_to_string(staged[0].join("nested/data.txt")).unwrap().trim(),"changed");
+    assert_eq!(fs::read_to_string(staged[1].join("generated/result.txt")).unwrap().trim(),"result");
+    assert!(!staged[1].join("nested/keep.txt").exists());
+    assert!(!staged[0].join("empty").exists());
+    assert!(!first.join("forbidden.txt").exists());
+    for (root,before) in roots.iter().zip(&originals){
+        assert_eq!(root.stage_snapshot_fixture().unwrap(),*before,"original contents changed");
+    }
+    assert_eq!(acl_paths.each_ref().map(|path|recovery::fixture_object_snapshot(path).unwrap()),acl_before);
+    assert_eq!(fs::read(&outside).unwrap(),b"outside");
+    // Discard the copies, do not synchronize their output into originals.
+    drop(child);
+    for root in &staged{fs::remove_dir_all(root).unwrap();}
+    assert!(staged.iter().all(|root|!root.exists()));
+}
