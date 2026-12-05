@@ -843,11 +843,9 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
     let project=local.as_array().into_iter().flatten().find(|p|p["id"]==*id).ok_or_else(||failed("Unknown project"))?;
     let archived=project["enabled"]!=true;
     let whole=input.group_id.is_none()&&input.chat_id.is_none()&&!input.children_only;
-    // Conservative across both stores: do not discard receipts while any
-    // member of the project is queued, active or awaiting reconciliation.
-    state.queue.ensure_archive_idle(id).map_err(failed)?;
-    state.text_chats.ensure_archive_idle(id).map_err(failed)?;
     if whole&&input.action!=ArchiveAction::Delete{
+        state.queue.ensure_archive_idle(id).map_err(failed)?;
+        state.text_chats.ensure_archive_idle(id).map_err(failed)?;
         // Manifest reconnect and global admission generation rotation must
         // not interrupt an unrelated project. No new submissions while this
         // owner action holds CONVERSATION_ADMISSION.
@@ -887,6 +885,10 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
         // Keep the archive metadata until both execution stores have been
         // cleaned. On a partial storage failure, the owner can retry; no
         // work is started and no project files are touched.
+        // Preflight both stores before deleting either history. Recheck under
+        // each store's mutation lock; admission prevents new submissions.
+        state.queue.ensure_archive_selection_idle(id,&chats,&groups,whole).map_err(failed)?;
+        state.text_chats.ensure_archive_selection_idle(id,&chats,whole).map_err(failed)?;
         state.text_chats.delete_history(id,&chats,whole).map_err(failed)?;
         state.queue.delete_history(id,&chats,&groups,whole).map_err(failed)?;
         if whole{state.projects.delete_archived(id).map_err(failed)?;}
@@ -896,6 +898,12 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
     if chat_group_archived{return Err(failed("Restore the group before changing its chats"))}
     if input.children_only&&input.action!=ArchiveAction::Restore{return Err(failed("Invalid archive action"))}
     if input.children_only&&group_archived{return Err(failed("Restore the group first"))}
+    let selected:BTreeSet<String>=rows.iter().filter(|c|{
+        if let Some(key)=&input.chat_id{return c["id"]==*key}
+        if input.group_id.as_ref().is_some_and(|key|c["group_id"]!=*key){return false}
+        !input.children_only||c["archived"]==true||input.group_id.is_none()&&group_rows.iter().any(|g|g["id"]==c["group_id"]&&g["archived"]==true)
+    }).filter_map(|c|c["id"].as_str().map(str::to_owned)).collect();
+    state.text_chats.ensure_archive_selection_idle(id,&selected,false).map_err(failed)?;
     if let Some(c)=chat{
         // A text-only legacy row must have a shared conversation record to
         // hold the archive state. New conversations already have one.
