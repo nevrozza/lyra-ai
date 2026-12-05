@@ -1269,6 +1269,7 @@ fn conversation_tools()->Vec<Value>{
     let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
     send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
     send["properties"]["thinking"]=thinking;
+    send["properties"]["images"]=json!({"type":"array","maxItems":4,"description":"Explicit original image bytes provided by the owner in the external orchestrator. Use only if the host exposes the actual attachment bytes; do not generate or transcribe base64 from visual tokens. Prefer image_refs for already saved images. Mutually exclusive with image_refs.","items":{"type":"object","properties":{"mime_type":{"enum":["image/png","image/jpeg","image/webp","image/gif"]},"data":{"type":"string","maxLength":44739244,"description":"Original standard base64, without data URI prefix"}},"required":["mime_type","data"],"additionalProperties":false}});
     send["properties"]["image_refs"]=json!({"type":"array","maxItems":4,"description":"Explicit saved images from settled messages of this same project. Discover available_images via get_project_chats/await_chat_message. Each reference identifies its source chat, message and image. No base64 or paths. Target worker may request preview/high/original using read_image_quality.","items":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["chat_id","message_id","image_id"],"additionalProperties":false}});
     let mut resolve=message.clone();
     resolve["properties"]["inspection"]=json!({"type":"string","minLength":1,"maxLength":2000,"description":"Factual summary of actual inspection of files, partial changes and any external tool effects. Do not invent evidence."});
@@ -1317,7 +1318,7 @@ struct MessageScope{client_project_id:String,chat_id:String,message_id:String,ti
 struct MessageResolution{client_project_id:String,chat_id:String,message_id:String,inspection:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>}
+struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>,#[serde(default)] images:Vec<crate::pi_runner::media_store::UserImage>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegatedImageRef{chat_id:String,message_id:String,image_id:String}
@@ -1623,7 +1624,10 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
                 let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
                 let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
                 let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
-                if send.image_refs.is_empty(){
+                if !send.images.is_empty(){
+                    if !send.image_refs.is_empty(){return Err("Use either images or image_refs, not both".into())}
+                    state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&send.images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
+                }else if send.image_refs.is_empty(){
                     state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
                 }else{
                     state.projects.check_approved(&send.client_project_id).map_err(|e|e.to_string())?;
