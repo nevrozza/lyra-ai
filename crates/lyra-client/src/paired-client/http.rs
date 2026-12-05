@@ -278,6 +278,14 @@ fn execution_nodes(state: &StateData) -> Value {
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
     }
+    // These are owner opt-ins, not inferred capability claims. Expose only
+    // currently discovered exact models, so an orchestrator can route vision.
+    for row in nodes.as_array_mut().into_iter().flatten(){
+        let id=row["id"].as_str().unwrap_or_default();
+        let vision=row["models"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|model|state.agent_settings.vision_enabled(id,model)).map(str::to_owned).collect::<Vec<_>>();
+        row["vision_models"]=json!(vision);
+    }
     nodes
 }
 
