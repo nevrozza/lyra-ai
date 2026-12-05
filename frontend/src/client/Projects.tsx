@@ -97,7 +97,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
      </div>
    </div>}
    {rootPicker.error&&<p className="settings-feedback" data-error="true">{rootPicker.error}</p>}
-   <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта и доступ разрешённых нод распространяются на добавленные папки. В каждом Work-сообщении исполнитель выбирает одну папку; терминал и файловые инструменты работают только в ней. Удаление доступа не удаляет файлы.</p>
+   <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта и доступ разрешённых нод распространяются на добавленные папки. Исполнитель может переключаться между разрешёнными папками в одном Work-сообщении. Одна команда терминала работает в одном корне; переключение недоступно во время выполнения команды. Удаление доступа не удаляет файлы.</p>
   </div>
   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   {editable&&<>

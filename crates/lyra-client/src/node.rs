@@ -30,6 +30,8 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
 pub(super) struct Workspace<'a> {
     root: &'a Path,
     root_guard: super::remote_fs::Root,
+    primary_root: &'a Path,
+    primary_guard: super::remote_fs::Root,
     additional_roots:&'a [super::projects::PinnedRoot],
     selected_root:Option<String>,
     versions: FileVersions,
@@ -39,6 +41,7 @@ pub(super) struct Workspace<'a> {
     permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
     terminal: Option<super::terminal_session::Terminal>,
+    parked_terminals: std::collections::BTreeMap<String,super::terminal_session::Terminal>,
     terminal_observer:Option<super::terminal_session::Observer>,
     compute: Option<&'a lyra_protocol::client_link::Handle>,
     disconnected: &'a Arc<std::sync::atomic::AtomicBool>,
@@ -48,12 +51,18 @@ pub(super) struct Workspace<'a> {
     mcp_run:Option<super::mcp_runtime::Run>,
 }
 
+fn approved_root<'a>(primary:&'a Path,primary_guard:&super::remote_fs::Root,additional:&'a [super::projects::PinnedRoot],id:&str)->io::Result<(&'a Path,super::remote_fs::Root)>{
+    if id=="primary"{return Ok((primary,primary_guard.duplicate(primary)?))}
+    let extra=additional.iter().find(|r|r.id==id).ok_or_else(||invalid("Unknown approved root ID"))?;
+    Ok((extra.root.as_path(),extra.guard.duplicate(&extra.root)?))
+}
+
 impl<'a> Workspace<'a> {
     pub(super) fn multi_root(&self)->bool{!self.additional_roots.is_empty()}
     pub(super) fn root_selected(&self)->bool{self.selected_root.is_some()}
     pub(super) fn root_options(&self)->Value{
         let name=|p:&Path|p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let mut roots=vec![json!({"id":"primary","name":name(self.root)})];
+        let mut roots=vec![json!({"id":"primary","name":name(self.primary_root)})];
         roots.extend(self.additional_roots.iter().map(|r|json!({"id":r.id,"name":name(&r.root)})));
         json!(roots)
     }
@@ -70,19 +79,26 @@ impl<'a> Workspace<'a> {
     }
     pub(super) fn select_root(&mut self,id:&str)->io::Result<Value>{
         self.check()?;
-        if !self.multi_root()||self.root_selected(){return Err(invalid("Project root is already fixed for this Work message"))}
-        let (root,guard)=if id=="primary"{
-            (self.root,self.root_guard.duplicate(self.root)?)
-        }else{
-            let roots=self.additional_roots;
-            let extra=roots.iter().find(|r|r.id==id).ok_or_else(||invalid("Unknown approved root ID"))?;
-            (extra.root.as_path(),extra.guard.duplicate(&extra.root)?)
-        };
+        if !self.multi_root(){return Err(invalid("Single-root project does not support root selection"))}
+        if self.terminal_active()?{return Err(invalid("TERMINAL_ACTIVE: collect or stop the active command before switching roots"))}
+        let (root,guard)=approved_root(self.primary_root,&self.primary_guard,self.additional_roots,id)?;
         if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
         let text=Self::project_instructions(&guard)?;
         self.admission.check()?;guard.check()?;
+        // Never move a terminal runtime to a different directory. Only an
+        // inactive runtime can be parked; session IDs and logs stay root-local.
+        if self.selected_root.as_deref()!=Some(id){
+            if let Some(terminal)=self.terminal.take(){
+                let old=self.selected_root.as_ref().expect("terminal requires selected root");
+                self.parked_terminals.insert(old.clone(),terminal);
+            }
+            self.terminal=self.parked_terminals.remove(id);
+        }
+        // Byte versions are absolute-path keyed. Drop read authority on
+        // selection, but retain unresolved conflicts and project-wide claims.
+        self.versions.invalidate_reads();
         self.root=root;self.root_guard=guard;self.selected_root=Some(id.to_owned());
-        Ok(json!({"root_id":id,"project_agents_md":text,"message":"Root fixed for this Work message. All paths and terminal commands are relative to this root."}))
+        Ok(json!({"root_id":id,"project_agents_md":text,"message":"Active root selected. Paths and terminal session IDs are relative to this root. Reread files and prepare writes after selecting a root; select another approved root in a separate tool round when needed."}))
     }
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
@@ -98,6 +114,7 @@ impl<'a> Workspace<'a> {
     pub(super) fn seal(&mut self){
         self.native_backend=None;
         drop(self.terminal.take());
+        self.parked_terminals.clear();
         self.mcp_run=None;
         self.agent_context=None;
         drop(self.claims.take());
@@ -107,6 +124,7 @@ impl<'a> Workspace<'a> {
         if self.lease.is_none(){return Err(invalid("Workspace sealed after finish_task"))}
         check_compute(self.compute)?;
         self.admission.check()?;
+        self.primary_guard.check()?;
         self.root_guard.check()?;
         if self.disconnected.load(std::sync::atomic::Ordering::Acquire){return Err(invalid("Workspace session stopped"))}
         Ok(())
@@ -553,6 +571,23 @@ fn reject_system_locations(root_key:&Path)->io::Result<()>{
 #[cfg(test)]
 mod host_boundary_tests{
     use super::*;
+    #[test]fn approved_root_selection_is_pinned_and_reversible(){
+        let d=tempfile::tempdir().unwrap();
+        let base=d.path().canonicalize().unwrap();
+        let primary=base.join("primary");let extra=base.join("extra");
+        fs::create_dir(&primary).unwrap();fs::create_dir(&extra).unwrap();
+        fs::write(primary.join("same.txt"),"primary").unwrap();
+        fs::write(extra.join("same.txt"),"extra").unwrap();
+        let guard=super::super::remote_fs::Root::capture(&primary).unwrap();
+        let roots=[super::super::projects::PinnedRoot{id:"a".repeat(32),root:extra.clone(),guard:super::super::remote_fs::Root::capture(&extra).unwrap()}];
+        for (id,expected) in [("primary","primary"),(roots[0].id.as_str(),"extra"),("primary","primary")]{
+            let (_,selected)=approved_root(&primary,&guard,&roots,id).unwrap();
+            let (_,bytes)=selected.read(Path::new("same.txt"),1024).unwrap();
+            assert_eq!(bytes,expected.as_bytes());
+        }
+        assert!(approved_root(&primary,&guard,&roots,"unknown").is_err());
+        assert!(approved_root(&primary,&guard,&roots,extra.to_str().unwrap()).is_err());
+    }
     #[cfg(unix)]
     #[test]fn refuses_os_and_device_projects(){
         for path in ["/usr","/etc","/dev","/proc","/sys","/boot","/var/lib"]{
@@ -602,8 +637,8 @@ fn with_local_workspace<T>(
     // Missing native isolation disables native tools, not guarded file Work.
     // Launch still revalidates the native policy, pinned directory and grant.
     let root_guard=pinned.duplicate(root)?;
-    let mut workspace=Workspace{root,root_guard,additional_roots,selected_root:additional_roots.is_empty().then(||"primary".to_owned()),versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
-        native_backend,permissions,terminal_scope,terminal:None,terminal_observer:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
+    let mut workspace=Workspace{root,root_guard,primary_root:root,primary_guard:pinned,additional_roots,selected_root:additional_roots.is_empty().then(||"primary".to_owned()),versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
+        native_backend,permissions,terminal_scope,terminal:None,parked_terminals:Default::default(),terminal_observer:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
 }
