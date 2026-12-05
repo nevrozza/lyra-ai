@@ -19,7 +19,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub terminal_isolated_network:bool,pub terminal_publication:bool,pub terminal_internet:bool,pub terminal_lan:bool,pub multi_root:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub terminal_isolated_network:bool,pub terminal_publication:bool,pub terminal_internet:bool,pub terminal_lan:bool,pub multi_root:bool,pub image_input:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -54,6 +54,10 @@ impl Prepared{
             let path=self.config.join("settings.json");
             let mut settings:Value=serde_json::from_slice(&fs::read(&path)?)?;
             settings["images"]=json!({"autoResize":false});
+            let model_path=self.config.join("models.json");
+            let mut models:Value=serde_json::from_slice(&fs::read(&model_path)?)?;
+            models["providers"][self.provider]["models"][0]["input"]=if cap.image_input{json!(["text","image"])}else{json!(["text"])};
+            fs::write(model_path,serde_json::to_vec(&models)?)?;
             fs::write(path,serde_json::to_vec(&settings)?)?;
         }
         let run=Run::new(runtime,&self.stage,&self.cwd,history)?;
