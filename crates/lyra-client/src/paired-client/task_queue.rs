@@ -511,9 +511,12 @@ impl Queue {
         if occupied(&lock,target){return Err(invalid("Destination already has Work history"))}
         // A failed directory fsync can leave a newer file on disk than in
         // memory. Refuse retry until the owner has inspected/restarted.
-        match fs::File::open(&self.path){
-            Ok(file)=>{
-                let mut bytes=Vec::new();file.take(MAX_BYTES as u64+1).read_to_end(&mut bytes)?;
+        match fs::symlink_metadata(&self.path){
+            Ok(meta)=>{
+                if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_BYTES as u64{return Err(invalid("Invalid client queue file"))}
+                #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0||meta.nlink()!=1{return Err(invalid("Unsafe client queue permissions"))}}
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return Err(invalid("Unsafe client queue reparse point"))}}
+                let mut bytes=Vec::new();fs::File::open(&self.path)?.take(MAX_BYTES as u64+1).read_to_end(&mut bytes)?;
                 if bytes.len()>MAX_BYTES{return Err(invalid("Queue storage is full"))}
                 let durable:Data=serde_json::from_slice(&bytes)?;
                 if occupied(&durable,target){return Err(invalid("Destination has durable Work history; restart and inspect before retry"))}
@@ -1519,7 +1522,14 @@ mod tests{
         let portable:PortableWork=serde_json::from_slice(&serde_json::to_vec(&portable).unwrap()).unwrap();
         let ids=portable.chat_names().enumerate().map(|(i,(id,_))|(id.to_owned(),format!("{:032x}",i+1))).collect::<BTreeMap<_,_>>();
         let new_chat=ids[&old_chat].clone();
+        assert!(dest.ensure_import_empty(&target).is_ok());
         dest.import_portable(&source,&target,portable,&ids).unwrap();
+        assert!(dest.ensure_import_empty(&target).is_err());
+        // Simulate a durable commit whose in-memory publication was lost.
+        let durable=dest.data.lock().unwrap().clone();
+        *dest.data.lock().unwrap()=Data::default();
+        assert!(dest.ensure_import_empty(&target).is_err());
+        *dest.data.lock().unwrap()=durable;
         let view=dest.read_chat(&target,Some(&new_chat)).unwrap();
         assert_eq!(view["turns"][0]["status"],"completed");
         assert_eq!(view["turns"][0]["text"],"confirmed answer");

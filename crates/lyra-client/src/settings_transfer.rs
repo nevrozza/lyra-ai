@@ -4,7 +4,7 @@ use super::*;
 use serde::Serialize;
 use crate::projects::{PortableProject,ProjectImport};
 use crate::{task_queue::PortableWork,text_chats::PortableText,pi_runner::media_store::{self,PortableImage}};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet};
 use zeroize::Zeroizing;
 #[path = "settings_transfer_crypto.rs"]
 mod crypto;
@@ -159,7 +159,7 @@ async fn import(State(state):State<Arc<StateData>>,Json(input):Json<Restore>)->R
     if projects.iter().any(|input|!backup.projects.contains(&input.project)){return Err(bad("Выбранный проект отсутствует в архиве"))}
     let mut sources=projects.iter().map(|p|p.project.id.as_str()).collect::<BTreeSet<_>>();
     let mut targets=BTreeSet::new();
-    if history_retries.len()>64||history_retries.iter().any(|r|!sources.insert(&r.source_id)||!targets.insert(&r.project_id)||!backup.projects.iter().any(|p|p.id==r.source_id)||!backup.history.contains_key(&r.source_id)){
+    if projects.len().saturating_add(history_retries.len())>64||history_retries.iter().any(|r|!sources.insert(r.source_id.as_str())||!targets.insert(r.project_id.as_str())||!backup.projects.iter().any(|p|p.id==r.source_id)||!backup.history.contains_key(&r.source_id)){
         return Err(bad("Некорректное повторное восстановление истории"))
     }
     drop(sources);drop(targets);

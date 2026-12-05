@@ -144,6 +144,7 @@ export function SettingsTransfer({status}:{status?:Status}){
   setBusy(true);setError('');
   try{
    const {ui:portableUi,tree_ui:treeUi,...backup}=archive;
+   void portableUi;
    const reply=await clientRequest<{results:Result[]}>('/local/settings-transfer/import',{backup,projects:[],agents:false,skills:false,mcp:false,connections:false,history:false,history_retries:[{source_id:row.source_id,project_id:row.project_id}]});
    const restored=reply.results.flatMap(r=>r.section==='history'&&r.ok&&r.source_id&&r.project_id&&r.group_ids?[{source_id:r.source_id,project_id:r.project_id,group_ids:r.group_ids}]:[]);
    if(restored.length){
@@ -207,7 +208,7 @@ export function SettingsTransfer({status}:{status?:Status}){
       {launcher?.available&&<button type="button" className="unload" disabled={busy||!!pick||picker.pending||launcher.pending} onClick={async()=>{const r=await picker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(r.ok)setPick({id:r.data.id,project:p.id,index:i});}}>Выбрать папку…</button>}
      </div>)}
     </div>)}
-    {importing&&<p className="secondary">Новые проекты не получают разрешения на запись, удаление, терминал или доступ нод автоматически. Настрой их после импорта.</p>}
+    {importing&&<p className="secondary">Новые проекты не получают разрешения на запись, удаление, терминал или доступ нод автоматически. Настрой их после импорта. Если история не восстановилась, повтори попытку в этом окне до создания новых чатов.</p>}
     {picker.error&&<p className="settings-feedback" data-error="true">{picker.error}</p>}
     {error&&<p className="settings-feedback" data-error="true">{error}</p>}
     {results.map(r=><div key={r.section+(r.source_id??'')} className="react-editor-body"><p className="settings-feedback" data-error={!r.ok}>{names[r.section]??r.section}{r.source_id?' · '+(projectNames[r.source_id]??r.source_id):''}: {r.ok?'Готово'+(r.count!=null?' · '+r.count:''):r.error}</p>{r.section==='history'&&!r.ok&&r.retryable&&<button type="button" className="unload" disabled={busy||!!pick} onClick={()=>void retryHistory(r)}>Повторить восстановление истории</button>}</div>)}
