@@ -90,6 +90,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-project-grant",post(set_api_project_grant))
         .route("/local/viewer/{node_id}",get(node_viewer_status))
         .route("/local/token", post(token))
+        .route("/local/mcp-waits", get(mcp_wait_diagnostics))
         .route("/local/compute-slots/{slot}", post(additional_action))
         .route("/local/engine", post(engine))
         .route("/local/access", post(access))
@@ -1213,7 +1214,78 @@ fn message_state(state:&StateData,scope:&MessageScope)->Result<Value,String>{
 }
 fn wait_seconds(value:Option<u64>)->Result<u64,String>{let max=lyra_protocol::orchestrator_skill::WAIT_SECONDS;let n=value.unwrap_or(max);if (1..=max).contains(&n){Ok(n)}else{Err("Invalid wait timeout".into())}}
 
+// Owner-only in-memory diagnostics. Never retain prompts, results, headers,
+// credentials, RPC payloads or arbitrary error text.
+#[derive(Clone,PartialEq,Eq)]
+struct WaitKey{tool:&'static str,project:String,group:String,chat:String,message:String}
+impl WaitKey{
+    fn from_call(call:&Value)->Option<Self>{
+        let tool=match call["params"]["name"].as_str()?{
+            "await_chat_group"=>"await_chat_group","await_chat_message"=>"await_chat_message",_=>return None,
+        };
+        let args=&call["params"]["arguments"];
+        let id=|name:&str|args[name].as_str().filter(|s|s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'||b==b':'||b==b'.')).unwrap_or("").to_owned();
+        Some(Self{tool,project:id("client_project_id"),group:if tool=="await_chat_group"{id("group_id")}else{String::new()},chat:if tool=="await_chat_message"{id("chat_id")}else{String::new()},message:if tool=="await_chat_message"{id("message_id")}else{String::new()}})
+    }
+}
+struct WaitEntry{id:u64,key:WaitKey,started_ms:u64,start:std::time::Instant,timeout:Option<u64>,finished_ms:Option<u64>,elapsed_ms:Option<u64>,outcome:&'static str}
+fn wait_wall_ms()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64}
+fn wait_elapsed_ms(start:std::time::Instant)->u64{start.elapsed().as_millis().min(u64::MAX as u128) as u64}
+#[derive(Default)]
+struct WaitJournal{next:u64,untracked:u64,active:std::collections::BTreeMap<u64,WaitEntry>,recent:std::collections::VecDeque<WaitEntry>}
+const WAIT_ACTIVE_LIMIT:usize=128;
+const WAIT_HISTORY_LIMIT:usize=100;
+static MCP_WAITS:LazyLock<std::sync::Mutex<WaitJournal>>=LazyLock::new(||std::sync::Mutex::new(WaitJournal::default()));
+struct WaitObservation<'a>{journal:&'a std::sync::Mutex<WaitJournal>,id:u64,finished:bool}
+impl<'a> WaitObservation<'a>{
+    fn begin(journal:&'a std::sync::Mutex<WaitJournal>,call:&Value)->Option<Self>{
+        let key=WaitKey::from_call(call)?;
+        let args=&call["params"]["arguments"];
+        let timeout=if args.get("timeout_seconds").is_none_or(Value::is_null){Some(lyra_protocol::orchestrator_skill::WAIT_SECONDS)}else{args["timeout_seconds"].as_u64()};
+        let mut j=journal.lock().ok()?;
+        if j.active.len()>=WAIT_ACTIVE_LIMIT{j.untracked=j.untracked.saturating_add(1);return None}
+        j.next=j.next.checked_add(1)?;
+        let id=j.next;
+        j.active.insert(id,WaitEntry{id,key,started_ms:wait_wall_ms(),start:std::time::Instant::now(),timeout,finished_ms:None,elapsed_ms:None,outcome:"waiting"});
+        Some(Self{journal,id,finished:false})
+    }
+    fn finish(&mut self,outcome:&'static str){
+        if self.finished{return}
+        self.finished=true;
+        if let Ok(mut j)=self.journal.lock(){if let Some(mut row)=j.active.remove(&self.id){
+            row.finished_ms=Some(wait_wall_ms());row.elapsed_ms=Some(wait_elapsed_ms(row.start));row.outcome=outcome;
+            j.recent.push_front(row);j.recent.truncate(WAIT_HISTORY_LIMIT);
+        }}
+    }
+}
+impl Drop for WaitObservation<'_>{fn drop(&mut self){self.finish("request_dropped");}}
+fn wait_outcome(tool:&str,result:&Result<Value,String>)->&'static str{
+    let Ok(value)=result else{return "error"};
+    if tool=="await_chat_group"{
+        let Some(chats)=value["chats"].as_array() else{return "error"};
+        if chats.iter().any(|c|matches!(c["status"].as_str(),Some("unknown"|"attention"))){return "attention"}
+        if chats.iter().any(|c|unsettled(&c["status"])){return "timeout"}
+        "settled"
+    }else{
+        let status=&value["message"]["status"];
+        if matches!(status.as_str(),Some("unknown"|"attention")){"attention"}else if unsettled(status){"timeout"}else if status.is_string(){"settled"}else{"error"}
+    }
+}
+fn wait_journal_view(j:&WaitJournal)->Value{
+    let rows=j.active.values().chain(j.recent.iter()).collect::<Vec<_>>();
+    let render=|row:&WaitEntry|{
+        let calls=rows.iter().filter(|r|r.key==row.key).count();
+        json!({"id":row.id,"tool":row.key.tool,"project_id":row.key.project,"group_id":row.key.group,"chat_id":row.key.chat,"message_id":row.key.message,"started_at_ms":row.started_ms,"finished_at_ms":row.finished_ms,"elapsed_ms":row.elapsed_ms.unwrap_or_else(||wait_elapsed_ms(row.start)),"timeout_seconds":row.timeout,"outcome":row.outcome,"calls_in_journal":calls})
+    };
+    json!({"active":j.active.values().rev().map(render).collect::<Vec<_>>(),"recent":j.recent.iter().map(render).collect::<Vec<_>>(),"untracked":j.untracked,"history_limit":WAIT_HISTORY_LIMIT})
+}
+async fn mcp_wait_diagnostics()->Result<Json<Value>,ApiError>{
+    let j=MCP_WAITS.lock().map_err(|_|failed("MCP wait diagnostics unavailable"))?;
+    Ok(Json(wait_journal_view(&j)))
+}
+
 async fn conversation_call(state:&Shared,message:&Value)->Response{
+    let mut observation=WaitObservation::begin(&MCP_WAITS,message);
     let args=message["params"]["arguments"].clone();
     let result:Result<Value,String>=async{
         match message["params"]["name"].as_str().unwrap_or("") {
@@ -1334,6 +1406,7 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
             _=>Err("Unknown Client conversation operation".into()),
         }
     }.await;
+    if let Some(wait)=&mut observation{wait.finish(wait_outcome(message["params"]["name"].as_str().unwrap_or(""),&result));}
     tool_reply(&message["id"],result)
 }
 
@@ -1500,5 +1573,35 @@ mod conversation_mode_tests{
         let prompt=context.work_prompt("next").unwrap();assert!(prompt.contains("answer")&&prompt.contains("handoff")&&!prompt.contains("partial"));
         turns[1]["status"]=json!("unknown");assert!(ConversationContext::from_turns(&turns,&input("new"),"chat").is_err());
         assert!(ConversationContext::from_turns(&turns,&input("two"),"chat").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mcp_wait_diagnostics_tests{
+    use super::*;
+    fn call(tool:&str)->Value{json!({"params":{"name":tool,"arguments":{"client_project_id":"project","group_id":"group","chat_id":"chat","message_id":"message","timeout_seconds":3300,"prompt":"do not log this"}}})}
+    #[test]fn records_active_completed_dropped_and_repeated_waits(){
+        let journal=std::sync::Mutex::new(WaitJournal::default());
+        let request=call("await_chat_group");
+        let mut first=WaitObservation::begin(&journal,&request).unwrap();
+        let view=wait_journal_view(&journal.lock().unwrap());
+        assert_eq!(view["active"][0]["timeout_seconds"],3300);
+        assert_eq!(view["active"][0]["outcome"],"waiting");
+        assert!(!view.to_string().contains("do not log this"));
+        first.finish("settled");drop(first);
+        let second=WaitObservation::begin(&journal,&request).unwrap();drop(second);
+        let view=wait_journal_view(&journal.lock().unwrap());
+        assert_eq!(view["active"],json!([]));
+        assert_eq!(view["recent"][0]["outcome"],"request_dropped");
+        assert_eq!(view["recent"][1]["outcome"],"settled");
+        assert_eq!(view["recent"][0]["calls_in_journal"],2);
+        assert!(WaitObservation::begin(&journal,&call("get_chat_group")).is_none());
+    }
+    #[test]fn outcomes_distinguish_timeout_attention_and_errors(){
+        assert_eq!(wait_outcome("await_chat_group",&Ok(json!({"chats":[{"status":"running"}]}))),"timeout");
+        assert_eq!(wait_outcome("await_chat_group",&Ok(json!({"chats":[{"status":"attention"},{"status":"running"}]}))),"attention");
+        assert_eq!(wait_outcome("await_chat_group",&Ok(json!({"chats":[{"status":"completed"}]}))),"settled");
+        assert_eq!(wait_outcome("await_chat_message",&Ok(json!({"message":{"status":"queued"}}))),"timeout");
+        assert_eq!(wait_outcome("await_chat_message",&Err("secret".into())),"error");
     }
 }
