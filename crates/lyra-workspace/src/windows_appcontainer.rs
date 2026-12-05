@@ -634,9 +634,10 @@ fn windows_appcontainer_foundation_tree_crash_recovery(){
     let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
     assert!(user.starts_with("S-1-")&&user.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'S'|b'-')));
     let full=format!("*{user}:F");
-    for root in &roots{
+    for root in [&first,&second]{
+        // Use ordinary Win32 paths for icacls; the recovery API uses canonical paths.
         // Bottom-up to avoid inherited propagation into unprotected children.
-        for path in [root.join("nested/allowed.txt"),root.join("nested"),root.clone()]{
+        for path in [root.join("nested/allowed.txt"),root.join("nested"),root.to_path_buf()]{
             fixture_acl(&system,&path,&["/grant:r",&full]);
             fixture_acl(&system,&path,&["/inheritance:r"]);
         }
