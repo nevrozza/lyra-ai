@@ -170,6 +170,82 @@ fn windows_appcontainer_foundation_stage_plan_conflicts(){
 // Experiment only: a baseline retains the ordered root identities. The
 // caller supplies fresh stage snapshots from a stopped, trusted fixture;
 // this does not authenticate a stage or authorize production writeback.
+const MAX_EDIT_BYTES:usize=4*1024*1024;
+const MAX_EDIT_RECORD:u64=34*1024*1024;
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditRecord{
+    version:u32,
+    root_identity:String,
+    file_identity:crate::windows_acl_recovery::Identity,
+    relative:PathBuf,
+    before:Vec<u8>,
+    after:Vec<u8>,
+}
+fn read_edit_bytes(file:&mut std::fs::File)->io::Result<Vec<u8>>{
+    use std::io::{Read,Seek,SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes=Vec::new();
+    file.take(MAX_EDIT_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len()>MAX_EDIT_BYTES{return Err(refused("Single edit byte limit exceeded"))}
+    Ok(bytes)
+}
+fn write_edit_bytes(file:&mut std::fs::File,data:&[u8],after_data:impl FnOnce())->io::Result<()>{
+    use std::io::{Seek,SeekFrom,Write};
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    // The test can terminate the actual writer here, before truncation.
+    // The complete write-ahead record is already published and locked.
+    after_data();
+    file.set_len(data.len() as u64)?;
+    file.sync_all()?;
+    if read_edit_bytes(file)?!=data{return Err(refused("Single edit verification failed"))}
+    Ok(())
+}
+#[derive(Debug,PartialEq,Eq)]
+enum EditRecovery{Original,Applied,NeedsApproval,Restored}
+// Conservative reconciliation, never an unconditional replay or rollback.
+// Only a known intermediate of a shortening edit can be offered for
+// explicit recovery. Equal bytes cannot prove that nobody edited them
+// after the crash. Unknown bytes are not touched, even with approval.
+fn recover_single_edit(root:&crate::remote_fs::Root,backup:&Path,approve_partial:bool,
+    check_access:impl Fn()->io::Result<()>)->io::Result<EditRecovery>{
+    use std::io::Read;
+    use crate::windows_acl_recovery as recovery;
+    let lock=recovery::JournalLock::acquire(backup)?;
+    let mut record_file=recovery::open_journal(&lock.path)?;
+    let mut encoded=Vec::new();
+    (&mut record_file).take(MAX_EDIT_RECORD+1).read_to_end(&mut encoded)?;
+    if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized edit journal"))}
+    let record:EditRecord=serde_json::from_slice(&encoded).map_err(io::Error::other)?;
+    if record.version!=2||record.before.len()>MAX_EDIT_BYTES||record.after.len()>MAX_EDIT_BYTES||
+        record.before==record.after{return Err(refused("Invalid edit recovery record"))}
+    key(&record.relative)?;
+    check_access()?;
+    if root.identity()?!=record.root_identity{return Err(refused("Recovery root identity mismatch"))}
+    let mut pinned=root.pin_existing_write_fixture(&record.relative)?;
+    if recovery::identity(&pinned.file)?!=record.file_identity{return Err(refused("Recovery file identity mismatch"))}
+    let current=read_edit_bytes(&mut pinned.file)?;
+    if current==record.before{return Ok(EditRecovery::Original)}
+    if current==record.after{return Ok(EditRecovery::Applied)}
+    // The fixture's write-before-truncate checkpoint. Anything else,
+    // including an interrupted write_all or unrelated edit, is uncertain.
+    let mut intermediate=record.before.clone();
+    if record.after.len()>=intermediate.len(){return Err(refused("Recovery conflict: unknown file contents; backup retained"))}
+    intermediate[..record.after.len()].copy_from_slice(&record.after);
+    if current!=intermediate{return Err(refused("Recovery conflict: unknown file contents; backup retained"))}
+    if !approve_partial{return Ok(EditRecovery::NeedsApproval)}
+    check_access()?;
+    if root.identity()?!=record.root_identity||recovery::identity(&pinned.file)?!=record.file_identity||
+        read_edit_bytes(&mut pinned.file)?!=current{
+        return Err(refused("Recovery target changed; backup retained"))
+    }
+    write_edit_bytes(&mut pinned.file,&record.before,||{})?;
+    // Keep the record for inspection; no automatic removal or scanning.
+    Ok(EditRecovery::Restored)
+}
+
 struct EditBaseline{identities:Vec<String>,snapshots:Vec<Snapshot>}
 impl EditBaseline{
     fn capture(roots:&[crate::remote_fs::Root])->io::Result<Self>{
@@ -191,12 +267,17 @@ impl EditBaseline{
     // One existing regular file only. No create/delete, no host fallback
     // for a command, and no claim of an atomic multi-file transaction.
     // backup is a NEW caller-owned path in a private disposable host
-    // directory outside the selected roots and stage. Not a recovery API.
+    // directory outside the selected roots and stage.
     fn apply_single_edit(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
         check_access:impl Fn()->io::Result<()>)->io::Result<Change>{
-        use std::{fs,io::{Read,Seek,SeekFrom,Write}};
+        self.apply_single_edit_with(roots,stage,backup,check_access,||{})
+    }
+    fn apply_single_edit_with(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
+        check_access:impl Fn()->io::Result<()>,after_data:impl FnOnce())->io::Result<Change>{
+        use crate::windows_acl_recovery as recovery;
         if roots.len()!=self.identities.len(){return Err(refused("Baseline root mapping mismatch"))}
         check_access()?;
+        let lock=recovery::JournalLock::acquire(backup)?;
         let mut live=Vec::new();
         for (root,identity) in roots.iter().zip(&self.identities){
             if root.identity()?!=*identity{return Err(refused("Baseline root identity mismatch"))}
@@ -212,44 +293,26 @@ impl EditBaseline{
         // Non-share-delete ancestors and no share-write/delete on the
         // actual target handle. Do not truncate before comparison.
         let mut pinned=root.pin_existing_write_fixture(&change.path)?;
-        let read_bytes=|file:&mut fs::File|->io::Result<Vec<u8>>{
-            file.seek(SeekFrom::Start(0))?;
-            let mut bytes=Vec::new();
-            file.take(4*1024*1024+1).read_to_end(&mut bytes)?;
-            if bytes.len()>4*1024*1024{return Err(refused("Single edit byte limit exceeded"))}
-            Ok(bytes)
-        };
-        if read_bytes(&mut pinned.file)?!=*before{return Err(refused("Concurrent file content changed before write"))}
+        if read_edit_bytes(&mut pinned.file)?!=*before{return Err(refused("Concurrent file content changed before write"))}
         if root.identity()?!=self.identities[change.root]{return Err(refused("Baseline root identity mismatch"))}
         check_access()?;
-        // Save expected bytes BEFORE the first mutation. The record is
-        // intentionally retained on success AND error for this experiment.
-        // File sync is not a guarantee of journal-directory durability
-        // on power loss; no automatic recovery from this record exists.
-        let record=serde_json::to_vec(&serde_json::json!({
-            "version":1,"root_identity":&self.identities[change.root],
-            "relative":&change.path,"before":before,"after":after,
-        })).map_err(io::Error::other)?;
-        let mut saved=fs::OpenOptions::new().write(true).create_new(true).open(backup)?;
-        saved.write_all(&record)?;
-        saved.sync_all()?;
-        drop(saved);
-        check_access()?;
-        if root.identity()?!=self.identities[change.root]{return Err(refused("Baseline root identity mismatch"))}
-        if read_bytes(&mut pinned.file)?!=*before{return Err(refused("Concurrent file content changed before write"))}
-        let write_verified=|file:&mut fs::File,data:&[u8]|->io::Result<()>{
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(data)?;
-            file.set_len(data.len() as u64)?;
-            file.sync_all()?;
-            if read_bytes(file)?!=data{return Err(refused("Single edit verification failed"))}
-            Ok(())
+        let identity=recovery::identity(&pinned.file)?;
+        let record=EditRecord{
+            version:2,root_identity:self.identities[change.root].clone(),file_identity:identity,
+            relative:change.path.clone(),before:before.clone(),after:after.clone(),
         };
-        if let Err(error)=write_verified(&mut pinned.file,after){
-            // Best effort only, while retaining the same pinned handle.
-            // If rollback itself fails, preserve the record and surface
-            // uncertainty; never silently report a successful edit.
-            let restored=write_verified(&mut pinned.file,before);
+        let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
+        if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized edit journal"))}
+        // Publish a complete flushed record without replacing an old one.
+        // Keep the sidecar lock throughout the data mutation.
+        lock.publish(&encoded)?;
+        check_access()?;
+        if root.identity()?!=self.identities[change.root]||recovery::identity(&pinned.file)?!=record.file_identity{
+            return Err(refused("Baseline object identity mismatch"))
+        }
+        if read_edit_bytes(&mut pinned.file)?!=*before{return Err(refused("Concurrent file content changed before write"))}
+        if let Err(error)=write_edit_bytes(&mut pinned.file,after,after_data){
+            let restored=write_edit_bytes(&mut pinned.file,before,||{});
             return Err(io::Error::other(format!("Single edit failed: {error}; rollback: {restored:?}; backup retained")))
         }
         Ok(change)
@@ -310,6 +373,7 @@ fn windows_appcontainer_foundation_stage_single_edit(){
     assert_eq!(checks.get(),3);
     assert!(backup.exists());
     assert_eq!(fs::read(&target).unwrap(),b"original long text");
+    assert_eq!(recover_single_edit(&roots[0],&backup,false,||Ok(())).unwrap(),EditRecovery::Original);
     fs::remove_file(&backup).unwrap();
     // Unrelated live changes in the other root survive a real writeback.
     fs::write(&independent,b"user edit").unwrap();
@@ -317,6 +381,7 @@ fn windows_appcontainer_foundation_stage_single_edit(){
     assert_eq!(change.root,0);
     assert_eq!(fs::read(&target).unwrap(),b"short");
     assert_eq!(fs::read(&independent).unwrap(),b"user edit");
+    assert_eq!(recover_single_edit(&roots[0],&backup,true,||Ok(())).unwrap(),EditRecovery::Applied);
     assert_eq!(recovery::fixture_object_snapshot(&target).unwrap(),acl);
     let saved:serde_json::Value=serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
     assert_eq!(saved["before"],serde_json::json!(b"original long text".as_slice()));
@@ -324,4 +389,79 @@ fn windows_appcontainer_foundation_stage_single_edit(){
     assert!(baseline.apply_single_edit(&roots,&stage,&journal.join("replay.json"),||Ok(())).is_err());
     assert!(!journal.join("replay.json").exists());
     assert_eq!(fs::read(&target).unwrap(),b"short");
+}
+
+
+#[test]
+#[ignore="fixed writer child exits without unwinding at a published edit checkpoint"]
+fn windows_stage_edit_crash_child(){
+    use crate::remote_fs::Root;
+    let root=PathBuf::from(std::env::var_os("LYRA_EDIT_ROOT").unwrap());
+    let backup=PathBuf::from(std::env::var_os("LYRA_EDIT_JOURNAL").unwrap());
+    let roots=[Root::capture(&root.canonicalize().unwrap()).unwrap()];
+    let baseline=EditBaseline::capture(&roots).unwrap();
+    let mut stage=baseline.snapshots.clone();
+    stage[0].iter_mut().find(|(p,_)|p==Path::new("data.txt")).unwrap().1=Some(b"short".to_vec());
+    baseline.apply_single_edit_with(&roots,&stage,&backup,||Ok(()),||std::process::exit(73)).unwrap();
+    panic!("crash checkpoint was not reached");
+}
+
+#[test]
+fn windows_appcontainer_foundation_stage_edit_crash_recovery(){
+    use std::{fs,process::Command};
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    let temp=tempfile::tempdir().unwrap();
+    let project=temp.path().join("project");
+    let private=temp.path().join("private");
+    let other=temp.path().join("other");
+    for dir in [&project,&private,&other]{fs::create_dir(dir).unwrap();}
+    let file=project.join("data.txt");
+    let backup=private.join("edit.json");
+    let before=b"original long text";
+    let partial=b"shortnal long text";
+    fs::write(&file,before).unwrap();
+    fs::write(other.join("data.txt"),partial).unwrap();
+    let root=Root::capture(&project.canonicalize().unwrap()).unwrap();
+    let wrong=Root::capture(&other.canonicalize().unwrap()).unwrap();
+    let acl=recovery::fixture_object_snapshot(&file).unwrap();
+    let result=Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_stage_plan::windows_stage_edit_crash_child","--test-threads=1","--nocapture"])
+        .env("LYRA_EDIT_ROOT",&project).env("LYRA_EDIT_JOURNAL",&backup).output().unwrap();
+    assert_eq!(result.status.code(),Some(73),"writer checkpoint: {}; {}",
+        String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert_eq!(fs::read(&file).unwrap(),partial);
+    let journal=fs::read(&backup).unwrap();
+    assert_eq!(recover_single_edit(&root,&backup,false,||Ok(())).unwrap(),EditRecovery::NeedsApproval);
+    assert_eq!(fs::read(&file).unwrap(),partial);
+    assert!(recover_single_edit(&wrong,&backup,true,||Ok(())).is_err());
+    let lock=recovery::JournalLock::acquire(&backup).unwrap();
+    assert!(recover_single_edit(&root,&backup,true,||Ok(())).is_err());
+    drop(lock);
+    assert!(recover_single_edit(&root,&backup,true,||Err(refused("access denied"))).is_err());
+    let checks=std::cell::Cell::new(0);
+    assert!(recover_single_edit(&root,&backup,true,||{
+        checks.set(checks.get()+1);
+        if checks.get()==2{Err(refused("access revoked"))}else{Ok(())}
+    }).is_err());
+    assert_eq!(checks.get(),2);
+    assert_eq!(fs::read(&file).unwrap(),partial);
+    // An actual user edit must not be overwritten even when recovery
+    // was requested. A replacement with identical bytes is also refused.
+    fs::write(&file,b"user edited after crash").unwrap();
+    assert!(recover_single_edit(&root,&backup,true,||Ok(())).is_err());
+    assert_eq!(fs::read(&file).unwrap(),b"user edited after crash");
+    fs::write(&file,partial).unwrap();
+    let moved=project.join("saved-original.txt");
+    fs::rename(&file,&moved).unwrap();
+    fs::write(&file,partial).unwrap();
+    assert!(recover_single_edit(&root,&backup,true,||Ok(())).is_err());
+    assert_eq!(fs::read(&file).unwrap(),partial);
+    fs::remove_file(&file).unwrap();
+    fs::rename(&moved,&file).unwrap();
+    assert_eq!(recover_single_edit(&root,&backup,true,||Ok(())).unwrap(),EditRecovery::Restored);
+    assert_eq!(fs::read(&file).unwrap(),before);
+    assert_eq!(recover_single_edit(&root,&backup,true,||Ok(())).unwrap(),EditRecovery::Original);
+    assert_eq!(fs::read(&backup).unwrap(),journal);
+    assert_eq!(fs::read(other.join("data.txt")).unwrap(),partial);
+    assert_eq!(recovery::fixture_object_snapshot(&file).unwrap(),acl);
 }
