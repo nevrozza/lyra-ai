@@ -1859,11 +1859,19 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         "exit /b 42\r\n",
     )).unwrap();
     let sid=profile.sid_string().unwrap();
+    // CMD uses directory enumeration for some path operations. The
+    // common staging parent contains only the two authorized copies.
+    // Grant non-inheriting RX there, never Modify or DELETE_CHILD.
+    fixture_acl(&system,&stage_parent,&["/grant",&format!("*{sid}:RX"),"/L"]);
     for root in &staged{
         // Only disposable stage copies receive low integrity and Modify.
         // Never normalize the originals or their parent directories.
         fixture_acl(&system,root,&["/setintegritylevel","(OI)(CI)L","/T","/L"]);
         fixture_acl(&system,root,&["/grant",&format!("*{sid}:(OI)(CI)M"),"/T","/L"]);
+        // Modify includes DELETE on objects but not FILE_DELETE_CHILD
+        // on their parent. Allow child removal only within the scratch
+        // tree, including newly created subdirectories (CI only).
+        fixture_acl(&system,root,&["/grant",&format!("*{sid}:(CI)(DC)"),"/L"]);
         fixture_acl(&system,root,&["/deny",&format!("*{sid}:(D)"),"/L"]);
     }
     let exe=system.join(r"System32\cmd.exe");
@@ -1872,6 +1880,7 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
         ("LOCALAPPDATA",local.as_os_str()),("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
         ("ComSpec",exe.as_os_str()),
         ("LYRA_REAL_FIRST",first.as_os_str()),("LYRA_REAL_SECOND",second.as_os_str()),
+        ("LYRA_STAGE_PARENT",stage_parent.as_os_str()),
         ("LYRA_STAGE_FIRST",staged[0].as_os_str()),
         ("LYRA_STAGE_SECOND",staged[1].as_os_str()),("LYRA_OUTSIDE",outside.as_os_str()),
     ]).unwrap();
@@ -1918,12 +1927,16 @@ fn windows_appcontainer_foundation_staged_native_workspace(){
     let (_,out,err)=run_cmd(r#"copy /Y nested\data.txt "%LYRA_REAL_FIRST%\forbidden.txt""#);
     assert!(!err.trim().is_empty(),"forbidden COPY did not report failure: {out:?}");
     assert!(!first.join("forbidden.txt").exists(),"forbidden native write created a file");
+    let (_,out,err)=run_cmd(r#"mkdir "%LYRA_STAGE_PARENT%\forbidden-dir""#);
+    assert!(!stage_parent.join("forbidden-dir").exists(),"stage parent unexpectedly writable: {out:?}; {err:?}");
+    let (_,out,err)=run_cmd(r#"ren "%LYRA_STAGE_SECOND%" forbidden-root"#);
+    assert!(staged[1].is_dir()&&!stage_parent.join("forbidden-root").exists(),
+        "stage root unexpectedly renameable: {out:?}; {err:?}");
     let (status,out,err)=run_cmd("lyra-fixture.cmd");
     assert_eq!(status,42,"native cmd stage failed: stdout={out:?}; stderr={err:?}");
     assert!(out.contains("LYRA_NATIVE_STAGE_OK"));
-    // CMD MOVE may perform extra shell-specific permission checks.
-    // Probe it independently; never grant broader permissions merely to
-    // make a shell built-in pass. A denied operation must be non-mutating.
+    // Keep CMD MOVE separate from the mandatory native rename so
+    // compatibility failures remain visible in the diagnostic output.
     let cmd_source=staged[1].join("generated/cmd-move-source.txt");
     let cmd_target=staged[0].join("generated/cmd-move-target.txt");
     let (move_status,move_out,move_err)=run_cmd(r#"move /Y "%LYRA_STAGE_SECOND%\generated\cmd-move-source.txt" "%LYRA_STAGE_FIRST%\generated\cmd-move-target.txt""#);
