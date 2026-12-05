@@ -442,7 +442,9 @@ impl Queue {
                     if let Err(e)=fs::remove_file(path){if e.kind()!=io::ErrorKind::NotFound{eprintln!("Could not remove deleted Work history {}: {e}",task.id);}}
                 }
             }
-            if let Err(e)=crate::terminal_archive::prune(&self.history_dir,&retained,false){eprintln!("Could not remove deleted terminal archives: {e}");}
+            if lock.batches.iter().flat_map(|b|&b.tasks).any(|t|!retained.contains(t.id.as_str())){
+                if let Err(e)=crate::terminal_archive::prune(&self.history_dir,&retained,false){eprintln!("Could not remove deleted terminal archives: {e}");}
+            }
             *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));}
         Ok(result)
     }
@@ -1450,6 +1452,29 @@ mod tests{
         assert!(terminal["approval_id"].is_null());
         assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
         assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
+    }
+    #[test]fn completed_terminal_archive_survives_queue_restart_and_chat_delete_is_scoped(){
+        use lyra_workspace::terminal::{Snapshot,Status,Stream,LogState};
+        use std::io::Write;
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let launch="d".repeat(32);
+        let snap=Snapshot{id:1,status:Status::Exited,exit_code:Some(0),stdout:LogState{bytes:3,truncated:false},stderr:LogState::default(),error:None,stdin_allowed:false};
+        crate::terminal_archive::save(&q.history_dir,&work.id,&launch,&snap,|stream,f|if matches!(stream,Stream::Stdout){f.write_all(b"log")}else{Ok(())}).unwrap();
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        assert_eq!(q.read_terminal_archive(&work.id,&launch,Stream::Stdout,0).unwrap()["text"],"log");
+        assert!(q.read_terminal_archive(&"e".repeat(32),&launch,Stream::Stdout,0).is_err());
+        // Whole project history deletion is already owner-authorized and
+        // requires all its graph assignments to have settled.
+        let remaining=q.snapshot(Some(&p),None,false);
+        for b in remaining.as_array().unwrap(){for t in b["tasks"].as_array().unwrap(){if t["status"]=="queued"{q.cancel(t["id"].as_str().unwrap()).unwrap();}}}
+        q.delete_history(&p,&BTreeSet::from([chat]),&BTreeSet::new(),true).unwrap();
+        assert!(q.read_terminal_archive(&work.id,&launch,Stream::Stdout,0).is_err());
+        assert!(crate::terminal_archive::read(&q.history_dir,&work.id,&launch,Stream::Stdout,0).is_err());
     }
     #[test]fn restart_preserves_checkpointed_work_and_keeps_partial_text_out_of_receipt(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
