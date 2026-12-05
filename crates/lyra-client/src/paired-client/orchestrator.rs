@@ -163,7 +163,7 @@ fn owner_action(state:Shared,action:Action)->Result<Json<Value>,ApiError>{
             }
             let mut model_prompt=prompt.clone();
             if !attachments.is_empty(){
-                model_prompt.push_str("\n\nOwner attached original images. These identifiers are metadata, not pixels. If read_orchestrator_image is advertised, inspect an original when needed; otherwise delegate visual analysis to a Vision-capable worker using send_chat_message.orchestrator_image_ids. These IDs belong to this orchestration chat: ");
+                model_prompt.push_str("\n\nOwner attached original images. These identifiers are metadata, not pixels. If read_orchestrator_image is advertised, inspect a preview when needed; otherwise delegate visual analysis to a Vision-capable worker using send_chat_message.orchestrator_image_ids. These IDs belong to this orchestration chat: ");
                 model_prompt.push_str(&attachments.iter().map(|a|a.id()).collect::<Vec<_>>().join(", "));
             }
             history.push(Record::user(&model_prompt));
@@ -257,7 +257,7 @@ fn local_image_schema(list:&mut Value){
 fn advertise_visual_reader(list:&mut Value,enabled:bool){
     if enabled{
         if let Some(tools)=list["tools"].as_array_mut(){
-            tools.push(json!({"name":"read_orchestrator_image","description":"Inspect one saved original image in this project. For your own chat attachments omit source; for a settled worker message supply its exact source chat_id and message_id. Image bytes are delivered only in the next inference request, not persisted in history. Use preview (default), high, or original, optionally an original PNG pixel region. Same quality profiles as Work. Bounded by 4 MiB aggregate inline base64 per round. No paths or remote URLs.","inputSchema":{"type":"object","properties":{"client_project_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"},"quality":{"enum":["preview","high","original"],"default":"preview"},"region":{"type":"object","properties":{"x":{"type":"integer","minimum":0,"maximum":16383},"y":{"type":"integer","minimum":0,"maximum":16383},"width":{"type":"integer","minimum":1,"maximum":2048},"height":{"type":"integer","minimum":1,"maximum":2048}},"required":["x","y","width","height"],"additionalProperties":false,"description":"Only with original quality, static PNG, original raster pixels, area <= 1048576."},"source":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"}},"required":["chat_id","message_id"],"additionalProperties":false}},"required":["client_project_id","image_id"],"additionalProperties":false}}));
+            tools.push(json!({"name":"read_orchestrator_image","description":"Inspect one saved image in this project. For your own chat attachments omit source; for a settled worker message supply its exact source chat_id and message_id. Image bytes are delivered only in the next inference request, not persisted in history. Use preview (default), high, or original, optionally an original PNG pixel region. Same quality profiles as Work. Bounded by 4 MiB aggregate inline base64 per round. No paths or remote URLs.","inputSchema":{"type":"object","properties":{"client_project_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"},"quality":{"enum":["preview","high","original"],"default":"preview"},"region":{"type":"object","properties":{"x":{"type":"integer","minimum":0,"maximum":16383},"y":{"type":"integer","minimum":0,"maximum":16383},"width":{"type":"integer","minimum":1,"maximum":2048},"height":{"type":"integer","minimum":1,"maximum":2048}},"required":["x","y","width","height"],"additionalProperties":false,"description":"Only with original quality, static PNG, original raster pixels, area <= 1048576."},"source":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"}},"required":["chat_id","message_id"],"additionalProperties":false}},"required":["client_project_id","image_id"],"additionalProperties":false}}));
         }
     }
 }
@@ -320,11 +320,15 @@ async fn prepare_derived(result:Value,quality:&str,remaining:usize,flag:&AtomicB
     let budget=remaining.saturating_sub(64).min(4*1024*1024);
     if budget<4096{return Err("Visual round budget exhausted".into())}
     let id=result["lyra_image_id"].as_str().ok_or("Missing saved image ID")?.to_owned();
-    let runtime=super::super::client_runtime::selected(&crate::data_directory()).map_err(|_|"Protected Pi runtime unavailable; use original or delegate visual inspection")?;
+    let runtime=crate::client_runtime::selected(&crate::data_directory()).map_err(|_|"Protected Pi runtime unavailable; use original or delegate visual inspection")?;
     let stage=crate::pi_stage().map_err(|_|"Image preparation staging unavailable")?;
     let root=stage.path().canonicalize().map_err(|_|"Image preparation staging unavailable")?;
     let run=Run::new(&runtime,&root,&root,None).map_err(|_|"Protected image preparation unavailable")?;
-    std::fs::write(root.join("image-input.json"),serde_json::to_vec(&json!({"result":result,"budget":budget})).map_err(|_|"Invalid image input")?).map_err(|_|"Image input staging failed")?;
+    let input=root.join("image-input.json");
+    tokio::task::spawn_blocking(move||{
+        std::fs::write(input,serde_json::to_vec(&json!({"result":result,"budget":budget})).map_err(|_|"Invalid image input")?).map_err(|_|"Image input staging failed")
+    }).await.map_err(|_|"Image input staging interrupted")??;
+    stopped(flag)?;
     let mut child=run.spawn_image_helper().map_err(|_|"Protected image preparation failed to start")?;
     let outcome=tokio::select!{
         result=tokio::time::timeout(Duration::from_secs(30),child.wait())=>result.ok().and_then(Result::ok),
