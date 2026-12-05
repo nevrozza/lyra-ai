@@ -160,11 +160,12 @@ export default async function (pi) {
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
                         : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Call write/edit now, generating the code only inside its arguments." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
-                    if (name === "call_mcp_tool" && Array.isArray(result.result?.result?.images)) {
-                        const payload = result.result.result;
+                    if (name === "call_mcp_tool" && Array.isArray(result.result?.images)) {
+                        // pi_request unwraps the outer guarded result; the MCP
+                        // envelope is {ok, server, name, result:{images,...}}.
+                        const payload = result.result;
                         const images = payload.images;
-                        // Never serialize base64 into the model's text context.
-                        const summary = {...result,result:{...result.result,result:{...payload,images:images.map(({mimeType})=>({mimeType}))}}};
+                        const summary = {...result,result:{...payload,images:images.map(({mimeType})=>({mimeType}))}};
                         content.splice(0, content.length, {type:"text",text:JSON.stringify(summary)}, ...images.map(({data,mimeType})=>({type:"image",data,mimeType})));
                     }
                     return { content: result.loop_warning ? [...content, {type: "text", text: result.loop_warning}] : content, details: {} };
