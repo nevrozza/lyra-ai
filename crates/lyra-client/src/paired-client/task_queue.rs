@@ -228,7 +228,7 @@ const CHAT_PREFIX:&str="client-chat-";
 struct LocalChat{id:String,project:String,name:String,#[serde(default)] creation_order:u64,#[serde(default)] group_id:Option<String>,#[serde(default)] archived:bool,turns:Vec<LocalTurn>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct LocalTurn{request_id:String,batch_id:String,prompt:String,#[serde(default)] sequence:u64,#[serde(default)] task_index:usize}
+struct LocalTurn{request_id:String,batch_id:String,prompt:String,#[serde(default)] sequence:u64,#[serde(default)] task_index:usize,#[serde(default,skip_serializing_if="Vec::is_empty")] image_attachments:Vec<crate::pi_runner::media_store::ImageAsset>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatSend{
@@ -255,6 +255,12 @@ fn handoff(b:&Batch,index:usize)->Option<&str>{
     let root=*b.tasks.get(index)?.remote_task_ids.first()?;
     result["tasks"].as_array()?.iter().find(|r|r["project_session_id"].as_u64()==Some(root))?["result"]["text"].as_str()
 }
+fn task_image_attachments<'a>(data:&'a Data,project:&str,task:&str)->&'a [crate::pi_runner::media_store::ImageAsset]{
+    data.chats.iter().filter(|c|c.project==project).find_map(|chat|{
+        chat.turns.iter().find(|turn|turn_batch(data,chat,turn).ok().and_then(|b|b.tasks.get(turn.task_index)).is_some_and(|t|t.id==task))
+            .map(|turn|turn.image_attachments.as_slice())
+    }).unwrap_or(&[])
+}
 fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result<Value>{
     let b=turn_batch(data,c,t)?;
     let task=&b.tasks[t.task_index];let a=&b.input.tasks[t.task_index];
@@ -262,7 +268,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result
     if !task.ui_tools.is_empty(){history.ui_tools.clone_from(&task.ui_tools);}
     if task.ui_summary.is_some(){history.ui_summary=task.ui_summary.clone();}
     if task.phase!=Phase::Running{settle_preview_rows(&mut history.ui_tools);}
-    let mut row=json!({"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
+    let mut row=json!({"image_attachments":t.image_attachments,"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
         "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":history.ui_tools,"ui_summary":history.ui_summary,"history_error":history_error,
@@ -489,7 +495,7 @@ impl Queue {
                 let id=random_id()?;
                 if d.chats.iter().any(|c|c.id==id){return Err(invalid("Conversation identity collision"))}
                 d.chats.push(LocalChat{id,project:b.input.client_project_id.clone(),name:assignment.name.clone(),creation_order,group_id:Some(b.input.batch_id.clone()),archived:false,
-                    turns:vec![LocalTurn{request_id:task.id.clone(),batch_id:b.input.batch_id.clone(),prompt:assignment.prompt.clone(),sequence:1,task_index:index}]});
+                    turns:vec![LocalTurn{request_id:task.id.clone(),batch_id:b.input.batch_id.clone(),prompt:assignment.prompt.clone(),sequence:1,task_index:index,image_attachments:vec![]}]});
             }
             d.groups.push(LocalGroup{project:b.input.client_project_id.clone(),id:b.input.batch_id.clone(),name:name.into(),parallel:b.input.parallel,creation_order,archived:false,context});
             let result=view(d,&b,true);d.batches.push(b);Ok((result,true))
@@ -591,8 +597,9 @@ impl Queue {
         let live=self.live.lock().map_err(|_|invalid("Work history unavailable"))?;
         let referenced=|rows:&[Value]|rows.iter().any(|r|r["image_assets"].as_array().is_some_and(|assets|
             assets.iter().any(|asset|asset["id"].as_str()==Some(id))));
+        let attached=task_image_attachments(&data,project,&task.id).iter().any(|a|a.id()==id);
         let in_live=live.get(&task.id).is_some_and(|p|referenced(&p.ui_tools));
-        let in_saved=if in_live||referenced(&task.ui_tools){true}else{referenced(&read_history(&self.history_dir,&task.id)?.ui_tools)};
+        let in_saved=if attached||in_live||referenced(&task.ui_tools){true}else{referenced(&read_history(&self.history_dir,&task.id)?.ui_tools)};
         if !in_saved{return Err(invalid("Image not referenced by Work history"))}
         drop(live);
         // Keep the queue lock through the bounded read so deletion cannot
@@ -629,14 +636,15 @@ impl Queue {
             let rows=if let Some(progress)=live.get(&task.id){&progress.ui_tools}
                 else if !task.ui_tools.is_empty(){&task.ui_tools}
                 else{history=read_history(&self.history_dir,&task.id)?;&history.ui_tools};
-            for row in rows.iter().rev(){
+            let attachment_row=json!({"name":"user_attachment","image_assets":task_image_attachments(&data,project,&task.id)});
+            for row in std::iter::once(&attachment_row).chain(rows.iter().rev()){
                 for asset in row["image_assets"].as_array().into_iter().flatten().rev(){
                     let Some(id)=asset["id"].as_str().filter(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))else{continue};
                     if requested.is_some_and(|want|want!=id)||!seen.insert(id.to_owned()){continue}
                     let Some(media)=asset["mime_type"].as_str().filter(|s|matches!(*s,"image/png"|"image/jpeg"|"image/gif"|"image/webp"))else{continue};
                     let Some(size)=asset["byte_size"].as_u64().filter(|n|*n>0&&*n<=32*1024*1024)else{continue};
                     result.push(json!({"image_id":id,"mime_type":media,"byte_size":size,"task_id":task.id,
-                        "source":if row["name"]=="call_mcp_tool"{"mcp"}else{"read"},"current_task":task.id==current}));
+                        "source":if row["name"]=="user_attachment"{"user_attachment"}else if row["name"]=="call_mcp_tool"{"mcp"}else{"read"},"current_task":task.id==current}));
                     if requested.is_some()||result.len()>=32{return Ok(result)}
                 }
             }
@@ -772,6 +780,11 @@ impl Queue {
         self.send_chat_with_role(input,authorized,context,"implement")
     }
     pub(super) fn send_chat_with_role(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str)->io::Result<Value>{
+        self.send_chat_with_images(input,authorized,context,role,&[],None)
+    }
+    pub(super) fn send_chat_with_images(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>)->io::Result<Value>{
+        use crate::pi_runner::media_store;
+        let attachments=media_store::attachment_manifest(images)?;
         let thinking=input.thinking.clone();
         if !matches!(role,"implement"|"fix"|"review"){return Err(invalid("Invalid Work role"))}
         if !key(&input.request_id)||!chat_prompt(&input.prompt)||!node_id(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid local chat request"))}
@@ -780,7 +793,7 @@ impl Queue {
             let c=&d.chats[index];
             if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
                 let b=turn_batch(d,c,t)?;
-                if t.prompt!=input.prompt||b.input.tasks[t.task_index].node_id!=input.node_id||b.input.tasks[t.task_index].model!=input.model||b.input.tasks[t.task_index].role.as_deref().unwrap_or("implement")!=role||b.input.tasks[t.task_index].thinking!=thinking{return Err(invalid("Request ID already belongs to a different message"))}
+                if t.image_attachments!=attachments||t.prompt!=input.prompt||b.input.tasks[t.task_index].node_id!=input.node_id||b.input.tasks[t.task_index].model!=input.model||b.input.tasks[t.task_index].role.as_deref().unwrap_or("implement")!=role||b.input.tasks[t.task_index].thinking!=thinking{return Err(invalid("Request ID already belongs to a different message"))}
                 return Ok((chat_view(d,&input.project_id,Some(&input.chat_id),&self.history_dir)?,false))
             }
             if c.archived||d.groups.iter().any(|g|g.project==c.project&&c.group_id.as_deref()==Some(g.id.as_str())&&g.archived){return Err(invalid("Restore the archived conversation first"))}
@@ -793,16 +806,23 @@ impl Queue {
             drop(reports);
             if c.turns.len()>=MAX_CHAT_TURNS||d.batches.len()>=MAX_BATCHES{return Err(invalid("Local chat or queue capacity reached"))}
             let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
-            let prompt=if let Some(context)=context{context.work_prompt(&input.prompt)?}else{effective_prompt(d,c,&input.prompt)?};
+            let mut prompt=if let Some(context)=context{context.work_prompt(&input.prompt)?}else{effective_prompt(d,c,&input.prompt)?};
+            if !attachments.is_empty(){
+                prompt.push_str("\n\nOwner attached images to this message. Inspect them before responding using read_image_quality with quality preview (or high/original when necessary). These are saved originals, not paths; never claim to have seen pixels unless the tool delivers them. Attachment IDs in user order: ");
+                prompt.push_str(&attachments.iter().map(|a|a.id()).collect::<Vec<_>>().join(", "));
+            }
             let batch_id=format!("{CHAT_PREFIX}{}",random_id()?);
             if d.batches.iter().any(|b|b.input.client_project_id==input.project_id&&b.input.batch_id==batch_id){return Err(invalid("Chat batch identity collision"))}
             let batch=BatchInput{client_project_id:input.project_id.clone(),batch_id:batch_id.clone(),parallel:false,tasks:vec![Assignment{
                 key:"turn".into(),node_id:input.node_id,name:c.name.clone(),model:input.model,prompt,after:vec![],model_reason:None,context_tokens:None,role:Some(role.into()),follow_up:None,thinking,
             }]};
             batch.validate()?;
+            if !images.is_empty(){
+                media_store::save_attachments(media_base.ok_or_else(||invalid("Attachment store unavailable"))?,&input.project_id,images)?;
+            }
             let task=Task{id:random_id()?,phase:Phase::Queued,remote_project_id:None,remote_task_ids:vec![],result:None,error:None,recovery:None,ui_tools:vec![],ui_summary:None,duration_ms:None,execution_usage:None};
             d.batches.push(Batch{input:batch,tasks:vec![task]});
-            d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0});
+            d.chats[index].turns.push(LocalTurn{request_id:input.request_id,batch_id,prompt:input.prompt,sequence,task_index:0,image_attachments:attachments});
             // One durable transaction: no chat entry without its queue receipt
             // and no admitted assignment without its originating message.
             Ok((chat_view(d,&input.project_id,Some(&input.chat_id),&self.history_dir)?,true))
