@@ -1429,7 +1429,7 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     supervisor.0.kill().unwrap();
     supervisor.0.wait().unwrap();
     // Guardian still owns the job, so kill-on-close has NOT fired for
-    // the two known payloads. Extra infrastructure may exit on its own.
+    // the four known payloads. Extra infrastructure may exit on its own.
     let remaining=guardian_job_pids(&job).unwrap();
     assert!(pids.iter().all(|pid|remaining.contains(pid)),"payload disappeared after supervisor death");
     assert!(remaining.iter().all(|pid|members.contains(pid)),"untracked member after supervisor death: {remaining:?}");
@@ -1455,6 +1455,11 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
         std::thread::sleep(Duration::from_millis(10));
     }
     guardian_coverage(&job,observed).unwrap();
+    // Even an empty job is insufficient evidence if a historical
+    // association lacks a verified, waited process handle.
+    assert!(guardian_coverage(&job,observed-1).is_err());
+    assert!(journal.exists());
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
     lease.restore().unwrap();
     assert!(!journal.exists());
 }
