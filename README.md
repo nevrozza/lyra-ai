@@ -56,6 +56,8 @@ In Client project settings, choose Speed, Balanced (default), or Prioritize Comp
 
 ### Connect MCP servers to Lyra Work
 
+For multimodal Godot projects, see the [Godot MCP visual smoke test](docs/godot-mcp-visual-smoke.md) for a live editor/game acceptance checklist and the automated PNG transport contract test.
+
 Open **Серверы MCP** in the local dashboard and add or edit a server using the form or JSON editor. Codex can list connections, propose a new disabled entry using `save_mcp_server`, disable or remove an entry, and test an already enabled connection. Only the local dashboard owner can enable or change an existing connection: review its command/arguments, URL, credentials and tool exposure before saving. Existing enabled connections are retained on upgrade; review them if they were configured by an orchestrator. Enabling a connection authorizes its configured process or HTTP access for future Work runs and explicit tests; it is not the ordinary terminal approval policy. Disabled connections cannot be tested. The test performs MCP initialization and tool discovery without model inference or invoking any tool; HTTP(S) testing requires Node.js on PATH. Settings apply only to future Work runs. Pi takes a fresh snapshot for each Work run, including queued Work. Compatible Pi builds must provide the built-in `builtin:mcp` extension.
 
 ```json
