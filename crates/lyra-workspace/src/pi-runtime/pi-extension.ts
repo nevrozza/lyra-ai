@@ -35,12 +35,24 @@ export default async function (pi) {
         });
     }
     const clientImageQuality = remote && !textOnly && process.env.LYRA_PI_CLIENT_IMAGE_QUALITY === "1";
+    const chatImageQuality = remote && textOnly ? process.env.LYRA_PI_CHAT_IMAGE_QUALITY : undefined;
     let imageResizer;
-    if(clientImageQuality){
+    if(clientImageQuality || chatImageQuality){
         try{
             const sdk=await import("@earendil-works/pi-coding-agent");
             if(typeof sdk.resizeImage==="function")imageResizer=sdk.resizeImage;
         }catch{/* An older runtime may not expose the resizer. Report exact fallback quality. */}
+    }
+    if(chatImageQuality){
+        const {createHash}=await import("node:crypto");
+        pi.on("input",async(event,ctx)=>{
+            const prepared=await chatVisualPrompt(event.text,event.images,chatImageQuality,imageResizer,ctx.model?.input?.includes("image")===true);
+            const hashes=prepared.images.map(image=>createHash("sha256").update("data:"+image.mimeType+";base64,"+image.data).digest("hex"));
+            // The host checks these exact image URLs before any egress.
+            // No base64 or user text is emitted in the diagnostic.
+            ctx.ui.notify("lyra:chat-images-prepared:"+JSON.stringify(hashes));
+            return {action:"transform",text:prepared.text,images:prepared.images};
+        });
     }
     // Photon is an installed dependency of Pi. Resolve only the fixed
     // package inside the protected runtime, never an agent-supplied path.
