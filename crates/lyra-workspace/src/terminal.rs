@@ -775,7 +775,7 @@ printf macos-proxy-ok
     #[ignore = "requires macOS Seatbelt and a supported Python 3"]
     async fn native_terminal_macos_local_socket_and_published_port(){
         use std::{io::{Read,Write},net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},os::unix::net::UnixListener};
-        let (_data,_project,mut runtime)=runtime();
+        let (_data,project,mut runtime)=runtime();
         assert!(sandbox::isolated_network_available(),"macOS private Unix socket probe failed");
         assert!(sandbox::publication_available(),"macOS port relay unavailable");
         let outside=tempfile::Builder::new().prefix("lyra-test-").tempdir_in("/private/tmp").unwrap();
@@ -785,9 +785,9 @@ printf macos-proxy-ok
         let outside_port=tcp.local_addr().unwrap().port();
         let path=outside_path.to_str().unwrap();
         assert!(!path.contains('\''));
-        let script=format!(r#"set -e
-"$LYRA_LOCAL_PYTHON" -I -S -u - <<'PY'
-import os, socket
+        // Prepare the fixture in the approved read-only project before launch.
+        // Do not rely on the system shell's heredoc temporary-file behavior.
+        let fixture=format!(r#"import os, socket
 def denied(address,family):
     try:
         with socket.socket(family,socket.SOCK_STREAM) as s:
@@ -823,10 +823,12 @@ with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
                 if not chunk: break
                 data+=chunk
             peer.sendall(b'reply:'+data)
-PY"#);
+"#);
+        fs::write(project.path().join("local-server.py"),fixture).unwrap();
+        let script=r#"exec "$LYRA_LOCAL_PYTHON" -I -S -u ./local-server.py"#;
         let policy=sandbox::Policy::default().isolated_network().unwrap()
             .publish(sandbox::Publication{address:Ipv4Addr::LOCALHOST,port:18281}).unwrap();
-        let id=runtime.start_native(&script,&policy,Duration::from_secs(30),false).unwrap().id;
+        let id=runtime.start_native(script,&policy,Duration::from_secs(30),false).unwrap().id;
         let addr=runtime.published_address(id).unwrap();
         assert_eq!(addr.ip(),std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
         tokio::time::timeout(Duration::from_secs(10),async{
