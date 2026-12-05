@@ -1269,6 +1269,7 @@ fn conversation_tools()->Vec<Value>{
     let mut send=message.clone();for key in ["node_id","model","message"]{send["properties"][key]=string.clone();send["required"].as_array_mut().unwrap().push(json!(key));}
     send["properties"]["role"]=json!({"enum":["implement","fix","review"],"default":"implement"});
     send["properties"]["thinking"]=thinking;
+    send["properties"]["images"]=json!({"type":"array","maxItems":4,"description":"Explicit original image bytes provided by the owner in the external orchestrator. Use only if the host exposes the actual attachment bytes; do not generate or transcribe base64 from visual tokens. Prefer image_refs for already saved images. Mutually exclusive with image_refs.","items":{"type":"object","properties":{"mime_type":{"enum":["image/png","image/jpeg","image/webp","image/gif"]},"data":{"type":"string","maxLength":44739244,"description":"Original standard base64, without data URI prefix"}},"required":["mime_type","data"],"additionalProperties":false}});
     send["properties"]["image_refs"]=json!({"type":"array","maxItems":4,"description":"Explicit saved images from settled messages of this same project. Discover available_images via get_project_chats/await_chat_message. Each reference identifies its source chat, message and image. No base64 or paths. Target worker may request preview/high/original using read_image_quality.","items":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["chat_id","message_id","image_id"],"additionalProperties":false}});
     let mut resolve=message.clone();
     resolve["properties"]["inspection"]=json!({"type":"string","minLength":1,"maxLength":2000,"description":"Factual summary of actual inspection of files, partial changes and any external tool effects. Do not invent evidence."});
@@ -1317,7 +1318,7 @@ struct MessageScope{client_project_id:String,chat_id:String,message_id:String,ti
 struct MessageResolution{client_project_id:String,chat_id:String,message_id:String,inspection:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>}
+struct MessageSend{client_project_id:String,chat_id:String,message_id:String,node_id:String,model:String,message:String,role:Option<String>,thinking:Option<String>,#[serde(default)] image_refs:Vec<DelegatedImageRef>,#[serde(default)] images:Vec<crate::pi_runner::media_store::UserImage>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegatedImageRef{chat_id:String,message_id:String,image_id:String}
@@ -1394,6 +1395,18 @@ fn public_message(mut turn:Value,limit:usize)->Value{
         row.remove("summary_pending");
     }
     turn
+}
+#[test]
+fn mcp_image_import_schema_accepts_original_bytes_not_paths(){
+    let args=json!({"client_project_id":"a".repeat(32),"chat_id":"b".repeat(32),"message_id":"first","node_id":"api:test","model":"vision","message":"Inspect","images":[{"mime_type":"image/png","data":"iVBORw0KGgo="}]});
+    let send:MessageSend=serde_json::from_value(args.clone()).unwrap();
+    assert_eq!(send.images.len(),1);
+    assert!(send.image_refs.is_empty());
+    let mut invalid=args;invalid["images"][0]["path"]=json!("/tmp/image.png");
+    assert!(serde_json::from_value::<MessageSend>(invalid).is_err());
+    let tools=conversation_tools();
+    let schema=tools.iter().find(|t|t["name"]=="send_chat_message").unwrap();
+    assert_eq!(schema["inputSchema"]["properties"]["images"]["maxItems"],4);
 }
 #[test]
 fn public_message_exports_only_valid_settled_image_manifests(){
@@ -1540,6 +1553,24 @@ async fn mcp_wait_diagnostics()->Result<Json<Value>,ApiError>{
     Ok(Json(wait_journal_view(&j)))
 }
 
+fn send_mcp_work(state:&Shared,send:MessageSend)->Result<Value,String>{
+                known_project(state,&send.client_project_id)?;
+                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message,thinking:send.thinking};
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
+                let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
+                if !send.images.is_empty(){
+                    state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&send.images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
+                }else if send.image_refs.is_empty(){
+                    state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
+                }else{
+                    state.projects.check_approved(&send.client_project_id).map_err(|e|e.to_string())?;
+                    let assets=resolve_delegated_images(state,&send.client_project_id,&send.image_refs)?;
+                    state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
+                }
+                message_state(state,&MessageScope{client_project_id:send.client_project_id,chat_id:send.chat_id,message_id:send.message_id,timeout_seconds:None})
+
+}
 async fn conversation_call(state:&Shared,message:&Value)->Response{
     let mut observation=WaitObservation::begin(&MCP_WAITS,message);
     let args=message["params"]["arguments"].clone();
@@ -1618,19 +1649,9 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
             },
             "send_chat_message"=>{
                 let send:MessageSend=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                known_project(state,&send.client_project_id)?;
-                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message,thinking:send.thinking};
-                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
-                let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
-                let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
-                if send.image_refs.is_empty(){
-                    state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
-                }else{
-                    state.projects.check_approved(&send.client_project_id).map_err(|e|e.to_string())?;
-                    let assets=resolve_delegated_images(state,&send.client_project_id,&send.image_refs)?;
-                    state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
-                }
-                message_state(state,&MessageScope{client_project_id:send.client_project_id,chat_id:send.chat_id,message_id:send.message_id,timeout_seconds:None})
+                if !send.images.is_empty()&&!send.image_refs.is_empty(){return Err("Use either images or image_refs, not both".into())}
+                let state=state.clone();
+                return tokio::task::spawn_blocking(move||send_mcp_work(&state,send)).await.map_err(|e|e.to_string())?;
             },
             "await_chat_message"=>{
                 let scope:MessageScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
