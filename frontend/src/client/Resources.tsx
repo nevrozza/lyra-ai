@@ -34,11 +34,30 @@ export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;com
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
 }
+function ClientVisionModels({status}:{status?:Status}){
+ const action=useClientAction('agent-vision-model');
+ const [nodeId,setNode]=useState(''),[modelId,setModel]=useState('');
+ const nodes=(status?.execution_nodes??[]).filter(n=>!!n.models?.length);
+ const node=nodes.find(n=>n.id===nodeId)??nodes[0];
+ const models=node?.models??[];
+ const model=models.includes(modelId)?modelId:models[0];
+ const enabled=!!node&&!!model&&status?.vision_models?.some(([id,tag])=>id===node.id&&tag===model)===true;
+ return <details className="client-model-list"><summary>Поддержка изображений у моделей</summary>
+  <div className="react-editor-body">
+   <p className="secondary">Включай только для моделей, реально поддерживающих входные изображения. Настройка действует для выбранной ноды и модели, начиная со следующего запуска Work.</p>
+   {node&&model?<><label>Нода<select value={node.id} onChange={e=>{setNode(e.target.value);setModel('');}}>{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
+   <label>Модель<select value={model} onChange={e=>setModel(e.target.value)}>{models.map(tag=><option key={tag} value={tag}>{modelLabel(tag,node.inference_model_labels)}</option>)}</select></label>
+   <Switch label="Входные изображения (Vision)" checked={enabled} disabled={action.pending||status?.vision_models===undefined} onChange={value=>void action.perform('/local/agents/vision-model',{node_id:node.id,model,enabled:value})}/></>:<p className="secondary">Нет доступных моделей в каталоге нод.</p>}
+   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+  </div>
+ </details>;
+}
 export function ClientCodeMode({status}:{status?:Status}){
  const action=useClientAction('agent-code-mode');
  return <section className="panel"><header className="panel-header"><h2>Инструменты агентов</h2></header><div className="panel-body react-editor-body">
   <Switch label="Code Mode" checked={status?.code_mode_enabled===true} disabled={action.pending||status?.code_mode_enabled===undefined} onChange={enabled=>void action.perform('/local/agents/code-mode',{enabled})} help="Глобально для всех моделей в Work: Compute, API и Open WebUI. Модель сама решает, когда использовать инструмент."/>
   <p className="secondary">Пакетное чтение и фильтрация файлов в изолированном JavaScript. Обычные инструменты остаются доступны. Chat и Review не изменяются. Настройка применяется к новым запускам Work.</p>
+  <ClientVisionModels status={status}/>
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div></section>;
 }
