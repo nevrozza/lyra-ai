@@ -1086,6 +1086,33 @@ mod tests{
         assert!(!session.contains(&id));
         assert!(session.reserve(&id,"exact").is_err());
     }
+    #[test]fn webui_parallel_slots_persist_and_refresh_uses_latest_record(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().canonicalize().unwrap();
+        let session=Arc::new(Session::open(&path).unwrap());
+        let record=Record{origin:"https://example.com".into(),credentials:Credentials{session_id:uuid().unwrap(),token:"old-access".into(),token_type:"Bearer".into(),expires_at:now()+900,refresh_token:"refresh-test".into(),refresh_expires_at:now()+3600},refresh_request:None,max_slots:1,pi_context_tokens:default_pi_context(),models:Some(vec!["exact".into()]),work_models:std::collections::BTreeSet::from(["exact".into()]),catalog_checked_at:None,model_context_tokens:Default::default(),model_context_overrides:Default::default()};
+        let id=record.node_id();
+        session.save(record.clone()).unwrap();drop(session);
+        let session=Arc::new(Session::open(&path).unwrap());
+        assert_eq!(session.view()["max_slots"],1);
+        session.set_max_slots(3).unwrap();
+        let first=session.reserve_work(&id).unwrap();
+        let second=session.reserve_work(&id).unwrap();
+        let third=session.reserve(&id,"exact").unwrap();
+        assert_eq!(session.view()["active_slots"],3);
+        assert!(session.reserve_work(&id).is_none());
+        assert!(session.forget().is_err());
+        assert!(session.set_max_slots(1).is_err());
+        drop(second);
+        assert_eq!(session.view()["free_slots"],1);
+        let mut current=session.state.lock().unwrap().record.clone().unwrap();
+        current.credentials.token="new-access".into();
+        session.save(current).unwrap();
+        assert_eq!(session.refresh(record).unwrap().credentials.token,"new-access");
+        drop(first);drop(third);drop(session);
+        let session=Session::open(&path).unwrap();
+        assert_eq!(session.view()["max_slots"],3);
+        assert_eq!(session.view()["active_slots"],0);
+    }
     #[test]fn hub_webui_catalog_context_is_per_model_and_not_an_output_limit(){
         let value=json!({"data":[
             {"id":"a","context_length":128000,"info":{"params":{"num_ctx":32768}}},
