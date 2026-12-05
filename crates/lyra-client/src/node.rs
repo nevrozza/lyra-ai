@@ -50,6 +50,7 @@ impl Workspace<'_> {
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
+    pub(super) fn terminal_max_secs(&self)->u64{self.permissions.terminal_max_secs(self.mode!=Some(false))}
     pub(super) fn terminal_writable(&self)->bool{self.native_available()&&self.mode==Some(false)&&self.permissions.terminal_writable(false)}
     /// Irreversibly close the local workspace capability for this run.
     /// No outstanding synchronous tool operation can overlap this call.
@@ -83,8 +84,8 @@ impl Workspace<'_> {
             if self.terminal_active()? { return Err(invalid("A terminal command is already running; collect or stop it first")); }
             let command = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
             let stdin = request["stdin"].as_bool().unwrap_or(false);
-            let timeout_secs = request["timeout_secs"].as_u64().unwrap_or(300);
-            if !(1..=300).contains(&timeout_secs) || command.trim().is_empty() || command.len()>4000 || command.contains('\0') {
+            let timeout_secs = request["timeout_secs"].as_u64().unwrap_or(super::workspace_policy::TERMINAL_DEFAULT_SECS);
+            if !(1..=self.terminal_max_secs()).contains(&timeout_secs) || command.trim().is_empty() || command.len()>4000 || command.contains('\0') {
                 return Err(invalid("Invalid terminal command or deadline"));
             }
             if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
@@ -104,7 +105,7 @@ impl Workspace<'_> {
         let id = || request["id"].as_u64().ok_or_else(|| invalid("Expected terminal session id"));
         let action = match name {
             "terminal_list" => Request::List,
-            "terminal_poll" => Request::Poll(id()?,request["wait_ms"].as_u64().unwrap_or(0).min(1000)),
+            "terminal_poll" => Request::Poll(id()?,request["wait_ms"].as_u64().unwrap_or(0).min(super::workspace_policy::TERMINAL_POLL_MAX_MS)),
             "terminal_read" => {
                 let stream = match request["stream"].as_str() { Some("stdout")=>Stream::Stdout,Some("stderr")=>Stream::Stderr,_=>return Err(invalid("Expected stdout or stderr")) };
                 Request::Read(id()?,stream,request["offset"].as_u64().unwrap_or(0),request["limit"].as_u64().unwrap_or(4096).min(4096) as usize)
@@ -168,6 +169,7 @@ impl Workspace<'_> {
                 "sandbox_backend": self.native_backend,
                 "sandbox_output_dirs": [],
                 "terminal_workspace_writable":self.terminal_writable(),
+                "terminal_max_secs":self.terminal_max_secs(),
                 "command_approval": self.permissions.terminal,
                 "concurrency": 1,
                 "terminal": self.native_backend.is_some(),

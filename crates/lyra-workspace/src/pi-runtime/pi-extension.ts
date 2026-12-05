@@ -37,6 +37,7 @@ export default async function (pi) {
     const groupContext = remote && !textOnly && process.env.LYRA_PI_GROUP_CONTEXT === "1";
     const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
+    const terminalMaxSecs = nativeChecks && !review && process.env.LYRA_PI_TERMINAL_LONG === "1" ? 3600 : 300;
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const clientMcp = remote && !textOnly && !review && process.env.LYRA_PI_CLIENT_MCP === "1";
     const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
@@ -233,9 +234,9 @@ export default async function (pi) {
     }
     const terminalTools = nativeChecks && !textOnly ? [
         ["terminal_exec", "Start one offline native command inside the exact approved project root. Project writes and deletes are available only when allowed by the owner; Review and locked projects are read-only. Returns session id after approval. No network or unrestricted fallback. Optional stdin requires an explicit grant. Do not replay denied or uncertain commands.",
-            Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:300}))})],
-        ["terminal_poll", "Get terminal status, exit code and available log byte counts. Optional wait_ms (up to 1000) avoids busy polling.",
-            Type.Object({id:Type.Integer({minimum:1}),wait_ms:Type.Optional(Type.Integer({minimum:0,maximum:1000}))})],
+            Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:terminalMaxSecs}))})],
+        ["terminal_poll", "Get terminal status, exit code and available log byte counts. Use wait_ms=30000 for slow commands. Returns early on exit or cancellation; avoid busy polling.",
+            Type.Object({id:Type.Integer({minimum:1}),wait_ms:Type.Optional(Type.Integer({minimum:0,maximum:30000}))})],
         ["terminal_read", "Read a bounded terminal log page; use next_offset for more. Prefer relevant output only.",
             Type.Object({id:Type.Integer({minimum:1}),stream:Type.Union([Type.Literal("stdout"),Type.Literal("stderr")]),offset:Type.Optional(Type.Integer({minimum:0})),limit:Type.Optional(Type.Integer({minimum:1,maximum:4096}))})],
         ["terminal_list", "List terminal sessions owned by this run.",Type.Object({})],

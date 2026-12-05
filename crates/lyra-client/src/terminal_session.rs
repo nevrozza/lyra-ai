@@ -90,7 +90,7 @@ fn task_or_link_stopped(stop:&AtomicBool,compute:Option<&lyra_protocol::client_l
 }
 
 const PREVIEW_BYTES:u64=4096;
-struct Preview{call_id:String,command:String,last:Option<Value>,last_at:Option<std::time::Instant>,archive:Option<Result<(),String>>}
+struct Preview{call_id:String,command:String,timeout_secs:u64,started_at_ms:u64,last:Option<Value>,last_at:Option<std::time::Instant>,archive:Option<Result<(),String>>}
 pub(super) fn display_text(s:&str)->String{
     // Render control characters as inert text, never terminal escape actions.
     s.chars().filter_map(|c|match c{'\r'=>Some('\n'),'\n'|'\t'=>Some(c),'\x1b'=>Some('␛'),c if c.is_control()=>None,c=>Some(c)}).collect()
@@ -110,6 +110,7 @@ async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut P
     if !force&&s.status==Status::Running&&preview.last_at.is_some_and(|t|t.elapsed()<Duration::from_millis(250)){return}
     let mut stamp=match serde_json::to_value(&s){Ok(v)=>v,Err(_)=>return};
     stamp["stopping"]=json!(pending.stopped());
+    stamp["timeout_secs"]=json!(preview.timeout_secs);stamp["started_at_ms"]=json!(preview.started_at_ms);
     if s.status!=Status::Running&&preview.archive.is_none(){
         preview.archive=Some((observer.archive)(runtime,id,pending.id()).map_err(|e|e.to_string()));
     }
@@ -168,7 +169,8 @@ async fn serve(
                             if cancelled(){return Err(invalid("Terminal approval revoked or stopped"))}
                             let snapshot = runtime.start_native(&command, &policy,
                                 Duration::from_secs(timeout_secs), stdin)?;
-                            let mut preview=Preview{call_id,command,last:None,last_at:None,archive:None};
+                            let started_at_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                            let mut preview=Preview{call_id,command,timeout_secs,started_at_ms,last:None,last_at:None,archive:None};
                             refresh_preview(&runtime,snapshot.id,&pending,&mut preview,observer.as_ref(),true).await;
                             active = Some((snapshot.id, pending, lock,preview));
                             if revoked(){let _=runtime.stop(snapshot.id);return Err(invalid("Terminal workspace revoked during launch"))}
@@ -183,8 +185,18 @@ async fn serve(
                                 if revoked() || active.as_ref().is_some_and(|(_, p, _,_)| p.stopped()) {
                                     let _ = runtime.stop(id);
                                 }
+                                // A blocking model poll must not pause the live
+                                // owner console or defer cancellation checks.
+                                if let Some((active_id,pending,_,preview))=active.as_mut(){
+                                    if *active_id==id{refresh_preview(&runtime,id,pending,preview,observer.as_ref(),false).await;}
+                                }
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                                 snapshot = runtime.poll(id)?;
+                                if revoked(){break}
+
+                            }
+                            if let Some((active_id,pending,_,preview))=active.as_mut(){
+                                if *active_id==id{refresh_preview(&runtime,id,pending,preview,observer.as_ref(),snapshot.status!=Status::Running).await;}
                             }
                             Ok(serde_json::to_value(snapshot)?)
                         }
