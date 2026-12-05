@@ -14,7 +14,7 @@ const MAX_AGENTS:usize=48*1024;
 type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
-pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,vision_file:PathBuf,vision_models:Mutex<BTreeSet<(String,String)>>,requests:requests::Queue}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,vision_file:PathBuf,vision_models:Mutex<BTreeSet<(String,String)>>,requests:requests::Queue,comfy_file:PathBuf,comfy:Mutex<crate::comfy_connection::Config>}
 static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
 pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
     let settings=Arc::new(Settings::open(data)?);
@@ -94,7 +94,13 @@ impl Settings{
             Err(e)=>return Err(e),
         };
         if vision_models.len()>512||vision_models.iter().any(|(node,model)|!valid_vision_key(node,model)){return Err(invalid("Invalid vision model settings"))}
-        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),vision_file,vision_models:Mutex::new(vision_models),requests:requests::Queue::default()})
+        let comfy_file=data.join("comfy-connection.json");
+        let comfy=match read_agents(&comfy_file){
+            Ok(text)=>serde_json::from_str::<crate::comfy_connection::Config>(&text)?.validate()?,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>crate::comfy_connection::Config::default(),
+            Err(e)=>return Err(e),
+        };
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),vision_file,vision_models:Mutex::new(vision_models),requests:requests::Queue::default(),comfy_file,comfy:Mutex::new(comfy)})
     }
 }
 #[test]
@@ -113,6 +119,22 @@ fn vision_preferences_are_exact_per_node_and_model(){
     assert!(settings.vision_enabled(&node,"model"));
     settings.set_vision(node.clone(),"model".into(),false).unwrap();
     assert!(!settings.vision_enabled(&node,"model"));
+}
+async fn comfy_config(State(state):State<Arc<StateData>>)->Result<Json<crate::comfy_connection::Config>,Error>{
+    Ok(Json(*state.agent_settings.comfy.lock().map_err(|_|failed("ComfyUI settings unavailable"))?))
+}
+async fn set_comfy_config(State(state):State<Arc<StateData>>,Json(config):Json<crate::comfy_connection::Config>)->Result<Json<crate::comfy_connection::Config>,Error>{
+    let config=config.validate().map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    let mut saved=state.agent_settings.comfy.lock().map_err(|_|failed("ComfyUI settings unavailable"))?;
+    crate::storage::write_json(&state.agent_settings.comfy_file,&config).map_err(failed)?;
+    *saved=config;
+    Ok(Json(config))
+}
+async fn probe_comfy(State(state):State<Arc<StateData>>,Json(_):Json<std::collections::BTreeMap<String,Value>>)->Result<Json<Value>,Error>{
+    let config=*state.agent_settings.comfy.lock().map_err(|_|failed("ComfyUI settings unavailable"))?;
+    let result=tokio::task::spawn_blocking(move||crate::comfy_connection::probe(config)).await.map_err(failed)?.map_err(failed)?;
+    if *state.agent_settings.comfy.lock().map_err(|_|failed("ComfyUI settings unavailable"))?!=config{return Err((StatusCode::CONFLICT,"ComfyUI settings changed during probe".into()))}
+    Ok(Json(result))
 }
 fn valid_vision_key(node:&str,model:&str)->bool{
     !node.trim().is_empty()&&node.len()<=128&&!node.chars().any(char::is_control)&&
@@ -142,6 +164,8 @@ struct Remove{name:String}
 pub(super) fn routes()->Router<Arc<StateData>>{
     Router::new()
         .merge(transfer::routes())
+        .route("/local/settings/comfyui",get(comfy_config).post(set_comfy_config))
+        .route("/local/settings/comfyui/probe",post(probe_comfy))
         .route("/local/agent-tool-requests",get(requests::owner_list))
         .route("/local/agent-tool-requests/decision",post(requests::owner_decide))
         .route("/local/agent-tool-requests/{id}",get(requests::owner_details))
