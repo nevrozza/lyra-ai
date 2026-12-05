@@ -1541,6 +1541,24 @@ async fn mcp_wait_diagnostics()->Result<Json<Value>,ApiError>{
     Ok(Json(wait_journal_view(&j)))
 }
 
+fn send_mcp_work(state:&Shared,send:MessageSend)->Result<Value,String>{
+                known_project(state,&send.client_project_id)?;
+                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message,thinking:send.thinking};
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
+                let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
+                if !send.images.is_empty(){
+                    state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&send.images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
+                }else if send.image_refs.is_empty(){
+                    state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
+                }else{
+                    state.projects.check_approved(&send.client_project_id).map_err(|e|e.to_string())?;
+                    let assets=resolve_delegated_images(state,&send.client_project_id,&send.image_refs)?;
+                    state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
+                }
+                message_state(state,&MessageScope{client_project_id:send.client_project_id,chat_id:send.chat_id,message_id:send.message_id,timeout_seconds:None})
+
+}
 async fn conversation_call(state:&Shared,message:&Value)->Response{
     let mut observation=WaitObservation::begin(&MCP_WAITS,message);
     let args=message["params"]["arguments"].clone();
@@ -1619,22 +1637,9 @@ async fn conversation_call(state:&Shared,message:&Value)->Response{
             },
             "send_chat_message"=>{
                 let send:MessageSend=serde_json::from_value(args).map_err(|e|e.to_string())?;
-                known_project(state,&send.client_project_id)?;
-                let input=task_queue::ChatSend{project_id:send.client_project_id.clone(),chat_id:send.chat_id.clone(),request_id:send.message_id.clone(),node_id:send.node_id,model:send.model,prompt:send.message,thinking:send.thinking};
-                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
-                let context=conversation_context(state,&input,"work").map_err(|e|e.to_string())?;
-                let authorized=chat_target(state,&input).and_then(|_|super::client_runtime::selected(&crate::data_directory()).map(|_|()).map_err(|e|e.to_string()));
-                if !send.images.is_empty(){
-                    if !send.image_refs.is_empty(){return Err("Use either images or image_refs, not both".into())}
-                    state.queue.send_chat_with_images(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),&send.images,Some(&crate::data_directory())).map_err(|e|e.to_string())?;
-                }else if send.image_refs.is_empty(){
-                    state.queue.send_chat_with_role(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement")).map_err(|e|e.to_string())?;
-                }else{
-                    state.projects.check_approved(&send.client_project_id).map_err(|e|e.to_string())?;
-                    let assets=resolve_delegated_images(state,&send.client_project_id,&send.image_refs)?;
-                    state.queue.send_chat_with_image_refs(input,authorized,Some(context),send.role.as_deref().unwrap_or("implement"),assets).map_err(|e|e.to_string())?;
-                }
-                message_state(state,&MessageScope{client_project_id:send.client_project_id,chat_id:send.chat_id,message_id:send.message_id,timeout_seconds:None})
+                if !send.images.is_empty()&&!send.image_refs.is_empty(){return Err("Use either images or image_refs, not both".into())}
+                let state=state.clone();
+                return tokio::task::spawn_blocking(move||send_mcp_work(&state,send)).await.map_err(|e|e.to_string())?;
             },
             "await_chat_message"=>{
                 let scope:MessageScope=serde_json::from_value(args).map_err(|e|e.to_string())?;
