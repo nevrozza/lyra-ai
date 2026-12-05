@@ -84,3 +84,27 @@ test('a missing decoder or oversized lossless crop is reported, not substituted'
  assert.match(metadata(omitted).reason,/smaller region/);
  assert.equal(released,2);
 });
+
+
+test('fixed image helper uses the same real Photon crop and reports the same metadata',async()=>{
+ const {mkdtemp,readFile,writeFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const {fileURLToPath}=await import('node:url');
+ const {execFile}=await import('node:child_process');
+ const {promisify}=await import('node:util');
+ const dir=await mkdtemp(join(tmpdir(),'lyra-image-helper-'));
+ try{
+   const shared=await readFile(new URL('../../crates/lyra-workspace/src/pi-runtime/guarded-images.ts',import.meta.url),'utf8');
+   const helper=await readFile(new URL('../../crates/lyra-workspace/src/pi-runtime/image-helper.mjs',import.meta.url),'utf8');
+   const script=join(dir,'image-helper.mjs');
+   await writeFile(script,shared+'\n'+helper);
+   const input=result({x:1,y:0,width:2,height:3});
+   await writeFile(join(dir,'image-input.json'),JSON.stringify({result:input,budget:512*1024}));
+   await promisify(execFile)(process.execPath,[script,fileURLToPath(import.meta.url)],{cwd:dir,timeout:15000});
+   const prepared=JSON.parse(await readFile(join(dir,'image-output.json'),'utf8'));
+   const work=await read(input);
+   assert.deepEqual(prepared.metadata,metadata(work));
+   assert.deepEqual(prepared.block,work[1]);
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
