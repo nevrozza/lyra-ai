@@ -421,9 +421,6 @@ pub(super) struct PortableWork {
 }
 
 impl PortableWork{
-    pub(super) fn chat_ids(&self)->impl Iterator<Item=&str>{
-        self.data.chats.iter().map(|c|c.id.as_str())
-    }
     pub(super) fn chat_names(&self)->impl Iterator<Item=(&str,&str)>{
         self.data.chats.iter().map(|c|(c.id.as_str(),c.name.as_str()))
     }
@@ -435,7 +432,7 @@ impl PortableWork{
             assets.extend(turn.image_attachments.iter().cloned());
         }
         for row in self.previews.values().flat_map(|h|&h.ui_tools){
-            if let Some(value)=row.get("image_assets"){
+            if let Some(value)=row.get("image_assets").filter(|v|!v.is_null()){
                 let images:Vec<ImageAsset>=serde_json::from_value(value.clone())?;
                 if images.len()>32||images.iter().any(|a|!a.valid()){return Err(invalid("Invalid Work preview image manifest"))}
                 assets.extend(images);
@@ -483,11 +480,13 @@ impl Queue {
         };
         let reports=self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?;
         let mut previews=BTreeMap::new();
+        let mut remaining=64usize*1024*1024;
         for task in snapshot.batches.iter_mut().flat_map(|b|&mut b.tasks){
             if reports.contains_key(&task.id){return Err(invalid("Wait for the final Work report before exporting"))}
             let mut history=read_history(&self.history_dir,&task.id)?;
             if !task.ui_tools.is_empty(){history.ui_tools=std::mem::take(&mut task.ui_tools);}
             if task.ui_summary.is_some(){history.ui_summary=task.ui_summary.take();}
+            remaining=remaining.checked_sub(serde_json::to_vec(&history)?.len()).ok_or_else(||invalid("Work previews exceed portable archive limit"))?;
             previews.insert(task.id.clone(),history);
         }
         let mut portable=PortableWork{data:snapshot,previews};
@@ -548,9 +547,12 @@ impl Queue {
                 written.push(path);
                 write_history(&self.history_dir,id,history)?;
             }
-            save(&self.path,&next)
+            Ok(())
         })();
         if let Err(e)=result{for path in written{let _=fs::remove_file(path);}return Err(e)}
+        // If a directory fsync fails after the queue rename, previews must
+        // remain available for the durable queue on restart.
+        save(&self.path,&next)?;
         *lock=next;self.revision.send_modify(|n|*n=n.wrapping_add(1));
         Ok(())
     }
@@ -1437,6 +1439,46 @@ impl Queue {
 mod tests{
     use super::*;
     fn input()->BatchInput{serde_json::from_value(json!({"client_project_id":"a".repeat(32),"batch_id":"test","tasks":[{"key":"a","node_id":format!("pc:{}","b".repeat(64)),"name":"A","model":"test","prompt":"Implement"},{"key":"b","node_id":format!("pc:{}","b".repeat(64)),"name":"B","model":"test","prompt":"Review","after":["a"]}]})).unwrap()}
+    #[test]
+    fn portable_work_retains_settled_receipts_and_rejects_live_work(){
+        let dir=tempfile::tempdir().unwrap();
+        let target_dir=tempfile::tempdir().unwrap();
+        let q=Queue::open(dir.path()).unwrap();
+        let dest=Queue::open(target_dir.path()).unwrap();
+        let batch=input();
+        let source=batch.client_project_id.clone();
+        let target="c".repeat(32);
+        q.enqueue(batch).unwrap();
+        assert!(q.export_portable(&source).is_err());
+        let (old_task,old_chat)={
+            let mut d=q.data.lock().unwrap();
+            let old_chat=d.chats[0].id.clone();
+            for task in &mut d.batches[0].tasks{
+                task.phase=Phase::Completed;
+                task.result=Some(json!({"text":"confirmed answer"}));
+            }
+            (d.batches[0].tasks[0].id.clone(),old_chat)
+        };
+        write_history(&q.history_dir,&old_task,&WorkHistory{
+            ui_tools:vec![json!({"kind":"tool","phase":"returned","terminal":{"archive_id":"old","archive_task":old_task,"approval_id":"old","stdout_tail":"retained"}})],
+            ..WorkHistory::default()
+        }).unwrap();
+        let portable=q.export_portable(&source).unwrap();
+        let portable:PortableWork=serde_json::from_slice(&serde_json::to_vec(&portable).unwrap()).unwrap();
+        let ids=portable.chat_names().enumerate().map(|(i,(id,_))|(id.to_owned(),format!("{:032x}",i+1))).collect::<BTreeMap<_,_>>();
+        let new_chat=ids[&old_chat].clone();
+        dest.import_portable(&source,&target,portable,&ids).unwrap();
+        let view=dest.read_chat(&target,Some(&new_chat)).unwrap();
+        assert_eq!(view["turns"][0]["status"],"completed");
+        assert_eq!(view["turns"][0]["text"],"confirmed answer");
+        assert_ne!(view["turns"][0]["task_id"],old_task);
+        assert!(view["turns"][0]["ui_tools"][0]["terminal"]["archive_id"].is_null());
+        assert_eq!(view["turns"][0]["ui_tools"][0]["terminal"]["stdout_tail"],"retained");
+        assert!(dest.data.lock().unwrap().batches.iter().flat_map(|b|&b.tasks).all(|t|t.phase==Phase::Completed));
+        drop(dest);
+        let reopened=Queue::open(target_dir.path()).unwrap();
+        assert_eq!(reopened.read_chat(&target,Some(&new_chat)).unwrap()["turns"][0]["text"],"confirmed answer");
+    }
     #[test]fn thinking_override_is_persisted_and_only_for_compute(){
         let mut batch=input();
         batch.tasks[0].thinking=Some("xhigh".into());

@@ -393,6 +393,25 @@ mod tests{
     fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
         ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into(),thinking:None}
     }
+    #[test]
+    fn portable_text_preserves_messages_and_shared_chat_id_mapping(){
+        let dir=tempfile::tempdir().unwrap();
+        let other=tempfile::tempdir().unwrap();
+        let chats=Chats::open(dir.path()).unwrap();
+        let dest=Chats::open(other.path()).unwrap();
+        let source="a".repeat(32);let id="b".repeat(32);
+        let target="d".repeat(32);let new_chat="e".repeat(32);
+        chats.create(&source,&id,"Conversation").unwrap();
+        let (_,run)=chats.begin(input("one",'c',"first","Inspect")).unwrap();
+        assert!(chats.export_portable(&source).is_err());
+        chats.finish(&run.unwrap(),Err(invalid("settled failure")),false).unwrap();
+        let history=chats.export_portable(&source).unwrap();
+        let history=serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+        dest.import_portable(&source,&target,history,&BTreeMap::from([(id,new_chat.clone())])).unwrap();
+        assert_eq!(dest.read(&target,Some(&new_chat)).unwrap()["turns"][0]["prompt"],"Inspect");
+        drop(dest);
+        assert_eq!(Chats::open(other.path()).unwrap().read(&target,Some(&new_chat)).unwrap()["turns"][0]["request_id"],"one");
+    }
     #[test]fn chat_image_receipts_preserve_originals_scope_and_quality(){
         let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
         let p="a".repeat(32);let id="b".repeat(32);let other="d".repeat(32);

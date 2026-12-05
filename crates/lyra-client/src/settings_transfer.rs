@@ -204,6 +204,10 @@ fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<St
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn version_one_archive_without_history_is_accepted(){
+        let backup:Backup=serde_json::from_value(json!({"format":FORMAT,"version":1,"agents":null,"skills":null,"mcp":null,"projects":[]})).unwrap();
+        assert!(backup.history.is_empty());
+    }
     #[test]fn mcp_import_clears_credentials_and_disables_servers(){
         let mut config:Config=serde_json::from_value(json!({"mcpServers":{"local":{"command":"node","env":{"SECRET":"value"},"access":"allowed"},"remote":{"url":"https://example.com/mcp","headers":{"Authorization":"secret"}}}})).unwrap();
         sanitize(&mut config);

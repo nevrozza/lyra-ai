@@ -373,6 +373,21 @@ mod tests{
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
+    fn portable_images_preserve_exact_bytes_and_reject_corruption(){
+        let base=tempfile::tempdir().unwrap();
+        let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
+        let mut remaining=1024;
+        let images=export_portable(base.path(),PROJECT,vec![a.clone(),a.clone()],&mut remaining).unwrap();
+        assert_eq!(images.len(),1);
+        validate_portable(&images,vec![a.clone()],&mut 1024).unwrap();
+        assert!(validate_portable(&images,vec![],&mut 1024).is_err());
+        let mut corrupt:Vec<PortableImage>=serde_json::from_slice(&serde_json::to_vec(&images).unwrap()).unwrap();
+        corrupt[0].data="bad".into();
+        assert!(validate_portable(&corrupt,vec![a.clone()],&mut 1024).is_err());
+        import_portable(base.path(),OTHER,images).unwrap();
+        assert_eq!(read_asset(base.path(),OTHER,a.id()).unwrap().1,STANDARD.decode(PNG).unwrap());
+    }
+    #[test]
     fn read_and_mcp_share_assets_without_inline_data_or_cross_project_dedup(){
         let base=tempfile::tempdir().unwrap();
         let read=json!({"ok":true,"image":PNG,"mime":"image/png"});
