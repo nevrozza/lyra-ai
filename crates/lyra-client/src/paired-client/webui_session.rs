@@ -392,7 +392,8 @@ struct State{usage:UsageLedger,work_models:std::collections::BTreeSet<String>,di
 impl State{
     fn active_slots(&self)->usize{self.project_active+usize::from(self.chat.active())}
     fn max_slots(&self)->usize{self.record.as_ref().map(|r|r.max_slots).unwrap_or(1)}
-    fn free_slots(&self)->usize{if self.busy||self.pending.is_some(){0}else{self.max_slots().saturating_sub(self.active_slots())}}
+    fn cooldown_seconds(&self)->u64{self.record.as_ref().map(|r|api_stream::cooldown_seconds(&r.node_id())).unwrap_or(0)}
+    fn free_slots(&self)->usize{if self.busy||self.pending.is_some()||self.cooldown_seconds()>0{0}else{self.max_slots().saturating_sub(self.active_slots())}}
 }
 pub(super) struct Session{store:WebuiSessionStore,state:Mutex<State>,refresh_lock:Mutex<()>}
 pub(super) struct Reservation{session:Arc<Session>,record:Record,pub work_models:Vec<String>,pub max_slots:usize,administrative:bool}
@@ -412,7 +413,7 @@ impl Reservation{
         if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
         if work&&!self.work_models.iter().any(|m|m==model){return Err(invalid("Model has no confirmed native tool roundtrip"))}
         // Refresh from the current stored record, not from a stale copy of
-        // the token at reservation time. The exclusive reservation prevents
+        // the token at reservation time. Live slot reservations prevent
         // destructive or administrative session operations during the run.
         let record={
             let s=self.session.state.lock().expect("native session");
@@ -428,7 +429,7 @@ impl Reservation{
         body["model"]=json!(model);body["stream"]=json!(true);
         if body.get("tools").is_some(){body["parallel_tool_calls"]=json!(false);}
         let opened=api_stream::open_sse(&format!("{}/api/chat/completions",record.origin),&record.credentials.token,body,stop);
-        let reader=match opened{Ok(reader)=>reader,Err(error)=>{self.session.record_usage(model,None,false);return Err(error)}};
+        let reader=match opened{Ok(reader)=>reader,Err(error)=>{api_stream::observe_rate_limit(&record.node_id(),&error);self.session.record_usage(model,None,false);return Err(error)}};
         let mut reader=UsageReader{inner:reader,line:Vec::new(),skipping:false,usage:None,done:false};
         let result=check().and_then(|_|consume(&mut reader)).and_then(|_|check());
         self.session.record_usage(model,reader.usage.as_ref(),result.is_ok()&&reader.done);
@@ -516,7 +517,7 @@ impl Session{
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("native session");
         json!({"origin":s.record.as_ref().map(|r|&r.origin).or_else(||s.pending.as_ref().map(|p|&p.origin)),
-            "node_id":s.record.as_ref().map(Record::node_id),"project_active":s.project_active>0,"max_slots":s.max_slots(),"active_slots":s.active_slots(),"free_slots":s.free_slots(),"pi_context_tokens":default_pi_context(),
+            "node_id":s.record.as_ref().map(Record::node_id),"project_active":s.project_active>0,"max_slots":s.max_slots(),"active_slots":s.active_slots(),"free_slots":s.free_slots(),"cooldown_seconds":s.cooldown_seconds(),"pi_context_tokens":default_pi_context(),
             "signed_in":s.record.is_some(),"access_expires_at":s.record.as_ref().map(|r|r.credentials.expires_at),
             "refresh_expires_at":s.record.as_ref().map(|r|r.credentials.refresh_expires_at),
             "login_pending":s.pending.is_some(),"login_url":s.pending.as_ref().and_then(|p|p.url.as_ref()),
@@ -749,7 +750,7 @@ impl Session{
     }
     pub(super) fn chat_start(self:&Arc<Self>,model:String,prompt:String,id:String)->io::Result<Value>{
         let s=self.state.lock().expect("native session");
-        if s.busy||s.pending.is_some()||s.project_active>=s.max_slots(){return Err(invalid("Native session has no free slots"))}
+        if s.busy||s.pending.is_some()||s.project_active>=s.max_slots()||s.cooldown_seconds()>0{return Err(invalid("Native session has no free slots or is rate limited"))}
         let record=s.record.clone().ok_or_else(||invalid("Sign in first"))?;
         if !s.models.as_ref().is_some_and(|m|m.contains(&model)){return Err(invalid("Discover and select an exact model first"))}
         let this=self.clone();
@@ -766,6 +767,7 @@ impl Session{
                     publish(out);
                 });
                 if let Ok(out)=&result{if let Some(value)=&out.usage{merge_usage(&mut usage,value);}}
+                if let Err(error)=&result{api_stream::observe_rate_limit(&record.node_id(),error);}
                 this.record_usage(model,usage.as_ref(),result.is_ok());
                 result
             })
