@@ -47,8 +47,8 @@ impl Prepared{
         fs::write(&system,instructions)?;
         Ok(Self{_stage:stage,stage:root,cwd,config,extension,system,provider,model:model.into()})
     }
-    fn spawn<'a>(&self,runtime:&'a Runtime,history:Option<&Path>,cap:Capabilities)->io::Result<(Run<'a>,Process)>{
-        if cap.work{
+    fn spawn<'a>(&self,runtime:&'a Runtime,history:Option<&Path>,cap:Capabilities,chat_quality:Option<media_store::ChatImageQuality>)->io::Result<(Run<'a>,Process)>{
+        if cap.work||chat_quality.is_some(){
             // The guarded extension owns quality selection. Do not silently
             // shrink its high/original results a second time in Pi.
             let path=self.config.join("settings.json");
@@ -66,6 +66,7 @@ impl Prepared{
             .env("PI_CODING_AGENT_DIR",&self.config)
             .env("LYRA_PI_REMOTE_WORKSPACE","1")
             .env("LYRA_PI_CLIENT_IMAGE_QUALITY",if cap.work{"1"}else{"0"})
+            .env("LYRA_PI_CHAT_IMAGE_QUALITY",chat_quality.map(|q|q.as_str()).unwrap_or_default())
             .env("LYRA_PI_MULTI_ROOT",if cap.work&&cap.multi_root{"1"}else{"0"})
             .env("LYRA_PI_BROKER_PROVIDER",self.provider)
             .env("LYRA_PI_TEXT_ONLY",if cap.work{"0"}else{"1"})
@@ -136,7 +137,7 @@ pub(super) async fn probe(runtime:&Runtime)->io::Result<()>{
         ("Review",Capabilities{work:true,review:true,native_checks:true,group_context:true,..Default::default()}),
     ]{
         let prepared=Prepared::new("ollama","lyra-probe",4096,"Protected local Pi startup check.")?;
-        let (_run,mut process)=prepared.spawn(runtime,None,cap)?;
+        let (_run,mut process)=prepared.spawn(runtime,None,cap,None)?;
         let result=tokio::time::timeout(Duration::from_secs(90),wait_ready(&mut process)).await;
         process.terminate_protected().await.map_err(invalid)?;
         result.map_err(|_|invalid(format!("Client Pi {mode} readiness timed out")))?
@@ -635,18 +636,18 @@ impl TurnGuard{
 }
 
 async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
-    run_session(spec,Capabilities::default(),None,|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
+    run_session(spec,Capabilities::default(),None,None,|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
 }
 pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:&str,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     if !cap.work{return Err(invalid("Work requires explicit capabilities"))}
-    run_session(spec,cap,Some(mcp_diagnostics),tools,publish,on_finish).await
+    run_session(spec,cap,Some(mcp_diagnostics),None,tools,publish,on_finish).await
 }
-async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&str>,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
+async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&str>,visuals:Option<(Vec<Value>,media_store::ChatImageQuality)>,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
     let prepared=Prepared::new(spec.target.provider(spec.model),spec.model,spec.context_tokens,spec.instructions)?;
-    let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap)?;
+    let (run,mut process)=prepared.spawn(spec.runtime,spec.history,cap,visuals.as_ref().map(|(_,q)|*q))?;
     let api_target=matches!(&spec.target,pi_broker::Target::Api(_)|pi_broker::Target::Webui(_));
     let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.thinking,spec.check.clone());
     let mut out=Output::default();
@@ -670,7 +671,11 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
             ready=wait_ready(&mut process)=>ready?,
             error=cancelled(&spec.check,spec.stop)=>return Err(error),
         };
-        rpc_send(process.stdin(),json!({"id":"task","type":"prompt","message":spec.prompt})).await.map_err(invalid)?;
+        let visual_chat=visuals.is_some();
+        let mut prepared_hashes:Option<Vec<String>>=None;
+        let mut prompt=json!({"id":"task","type":"prompt","message":spec.prompt});
+        if let Some((images,_))=visuals{prompt["images"]=json!(images);}
+        rpc_send(process.stdin(),prompt).await.map_err(invalid)?;
         let mut awaiting_provider=true;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(90);
         let mut ended=false;
@@ -689,6 +694,12 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
             match event["type"].as_str(){
                 Some("lyra_inference_request")=>{
                     if event["operation"]=="start"{
+                        if visual_chat{
+                            let expected=prepared_hashes.as_ref().ok_or_else(||invalid("Chat image quality preparation did not complete; no request sent"))?;
+                            if &chat_wire_image_hashes(&event["body"])?!=expected{
+                                return Err(invalid("Pi changed prepared Chat images; no request sent"))
+                            }
+                        }
                         if ended{return Err(invalid("Inference after terminal agent outcome"))}
                         guard.start_round()?;
                         if let Some(prepared)=prepared_at.take(){
@@ -845,6 +856,15 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     lyra_protocol::client_connection::connection_log(&format!("client: tool timing round={} drain_ms={drain_ms} execution_ms={execution_ms} reply_ms={}",guard.rounds,replying_since.elapsed().as_millis()));
                     if !guard.finished&&loop_signal==Signal::Stop{return Err(io::Error::other(LoopStopped))}
                 }
+                Some("extension_ui_request") if visual_chat&&event["method"]=="notify"&&event["message"].as_str().is_some_and(|s|s.starts_with("lyra:chat-images-prepared:"))=>{
+                    let raw=event["message"].as_str().unwrap_or_default().trim_start_matches("lyra:chat-images-prepared:");
+                    if raw.len()>512||prepared_hashes.is_some(){return Err(invalid("Unexpected Chat image preparation receipt"))}
+                    let hashes:Vec<String>=serde_json::from_str(raw)?;
+                    if hashes.len()>media_store::MAX_ATTACHMENTS||hashes.iter().any(|id|id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){
+                        return Err(invalid("Invalid Chat image preparation receipt"))
+                    }
+                    prepared_hashes=Some(hashes);
+                },
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start"|"tool_execution_end") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("tool_execution_end")=>{
@@ -1072,6 +1092,48 @@ fn chat_instructions(messages:&[Value],continuing:bool)->io::Result<(String,Stri
         }
     }
     Ok((instructions,prompt))
+}
+
+/// Hash actual inline image URLs in provider order; check the prepared
+/// prompt's bytes, not just its claimed quality. Never log image data.
+fn chat_wire_image_hashes(body:&Value)->io::Result<Vec<String>>{
+    use sha2::{Digest,Sha256};
+    let messages=body["messages"].as_array().or_else(||body["input"].as_array()).ok_or_else(||invalid("Missing Chat messages"))?;
+    let mut hashes=Vec::new();let mut total=0usize;
+    for message in messages{
+        for part in message["content"].as_array().into_iter().flatten(){
+            let url=match part["type"].as_str(){
+                Some("image_url")=>part["image_url"]["url"].as_str(),
+                Some("input_image")=>part["image_url"].as_str(),
+                _=>continue,
+            }.filter(|s|lyra_protocol::client_link::valid_inline_image(s)).ok_or_else(||invalid("Invalid Chat image URL"))?;
+            total=total.saturating_add(url.len());
+            if total>8*1024*1024+256||hashes.len()>=media_store::MAX_ATTACHMENTS{return Err(invalid("Chat image wire budget exceeded"))}
+            hashes.push(format!("{:x}",Sha256::digest(url.as_bytes())));
+        }
+    }
+    Ok(hashes)
+}
+
+/// A visual Chat turn is tool-free and stateless in Pi. Only confirmed
+/// text history plus explicitly attached images crosses the selected node.
+/// Do not persist base64 in native sessions or replay it on later turns.
+pub(super) async fn run_visual_chat(runtime:&Runtime,target:Target,context_tokens:Option<u32>,project:&str,model:&str,messages:&[Value],assets:&[media_store::ImageAsset],quality:media_store::ChatImageQuality,thinking:Option<String>,
+    check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
+    check()?;
+    let context_tokens=match (&target,context_tokens){
+        (Target::Compute(handle),None)=>negotiate(handle,project,model,false,thinking.as_deref(),&check,stop).await?,
+        (Target::Api(_)|Target::Webui(_),Some(tokens))=>tokens,
+        _=>return Err(invalid("Invalid visual Chat target")),
+    };
+    media_store::validate_chat_quality(assets,quality)?;
+    let base=crate::data_directory();let scope=project.to_owned();let assets=assets.to_vec();
+    let images=tokio::task::spawn_blocking(move||media_store::chat_prompt_images(&base,&scope,&assets)).await.map_err(invalid)??;
+    check()?;
+    if stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
+    let (instructions,prompt)=chat_instructions(messages,false)?;
+    run_session(TextRun{runtime,target,project,model,context_tokens,thinking,instructions:&instructions,prompt:&prompt,history:None,check,stop},
+        Capabilities{image_input:true,..Default::default()},None,Some((images,quality)),|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
 }
 
 /// External egress is limited to the currently authorized visible chat
