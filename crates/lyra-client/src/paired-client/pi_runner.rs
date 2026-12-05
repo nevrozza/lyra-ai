@@ -191,7 +191,12 @@ fn preview_row(id:&str,name:&str,args:&Value)->Value{
         row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
         row["target"]=json!(preview_text(args["path"].as_str().unwrap_or_default(),1024).0);
     }else if name=="read_image_quality"{
-        row["target"]=json!(if args["region"].is_object(){"original · область"}else{args["quality"].as_str().filter(|s|matches!(*s,"preview"|"high"|"original")).unwrap_or_default()});
+        if media_store::quality_request(args).is_some(){
+            let quality=args["quality"].as_str().unwrap_or_default();
+            if let Some(region)=args.get("region"){
+                row["target"]=json!(format!("original · {}×{} @ {},{}",region["width"],region["height"],region["x"],region["y"]));
+            }else{row["target"]=json!(quality);}
+        }
     }else if name=="load_skill"{
         row["target"]=json!(skill_target(args).unwrap_or_default());
     }
