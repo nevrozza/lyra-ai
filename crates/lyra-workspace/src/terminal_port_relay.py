@@ -1,13 +1,30 @@
-# Fixed relay inside the mandatory Linux sandbox, never on the host.
-# Only connects to one fixed loopback port. Shell stdout/stderr/stdin remain
+# Fixed relay inside the mandatory native sandbox, never on the host.
+# Only connects to one fixed Linux loopback port or macOS Unix socket.
+# Shell stdout/stderr/stdin remain
 # ordinary subprocess streams, entirely separate from the bridge protocol.
 import os, socket, struct, subprocess, sys, time
 OPEN, DATA, EOF, CLOSE = 1, 2, 3, 4
 HEADER, CHUNK, BUDGET, CONNECTIONS = 13, 16384, 256 * 1024, 16
-port = int(sys.argv[1])
-incoming = os.open("/scratch/port-to-sandbox", os.O_RDONLY | os.O_NONBLOCK)
-outgoing = os.open("/scratch/port-from-sandbox", os.O_WRONLY | os.O_NONBLOCK)
-child = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], close_fds=True)
+if len(sys.argv) == 3:
+    scratch, target, script = "/scratch", int(sys.argv[1]), sys.argv[2]
+    def connect():
+        return socket.create_connection(("127.0.0.1", target), timeout=0.25)
+elif len(sys.argv) == 5 and sys.argv[1] == "unix":
+    scratch, target, script = sys.argv[2:]
+    def connect():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.25)
+            sock.connect(target)
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+else:
+    raise RuntimeError("invalid trusted relay parameters")
+incoming = os.open(os.path.join(scratch, "port-to-sandbox"), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+outgoing = os.open(os.path.join(scratch, "port-from-sandbox"), os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+child = subprocess.Popen(["/bin/sh", "-c", script], close_fds=True)
 peers, rx, tx = {}, bytearray(), bytearray()
 def send(kind, ident, data=b""):
     if len(data) > CHUNK or len(tx) + HEADER + len(data) > BUDGET:
@@ -44,7 +61,7 @@ try:
                     close(ident)
                     continue
                 try:
-                    sock = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+                    sock = connect()
                     sock.setblocking(False)
                     peers[ident] = [sock, bytearray(), False, False, time.monotonic()]
                 except OSError:
