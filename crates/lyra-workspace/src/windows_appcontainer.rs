@@ -2039,3 +2039,166 @@ fn windows_appcontainer_foundation_native_shell_writable_roots(){
     assert_eq!(fs::read(primary.join("existing.txt")).unwrap(),b"PS_PRIMARY");
     assert_eq!(fs::read(secondary.join("generated/moved.txt")).unwrap(),b"PS_NEW");
 }
+
+
+// Test-only adapter. A live or unverified job must never restore the
+// combined journal. A failed operation retains the record; no automatic
+// recovery runs on Drop. The job drops before the cooperating lease.
+struct CombinedFixtureJobSession{
+    child:Child,
+    lease:crate::windows_acl_recovery::CombinedTreeFixtureLease,
+}
+impl CombinedFixtureJobSession{
+    fn start(profile:&Profile,exe:&Path,line:&OsStr,cwd:&Path,env:&[u16],stdio:ChildStdio,
+        roots:&[std::path::PathBuf],journal:&Path)->io::Result<Self>{
+        let lease=crate::windows_acl_recovery::CombinedTreeFixtureLease::acquire(roots,journal,&profile.sid_string()?)?;
+        let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
+        Ok(Self{child,lease})
+    }
+    fn restore_after_empty(&self)->io::Result<()>{
+        if self.child.active_processes()?!=0{
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot restore combined permissions while job is active"))
+        }
+        self.lease.restore_after_job_empty()
+    }
+}
+#[test]
+#[ignore="fixed live combined-permission AppContainer child"]
+fn windows_combined_fixture_job_child(){
+    use std::{fs,path::PathBuf};
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let roots=["LYRA_COMBINED_JOB_A","LYRA_COMBINED_JOB_B"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    let outside=PathBuf::from(std::env::var_os("LYRA_COMBINED_JOB_OUTSIDE").unwrap());
+    let journal=PathBuf::from(std::env::var_os("LYRA_COMBINED_JOB_JOURNAL").unwrap());
+    let mode=std::env::var("LYRA_COMBINED_JOB_MODE").unwrap();
+    for p in [&outside,&journal]{
+        assert!(fs::read(p).is_err(),"unexpected private read");
+        assert!(fs::write(p,b"unexpected").is_err(),"unexpected private write");
+    }
+    assert!(fs::remove_file(&outside).is_err(),"unexpected outside delete");
+    if mode=="granted"{
+        let mut gate=String::new();
+        io::stdin().read_line(&mut gate).unwrap();
+        assert_eq!(gate.trim(),"run");
+        for (i,root) in roots.iter().enumerate(){
+            let nested=root.join("nested");
+            let path=nested.join("allowed.txt");
+            assert!(fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name()=="nested"));
+            assert!(fs::read_dir(&nested).unwrap().any(|e|e.unwrap().file_name()=="allowed.txt"));
+            assert_eq!(fs::read(&path).unwrap(),format!("original {i}").as_bytes());
+            fs::write(&path,format!("modified {i}")).unwrap();
+            assert!(fs::rename(root,root.with_extension("moved-root")).is_err(),"root rename unexpectedly succeeded");
+        }
+        // Keep a new entry to show that a fixed-manifest recovery must
+        // reject live-workload changes rather than silently discard them.
+        fs::write(roots[0].join("created.txt"),b"new fixture content").unwrap();
+        fs::create_dir(roots[1].join("created-dir")).unwrap();
+    }else{
+        assert_eq!(mode,"revoked");
+        for root in &roots{
+            assert!(fs::read_dir(root).is_err(),"revoked directory listing succeeded");
+            assert!(fs::read(root.join("nested/allowed.txt")).is_err(),"revoked file read succeeded");
+            assert!(fs::write(root.join("nested/allowed.txt"),b"unexpected").is_err(),"revoked write succeeded");
+            assert!(fs::write(root.join("after-revoke.txt"),b"unexpected").is_err(),"revoked file creation succeeded");
+            assert!(fs::create_dir(root.join("after-revoke-dir")).is_err(),"revoked directory creation succeeded");
+        }
+    }
+    std::process::exit(42);
+}
+#[test]
+fn windows_appcontainer_foundation_combined_job_lease(){
+    use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
+    use crate::windows_acl_recovery as recovery;
+    let temp=tempfile::Builder::new().prefix("lyra-ac-combined-job-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.CombinedJob.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let sid=profile.sid_string().unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let runner=temp.path().join("runner");
+    let state=temp.path().join("state");
+    for dir in [&first,&second,&runner,&state]{fs::create_dir(dir).unwrap();}
+    let who=Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
+    assert!(who.status.success());
+    let csv=String::from_utf8_lossy(&who.stdout);
+    let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
+    let mut objects=Vec::new();
+    for (i,root) in [&first,&second].into_iter().enumerate(){
+        let nested=root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let target=nested.join("allowed.txt");
+        fs::write(&target,format!("original {i}")).unwrap();
+        for path in [target,nested,root.to_path_buf()]{
+            recovery::fixture_prepare_combined_object(&path,user)
+                .unwrap_or_else(|e|panic!("prepare combined job fixture {path:?}: {e}"));
+            objects.push(path);
+        }
+    }
+    let baseline:Vec<_>=objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
+    let roots=[first.canonicalize().unwrap(),second.canonicalize().unwrap()];
+    let journal=state.join("combined.json");
+    let outside=temp.path().join("outside.txt");
+    fs::write(&outside,b"outside").unwrap();
+    // Only the fixed test executable is placed in a separate runner,
+    // never a copy of the selected project trees.
+    let exe=runner.join("reader.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{sid}:(OI)(CI)RX")]);
+    let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_combined_fixture_job_child --test-threads=1",exe.display());
+    let env=|mode:&str|environment(&[
+        ("SystemRoot",system.as_os_str()),("LOCALAPPDATA",local.as_os_str()),
+        ("LYRA_COMBINED_JOB_A",roots[0].as_os_str()),("LYRA_COMBINED_JOB_B",roots[1].as_os_str()),
+        ("LYRA_COMBINED_JOB_OUTSIDE",outside.as_os_str()),("LYRA_COMBINED_JOB_JOURNAL",journal.as_os_str()),
+        ("LYRA_COMBINED_JOB_MODE",OsStr::new(mode)),
+    ]).unwrap();
+    let revoked=||{
+        let mut child=launch(&profile,&exe,OsStr::new(&line),&runner,&env("revoked")).unwrap();
+        assert_eq!(child.wait(30000).unwrap(),42);
+        assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),42);
+    };
+    revoked();
+    let (host,stdio)=pipes().unwrap();
+    let HostStdio{mut input,mut output,mut error}=host;
+    let mut session=CombinedFixtureJobSession::start(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap();
+    assert!(session.child.active_processes().unwrap()>0);
+    let before=fs::read(&journal).unwrap();
+    let err=session.restore_after_empty().unwrap_err();
+    assert!(err.to_string().contains("while job is active"),"{err}");
+    assert_eq!(fs::read(&journal).unwrap(),before);
+    input.write_all(b"run\n").unwrap();
+    drop(input);
+    let out=std::thread::spawn(move||{let mut buf=Vec::new();output.read_to_end(&mut buf).unwrap();buf});
+    let err=std::thread::spawn(move||{let mut buf=Vec::new();error.read_to_end(&mut buf).unwrap();buf});
+    let status=session.child.wait(30000).unwrap();
+    let drained=session.child.stop_and_wait(Duration::from_secs(5)).unwrap();
+    assert_eq!(status,42,"combined job child: {}; {}",String::from_utf8_lossy(&out.join().unwrap()),String::from_utf8_lossy(&err.join().unwrap()));
+    assert_eq!(drained,42);
+    assert_eq!(session.child.active_processes().unwrap(),0);
+    for (i,root) in roots.iter().enumerate(){
+        assert_eq!(fs::read(root.join("nested/allowed.txt")).unwrap(),format!("modified {i}").as_bytes());
+    }
+    let granted:Vec<_>=objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
+    let err=session.restore_after_empty().unwrap_err();
+    assert_eq!(err.kind(),io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&journal).unwrap(),before);
+    assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+    // Test harness only: manually remove disposable outputs to restore
+    // the original manifest. A real project must retain its new outputs;
+    // that recovery path is deliberately not implemented here.
+    assert_eq!(fs::read(first.join("created.txt")).unwrap(),b"new fixture content");
+    assert!(second.join("created-dir").is_dir());
+    fs::remove_file(first.join("created.txt")).unwrap();
+    fs::remove_dir(second.join("created-dir")).unwrap();
+    session.restore_after_empty().unwrap();
+    assert!(!journal.exists());
+    assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),baseline);
+    revoked();
+    assert_eq!(fs::read(&outside).unwrap(),b"outside");
+    for (i,root) in roots.iter().enumerate(){
+        assert_eq!(fs::read(root.join("nested/allowed.txt")).unwrap(),format!("modified {i}").as_bytes());
+        assert!(!root.join("after-revoke.txt").exists());
+        assert!(!root.join("after-revoke-dir").exists());
+        assert!(!root.with_extension("moved-root").exists());
+    }
+}
