@@ -62,3 +62,11 @@ test('image attachment send is an exact owner POST',()=>{
  assert.equal(clientPathAllowed('/local/work-send-images',false),false);
  assert.equal(clientPathAllowed('/local/work-send-images?project=x',true),false);
 });
+
+test('Chat image send and preview are exact owner POST paths',()=>{
+ for(const path of ['/local/chat-image','/local/chat-send-images']){
+  assert.equal(clientPathAllowed(path,true),true);
+  assert.equal(clientPathAllowed(path,false),false);
+  assert.equal(clientPathAllowed(path+'?id=x',true),false);
+ }
+});
