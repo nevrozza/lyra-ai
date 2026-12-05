@@ -770,6 +770,93 @@ printf macos-proxy-ok
         assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
     }
 
+    #[cfg(target_os="macos")]
+    #[tokio::test]
+    #[ignore = "requires macOS Seatbelt and a supported Python 3"]
+    async fn native_terminal_macos_local_socket_and_published_port(){
+        use std::{io::{Read,Write},net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},os::unix::net::UnixListener};
+        let (_data,_project,mut runtime)=runtime();
+        assert!(sandbox::isolated_network_available(),"macOS private Unix socket probe failed");
+        assert!(sandbox::publication_available(),"macOS port relay unavailable");
+        let outside=tempfile::Builder::new().prefix("lyra-test-").tempdir_in("/private/tmp").unwrap();
+        let outside_path=outside.path().join("host.sock");
+        let outside_listener=UnixListener::bind(&outside_path).unwrap();
+        let tcp=TcpListener::bind("127.0.0.1:0").unwrap();
+        let outside_port=tcp.local_addr().unwrap().port();
+        let path=outside_path.to_str().unwrap();
+        assert!(!path.contains('\''));
+        let script=format!(r#"set -e
+"$LYRA_LOCAL_PYTHON" -I -S -u - <<'PY'
+import os, socket
+def denied(address,family):
+    try:
+        with socket.socket(family,socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(address)
+    except OSError:
+        return
+    raise RuntimeError('host connection succeeded')
+denied('{path}',socket.AF_UNIX)
+denied(('127.0.0.1',{outside_port}),socket.AF_INET)
+root=os.environ['LYRA_LOCAL_SOCKET_DIR']
+test_path=os.path.join(root,'local.sock')
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+    server.bind(test_path)
+    server.listen(1)
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+        client.connect(test_path)
+        peer,_=server.accept()
+        with peer:
+            client.sendall(b'local')
+            assert peer.recv(5)==b'local'
+print('local-ok',flush=True)
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+    server.bind(os.environ['LYRA_LOCAL_SOCKET'])
+    server.listen(4)
+    print('ready',flush=True)
+    while True:
+        peer,_=server.accept()
+        with peer:
+            data=b''
+            while True:
+                chunk=peer.recv(4096)
+                if not chunk: break
+                data+=chunk
+            peer.sendall(b'reply:'+data)
+PY"#);
+        let policy=sandbox::Policy::default().isolated_network().unwrap()
+            .publish(sandbox::Publication{address:Ipv4Addr::LOCALHOST,port:18281}).unwrap();
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(30),false).unwrap().id;
+        let addr=runtime.published_address(id).unwrap();
+        assert_eq!(addr.ip(),std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        tokio::time::timeout(Duration::from_secs(10),async{
+            loop{
+                let s=runtime.poll(id).unwrap();
+                assert_eq!(s.status,Status::Running,"{s:?}; {:?}",runtime.read(id,Stream::Stderr,0,4096).await);
+                let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+                if out.text.contains("ready"){assert!(out.text.contains("local-ok"));break}
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        tokio::task::spawn_blocking(move||{
+            for message in [b"first".as_slice(),b"second".as_slice()]{
+                let mut socket=TcpStream::connect_timeout(&addr,Duration::from_secs(2)).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                socket.write_all(message).unwrap();socket.shutdown(Shutdown::Write).unwrap();
+                let mut reply=Vec::new();socket.read_to_end(&mut reply).unwrap();
+                assert_eq!(reply,[b"reply:".as_slice(),message].concat());
+            }
+        }).await.unwrap();
+        outside_listener.set_nonblocking(true).unwrap();tcp.set_nonblocking(true).unwrap();
+        assert!(matches!(outside_listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        assert!(matches!(tcp.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        runtime.stop(id).unwrap();assert_eq!(finished(&runtime,id).await.status,Status::Stopped);
+        assert!(runtime.published_address(id).is_none());
+        runtime.shutdown().await;
+        assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err());
+    }
+
     #[cfg(target_os="linux")]
     #[tokio::test]
     #[ignore = "requires a working unprivileged native OS sandbox and Python 3"]
