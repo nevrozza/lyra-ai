@@ -4,6 +4,7 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::{ffi::O
 use serde::{Deserialize,Serialize};
 use windows_sys::Win32::{
     Foundation::LocalFree,
+    System::SystemInformation::GetTickCount64,
     Security::{ACL,GetSecurityDescriptorControl,GetSecurityDescriptorDacl,IsValidAcl,PSID,SE_DACL_PROTECTED,DACL_SECURITY_INFORMATION,PROTECTED_DACL_SECURITY_INFORMATION,
         Authorization::{GetSecurityInfo,SetSecurityInfo,SetEntriesInAclW,SE_FILE_OBJECT,EXPLICIT_ACCESS_W,GRANT_ACCESS,TRUSTEE_IS_SID,TRUSTEE_IS_UNKNOWN,ConvertStringSidToSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW}},
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS,FILE_GENERIC_READ,FILE_GENERIC_EXECUTE,MoveFileExW,MOVEFILE_WRITE_THROUGH},
@@ -336,7 +337,20 @@ const MAX_TREE_OBJECTS:usize=256;
 struct TreeEntry{path:PathBuf,directory:bool,identity:Identity,before:Acl,after:Acl,inheritance:u16}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TreeRecord{version:u32,allow_inherited:bool,roots:Vec<PathBuf>,entries:Vec<TreeEntry>}
+struct TreeRecord{version:u32,allow_inherited:bool,roots:Vec<PathBuf>,entries:Vec<TreeEntry>,grant_uptime_ms:u64}
+// Candidate reboot gate for trusted local fixture storage. GetTickCount64
+// measures time since system start, includes sleep/hibernation, and does
+// not depend on the wall clock. A sufficiently lower value is a one-way
+// indication of a reset under the same-machine, non-rollback assumption.
+// A nondecreasing value is inconclusive, never proof of a restart.
+fn boot_uptime_ms()->u64{unsafe{GetTickCount64()}}
+fn require_uptime_reset(saved:u64,current:u64)->io::Result<()>{
+    const MIN_DROP_MS:u64=1000;
+    if saved.checked_sub(current).is_none_or(|drop|drop<MIN_DROP_MS){
+        return Err(denied("System restart not established; retain ACL journal"))
+    }
+    Ok(())
+}
 struct Pinned{path:PathBuf,directory:bool,file:File,identity:Identity,acl:Acl,inheritance:u16}
 
 fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<(Vec<PathBuf>,Vec<Pinned>)>{
@@ -426,7 +440,7 @@ fn grant_tree_locked(roots:&[PathBuf],lock:&JournalLock,sid_text:&str,allow_inhe
         if allow_inherited{p.acl.verify_single_explicit_grant(&after,mask)?;}
         entries.push(TreeEntry{path:p.path.clone(),directory:p.directory,identity:p.identity.clone(),before:p.acl.clone(),after,inheritance:p.inheritance});
     }
-    let record=TreeRecord{version:3,allow_inherited,roots,entries};
+    let record=TreeRecord{version:4,allow_inherited,roots,entries,grant_uptime_ms:boot_uptime_ms()};
     let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
     if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized tree journal"))}
     lock.publish(&encoded)?;
@@ -501,9 +515,34 @@ impl JournalWitness{
         recover_tree_locked(roots,&lock,allow_inherited)
     }
 }
-fn recover_tree_locked(roots:&[PathBuf],lock:&JournalLock,allow_inherited:bool)->io::Result<()>{
+fn load_tree(lock:&JournalLock,allow_inherited:bool)->io::Result<TreeRecord>{
     let record:TreeRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
-    if record.version!=3||record.allow_inherited!=allow_inherited||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
+    if record.version!=4||record.allow_inherited!=allow_inherited||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
+    Ok(record)
+}
+fn recover_tree_locked(roots:&[PathBuf],lock:&JournalLock,allow_inherited:bool)->io::Result<()>{
+    let record=load_tree(lock,allow_inherited)?;
+    recover_tree_record(roots,lock,allow_inherited,record)
+}
+// Test-only startup candidate. The same lock spans reading the record,
+// checking the kernel uptime evidence and restoring that exact manifest.
+// Merely obtaining the lock is not evidence that old processes are dead.
+pub(super) fn recover_tree_after_restart(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<()>{
+    recover_tree_after_restart_with(roots,journal,allow_inherited,boot_uptime_ms)
+}
+fn recover_tree_after_restart_with(roots:&[PathBuf],journal:&Path,allow_inherited:bool,read_uptime:impl FnOnce()->u64)->io::Result<()>{
+    let lock=JournalLock::acquire(journal)?;
+    let record=load_tree(&lock,allow_inherited)?;
+    require_uptime_reset(record.grant_uptime_ms,read_uptime())?;
+    recover_tree_record(roots,&lock,allow_inherited,record)
+}
+// Only used on disposable trees AFTER a known host fixture has exited,
+// with no payload ever launched. This tests the positive branch without
+// pretending that CI actually rebooted Windows.
+pub(super) fn fixture_recover_simulated_restart(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<()>{
+    recover_tree_after_restart_with(roots,journal,allow_inherited,||0)
+}
+fn recover_tree_record(roots:&[PathBuf],lock:&JournalLock,allow_inherited:bool,record:TreeRecord)->io::Result<()>{
     let (roots,pinned)=collect_tree(roots,&lock.path,allow_inherited)?;
     if roots!=record.roots||pinned.len()!=record.entries.len(){return Err(denied("Recovery tree manifest changed"))}
     // Validate the entire manifest before touching any object. A conflicting
@@ -602,4 +641,21 @@ pub(super) fn fixture_prepare_auto_inherited(path:&Path)->io::Result<()>{
 pub(super) fn fixture_object_snapshot(path:&Path)->io::Result<(u16,Vec<u8>)>{
     let (acl,inheritance)=Acl::read_state(&open_object(&path.canonicalize()?,fs::metadata(path)?.is_dir())?,true)?;
     Ok((inheritance,acl.0))
+}
+
+
+#[test]
+fn windows_appcontainer_foundation_restart_gate(){
+    assert!(require_uptime_reset(100_000,100_000).is_err());
+    assert!(require_uptime_reset(100_000,101_000).is_err());
+    assert!(require_uptime_reset(100_000,99_001).is_err());
+    assert!(require_uptime_reset(100_000,99_000).is_ok());
+    assert!(require_uptime_reset(100_000,10_000).is_ok());
+    assert!(require_uptime_reset(0,u64::MAX).is_err());
+    // A long delay between reboot and startup can make the new uptime
+    // exceed the old one; the gate must remain inconclusive.
+    assert!(require_uptime_reset(10_000,100_000).is_err());
+    let first=boot_uptime_ms();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(boot_uptime_ms()>=first);
 }
