@@ -79,20 +79,33 @@ impl PortableApi{
     }
 }
 impl Catalog{
-    pub(super) fn export_portable(&self)->Vec<PortableApi>{
+    #[cfg(test)]
+    pub(super) fn export_portable(&self)->Vec<PortableApi>{self.export_portable_snapshot(false).0}
+    pub(super) fn export_portable_snapshot(&self,include_keys:bool)->(Vec<PortableApi>,BTreeMap<String,String>){
         let s=self.state.lock().expect("API catalog");
-        s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty()}).collect()
+        let profiles=s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty()}).collect();
+        let keys=if include_keys{s.data.profiles.iter().filter(|p|!p.api_key.is_empty()).map(|p|(p.node_id(),p.api_key.clone())).collect()}else{BTreeMap::new()};
+        (profiles,keys)
     }
+    #[cfg(test)]
     pub(super) fn import_portable(&self,profiles:Vec<PortableApi>)->io::Result<BTreeMap<String,String>>{
+        self.import_portable_with_keys(profiles,BTreeMap::new())
+    }
+    pub(super) fn import_portable_with_keys(&self,profiles:Vec<PortableApi>,mut keys:BTreeMap<String,String>)->io::Result<BTreeMap<String,String>>{
         if profiles.len()>MAX_PROFILES{return Err(invalid("Too many portable API connections"))}
         let mut sources=BTreeSet::new();
         let mut prepared=Vec::new();
         for p in profiles{
             if !sources.insert(p.source_id.clone()){return Err(invalid("Duplicate portable API identity"))}
             let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API identity"))?;
-            let profile=p.profile(random.iter().map(|b|format!("{b:02x}")).collect())?;
+            let mut profile=p.profile(random.iter().map(|b|format!("{b:02x}")).collect())?;
+            if let Some(key)=keys.remove(&p.source_id){
+                if !p.requires_key||key.is_empty(){return Err(invalid("Invalid portable API credential"))}
+                profile.api_key=key;profile.needs_key=false;validate(&profile)?;
+            }
             prepared.push((p,profile));
         }
+        if !keys.is_empty(){return Err(invalid("Unmatched portable API credential"))}
         let mut s=self.state.lock().expect("API catalog");
         let mut next=s.data.clone();let mut mapping=BTreeMap::new();
         for (p,profile) in prepared{
@@ -255,6 +268,19 @@ fn discover(p:&Profile)->io::Result<Vec<String>>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn encrypted_api_payload_restores_key_only_on_new_matching_profile(){
+        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
+        let source=Catalog::open(a.path()).unwrap();let dest=Catalog::open(b.path()).unwrap();
+        source.add(Add{name:"OpenAI".into(),base_url:String::new(),api_key:"original-key".into(),protocol:Protocol::Openai}).unwrap();
+        let (profiles,keys)=source.export_portable_snapshot(true);
+        assert_eq!(keys.len(),1);assert!(!serde_json::to_string(&profiles).unwrap().contains("original-key"));
+        let id=dest.import_portable_with_keys(profiles.clone(),keys.clone()).unwrap().into_values().next().unwrap();
+        assert_eq!(dest.view()[0]["has_key"],true);
+        assert_eq!(dest.view()[0]["needs_key"],false);
+        dest.set_key(&id,"replacement-key".into()).unwrap();
+        assert!(dest.import_portable_with_keys(profiles,keys).unwrap().is_empty());
+        assert_eq!(dest.export_portable_snapshot(true).1[&id],"replacement-key");
+    }
     #[test]fn portable_api_requires_fresh_key_and_keeps_limits(){
         let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
         let source=Catalog::open(a.path()).unwrap();let dest=Catalog::open(b.path()).unwrap();
