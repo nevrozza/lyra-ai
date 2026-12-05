@@ -91,6 +91,41 @@ function TerminalTail({label,body,bytes,clipped,running}:{label:string;body?:str
     {clipped&&<p className="tool-code-note">Показан ограниченный конец сохранённого вывода, не полный лог.</p>}
   </div>;
 }
+type TerminalLogPage={offset:number;next_offset:number;total:number;more:boolean;truncated:boolean;text:string};
+function ArchivedTerminalLog({task,archive}:{task:string;archive:string}){
+  const [stream,setStream]=useState<'stdout'|'stderr'>('stdout');
+  const [page,setPage]=useState<TerminalLogPage>(),[loading,setLoading]=useState(false),[error,setError]=useState('');
+  const request=useRef<AbortController|null>(null);
+  useLayoutEffect(()=>()=>{request.current?.abort();},[]);
+  async function load(nextStream:'stdout'|'stderr',offset:number){
+    request.current?.abort();const controller=new AbortController();request.current=controller;
+    setLoading(true);setError('');setStream(nextStream);setPage(undefined);
+    try{
+      const data=await clientRequest<TerminalLogPage>('/local/terminal-log',{task_id:task,archive_id:archive,stream:nextStream,offset},controller.signal);
+      if(!controller.signal.aborted)setPage(data);
+    }catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:String(e));}
+    finally{if(!controller.signal.aborted)setLoading(false);}
+  }
+  return <div className="terminal-archive">
+    <div className="terminal-archive-controls"><strong>Сохранённый лог</strong>
+      <button type="button" aria-pressed={stream==='stdout'} disabled={loading} onClick={()=>void load('stdout',0)}>stdout</button>
+      <button type="button" aria-pressed={stream==='stderr'} disabled={loading} onClick={()=>void load('stderr',0)}>stderr</button>
+    </div>
+    {!page&&!loading&&!error&&<button type="button" onClick={()=>void load(stream,0)}>Открыть полный лог</button>}
+    {loading&&<p className="secondary">Читаем сохранённый лог…</p>}
+    {error&&<p className="settings-feedback" data-error="true">{error} <button type="button" onClick={()=>void load(stream,0)}>Повторить</button></p>}
+    {page&&<>
+      <Output label={stream+' · '+(page.total?String(page.offset+1)+'–'+page.next_offset:'0')+' / '+page.total+' Б'} text={page.text}/>
+      {page.truncated&&<p className="tool-code-note">При захвате превышен лимит потока; часть исходного вывода не сохранена.</p>}
+      <div className="terminal-archive-controls">
+        <button type="button" disabled={loading||page.offset===0} onClick={()=>void load(stream,0)}>В начало</button>
+        <button type="button" disabled={loading||page.offset===0} onClick={()=>void load(stream,Math.max(0,page.offset-16384))}>Назад</button>
+        <button type="button" disabled={loading||!page.more} onClick={()=>void load(stream,page.next_offset)}>Далее</button>
+        <button type="button" disabled={loading||!page.more} onClick={()=>void load(stream,Math.floor(Math.max(0,page.total-1)/16384)*16384)}>В конец</button>
+      </div>
+    </>}
+  </div>;
+}
 const TerminalConsole=memo(function TerminalConsole({message,terminal}:{message:Message;terminal:TerminalPreview}){
   const id=message.tool!.id;
   const [open,setOpen]=useHistoryDisclosure('terminal:'+id,false);
@@ -112,6 +147,8 @@ const TerminalConsole=memo(function TerminalConsole({message,terminal}:{message:
       {terminal.command_clipped&&<p className="tool-code-note">Команда сокращена при сохранении истории.</p>}
       <TerminalTail label="stdout" body={terminal.stdout_tail} bytes={terminal.stdout?.bytes} clipped={terminal.stdout_clipped} running={running}/>
       <TerminalTail label="stderr" body={terminal.stderr_tail} bytes={terminal.stderr?.bytes} clipped={terminal.stderr_clipped} running={running}/>
+      {terminal.archive_task&&terminal.archive_id&&<ArchivedTerminalLog key={terminal.archive_id} task={terminal.archive_task} archive={terminal.archive_id}/>}
+      {terminal.archive_error&&<p className="settings-feedback" data-error="true">Полный лог не сохранён: {terminal.archive_error}</p>}
       {(error||terminal.error)&&<p className="settings-feedback" data-error="true">{error||terminal.error}</p>}
     </div>}
   </details>;

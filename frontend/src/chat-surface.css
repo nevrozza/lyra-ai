@@ -78,3 +78,7 @@
 .terminal-stream-head{font-size:12px;opacity:.85;}
 .terminal-stream{min-width:0;}
 .terminal-stream pre{max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;margin:6px 0;padding:10px;border:1px solid var(--border,rgba(127,127,127,.25));border-radius:8px;font-size:12px;line-height:1.55;}
+
+.terminal-archive{display:grid;gap:8px;min-width:0;border-top:1px solid var(--border,rgba(127,127,127,.25));padding-top:10px;}
+.terminal-archive-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px;}
+.terminal-archive-controls strong{margin-right:auto;}

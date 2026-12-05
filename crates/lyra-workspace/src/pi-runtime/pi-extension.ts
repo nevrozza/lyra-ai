@@ -240,7 +240,7 @@ export default async function (pi) {
             Type.Object({id:Type.Integer({minimum:1}),stream:Type.Union([Type.Literal("stdout"),Type.Literal("stderr")]),offset:Type.Optional(Type.Integer({minimum:0})),limit:Type.Optional(Type.Integer({minimum:1,maximum:4096}))})],
         ["terminal_list", "List terminal sessions owned by this run.",Type.Object({})],
         ["terminal_stop", "Stop this run's terminal process and its supervised descendants. Poll to confirm cleanup.",Type.Object({id:Type.Integer({minimum:1})})],
-        ["terminal_forget", "Remove a completed session and its log files after collecting the needed evidence. Never discard an active session.",Type.Object({id:Type.Integer({minimum:1})})],
+        ["terminal_forget", "Release a completed session and its model-facing logs after collecting the needed evidence. The owner's separate history archive is retained when available. Never discard an active session.",Type.Object({id:Type.Integer({minimum:1})})],
         ...(!review ? [["terminal_stdin","Send text or EOF to a session with an explicit interactive stdin grant. Never send input to bypass approval.",
             Type.Object({id:Type.Integer({minimum:1}),text:Type.Optional(Type.String({maxLength:4096})),eof:Type.Optional(Type.Literal(true))})]] : []),
     ] : [];

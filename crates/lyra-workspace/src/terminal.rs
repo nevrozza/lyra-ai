@@ -268,6 +268,18 @@ impl Runtime {
         })
     }
 
+    /// Copy the original captured bytes, not lossy model-facing text pages.
+    /// Only the trusted Client archive writer calls this after settlement.
+    pub fn copy_completed_log(&self,id:u64,stream:Stream,out:&mut impl io::Write)->io::Result<()>{
+        let snapshot=self.poll(id)?;
+        if snapshot.status==Status::Running{return Err(invalid("Cannot archive a running terminal"))}
+        let size=snapshot.log(stream).bytes;
+        let file=fs::File::open(self.session(id)?.logs.path().join(stream.file()))?;
+        let copied=io::copy(&mut io::Read::take(file,size),out)?;
+        if copied!=size{return Err(invalid("Terminal log changed during archive"))}
+        Ok(())
+    }
+
     pub fn forget(&mut self, id: u64) -> io::Result<()> {
         if self.poll(id)?.status == Status::Running {
             return Err(invalid("Stop and collect a running session before forgetting it"));
@@ -443,6 +455,8 @@ mod tests {
         assert_eq!(runtime.read(id, Stream::Stdout, page.next_offset, 3).await.unwrap().text, "llo");
         assert_eq!(runtime.read(id, Stream::Stderr, 0, 3).await.unwrap().text, "err");
         assert!(runtime.read(id, Stream::Stdout, 6, 1).await.is_err());
+        let mut raw=Vec::new();runtime.copy_completed_log(id,Stream::Stdout,&mut raw).unwrap();assert_eq!(raw,b"hello");
+        raw.clear();runtime.copy_completed_log(id,Stream::Stderr,&mut raw).unwrap();assert_eq!(raw,b"err");
         runtime.forget(id).unwrap();
         assert!(runtime.list().unwrap().is_empty());
     }
@@ -453,6 +467,7 @@ mod tests {
         let stopped = start(&mut runtime, "sleep 30", false, Duration::from_secs(10));
         assert!(runtime.stdin(stopped, Some(vec![1])).is_err());
         assert!(runtime.forget(stopped).is_err());
+        assert!(runtime.copy_completed_log(stopped,Stream::Stdout,&mut Vec::new()).is_err());
         runtime.stop(stopped).unwrap();
         assert_eq!(finished(&runtime, stopped).await.status, Status::Stopped);
         let timed = start(&mut runtime, "sleep 30", false, Duration::from_millis(50));
