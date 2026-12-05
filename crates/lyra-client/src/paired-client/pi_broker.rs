@@ -17,7 +17,7 @@ type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 /// Pi's SDK produces a complete OpenAI request. Only the exact admitted
 /// model and streaming mode are accepted. Provider settings are not
 /// forwarded: the authenticated Compute resolves them itself.
-fn completion_body(body:Value,model:&str)->io::Result<Value>{
+pub(super) fn completion_body(body:Value,model:&str)->io::Result<Value>{
     let mut fields=body.as_object().cloned().ok_or_else(||invalid("Invalid Pi completion body"))?;
     if fields.remove("model").as_ref().and_then(Value::as_str)!=Some(model)
         ||fields.remove("stream")!=Some(Value::Bool(true)){
@@ -77,7 +77,7 @@ fn compatible_body(profile:&Profile,model:&str,mut body:Value)->io::Result<Value
 // Responses is a different wire protocol, not Chat Completions with a
 // different URL. Allow only stateless text/function-tool turns; no hosted
 // tools, conversation IDs, previous responses, or background execution.
-fn responses_body(body:Value,model:&str,work:bool,context_tokens:u32)->io::Result<Value>{
+pub(super) fn responses_body(body:Value,model:&str,work:bool,context_tokens:u32)->io::Result<Value>{
     let mut fields=body.as_object().cloned().ok_or_else(||invalid("Invalid Responses body"))?;
     if fields.get("model").and_then(Value::as_str)!=Some(model)||fields.get("stream")!=Some(&Value::Bool(true))
         ||fields.get("store").is_some_and(|v|v!=&Value::Bool(false)){
