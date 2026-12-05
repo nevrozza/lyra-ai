@@ -28,6 +28,7 @@ pub fn backend() -> io::Result<&'static str> {
 pub struct Policy {
     roots: Vec<PathBuf>,
     project: Option<(PathBuf,String)>,
+    isolated_network:bool,
     #[cfg(windows)]
     windows: Option<WindowsRunner>,
 }
@@ -80,6 +81,10 @@ impl WindowsRunner {
     }
 }
 
+pub fn isolated_network_available()->bool{
+    cfg!(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")))&&backend().is_ok()
+}
+
 impl Policy {
     pub fn new(workspace: &Path, roots: Vec<PathBuf>) -> io::Result<Self> {
         backend()?;
@@ -97,6 +102,7 @@ impl Policy {
         let policy = Self {
             roots: Vec::new(),
             project:None,
+            isolated_network:false,
             #[cfg(windows)]
             windows: windows.map(|(exe, home)| WindowsRunner::new(exe, home)).transpose()?,
         };
@@ -126,6 +132,11 @@ impl Policy {
         Ok(Self{project:Some((root,guard.identity()?)),..Self::default()})
     }
 
+    /// Only a private Linux namespace is supported; never share host networking.
+    pub fn isolated_network(mut self)->io::Result<Self>{
+        if !isolated_network_available()||self.requires_approval()||!self.roots.is_empty(){return Err(denied("Isolated terminal networking unavailable"))}
+        self.isolated_network=true;Ok(self)
+    }
     pub fn project_writable(&self)->bool{self.project.is_some()}
     pub fn writable(&self) -> bool { self.project_writable()||!self.roots.is_empty() }
 
@@ -289,7 +300,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
         .command(&workspace, script)?;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots,policy.project_writable())?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,policy.project_writable(),policy.isolated_network)?;
     command.current_dir(&workspace).env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LANG", "C").env("LC_ALL", "C")
@@ -316,7 +327,8 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool) -> io::Result<Command> {
+    if isolated_network{return Err(denied("Isolated terminal networking unavailable on macOS"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
     // process and descendants inherit Seatbelt. This is intentionally narrower
@@ -401,7 +413,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], project_writable:bool, isolated_network:bool) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with only the exact authorized project mounted at /workspace.
     // A private PID namespace contains descendants, and a private network
@@ -412,7 +424,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     // Do not allow setuid executables or file capabilities to grant new
     // privileges, including when a project contains its own executable.
     // A host that needs a privileged bubblewrap must fail closed instead.
-    add_seccomp_policy(&mut command, true)?;
+    add_seccomp_policy(&mut command, true,isolated_network)?;
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         if Path::new(path).exists() {
             command.args(["--ro-bind", path, path]);
@@ -443,11 +455,11 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 // and connect entirely (local socketpair remains useful for child IPC).
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn add_seccomp(command: &mut Command) -> io::Result<()> {
-    add_seccomp_policy(command,false)
+    add_seccomp_policy(command,false,false)
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn add_seccomp_policy(command: &mut Command, terminal:bool) -> io::Result<()> {
+fn add_seccomp_policy(command: &mut Command, terminal:bool,isolated_network:bool) -> io::Result<()> {
     use std::{io::{Seek, SeekFrom, Write}, os::fd::AsRawFd};
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
@@ -481,11 +493,29 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool) -> io::Result<()> {
         emit(0x35, 1, 0, 548);
         emit(RET, 0, 0, KILL);
     }
-    for syscall in [libc::SYS_socket, libc::SYS_connect, libc::SYS_io_uring_setup,
+    for syscall in [libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter, libc::SYS_io_uring_register, libc::SYS_keyctl,
         libc::SYS_add_key, libc::SYS_request_key, libc::SYS_bpf] {
         emit(JEQ, 0, 1, syscall as u32);
         emit(RET, 0, 0, EPERM);
+    }
+    if isolated_network {
+        // Only IPv4/IPv6 sockets in the private network namespace. Unix
+        // sockets (including pathname IPC on mounted directories), netlink,
+        // packet sockets and socketpair are forbidden. Deny socketpair so a
+        // Unix datagram descriptor cannot later be connected to host IPC.
+        emit(JEQ,0,5,libc::SYS_socket as u32);
+        emit(LD,0,0,16); // args[0], low word on supported little-endian ABIs
+        emit(JEQ,2,0,libc::AF_INET as u32);
+        emit(JEQ,1,0,libc::AF_INET6 as u32);
+        emit(RET,0,0,EPERM);
+        emit(LD,0,0,0); // restore syscall number
+        emit(JEQ,0,1,libc::SYS_socketpair as u32);
+        emit(RET,0,0,EPERM);
+    }else{
+        for syscall in [libc::SYS_socket,libc::SYS_connect]{
+            emit(JEQ,0,1,syscall as u32);emit(RET,0,0,EPERM);
+        }
     }
     if terminal {
         // Additional hard denials for native terminal descendants. The
@@ -530,6 +560,6 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:bool, _:bool) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
