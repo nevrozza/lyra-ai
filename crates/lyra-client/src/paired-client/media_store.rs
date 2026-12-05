@@ -547,6 +547,45 @@ mod tests{
         assert!(quality_request(&high).is_none());
     }
     #[test]
+    fn startup_cleanup_keeps_referenced_and_recent_originals_in_both_stores(){
+        let base=tempfile::tempdir().unwrap();
+        let legacy=crate::private_child(base.path(),"projects").unwrap();
+        let asset=store(base.path(),PROJECT,"image/png",PNG).unwrap();
+        let old=store(&legacy,PROJECT,"image/png",PNG).unwrap();
+        assert_eq!(asset,old);
+        // Same content in another project does not share retention.
+        let other=store(base.path(),OTHER,"image/png",PNG).unwrap();
+        let recent=prune_at_startup(base.path(),SystemTime::now(),|_|panic!("recent images need no history scan")).unwrap();
+        assert_eq!(recent,CleanupReport::default());
+        let later=SystemTime::now()+ORPHAN_GRACE+Duration::from_secs(60);
+        let refused=prune_at_startup(base.path(),later,|_|Err(invalid("Unreadable history")));
+        assert!(refused.is_err());
+        assert!(read_asset(base.path(),OTHER,other.id()).is_ok());
+        let kept=prune_at_startup(base.path(),later,|projects|{
+            assert_eq!(projects,&BTreeSet::from([PROJECT.into(),OTHER.into()]));
+            let mut refs=MediaReferences::new();
+            mark_assets(&mut refs,PROJECT,&[asset.clone()])?;
+            Ok(refs)
+        }).unwrap();
+        assert_eq!(kept.removed,1);
+        assert!(read_asset(base.path(),OTHER,other.id()).is_err());
+        assert!(read_asset_at(base.path(),PROJECT,asset.id()).is_ok());
+        assert!(read_asset_at(&legacy,PROJECT,asset.id()).is_ok());
+        // A missing primary copy can still be resolved for old Chat.
+        fs::remove_file(base.path().join("media").join(PROJECT).join(asset.id())).unwrap();
+        assert_eq!(read_asset(base.path(),PROJECT,asset.id()).unwrap().1,STANDARD.decode(PNG).unwrap());
+        let removed=prune_at_startup(base.path(),later,|_|Ok(MediaReferences::new())).unwrap();
+        assert_eq!(removed.removed,1);
+        assert!(read_asset(base.path(),PROJECT,asset.id()).is_err());
+    }
+    #[test]
+    fn corrupt_manifests_do_not_look_like_empty_references(){
+        let mut refs=MediaReferences::new();
+        assert!(mark_json_assets(&mut refs,PROJECT,Some(&json!([{"id":"invalid","mime_type":"image/png","byte_size":42}]))).is_err());
+        assert!(mark_json_assets(&mut refs,PROJECT,Some(&Value::Null)).is_err());
+        assert!(mark_json_assets(&mut refs,PROJECT,None).is_ok());
+    }
+    #[test]
     fn owner_asset_read_checks_scope_identity_and_integrity(){
         let base=tempfile::tempdir().unwrap();
         let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
