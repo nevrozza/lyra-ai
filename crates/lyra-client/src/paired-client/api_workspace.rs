@@ -166,7 +166,7 @@ struct ProjectTools<'a,'b>{
     workspace:&'a mut node::Workspace<'b>,review:bool,prepared:BTreeMap<String,String>,receipt:Option<Value>,mutations:BTreeSet<String>,native_closed:bool,group:Option<(Arc<task_queue::Queue>,String,String)>,
     image_scope:Option<(Arc<task_queue::Queue>,String,String)>,
 }
-fn validate_path(path:&str,root_allowed:bool)->bool{
+pub(super) fn validate_path(path:&str,root_allowed:bool)->bool{
     if root_allowed&&(path=="."||path.strip_suffix("/.").is_some_and(|id|id=="primary"||id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))){return true}
     !path.is_empty()&&path.len()<=1024&&!path.contains(['\\',':','\0','\r','\n'])&&
         path.split('/').all(|part|!part.is_empty()&&part!="."&&part!=".."&&!part.eq_ignore_ascii_case(".git"))&&

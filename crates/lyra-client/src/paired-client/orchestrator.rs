@@ -250,6 +250,7 @@ fn local_image_schema(list:&mut Value){
         if let Some(fields)=tool["inputSchema"]["properties"].as_object_mut(){
             // The internal model never needs to emit image bytes.
             fields.remove("images");
+            fields.remove("image_files");
             fields.insert("orchestrator_image_ids".into(),json!({"type":"array","maxItems":4,"minItems":1,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"},"description":"Explicit original image IDs attached by the owner in THIS orchestration chat. Mutually exclusive with image_refs. Worker can request quality via read_image_quality."}));
         }
     }
@@ -573,7 +574,7 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
         for call in &out.calls{
             if !ids.insert(call.id.clone()){return Err("Duplicate tool call ID; no replay".into())}
             let args:Value=serde_json::from_str(&call.arguments).map_err(|_|"Invalid MCP arguments")?;
-            if call.name=="send_chat_message"&&args.get("images").is_some(){return Err("Built-in orchestration must delegate saved image IDs, not raw image bytes".into())}
+            if call.name=="send_chat_message"&&(args.get("images").is_some()||args.get("image_files").is_some()){return Err("Built-in orchestration must delegate saved image IDs, not raw image bytes or project file paths".into())}
             batch.push((call,args));
         }
         if !out.text.is_empty(){transcript.push(Record::assistant(&out.text));}
