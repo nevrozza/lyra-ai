@@ -1,4 +1,5 @@
 import { useEffect,useRef,useState } from 'react';
+import {useDialogBackdrop} from './Dialog';
 import { useConnection,usePairing } from '../state/connections';
 export interface Toast {id:number;connected:boolean;name:string}
 export function ConnectionNotifications(){
@@ -34,6 +35,7 @@ export function ConnectionNotifications(){
 }
 export function DisconnectDialog({lost,title,retry}:{lost:boolean;title:string;retry():void}){
   const dialog=useRef<HTMLDialogElement>(null);
+  const backdrop=useDialogBackdrop(()=>dialog.current?.close());
   useEffect(()=>{
     const node=dialog.current;if(!node)return;
     // Only react to outage transitions. Dismissing the native dialog leaves
@@ -41,7 +43,7 @@ export function DisconnectDialog({lost,title,retry}:{lost:boolean;title:string;r
     if(lost&&!node.open)node.showModal();
     else if(!lost&&node.open)node.close();
   },[lost]);
-  return <dialog ref={dialog} className="lyra-disconnected-dialog" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail">
+  return <dialog ref={dialog} {...backdrop} className="lyra-disconnected-dialog" aria-labelledby="lyra-disconnected-title" aria-describedby="lyra-disconnected-detail">
       <div className="lyra-disconnected-body"><button type="button" className="device-toast-close lyra-disconnected-close unload" aria-label="Закрыть диалог" title="Закрыть" onClick={()=>dialog.current?.close()}>×</button><span className="lyra-disconnected-icon" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M2 2l20 20M5 8a12 12 0 0 1 17 2M2 10l1-1m4 5a8 8 0 0 1 7-2m3 2 1 1m-8 3a3 3 0 0 1 4 0M12 21h.01"/></svg></span>
       <h2 id="lyra-disconnected-title">{title}</h2>
       <p id="lyra-disconnected-detail" className="secondary">Проверь, что приложение запущено. Открытый чат сохранится.</p>
