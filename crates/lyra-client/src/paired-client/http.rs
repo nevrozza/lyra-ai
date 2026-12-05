@@ -82,6 +82,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/client-queue/abandon-api",post(abandon_api_assignment))
         .route("/local/api-connections",post(add_api_connection))
         .route("/local/api-connections/pi-context",post(set_api_pi_context))
+        .route("/local/api-connections/concurrency",post(set_api_concurrency))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
         .route("/local/api-chat",post(api_chat))
@@ -179,7 +180,7 @@ fn execution_nodes(state: &StateData) -> Value {
     let pi_ready=super::client_runtime::selected(&crate::data_directory()).is_ok();
     for row in nodes.as_array_mut().into_iter().flatten(){
         let id=row["id"].as_str().unwrap_or_default();
-        let reservation=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
+        let reservation=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
         let compute=all_controllers(state).find(|c|c.view.borrow().node_id.as_deref()==Some(id))
             .and_then(|c|c.ready_handle()).and_then(|h|h.compute_status());
         let busy=compute.as_ref().and_then(|s|s["busy"].as_bool());
@@ -203,6 +204,10 @@ fn execution_nodes(state: &StateData) -> Value {
         row["schedule"]["compute_busy"]=json!(busy);
         row["schedule"]["active_compute_tasks"]=json!(compute.as_ref().and_then(|s|s["active_tasks"].as_u64()));
         row["schedule"]["available_now"]=json!(row["execution_enabled"]==true&&row["schedule"]["reserved"]==false&&row["schedule"]["queued"]==0&&!text_active&&busy==Some(false)&&row["schedule"]["active_compute_tasks"]==0);
+        // Engine capacity may exceed the single-stream paired Client link.
+        row["schedule"]["max_slots"]=json!(1);
+        row["schedule"]["active_slots"]=json!(usize::from(text_active||busy==Some(true)||row["schedule"]["reserved"]==true));
+        row["schedule"]["free_slots"]=json!(usize::from(row["schedule"]["available_now"]==true));
     }
     let (projects,_)=state.projects.view();
     let gate=node_access::status().is_ok_and(|gate|!gate.blocked);
@@ -215,15 +220,17 @@ fn execution_nodes(state: &StateData) -> Value {
         let busy=api["chat_active"]==true||api["assignment_active"]==true||api["probing"]==true;
         let uses_pi=true;
         let enabled=gate&&ready&&!project_ids.is_empty()&&pi_ready;
-        let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
+        let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
         schedule["api_busy"]=json!(busy);
-        schedule["available_now"]=json!(enabled&&!busy&&schedule["reserved"]==false&&schedule["queued"]==0);
+        for key in ["max_slots","active_slots","free_slots"]{schedule[key]=api[key].clone();}
+        if schedule["unresolved"].as_u64().unwrap_or(0)>0{schedule["free_slots"]=json!(0);}
+        schedule["available_now"]=json!(enabled&&schedule["free_slots"].as_u64().unwrap_or(0)>0&&schedule["queued"]==0);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"api","name":api["name"],"protocol":api["protocol"],
             "status":if ready{"ready"}else{"unverified"},"execution_enabled":enabled,
             "inspection_available":true,"providers":[api["protocol"]],"workspace_mode":"guarded_api",
             "models":api["models"],"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],
-            "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
+            "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":api["max_slots"]},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
     }
@@ -237,16 +244,18 @@ fn execution_nodes(state: &StateData) -> Value {
         let work_projects=projects.as_array().into_iter().flatten().filter(|p|p["enabled"]==true&&p["issue"].is_null()&&p["webui_work_grant"]==id&&p["api_grants"].as_array().is_some_and(|g|g.iter().any(|v|v==id)))
             .filter_map(|p|p["id"].as_str()).collect::<Vec<_>>();
         let work_enabled=gate&&ready&&pi_ready&&!work_projects.is_empty()&&webui["work_models"].as_array().is_some_and(|m|!m.is_empty());
-        let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null}));
+        let mut schedule=reservations.get(id).cloned().unwrap_or_else(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
         schedule["api_busy"]=webui["busy"].clone();
-        schedule["available_now"]=json!(work_enabled&&webui["busy"]==false&&schedule["reserved"]==false&&schedule["queued"]==0);
-        schedule["text_available_now"]=json!(enabled&&webui["busy"]==false);
+        for key in ["max_slots","active_slots","free_slots"]{schedule[key]=webui[key].clone();}
+        if schedule["unresolved"].as_u64().unwrap_or(0)>0{schedule["free_slots"]=json!(0);}
+        schedule["available_now"]=json!(work_enabled&&schedule["free_slots"].as_u64().unwrap_or(0)>0&&schedule["queued"]==0);
+        schedule["text_available_now"]=json!(enabled&&webui["free_slots"].as_u64().unwrap_or(0)>0);
         nodes.as_array_mut().expect("node catalog").push(json!({
             "id":id,"kind":"webui","name":"Open WebUI","endpoint":webui["origin"],"status":if ready{"ready"}else{"unverified"},
             "execution_enabled":work_enabled,"chat_enabled":enabled,"text_stream":pi_ready,"inspection_available":true,"client_pi":true,"runtime_ready":pi_ready,"pi_context_tokens":webui["pi_context_tokens"],"model_context_tokens":webui["model_context_tokens"],"model_context_overrides":webui["model_context_overrides"],
             "providers":["open_webui"],"workspace_mode":"guarded_api","models":webui["work_models"],"chat_models":webui["models"],"project_ids":work_projects,"chat_project_ids":project_ids,
             "schedule":schedule,
-            "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":1},
+            "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":webui["max_slots"]},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
     }
@@ -394,7 +403,7 @@ async fn set_api_project_grant(State(state):State<Shared>,Json(input):Json<ApiPr
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
-enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},DiagnoseAll{mode:super::webui_session::ProbeMode},StopDiagnostic,SetModelContext{model:String,tokens:Option<u32>}}
+enum WebuiAction{Start{origin:String},Cancel,Probe,Revoke,Forget,Diagnose{model:String,mode:super::webui_session::ProbeMode},DiagnoseAll{mode:super::webui_session::ProbeMode},StopDiagnostic,SetModelContext{model:String,tokens:Option<u32>},SetConcurrency{max_slots:usize}}
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum WebuiChat{Read,Start{model:String,prompt:String,request_id:String},Stop{request_id:String},Clear}
@@ -426,10 +435,18 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
         WebuiAction::DiagnoseAll{mode}=>state.webui_session.diagnose_all(mode),
         WebuiAction::StopDiagnostic=>state.webui_session.stop_diagnostic(),
         WebuiAction::SetModelContext{model,tokens}=>state.webui_session.set_model_context(&model,tokens),
+        WebuiAction::SetConcurrency{max_slots}=>state.webui_session.set_max_slots(max_slots),
     }.map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiConcurrency{id:String,max_slots:usize}
+async fn set_api_concurrency(State(state):State<Shared>,Json(input):Json<ApiConcurrency>)->Result<StatusCode,ApiError>{
+    state.api_catalog.set_max_slots(&input.id,input.max_slots).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApiPiContext{id:String,tokens:u32}
@@ -999,7 +1016,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         let mut instructions = String::from(lyra_protocol::orchestrator_skill::INSTRUCTIONS);
         instructions.push_str(&format!("\nCurrent Lyra skill revision: {}. If your installed revision is stale, use the current MCP guide and suggest setup_orc to update the installation.",lyra_protocol::orchestrator_skill::revision()));
         instructions.push_str("\nCLIENT_HUB: Client owns projects, groups, chats, messages and grants. list_projects and list_execution_nodes work offline. Use inspect with exact node_id. API inspection reports discovered models, not GPU or Auto evidence. Use relative paths and guarded workspace tools. Native checks require owner permission; denied or uncertain operations must not be replayed.");
-        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to distinct eligible nodes and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. New projects default to access for already configured nodes; existing grants remain unchanged. Check actual saved project grants, never assume that pairing or registration grants a particular node. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, establish actual project-file and tool effects through authorized MCP evidence and targeted project inspection before using resolve_chat_message; if evidence is missing, leave it unresolved and ask the owner. Never inspect Lyra internal files or its UI directly; project verification with filesystem, terminal or browser is permitted. Never replay the original message. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
+        instructions.push_str("\nThe orchestrator owns cross-node scheduling: inspect project policy, live node schedule and model evidence; explicitly assign independent branches to eligible nodes with free slots (including multiple workers on one API/WebUI node) and create one Client chat group with parallel:true and real after dependencies between its initial messages. A ready connection is not necessarily idle. Client enforces admission, FIFO and file safety; it never chooses a substitute model or node.\nPaired workflow: register_project registers the exact current user-authorized project directory on Client. Use register_project with create:true to create a missing project directory without a separate approval (existing parent required). Existing unregistered folders require owner approval. New projects default to access for already configured nodes; existing grants remain unchanged. Check actual saved project grants, never assume that pairing or registration grants a particular node. Use create_chat_group with stable client_project_id and group_id, and project_ids on execution_nodes. Read and await groups or messages using their original conversation IDs. Continue a chat with send_chat_message. Never send project work to Compute directly. If a local execution is uncertain, establish actual project-file and tool effects through authorized MCP evidence and targeted project inspection before using resolve_chat_message; if evidence is missing, leave it unresolved and ask the owner. Never inspect Lyra internal files or its UI directly; project verification with filesystem, terminal or browser is permitted. Never replay the original message. Do not retry denied or unavailable access without owner authorization. Read project node_duties as optional routing guidance, not permissions. Open WebUI Work requires its project Work grant and a verified exact model. Client owns Pi, skills, MCP and conversation groups; Compute provides inference. Use explicit review/fix dependencies, no host retry or reconcile tools. Read the local orchestrator guide for the exact workflow.");
         instructions
     }) {
         if message["method"] == "tools/list" {
@@ -1016,7 +1033,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 tools.push(lyra_protocol::orchestrator_skill::setup_tool());
                 tools.extend(conversation_tools());
                 tools.push(registration_tool());
-                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and one active request; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and configured request slots; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
         return Json(reply).into_response();
@@ -1084,7 +1101,7 @@ fn conversation_tools()->Vec<Value>{
     let mut group_create=group.clone();
     group_create["properties"]["name"]=string.clone();
     group_create["properties"]["context"]=json!({"type":"string","maxLength":8192,"description":"Initial shared CONTEXT.md, committed before first messages run. Only used when creating a new group; retries never overwrite updated notes."});
-    group_create["properties"]["parallel"]=json!({"type":"boolean","default":false,"description":"Only independent chats on distinct nodes, when project parallel_allowed is true."});
+    group_create["properties"]["parallel"]=json!({"type":"boolean","default":false,"description":"Only independent chats within eligible node capacity, when project parallel_allowed is true."});
     group_create["properties"]["chats"]=json!({"type":"array","minItems":0,"maxItems":16,"items":{"type":"object","properties":{"key":string,"node_id":string,"name":string,"model":string,"message":string,"after":{"type":"array","items":string},"model_reason":string,"role":{"enum":["implement","fix","review"]},"thinking":thinking.clone()},"required":["key","node_id","name","model","message"],"additionalProperties":false}});
     group_create["required"].as_array_mut().unwrap().push(json!("name"));
     let mut chat=project.clone();chat["properties"]["chat_id"]=string.clone();
@@ -1459,7 +1476,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                     if projects.is_empty(){continue}
                     let Some(reservation)=state.api_catalog.reserve(node) else{continue};
                     if super::client_runtime::selected(&crate::data_directory()).is_err(){continue}
-                    if let Some(work)=state.queue.claim_api(node,&projects,&reservation.models,|project,shared|
+                    if let Some(work)=state.queue.claim_api_slots(node,&projects,&reservation.models,reservation.max_slots,|project,shared|
                         super::workspace_locks::project_lease(project,shared).is_ok())?{
                         workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Api(reservation),work));
                     }
@@ -1470,7 +1487,7 @@ pub(super) async fn run_queue(state:Shared)->std::io::Result<()>{
                         .filter_map(|p|p["id"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
                     if !projects.is_empty()&&super::client_runtime::selected(&crate::data_directory()).is_ok(){
                         if let Some(reservation)=state.webui_session.reserve_work(node){
-                            if let Some(work)=state.queue.claim_api(node,&projects,&reservation.work_models,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
+                            if let Some(work)=state.queue.claim_api_slots(node,&projects,&reservation.work_models,reservation.max_slots,|project,shared|super::workspace_locks::project_lease(project,shared).is_ok())?{
                                 workers.spawn(executor::execute_api(state.queue.clone(),state.projects.clone(),executor::ExternalReservation::Webui(Arc::new(reservation)),work));
                             }
                         }
