@@ -273,11 +273,13 @@ fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<St
         mappings.insert(source.clone(),ids);
     }
     let ids=state.projects.import_portable(projects)?;
-    let mut results=vec![json!({"section":"projects","ok":true,"count":ids.len()})];
+    let project_mappings=selected.iter().zip(&ids).map(|(source,target)|json!({"source_id":source,"project_id":target})).collect::<Vec<_>>();
+    let mut results=vec![json!({"section":"projects","ok":true,"count":ids.len(),"project_mappings":project_mappings})];
     let base=crate::data_directory();
     for (source,target) in selected.into_iter().zip(ids){
         let Some(entry)=history.remove(&source)else{continue};
         let chat_ids=mappings.remove(&source).expect("validated history mapping");
+        let group_ids=entry.work.group_ids();
         let result=(||->io::Result<()>{
             media_store::import_portable(&base,&target,entry.work_images)?;
             media_store::import_portable(&base.join("projects"),&target,entry.chat_images)?;
@@ -293,7 +295,7 @@ fn restore_projects(state:&StateData,projects:Vec<ProjectImport>,selected:Vec<St
             Ok(())
         })();
         results.push(match result{
-            Ok(())=>json!({"section":"history","project_id":target,"source_id":source,"ok":true}),
+            Ok(())=>json!({"section":"history","project_id":target,"source_id":source,"ok":true,"group_ids":group_ids}),
             Err(e)=>json!({"section":"history","project_id":target,"source_id":source,"ok":false,"error":format!("Проект создан, история не восстановлена: {e}. Удали новый проект перед повторным импортом.")}),
         });
     }
