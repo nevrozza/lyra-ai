@@ -10,7 +10,7 @@ export function ConcurrencySettings({max,active,free,cooldown,disabled,onSave}:{
    <div className="client-model-context-controls"><label>Лимит<select value={selected} disabled={disabled} onChange={e=>setDraft(Number(e.target.value))}>{Array.from({length:8},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select></label><button className="unload" disabled={disabled||selected===max} onClick={async()=>{if((await onSave(selected)).ok)setDraft(undefined);}}>Сохранить</button></div>
    {!!cooldown&&<p className="settings-feedback">HTTP 429 · новые запуски приостановлены на {cooldown} с.</p>}
    <meter min={0} max={max} value={Math.min(max,active)} aria-label="Занятые слоты"/>
-   <p className="secondary">Общий лимит Chat и Work. Можно одновременно запускать одну модель в нескольких независимых чатах. Учитывай ограничения провайдера; при ошибках снизь лимит. Изменение доступно после завершения активных запросов.</p>
+   <p className="secondary">Общий лимит Chat и Work. В независимых чатах можно одновременно запускать как разные модели, так и несколько экземпляров одной модели. Учитывай ограничения провайдера; при ошибках снизь лимит. Изменение доступно после завершения активных запросов.</p>
   </div>
  </details>;
 }
