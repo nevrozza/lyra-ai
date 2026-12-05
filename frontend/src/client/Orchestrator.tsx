@@ -30,7 +30,7 @@ export function ClientOrchestrator({status,visible}:{status?:Status;visible:bool
  return <details className="panel" open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
   <summary><strong>Оркестратор Lyra</strong>{session?.running?' · выполняется':''}</summary>
   {open&&<div className="settings-info">
-   <p className="secondary">Вместо Codex: модель использует скилл Lyra и MCP, делегирует работу в обычные чаты проекта. Слот освобождается на время ожидания воркеров.</p>
+   <p className="secondary">Вместо Codex: модель использует скилл Lyra и MCP, делегирует работу в обычные чаты проекта. При нескольких слотах один резервируется для оркестратора, остальные доступны воркерам. При одном слоте он освобождается на время ожидания.</p>
    <label>Проект <select value={project} disabled={pending} onChange={e=>{setSession(undefined);setError('');setProject(e.target.value);}}><option value="">Выбери проект</option>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
    <label>Нода <select value={node} disabled={locked||pending} onChange={e=>{setNode(e.target.value);setModel(nodes.find(n=>n.id===e.target.value)?.models[0]??'');}}><option value="">Выбери ноду</option>{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
    <label>Модель <select value={model} disabled={locked||pending} onChange={e=>setModel(e.target.value)}><option value="">Выбери модель</option>{selectedNode?.models.map(m=><option key={m} value={m}>{m}</option>)}</select></label>
