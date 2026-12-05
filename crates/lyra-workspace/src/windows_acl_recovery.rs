@@ -1228,14 +1228,19 @@ fn windows_appcontainer_foundation_combined_multi_root_recovery(){
     assert!(result.status.success());
     let csv=String::from_utf8_lossy(&result.stdout);
     let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
-    for dir in [&first,&second,&nested]{fixture_protect(dir,user).unwrap();}
+    // Protect descendants before their parents, as in the existing strict
+    // tree fixture. Removing a parent's inheritable ACEs first can revoke
+    // the host's inherited access to children before they are prepared.
     let paths=paths.map(|p|p.canonicalize().unwrap());
     let roots=[first.canonicalize().unwrap(),second.canonicalize().unwrap()];
     let medium=label_fixture_sddl("S:(ML;;NW;;;ME)").unwrap();
     let low=label_fixture_sddl("S:(ML;;NW;;;LW)").unwrap();
     for p in &paths{
-        fixture_protect(p,user).unwrap();
+        fixture_protect(p,user).unwrap_or_else(|e|panic!("Prepare protected fixture file {p:?}: {e}"));
         write_label_fixture(&open_label_fixture(p).unwrap(),&medium).unwrap();
+    }
+    for dir in [&nested,&first,&second]{
+        fixture_protect(dir,user).unwrap_or_else(|e|panic!("Prepare protected fixture directory {dir:?}: {e}"));
     }
     let before=tree_snapshot(&roots,&journal,false).unwrap();
     let outside_before=fixture_object_snapshot(&other).unwrap();
