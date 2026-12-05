@@ -66,7 +66,7 @@ export function McpServerForm({server,name,disabled,save,cancel,review}:{server:
     <p className="secondary">MCP действует вне файловой песочницы проекта. Разрешай автоматические вызовы только доверенным серверам.</p>
     <label>Вызовов на Work<input type="number" min={1} max={512} value={fields.maxCalls??''} placeholder="64" disabled={busy} onChange={event=>patch('maxCalls',event.target.value)}/></label>
     <label>Аргументы (КиБ)<input type="number" min={1} max={16} value={fields.maxArgsKib??''} placeholder="8" disabled={busy} onChange={event=>patch('maxArgsKib',event.target.value)}/></label>
-    <label>Результат (КиБ)<input type="number" min={1} max={768} value={fields.maxResultKib??''} placeholder="256" disabled={busy} onChange={event=>patch('maxResultKib',event.target.value)}/></label>
+    <label>Результат (КиБ)<input type="number" min={1} max={1536} value={fields.maxResultKib??''} placeholder="1024" disabled={busy} onChange={event=>patch('maxResultKib',event.target.value)}/></label>
     <label>Доступность инструментов<select value={fields.exposure} disabled={busy} onChange={event=>patch('exposure',event.target.value as Exposure)}><option value="direct">Открыты</option><option value="hidden">Скрыты</option></select></label>
     <Rows label="Исключения для инструментов" kind="tools" rows={tools} disabled={busy} change={setTools} add={()=>add(setTools,'direct')}/>
     {error&&<p className="settings-feedback" role="alert" data-error="true">{error}</p>}
