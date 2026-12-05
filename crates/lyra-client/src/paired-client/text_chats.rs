@@ -340,6 +340,32 @@ mod tests{
     fn input(id:&str,node:char,model:&str,prompt:&str)->ChatSend{
         ChatSend{project_id:"a".repeat(32),chat_id:"b".repeat(32),request_id:id.into(),node_id:format!("api:{}",node.to_string().repeat(32)),model:model.into(),prompt:prompt.into(),thinking:None}
     }
+    #[test]fn chat_image_receipts_preserve_originals_scope_and_quality(){
+        let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
+        let p="a".repeat(32);let id="b".repeat(32);let other="d".repeat(32);
+        c.create(&p,&id,"Conversation").unwrap();c.create(&p,&other,"Other").unwrap();
+        let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        let images:Vec<UserImage>=serde_json::from_value(json!([{"mime_type":"image/png","data":png}])).unwrap();
+        let assets=media_store::attachment_manifest(&images).unwrap();
+        let asset=assets[0].id();
+        let (initial,run)=c.begin_with_images(input("one",'c',"first","Inspect"),None,&images,Some(ChatImageQuality::High)).unwrap();
+        assert_eq!(initial["turns"][0]["image_quality"],"high");
+        assert_eq!(initial["turns"][0]["image_attachments"][0]["id"],asset);
+        assert!(!initial.to_string().contains(png));
+        assert_eq!(run.as_ref().unwrap().image_quality,Some(ChatImageQuality::High));
+        assert!(c.existing_images(&input("one",'c',"first","Inspect"),&assets,Some(ChatImageQuality::High)).unwrap().is_some());
+        assert!(c.existing_images(&input("one",'c',"first","Inspect"),&assets,Some(ChatImageQuality::Original)).is_err());
+        assert!(c.existing(&input("one",'c',"first","Inspect")).is_err());
+        assert_eq!(c.read_chat_image(&p,&id,"one",asset).unwrap().0,"image/png");
+        assert!(c.read_chat_image(&p,&other,"one",asset).is_err());
+        assert!(c.read_chat_image(&p,&id,"other",asset).is_err());
+        c.finish(&run.unwrap(),Err(invalid("test complete")),false).unwrap();
+        drop(c);
+        let c=Chats::open(dir.path()).unwrap();
+        assert!(c.read_chat_image(&p,&id,"one",asset).is_ok());
+        c.delete_history(&p,&BTreeSet::from([id.clone()]),false).unwrap();
+        assert!(c.read_chat_image(&p,&id,"one",asset).is_err());
+    }
     #[test]fn deleting_history_requires_settled_text_generation(){
         let dir=tempfile::tempdir().unwrap();let c=Chats::open(dir.path()).unwrap();
         let p="a".repeat(32);let id="b".repeat(32);
