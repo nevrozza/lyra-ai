@@ -1536,6 +1536,35 @@ mod tests{
         assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
         assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
     }
+    #[test]fn worker_image_catalog_only_sees_current_and_earlier_same_chat_turns(){
+        let dir=tempfile::tempdir().unwrap();
+        let p="a".repeat(32);let chat="b".repeat(32);let other="d".repeat(32);let node=format!("api:{}","c".repeat(32));
+        let q=Queue::open(dir.path()).unwrap();
+        q.create_chat(&p,&chat,"Image chat").unwrap();
+        q.create_chat(&p,&other,"Other chat").unwrap();
+        let send=|chat:&str,request:&str|ChatSend{project_id:p.clone(),chat_id:chat.into(),request_id:request.into(),node_id:node.clone(),model:"test".into(),prompt:"Inspect image".into(),thinking:None};
+        let granted=BTreeSet::from([p.clone()]);
+        let image="a".repeat(64);let foreign="b".repeat(64);
+        q.send_chat(send(&chat,"first"),Ok(())).unwrap();
+        let first=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        let rows=|id:&str|vec![json!({"id":"frame","kind":"tool","name":"call_mcp_tool","phase":"returned","status":"ok","image_assets":[{"id":id,"mime_type":"image/png","byte_size":42}]})];
+        q.publish_work_preview(&first.id,&node,"","",&[],&rows(&image),None,None);
+        assert_eq!(q.worker_image_catalog(&p,&first.id,None).unwrap()[0]["image_id"],image);
+        q.record_cancelled(&first.id,&node).unwrap();q.clear_progress(&first.id);
+        q.send_chat(send(&other,"sibling"),Ok(())).unwrap();
+        let sibling=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        q.publish_work_preview(&sibling.id,&node,"","",&[],&rows(&foreign),None,None);
+        assert!(q.worker_image_catalog(&p,&sibling.id,Some(&image)).unwrap().is_empty());
+        q.record_cancelled(&sibling.id,&node).unwrap();q.clear_progress(&sibling.id);
+        q.send_chat(send(&chat,"second"),Ok(())).unwrap();
+        let second=q.claim_api(&node,&granted,&["test".into()],|_,_|true).unwrap().unwrap();
+        let catalog=q.worker_image_catalog(&p,&second.id,None).unwrap();
+        assert_eq!(catalog.len(),1);
+        assert_eq!(catalog[0]["image_id"],image);
+        assert_eq!(catalog[0]["current_task"],false);
+        assert!(q.worker_image_catalog(&p,&second.id,Some(&foreign)).unwrap().is_empty());
+        assert!(q.worker_image_catalog(&p,&first.id,None).is_err());
+    }
     #[test]fn work_image_reference_is_scoped_to_live_and_saved_task(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
         let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
