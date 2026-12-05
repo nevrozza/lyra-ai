@@ -12,7 +12,7 @@ import {TreeIcon} from '../components/ProjectTreeIcon';
 import {orchestratorPhase,toolLabel,toolStatus} from './orchestrator-labels';
 import './orchestrator.css';
 
-type Turn={id:string;prompt:string;status:string;text:string;phase?:string|null;error?:string;activity:{name:string;status:string}[]};
+type Turn={id:string;node_id?:string;model?:string;prompt:string;status:string;text:string;phase?:string|null;error?:string;activity:{name:string;status:string}[]};
 type Session={node_id:string;model:string;running:boolean;stopping:boolean;turns:Turn[]};
 const endpoint='/local/orchestrator';
 type ChatRow={id:string;title:string;model:string;updated_at:number;running:boolean;status?:string};
@@ -49,9 +49,12 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
  const targets=projectTargets(status,project,'work').filter(n=>n.kind!=='compute');
  const unavailable=externalTargetReasons(status,project,'work');
  const [choice,setChoice]=useState<{node:string;model:string}>();
- const target=targets.find(n=>choice!=null&&n.id===choice.node&&n.models.includes(choice.model))??targets[0];
- const node=locked?session!.node_id:target?.id??'';
- const model=locked?session!.model:target?(choice!=null&&target.id===choice.node&&target.models.includes(choice.model)?choice.model:target.models[0]):'';
+ // An explicit choice wins only while idle. Keep a missing previous
+ // model visible as unavailable; never silently send to another provider.
+ const last=locked?{node:session!.node_id,model:session!.model}:undefined;
+ const selectedModel=running?last:choice??last;
+ const node=selectedModel?.node??targets[0]?.id??'';
+ const model=selectedModel?.model??targets[0]?.models[0]??'';
  const nodeLabel=targets.find(n=>n.id===node)?.name??status?.execution_nodes?.find(n=>n.id===node)?.name??node;
  const schedule=status?.execution_nodes?.find(n=>n.id===node)?.schedule;
  const [error,setError]=useState(''),[pending,setPending]=useState(false);
@@ -73,7 +76,7 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
   try{
    const next=await clientRequest<Session>(endpoint,{...action,project_id:project,chat_id:chat});
    clientQueries.setQueryData(key(project,chat),next);
-   if(action.action==='start'){setDraft('');request.current=undefined;bottom();}
+   if(action.action==='start'){setDraft('');request.current=undefined;setChoice(undefined);bottom();}
    if(action.action==='clear'){request.current=undefined;setChoice(undefined);setDraft('');onDeleted();}
   }catch(e){setError(e instanceof Error?e.message:String(e));}
   finally{busy.current=false;setPending(false);void clientQueries.invalidateQueries({queryKey:key(project,chat),exact:true});void clientQueries.invalidateQueries({queryKey:listKey(project),exact:true});}
@@ -93,7 +96,7 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
   const r=request.current;
   if(r&&session?.turns.some(t=>t.id===r.id)){
    if(draft===r.prompt)setDraft('');
-   request.current=undefined;setError('');
+   request.current=undefined;setChoice(undefined);setError('');
   }
  },[session,draft,setDraft]);
  return <section className="orc-chat react-chat" aria-label="Диалог оркестратора">
@@ -106,7 +109,7 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
     {session&&!session.turns.length&&<Welcome project={selected?.name??'проекте'} onChoose={edit}/>}
     {session?.turns.map(t=><div className="orc-turn" key={t.id}>
      <HistoryMessage id={t.id+':user'} message={{role:'user',text:t.prompt}}/>
-     <div className="orc-answer"><div className="orc-answer-head"><span className="orc-mini-mark" aria-hidden="true">✦</span><strong>Lyra</strong><small>{modelLabel(session.model)}</small></div>
+     <div className="orc-answer"><div className="orc-answer-head"><span className="orc-mini-mark" aria-hidden="true">✦</span><strong>Lyra</strong><small>{modelLabel(t.model??session.model)}</small></div>
       <ToolActivity turn={t}/>
       {t.text&&<HistoryMessage id={t.id+':assistant'} message={{role:'assistant',text:t.text}}/>}
       {t.status==='running'&&<div className="orc-live" role="status"><span className="orc-pulse"/>{t.phase==='mcp'&&!session.stopping?toolLabel(t.activity.at(-1)?.name??'MCP'):orchestratorPhase(t.phase,session.stopping)}</div>}
@@ -120,11 +123,11 @@ function ProjectConversation({status,project,chat,visible,draft,setDraft,onProje
   <div className="orc-bottom">
    {query.isError&&<div className="orc-notice" data-error="true" role="alert">Не удалось обновить диалог. <button type="button" onClick={()=>void query.refetch()}>Повторить</button></div>}
    {error&&<div className="orc-notice" data-error="true" role="alert">{error}</div>}
-   {!running&&!eligible&&session&&!query.isError&&<div className="orc-notice">{locked?'Выбранная модель сейчас недоступна. Создай новый чат, чтобы выбрать другую модель.':'Нет доступных API / Open WebUI моделей с разрешением на Work.'} <button type="button" onClick={onNodes}>Ноды</button></div>}
+   {!running&&!eligible&&session&&!query.isError&&<div className="orc-notice">{locked?'Выбранная модель сейчас недоступна. Выбери другую модель в поле ввода — история сохранится.':'Нет доступных API / Open WebUI моделей с разрешением на Work.'} <button type="button" onClick={onNodes}>Ноды</button></div>}
    <form className="react-composer" onSubmit={e=>{e.preventDefault();send();}}>
     {running?<ActiveChatInput disabled={pending||session?.stopping||query.isError} stopLabel="Остановить оркестратора" onStop={()=>void act({action:'stop'})}><span className="orc-pulse"/><span>{liveLabel}</span></ActiveChatInput>:
       <ChatInputBox value={draft} maxLength={16000} disabled={pending||!session||query.isError} placeholder="Поставь задачу оркестратору…" onChange={edit} onSend={send} showSend canSend={canSend} controls={
-       locked?<span className="orc-locked-model" title={model}>{modelLabel(model)}</span>:<ClientModelPicker targets={targets} unavailable={unavailable} nodeId={node} model={model} disabled={pending||query.isError} onChange={(n,m)=>{setChoice({node:n,model:m});request.current=undefined;}} onSettings={onProjects}/>
+       <ClientModelPicker targets={targets} unavailable={unavailable} nodeId={node} model={model} disabled={pending||query.isError} onChange={(n,m)=>{setChoice({node:n,model:m});}} onSettings={onProjects}/>
       }/>}
     <div className="orc-composer-meta"><span>{schedule?.max_slots!=null? <><span className="orc-slot-icon" aria-hidden="true">{Array.from({length:Math.min(8,schedule.max_slots)},(_,i)=><i key={i} data-used={i<(schedule.active_slots??0)}/>)}</span>{schedule.free_slots??0} из {schedule.max_slots} слотов свободно</>: 'Lyra · MCP'}</span><span>{running?'Воркеры остаются в чатах проекта':'Enter — отправить · Shift+Enter — новая строка'}</span></div>
    </form>
