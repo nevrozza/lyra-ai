@@ -76,6 +76,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/project-chat",post(project_chat))
         .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/terminal-log",post(terminal_log))
+        .route("/local/work-image",post(work_image))
         .route("/local/model-thinking",post(model_thinking_options))
         .route("/local/node-duties", post(set_node_duties))
         .route("/local/worker-grant",post(set_worker_grant))
@@ -123,7 +124,15 @@ async fn local_only(State(state): State<Shared>, request: Request, next: Next) -
         return owner_http::protect(axum::response::Redirect::temporary(&target).into_response());
     }
     match state.owner.check(&request, Some(state.local_mcp.token())) {
-        Ok(()) => owner_http::protect(next.run(request).await),
+        Ok(()) => {
+            let client_page=request.method()==axum::http::Method::GET&&request.uri().path()=="/";
+            let mut response=owner_http::protect(next.run(request).await);
+            // Only locally created blob URLs are allowed for visual previews.
+            // No remote images, data URLs, scripts, or extra network origins.
+            if client_page{response.headers_mut().insert(axum::http::header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));}
+            response
+        },
         Err(status) => owner_http::rejection(status),
     }
 }
@@ -736,6 +745,22 @@ struct TerminalLogInput{task_id:String,archive_id:String,stream:String,offset:u6
 async fn terminal_log(State(state):State<Shared>,Json(input):Json<TerminalLogInput>)->Result<Json<Value>,ApiError>{
     let stream=match input.stream.as_str(){"stdout"=>lyra_workspace::terminal::Stream::Stdout,"stderr"=>lyra_workspace::terminal::Stream::Stderr,_=>return Err(failed("Invalid terminal stream"))};
     tokio::task::spawn_blocking(move||state.queue.read_terminal_archive(&input.task_id,&input.archive_id,stream,input.offset)).await.map_err(failed)?.map(Json).map_err(failed)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkImageInput{project_id:String,task_id:String,image_id:String}
+async fn work_image(State(state):State<Shared>,Json(input):Json<WorkImageInput>)->Result<Response,ApiError>{
+    let (local,_)=state.projects.view();
+    if !local.as_array().into_iter().flatten().any(|p|p["id"].as_str()==Some(input.project_id.as_str())){
+        return Err((StatusCode::NOT_FOUND,"Unknown local project".into()))
+    }
+    let (media,bytes)=tokio::task::spawn_blocking(move||state.queue.read_work_image(&input.project_id,&input.task_id,&input.image_id))
+        .await.map_err(failed)?.map_err(|_|(StatusCode::NOT_FOUND,"Work image unavailable".into()))?;
+    // Binary, not an inline navigable image document. Only the authenticated
+    // Client UI can fetch it and create an image-only blob for the decoder.
+    Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
+        (axum::http::header::CONTENT_DISPOSITION,"attachment"),
+        (axum::http::HeaderName::from_static("x-lyra-image-type"),media)],bytes).into_response())
 }
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
