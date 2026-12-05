@@ -368,7 +368,7 @@ impl ProjectTools<'_,'_>{
                 Err(error) if name=="list_mcp_tools"=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
                 Err(error)=>return Err(error),
             };
-            if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{800*1024}{
+            if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024+64*1024}{
                 if name=="list_mcp_tools"{return Ok(json!({"ok":false,"message":"MCP catalog exceeds tool budget","mutation_applied":false}))}
                 return Err(invalid("MCP result exceeds tool budget; do not replay"))
             }
