@@ -191,7 +191,7 @@ fn preview_row(id:&str,name:&str,args:&Value)->Value{
         row["preview"]=json!(preview);row["preview_truncated"]=json!(clipped);row["argument_bytes"]=json!(raw.len());
         row["target"]=json!(preview_text(args["path"].as_str().unwrap_or_default(),1024).0);
     }else if name=="read_image_quality"{
-        row["target"]=json!(args["quality"].as_str().filter(|s|matches!(*s,"preview"|"high"|"original")).unwrap_or_default());
+        row["target"]=json!(if args["region"].is_object(){"original · область"}else{args["quality"].as_str().filter(|s|matches!(*s,"preview"|"high"|"original")).unwrap_or_default()});
     }else if name=="load_skill"{
         row["target"]=json!(skill_target(args).unwrap_or_default());
     }
@@ -762,7 +762,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     }else if name=="read_image_quality"{
                         let mut arguments=args.clone();
                         if let Some(fields)=arguments.as_object_mut(){fields.remove("tool");fields.remove("tool_call_id");}
-                        match media_store::quality_request(&arguments){
+                        let mut visual=match media_store::quality_request(&arguments){
                             Some((asset,quality)) if image_ids.contains(asset)=>{
                                 match crate::CLIENT_DATA.get().and_then(|base|media_store::quality_result(base,spec.project,asset,quality).ok()){
                                     Some(value)=>value,
@@ -770,8 +770,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                                 }
                             },
                             Some(_)=>tools(&event)?,
-                            _=>json!({"ok":false,"error":"Use an exact saved image ID and quality preview, high or original."}),
-                        }
+                            _=>json!({"ok":false,"error":"Use an exact saved image ID, valid quality and optionally an original pixel region."}),
+                        };
+                        media_store::attach_image_region(&arguments,&mut visual);
+                        visual
                     }else{tools(&event)?};
                     let execution_ms=executing_since.elapsed().as_millis();
                     // A returned guarded file success or an explicit no-write
