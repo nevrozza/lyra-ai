@@ -601,6 +601,53 @@ impl Queue {
         drop(data);
         result
     }
+    /// A worker may discover images only from its own local running task
+    /// and earlier Work turns of that exact chat, never sibling chats/groups.
+    /// The catalog contains safe metadata only; no paths or arbitrary text.
+    pub(super) fn worker_image_catalog(&self,project:&str,current:&str,requested:Option<&str>)->io::Result<Vec<Value>>{
+        if !project_id(project)||!project_id(current){return Err(invalid("Invalid Work image scope"))}
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let current_task=data.batches.iter().filter(|b|b.input.client_project_id==project)
+            .flat_map(|b|b.tasks.iter()).find(|t|t.id==current&&t.remote_project_id.is_none()&&t.phase==Phase::Running)
+            .ok_or_else(||invalid("Image access requires an active local Work task"))?;
+        let mut tasks=vec![current_task];
+        if let Some((chat,index))=data.chats.iter().filter(|c|c.project==project&&!c.archived).find_map(|chat|{
+            chat.turns.iter().position(|turn|turn_batch(&data,chat,turn).ok()
+                .and_then(|b|b.tasks.get(turn.task_index)).is_some_and(|t|t.id==current)).map(|index|(chat,index))
+        }){
+            for turn in chat.turns[..index].iter().rev(){
+                let batch=turn_batch(&data,chat,turn)?;
+                let task=&batch.tasks[turn.task_index];
+                if task.remote_project_id.is_none()&&task.phase!=Phase::Running&&task.phase!=Phase::Queued{tasks.push(task);}
+            }
+        }
+        let live=self.live.lock().map_err(|_|invalid("Work history unavailable"))?;
+        let mut seen=BTreeSet::new();
+        let mut result=Vec::new();
+        for task in tasks{
+            let history;
+            let rows=if let Some(progress)=live.get(&task.id){&progress.ui_tools}
+                else if !task.ui_tools.is_empty(){&task.ui_tools}
+                else{history=read_history(&self.history_dir,&task.id)?;&history.ui_tools};
+            for row in rows.iter().rev(){
+                for asset in row["image_assets"].as_array().into_iter().flatten().rev(){
+                    let Some(id)=asset["id"].as_str().filter(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))else{continue};
+                    if requested.is_some_and(|want|want!=id)||!seen.insert(id.to_owned()){continue}
+                    let Some(media)=asset["mime_type"].as_str().filter(|s|matches!(*s,"image/png"|"image/jpeg"|"image/gif"|"image/webp"))else{continue};
+                    let Some(size)=asset["byte_size"].as_u64().filter(|n|*n>0&&*n<=32*1024*1024)else{continue};
+                    result.push(json!({"image_id":id,"mime_type":media,"byte_size":size,"task_id":task.id,
+                        "source":if row["name"]=="call_mcp_tool"{"mcp"}else{"read"},"current_task":task.id==current}));
+                    if requested.is_some()||result.len()>=32{return Ok(result)}
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn read_worker_image(&self,project:&str,current:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+        let catalog=self.worker_image_catalog(project,current,Some(id))?;
+        let task=catalog.first().and_then(|a|a["task_id"].as_str()).ok_or_else(||invalid("Image is not in this Work chat"))?;
+        self.read_work_image(project,task,id)
+    }
     pub(super) fn read_terminal_archive(&self,task:&str,launch:&str,stream:lyra_workspace::terminal::Stream,offset:u64)->io::Result<Value>{
         let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==task&&t.remote_project_id.is_none())){return Err(invalid("Unknown local terminal task"))}
