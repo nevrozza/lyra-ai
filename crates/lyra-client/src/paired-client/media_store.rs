@@ -204,7 +204,7 @@ pub(super) fn prepare_visual_result(base:Option<&Path>,project:&str,name:&str,re
     Ok(captured)
 }
 
-pub(super) fn quality_request(args:&Value)->Option<(&str,&str)>{
+pub(crate) fn quality_request(args:&Value)->Option<(&str,&str)>{
     let fields=args.as_object()?;
     if fields.keys().any(|k|!matches!(k.as_str(),"image_id"|"quality")){return None}
     let id=args["image_id"].as_str().filter(|id|hex_identity(id,64))?;
