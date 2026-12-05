@@ -329,7 +329,7 @@ pub(super) fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],
 }
 pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Options,tools:&[Tool],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let (path,body)=payload_with_tools(p.protocol,model,messages,options,tools);
-    let reader=open_sse_retry(&format!("{}/{path}",p.base_url),&p.api_key,body,stop,&||Ok(()))?;
+    let reader=open_sse_retry(&format!("{}/{path}",p.base_url),&p.api_key,body,stop,&||Ok(())).map_err(|error|{observe_rate_limit(&p.node_id(),&error);error})?;
     parse_with_tools(reader,p.protocol,!tools.is_empty(),stop,publish)
 }
 
@@ -345,7 +345,7 @@ pub(super) fn send_stream(url:&str,token:&str,protocol:Protocol,body:Value,tools
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum FailureKind{Timeout,Dns,Tls,Connection,Transport,Http(u16),InvalidSse}
 #[derive(Debug)]
-struct ApiFailure{kind:FailureKind,phase:&'static str,retryable:bool}
+struct ApiFailure{kind:FailureKind,phase:&'static str,retryable:bool,retry_after:Option<u64>}
 impl std::fmt::Display for ApiFailure{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
         write!(f,"API generation failed ({}): ",self.phase)?;
@@ -362,7 +362,7 @@ impl std::fmt::Display for ApiFailure{
 }
 impl std::error::Error for ApiFailure{}
 fn api_error(kind:FailureKind,phase:&'static str,retryable:bool)->io::Error{
-    io::Error::other(ApiFailure{kind,phase,retryable})
+    io::Error::other(ApiFailure{kind,phase,retryable,retry_after:None})
 }
 pub(super) fn api_failure(error:&io::Error)->bool{
     error.get_ref().is_some_and(|e|e.is::<ApiFailure>())
@@ -394,11 +394,33 @@ fn network_kind(error:&(dyn std::error::Error+'static),fallback:FailureKind)->Fa
 fn transient(kind:FailureKind)->bool{
     matches!(kind,FailureKind::Timeout|FailureKind::Dns|FailureKind::Connection|FailureKind::Http(408|502|503|504))
 }
-fn http_failure(code:u16,has_retry_after:bool)->io::Error{
+fn http_failure(code:u16,retry_after:Option<&str>)->io::Error{
     let kind=FailureKind::Http(code);
-    // Do not ignore a server-specified Retry-After or retry permanent
-    // authentication, input or quota failures.
-    api_error(kind,"opening stream",transient(kind)&&!has_retry_after)
+    // No automatic generation replay for rate limits. Honor delta-seconds
+    // Retry-After for new admissions; use a short cooldown if absent/invalid.
+    let delay=(code==429).then(||retry_after.and_then(|v|v.trim().parse::<u64>().ok()).unwrap_or(30).max(1));
+    io::Error::other(ApiFailure{kind,phase:"opening stream",retryable:transient(kind)&&retry_after.is_none(),retry_after:delay})
+}
+// In-memory admission backoff keyed by the local node identity, not a
+// credential or model. Existing workers are not cancelled or replayed.
+static RATE_LIMITS:std::sync::LazyLock<std::sync::Mutex<BTreeMap<String,std::time::Instant>>>=std::sync::LazyLock::new(||std::sync::Mutex::new(BTreeMap::new()));
+pub(super) fn cooldown_seconds(node:&str)->u64{
+    let now=std::time::Instant::now();
+    let Ok(mut limits)=RATE_LIMITS.lock() else{return 30};
+    limits.retain(|_,until|*until>now);
+    limits.get(node).map(|until|{
+        let remaining=until.saturating_duration_since(now);
+        remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos()!=0))
+    }).unwrap_or(0)
+}
+pub(super) fn observe_rate_limit(node:&str,error:&io::Error){
+    let Some(seconds)=error.get_ref().and_then(|e|e.downcast_ref::<ApiFailure>()).and_then(|e|e.retry_after) else{return};
+    let now=std::time::Instant::now();
+    let until=now.checked_add(Duration::from_secs(seconds)).unwrap_or(now+Duration::from_secs(30));
+    if let Ok(mut limits)=RATE_LIMITS.lock(){
+        limits.retain(|_,deadline|*deadline>now);
+        limits.entry(node.to_owned()).and_modify(|previous|*previous=(*previous).max(until)).or_insert(until);
+    }
 }
 struct SseReader<R>(R);
 impl<R:Read> Read for SseReader<R>{
@@ -416,8 +438,8 @@ pub(super) fn open_sse(url:&str,token:&str,body:Value,stop:&AtomicBool)->io::Res
     if !token.is_empty(){req=req.set("Authorization",&format!("Bearer {token}"));}
     let res=match req.send_json(body){
         Ok(res) if res.status()==200=>res,
-        Ok(res)=>return Err(http_failure(res.status(),res.header("Retry-After").is_some())),
-        Err(ureq::Error::Status(code,res))=>return Err(http_failure(code,res.header("Retry-After").is_some())),
+        Ok(res)=>return Err(http_failure(res.status(),res.header("Retry-After"))),
+        Err(ureq::Error::Status(code,res))=>return Err(http_failure(code,res.header("Retry-After"))),
         Err(ureq::Error::Transport(error))=>{
             let fallback=match error.kind(){
                 ureq::ErrorKind::Dns=>FailureKind::Dns,
@@ -478,8 +500,13 @@ mod tests{
             assert!(retry_open::<()>(&stop,&||Ok(()),||{calls+=1;Err(api_error(kind,"opening stream",transient(kind)))},|_|panic!("permanent failure")).is_err());
             assert_eq!(calls,1);
         }
-        assert!(!retryable_api_failure(&http_failure(503,true)));
-        assert!(retryable_api_failure(&http_failure(503,false)));
+        assert!(!retryable_api_failure(&http_failure(503,Some("2"))));
+        let limited=http_failure(429,Some("75"));
+        assert!(!retryable_api_failure(&limited));
+        observe_rate_limit("test-rate-limited",&limited);
+        assert!(cooldown_seconds("test-rate-limited")>=74);
+        assert_eq!(cooldown_seconds("test-not-rate-limited"),0);
+        assert!(retryable_api_failure(&http_failure(503,None)));
         assert!(!retryable_api_failure(&api_error(FailureKind::Connection,"reading stream",false)));
         calls=0;
         assert!(retry_open::<()>(&stop,&||Ok(()),||{calls+=1;Err(api_error(FailureKind::Timeout,"opening stream",true))},|_|{stop.store(true,Ordering::Release);Ok(())}).is_err());

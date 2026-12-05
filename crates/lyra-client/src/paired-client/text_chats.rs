@@ -179,7 +179,9 @@ impl Chats{
         }
         if s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running){return Err(invalid("Wait for the current text generation"))}
         if c.turns.len()>=MAX_TURNS{return Err(invalid("Conversation limit reached; create a new chat"))}
-        if busy_node(&s,&input.node_id){return Err(invalid("Selected node already has an active text generation"))}
+        // External adapters already own a bounded slot. Compute's paired link
+        // still admits only one text/inference stream.
+        if !task_queue::api_node(&input.node_id)&&!super::webui_session::webui_node(&input.node_id)&&busy_node(&s,&input.node_id){return Err(invalid("Selected Compute already has an active text generation"))}
         let sequence=context.as_ref().map(|c|c.sequence).unwrap_or(0);
         let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};

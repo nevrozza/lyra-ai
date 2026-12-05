@@ -53,7 +53,7 @@ pub(super) async fn execute_api(
         if stop.load(std::sync::atomic::Ordering::Acquire){return Err(io::Error::other(super::pi_runner::SettledCancellation))}
         let mode=if work.assignment.role.as_deref()==Some("review"){Mode::Review}else{Mode::Work};
         let scope=Scope{project_id:work.client_project_id,mode};
-        let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
+        let access=Access::acquire_assignment(&projects,&queue_for_worker,&work.id,&work.assignment.node_id,&scope)?.with_role(work.assignment.role.as_deref()).with_group(queue_for_worker.clone(),&scope.project_id,work.group_id.clone());
         let prompt=work.prompt;
         let mut last_publish:Option<std::time::Instant>=None;
         let mut last_tools=Vec::new();let mut last_phase=None;let mut last_watchdog_active=false;let mut last_wire_count=0;

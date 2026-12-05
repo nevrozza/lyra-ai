@@ -6,6 +6,7 @@ import {confirmAction} from '../components/confirm';
 import type {Status,WebuiSession as Session} from './types';
 import {ApiChat} from './ApiChat';
 import {NodeCard} from './NodeCard';
+import {ConcurrencySettings} from './ConcurrencySettings';
 
 export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
  const action=useClientAction('webui-session');
@@ -33,6 +34,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body"><p className="secondary">Контекст Pi для Chat и Work. Если сервер не сообщает лимит, используется 8192 токена. Ручные значения сохраняются для каждой модели.</p>{s.models.map(m=><ModelContext key={JSON.stringify([s.node_id,m])} session={s} model={m} disabled={disabled}/>)}</div></details>}
    <button className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'probe'})}>{s.models===null?'Получить модели':'Обновить каталог'}</button>
    </div>
+   <ConcurrencySettings key={s.node_id??'webui'} max={s.max_slots??1} active={s.active_slots??Number(!!s.project_active||!!s.chat_active)} free={s.free_slots} cooldown={s.cooldown_seconds} disabled={disabled} onSave={max_slots=>action.perform('/local/webui-session',{action:'set_concurrency',max_slots})}/>
    <WebuiUsagePanel key={s.node_id??s.origin??'webui'} session={s}/>
    <details className="client-model-list"><summary>Управление сессией</summary><div className="react-editor-body"><p className="secondary">Токены хранятся локально. При проверке каталога сессия обновляется, если нужно.</p><div className="react-composer-actions">
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
@@ -40,7 +42,7 @@ export function WebuiSession({status,onClose}:{status?:Status;onClose?():void}){
    </div></div></details>
    <details className="client-diagnostic"><summary>Диагностика генерации</summary><div className="react-editor-body">
    <button className="unload" disabled={!s.models?.length&&!s.chat_active&&!showChat} onClick={()=>setShowChat(old=>!old)}>{showChat?'Скрыть чат':'Открыть чат'}</button>
-   {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active}}/>}
+   {showChat&&<ApiChat key={s.origin??'webui'} webui connection={{id:'webui-native',name:'Open WebUI',base_url:s.origin??'',protocol:'compatible',has_key:false,models:s.models,probing:false,execution_enabled:false,chat_active:s.chat_active,assignment_active:s.busy&&!s.chat_active,max_slots:s.max_slots,active_slots:s.active_slots,free_slots:s.free_slots}}/>}
    {!!s.models?.length&&<>
     <p className="secondary">{mode==='tools'?'Два запроса: модель должна вызвать безопасный тестовый инструмент Client и вернуть его случайный результат. Без файлов и истории проекта. Успех разрешает выбор этой модели в Work только при отдельном разрешении проекта. Результат Work сохраняется для текущей авторизованной сессии. Удалённые из каталога модели теряют подтверждение.':'Один запрос с фиксированным тестовым сообщением LYRA_OK. Без файлов, истории и инструментов.'} Проверка может расходовать лимит аккаунта.</p>
     <label>Модель<select value={model} disabled={disabled} onChange={e=>setSelected(e.target.value)}>{s.models.map(m=><option key={m} value={m}>{m}</option>)}</select></label>

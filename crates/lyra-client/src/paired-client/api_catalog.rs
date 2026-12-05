@@ -22,7 +22,9 @@ pub(super) enum Protocol{#[default] Compatible,Openai}
 pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Data{profiles:Vec<Profile>}
+struct Data{profiles:Vec<Profile>,#[serde(default)] max_slots:BTreeMap<String,usize>}
+impl Data{fn slots(&self,id:&str)->usize{self.max_slots.get(id).copied().unwrap_or(1)}}
+impl Profile{pub(super) fn node_id(&self)->String{format!("api:{}",self.id)}}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Add{ name:String,#[serde(default)] base_url:String,#[serde(default)] api_key:String,#[serde(default)] protocol:Protocol }
@@ -48,23 +50,31 @@ fn validate(p:&Profile)->io::Result<()>{
     Ok(())
 }
 #[derive(Default)]
-struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>,chats:BTreeMap<String,Arc<Chat>>,assignments:BTreeSet<String>}
+struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>,chats:BTreeMap<String,Arc<Chat>>,assignments:BTreeMap<String,usize>}
+impl Runtime{
+    fn assignments(&self,id:&str)->usize{self.assignments.get(id).copied().unwrap_or(0)}
+    fn active(&self,id:&str)->usize{self.assignments(id)+usize::from(self.chats.get(id).is_some_and(|c|c.active()))}
+}
 pub(super) struct Catalog{store:ExternalApiStore,state:Mutex<Runtime>}
-/// Exclusive connection reservation shared by queued and interactive work.
-pub(super) struct Reservation{catalog:Arc<Catalog>,id:String,pub profile:Profile,pub models:Vec<String>}
+/// One provider slot, shared by queued Work and project Chat.
+pub(super) struct Reservation{catalog:Arc<Catalog>,id:String,pub profile:Profile,pub models:Vec<String>,pub max_slots:usize}
 impl Drop for Reservation{
-    fn drop(&mut self){self.catalog.state.lock().expect("API catalog").assignments.remove(&self.id);}
+    fn drop(&mut self){
+        let mut s=self.catalog.state.lock().expect("API catalog");
+        if let Some(n)=s.assignments.get_mut(&self.id){*n=n.saturating_sub(1);if *n==0{s.assignments.remove(&self.id);}}
+    }
 }
 impl Catalog{
     pub(super) fn reserve(self:&Arc<Self>,id:&str)->Option<Reservation>{
         let id=parse_id(id).ok()?.to_owned();
         let mut s=self.state.lock().expect("API catalog");
-        if s.assignments.contains(&id)||s.chats.get(&id).is_some_and(|c|c.active())||s.probing.contains(&id){return None}
+        let max_slots=s.data.slots(&id);
+        if s.active(&id)>=max_slots||s.probing.contains(&id)||super::api_stream::cooldown_seconds(&format!("api:{id}"))>0{return None}
         let profile=s.data.profiles.iter().find(|p|p.id==id)?.clone();
         let models=s.models.get(&id)?.clone();
         if models.is_empty(){return None}
-        s.assignments.insert(id.clone());
-        Some(Reservation{catalog:self.clone(),id,profile,models})
+        *s.assignments.entry(id.clone()).or_default()+=1;
+        Some(Reservation{catalog:self.clone(),id,profile,models,max_slots})
     }
     pub(super) fn accepts_model(&self,id:&str,model:&str)->bool{
         parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").models.get(id).is_some_and(|m|m.iter().any(|m|m==model)))
@@ -75,11 +85,12 @@ impl Catalog{
         let mut ids=BTreeSet::new();
         if data.profiles.len()>MAX_PROFILES{return Err(invalid("Too many saved API connections"))}
         for p in &data.profiles{validate(p)?;if !ids.insert(&p.id){return Err(invalid("Duplicate API connection identity"))}}
+        if data.max_slots.iter().any(|(id,n)|!ids.contains(id)||!(1..=8).contains(n)){return Err(invalid("Invalid API concurrency setting"))}
         Ok(Self{store,state:Mutex::new(Runtime{data,..Runtime::default()})})
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments.contains(&p.id),"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -96,10 +107,17 @@ impl Catalog{
         if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
         let mut next=s.data.clone();next.profiles.push(p);self.store.write(&next)?;s.data=next;Ok(())
     }
+    pub(super) fn set_max_slots(&self,id:&str,max_slots:usize)->io::Result<()>{
+        if !(1..=8).contains(&max_slots){return Err(invalid("Concurrency must be between 1 and 8"))}
+        let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        if !s.data.profiles.iter().any(|p|p.id==id){return Err(invalid("Unknown API connection"))}
+        if s.active(id)>0||s.probing.contains(id){return Err(invalid("Wait for active requests before changing concurrency"))}
+        let mut next=s.data.clone();next.max_slots.insert(id.to_owned(),max_slots);self.store.write(&next)?;s.data=next;Ok(())
+    }
     pub(super) fn set_pi_context(&self,id:&str,tokens:u32)->io::Result<()>{
         if !valid_pi_context(tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
-        if s.assignments.contains(id)||s.probing.contains(id)||s.chats.get(id).is_some_and(|c|c.active()){
+        if s.assignments(id)>0||s.probing.contains(id)||s.chats.get(id).is_some_and(|c|c.active()){
             return Err(invalid("Stop and wait for the API connection before editing Pi context"))
         }
         let mut next=s.data.clone();
@@ -108,10 +126,10 @@ impl Catalog{
     }
     pub(super) fn remove(&self,id:&str)->io::Result<()>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
-        if s.assignments.contains(id)||s.chats.get(id).is_some_and(|c|c.active()){return Err(invalid("Stop and wait for the API generation before removing the connection"))}
+        if s.active(id)>0||s.probing.contains(id){return Err(invalid("Stop and wait for the API generation before removing the connection"))}
         let mut next=s.data.clone();next.profiles.retain(|p|p.id!=id);
         if next.profiles.len()==s.data.profiles.len(){return Err(invalid("Unknown API connection"))}
-        self.store.write(&next)?;s.data=next;s.models.remove(id);s.chats.remove(id);Ok(())
+        next.max_slots.remove(id);self.store.write(&next)?;s.data=next;s.models.remove(id);s.chats.remove(id);Ok(())
     }
     pub(super) fn chat_view(&self,id:&str)->io::Result<Value>{
         let id=parse_id(id)?;let s=self.state.lock().expect("API catalog");
@@ -123,7 +141,7 @@ impl Catalog{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
         if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
-        if s.assignments.contains(id){return Err(invalid("API connection is reserved by a queued assignment"))}
+        if s.assignments(id)>=s.data.slots(id)||s.probing.contains(id)||super::api_stream::cooldown_seconds(&profile.node_id())>0{return Err(invalid("API connection has no free slots or is rate limited"))}
         s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options)
     }
     pub(super) fn chat_stop(&self,id:&str,request_id:&str)->io::Result<()>{
@@ -140,7 +158,7 @@ impl Catalog{
         let profile={
             let mut s=self.state.lock().expect("API catalog");
             let p=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
-            if s.assignments.contains(&id){return Err(invalid("API connection is reserved by a queued assignment"))}
+            if s.active(&id)>0{return Err(invalid("API connection has active requests"))}
             if !s.probing.insert(id.clone()){return Err(invalid("API discovery already running"))}
             p
         };
@@ -296,5 +314,27 @@ mod tests{
         let view=c.view();let id=view[0]["id"].as_str().unwrap().to_owned();
         assert_eq!(view[0]["has_key"],true);assert!(!view.to_string().contains("test-secret-value"));drop(c);
         let c=Catalog::open(&dir).unwrap();assert_eq!(c.view()[0]["id"],id);c.remove(&id).unwrap();assert_eq!(c.view(),json!([]));
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests{
+    use super::*;
+    #[test]fn slots_are_bounded_and_persisted(){
+        let dir=tempfile::tempdir().unwrap();
+        let base=dir.path().canonicalize().unwrap();
+        let catalog=Arc::new(Catalog::open(&base).unwrap());
+        catalog.add(Add{name:"Test".into(),base_url:"https://example.com/v1".into(),api_key:"".into(),protocol:Protocol::Compatible}).unwrap();
+        let id=catalog.view()[0]["id"].as_str().unwrap().to_owned();
+        let raw=parse_id(&id).unwrap().to_owned();
+        catalog.state.lock().unwrap().models.insert(raw.clone(),vec!["test".into()]);
+        let first=catalog.reserve(&id).unwrap();assert!(catalog.reserve(&id).is_none());
+        assert!(catalog.set_max_slots(&id,3).is_err());drop(first);
+        catalog.set_max_slots(&id,3).unwrap();
+        let a=catalog.reserve(&id).unwrap();let b=catalog.reserve(&id).unwrap();let c=catalog.reserve(&id).unwrap();
+        assert_eq!(catalog.view()[0]["active_slots"],3);assert!(catalog.reserve(&id).is_none());
+        drop(b);assert_eq!(catalog.view()[0]["free_slots"],1);
+        drop(a);drop(c);drop(catalog);
+        assert_eq!(Catalog::open(&base).unwrap().view()[0]["max_slots"],3);
     }
 }

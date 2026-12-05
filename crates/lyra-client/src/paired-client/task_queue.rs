@@ -771,7 +771,7 @@ impl Queue {
             for (index,(t,a)) in b.tasks.iter().zip(&b.input.tasks).enumerate(){
                 if !matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention){continue}
                 let project=projects.entry(b.input.client_project_id.clone()).or_insert_with(||json!({"queued":0,"running":0,"unresolved":0,"serial_reservation":false,"active":[]}));
-                let node=nodes.entry(a.node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null}));
+                let node=nodes.entry(a.node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
                 if t.phase==Phase::Queued{
                     project["queued"]=json!(project["queued"].as_u64().unwrap_or(0)+1);
                     node["queued"]=json!(node["queued"].as_u64().unwrap_or(0)+1);
@@ -785,16 +785,20 @@ impl Queue {
                 let assignment=json!({"client_project_id":b.input.client_project_id,"group_id":linked.and_then(|(c,_)|c.group_id.as_deref()),"chat_id":linked.map(|(c,_)|c.id.as_str()),"message_id":linked.map(|(_,turn)|turn.request_id.as_str()),"node_id":a.node_id,"status":t.phase,"parallel":b.input.parallel});
                 project["active"].as_array_mut().expect("active list").push(assignment.clone());
                 node["reserved"]=json!(true);
+                node["active_assignments"].as_array_mut().expect("active assignment list").push(assignment.clone());
+                if unresolved{node["unresolved"]=json!(node["unresolved"].as_u64().unwrap_or(0)+1);}
                 node["assignment"]=assignment;
             }
         }
         // A report uses its provider but does not reserve the project.
         if let Ok(reports)=self.report_slots.lock(){
             for (id,node_id) in reports.iter(){
-                let node=nodes.entry(node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null}));
+                let node=nodes.entry(node_id.clone()).or_insert_with(||json!({"queued":0,"reserved":false,"assignment":null,"active_assignments":[],"unresolved":0}));
                 node["reserved"]=json!(true);
                 node["reporting"]=json!(true);
-                if node["assignment"].is_null(){node["assignment"]=json!({"node_id":node_id,"status":"reporting","task_id":id});}
+                let assignment=json!({"node_id":node_id,"status":"reporting","task_id":id});
+                node["active_assignments"].as_array_mut().expect("active assignment list").push(assignment.clone());
+                if node["assignment"].is_null(){node["assignment"]=assignment;}
             }
         }
         (nodes,projects)
@@ -833,6 +837,24 @@ impl Queue {
         drop(data);
         Ok(lease)
     }
+    /// Parallel external workers may share a node ID. Identify the exact
+    /// claimed task, never infer its permission from another same-node task.
+    pub(super) fn admit_assignment_workspace<T>(&self,id:&str,node:&str,project:&str,acquire:impl FnOnce(bool)->io::Result<T>)->io::Result<T>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let mut own=None;
+        let mut peers=Vec::new();
+        for b in data.batches.iter().filter(|b|b.input.client_project_id==project){
+            for (t,a) in b.tasks.iter().zip(&b.input.tasks){
+                if t.id==id&&a.node_id==node&&t.phase==Phase::Running{own=Some(b.input.parallel);}
+                else if matches!(t.phase,Phase::Running|Phase::Unknown|Phase::Attention){peers.push((b.input.parallel,t.phase));}
+            }
+        }
+        let shared=own.ok_or_else(||invalid("Assignment no longer owns the project"))?;
+        if peers.iter().any(|(parallel,phase)|!shared||!*parallel||*phase!=Phase::Running){
+            return Err(io::Error::new(io::ErrorKind::WouldBlock,"Project reserved by another execution"));
+        }
+        acquire(shared)
+    }
     #[cfg(test)]
     fn claim(&self,node:&str,synced:&BTreeMap<String,u64>)->io::Result<Option<ApiDispatch>>{
         self.claim_pi(node,&synced.keys().cloned().collect(),&["test".into()],|_,_|true)
@@ -841,21 +863,32 @@ impl Queue {
     /// inference authorization, not a remote execution receipt.
     pub(super) fn claim_pi(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
         if !node_id(node)||external_node(node){return Err(invalid("Invalid Compute target"))}
-        Ok(self.claim_target(node,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?)
+        Ok(self.claim_target(node,1,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?)
     }
-    pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
-        if !external_node(node){return Err(invalid("Invalid API target"))}
-        Ok(self.claim_target(node,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?)
+    #[cfg(test)]
+    pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
+        self.claim_api_slots(node,projects,models,1,available)
     }
-    fn claim_target(&self,node:&str,mut granted:impl FnMut(&str)->bool,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<ApiDispatch>>{
+    pub(super) fn claim_api_slots(&self,node:&str,projects:&BTreeSet<String>,models:&[String],capacity:usize,mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
+        if !external_node(node)||!(1..=8).contains(&capacity){return Err(invalid("Invalid API target or capacity"))}
+        self.claim_target(node,capacity,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))
+    }
+    fn claim_target(&self,node:&str,capacity:usize,mut granted:impl FnMut(&str)->bool,mut available:impl FnMut(&str,bool,&str)->bool)->io::Result<Option<ApiDispatch>>{
         self.change(|d|{
-            if self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?.values().any(|n|n==node){return Ok((None,false))}
+            let mut occupied=self.report_slots.lock().map_err(|_|invalid("Report slots unavailable"))?.values().filter(|n|*n==node).count();
+            if occupied>=capacity{return Ok((None,false))}
             let mut active_projects=BTreeSet::new();
             let mut exclusive_projects=BTreeSet::new();
             for batch in &d.batches{
                 for (task,assignment) in batch.tasks.iter().zip(&batch.input.tasks){
                     if matches!(task.phase,Phase::Running|Phase::Unknown|Phase::Attention){
-                        if assignment.node_id==node{return Ok((None,false))}
+                        if assignment.node_id==node{
+                            // Uncertain effects conservatively block new Work
+                            // on this node until owner reconciliation.
+                            if task.phase!=Phase::Running{return Ok((None,false))}
+                            occupied+=1;
+                            if occupied>=capacity{return Ok((None,false))}
+                        }
                         active_projects.insert(batch.input.client_project_id.clone());
                         if !batch.input.parallel||task.phase!=Phase::Running{
                             exclusive_projects.insert(batch.input.client_project_id.clone());
@@ -1147,6 +1180,27 @@ mod tests{
         assert_eq!(q.snapshot(Some(&project),None,true)[0]["tasks"][0]["status"],"completed");
         let next=q.claim_pi(&node,&projects,&["test".into()],|_,_|true).unwrap().unwrap();
         assert_ne!(next.id,first.id);assert!(next.prompt.contains("verified"));
+    }
+    #[test]fn same_api_node_parallel_slots_and_dependencies(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let node=format!("api:{}","b".repeat(32));let project="a".repeat(32);
+        let batch:BatchInput=serde_json::from_value(json!({"client_project_id":project,"batch_id":"pool","parallel":true,"tasks":[
+            {"key":"a","node_id":node,"name":"A","model":"test","prompt":"A"},
+            {"key":"b","node_id":node,"name":"B","model":"test","prompt":"B"},
+            {"key":"c","node_id":node,"name":"C","model":"test","prompt":"C","after":["a","b"]}
+        ]})).unwrap();
+        q.enqueue(batch).unwrap();
+        let projects=BTreeSet::from([project.clone()]);let models=["test".into()];
+        let a=q.claim_api_slots(&node,&projects,&models,2,|_,shared|shared).unwrap().unwrap();
+        let b=q.claim_api_slots(&node,&projects,&models,2,|_,shared|shared).unwrap().unwrap();
+        assert_ne!(a.id,b.id);
+        assert!(q.admit_assignment_workspace(&a.id,&node,&project,|shared|Ok(shared)).unwrap());
+        assert_eq!(q.scheduling_snapshot().0[&node]["active_assignments"].as_array().unwrap().len(),2);
+        assert!(q.claim_api_slots(&node,&projects,&models,2,|_,_|true).unwrap().is_none());
+        q.record_api(&a.id,&node,true,json!({"text":"A done"}),None).unwrap();
+        assert!(q.claim_api_slots(&node,&projects,&models,2,|_,_|true).unwrap().is_none());
+        q.record_api(&b.id,&node,true,json!({"text":"B done"}),None).unwrap();
+        assert_eq!(q.claim_api_slots(&node,&projects,&models,2,|_,_|true).unwrap().unwrap().assignment.key,"c");
     }
     #[test]fn same_provider_is_reserved_until_optional_report_releases_it(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();

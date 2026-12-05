@@ -4,6 +4,7 @@ import {confirmAction} from '../components/confirm';
 import type {Status,ApiProtocol,ApiConnection} from './types';
 import {ApiChat} from './ApiChat';
 import {NodeCard} from './NodeCard';
+import {ConcurrencySettings} from './ConcurrencySettings';
 
 export function ApiNode({connection:p,status}:{connection:ApiConnection;status:Status}){
  const action=useClientAction('api-node-'+p.id);
@@ -17,6 +18,7 @@ export function ApiNode({connection:p,status}:{connection:ApiConnection;status:S
     {<div className="react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} step={1024} value={context} onChange={e=>setContext(e.target.value)} disabled={disabled||p.assignment_active||p.chat_active||p.probing}/></label>
     <p className="secondary">Локальная настройка окна контекста. Укажи поддерживаемое моделью значение; API не сообщает его автоматически.</p>
     <button className="unload" disabled={disabled||p.assignment_active||p.chat_active||p.probing||!contextValid||tokens===(p.pi_context_tokens??8192)} onClick={()=>void action.perform('/local/api-connections/pi-context',{id:p.id,tokens})}>Сохранить контекст</button></div>}
+    <ConcurrencySettings max={p.max_slots??1} active={p.active_slots??Number(!!p.assignment_active||!!p.chat_active)} free={p.free_slots} cooldown={p.cooldown_seconds} disabled={disabled||p.probing||!!p.assignment_active||!!p.chat_active} onSave={max_slots=>action.perform('/local/api-connections/concurrency',{id:p.id,max_slots})}/>
     {chatId===p.id&&<ApiChat key={p.id} connection={p} status={status}/>}
     {p.models!==null&&<details><summary>Модели ({p.models.length})</summary><div className="react-editor-body">{p.models.map(id=><code key={id}>{id}</code>)}</div></details>}
    {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}

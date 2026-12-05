@@ -1,6 +1,6 @@
 // Minimal typed projections of the existing Rust API. Extend with each
 // migrated feature; never invent an alternate server-side catalog.
-export interface ExecutionNode {models?:string[];chat_models?:string[];runtime_ready?:boolean;chat_project_ids?:string[];chat_enabled?:boolean;project_ids?:string[];inference_model_labels?:Record<string,string>;id:string;kind:string;name:string;endpoint?:string;status?:string;slot?:number;execution_enabled?:boolean;inspection_available?:boolean;providers:string[];workspace_mode:string;parallel:{ollama_max_tasks:number;ollama_max_models:number;rustingstrata_max_tasks:number;requires_resource_admission:boolean}}
+export interface ExecutionNode {schedule?:{max_slots?:number;active_slots?:number;free_slots?:number;cooldown_seconds?:number;queued?:number;unresolved?:number;available_now?:boolean;active_assignments?:unknown[]};models?:string[];chat_models?:string[];runtime_ready?:boolean;chat_project_ids?:string[];chat_enabled?:boolean;project_ids?:string[];inference_model_labels?:Record<string,string>;id:string;kind:string;name:string;endpoint?:string;status?:string;slot?:number;execution_enabled?:boolean;inspection_available?:boolean;providers:string[];workspace_mode:string;parallel:{ollama_max_tasks:number;ollama_max_models:number;rustingstrata_max_tasks:number;requires_resource_admission:boolean;api_max_tasks?:number}}
 export interface Catalog { projects: Project[]; execution_nodes?:ExecutionNode[] }
 export interface Project {
   id: number;
