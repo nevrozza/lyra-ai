@@ -30,6 +30,8 @@ fn relative_path(request: &Value) -> io::Result<&Path> {
 pub(super) struct Workspace<'a> {
     root: &'a Path,
     root_guard: super::remote_fs::Root,
+    additional_roots:&'a [super::projects::PinnedRoot],
+    selected_root:Option<String>,
     versions: FileVersions,
     lease: Option<Arc<ProjectLease>>,
     claims: Option<FileClaims>,
@@ -46,7 +48,42 @@ pub(super) struct Workspace<'a> {
     mcp_run:Option<super::mcp_runtime::Run>,
 }
 
-impl Workspace<'_> {
+impl<'a> Workspace<'a> {
+    pub(super) fn multi_root(&self)->bool{!self.additional_roots.is_empty()}
+    pub(super) fn root_selected(&self)->bool{self.selected_root.is_some()}
+    pub(super) fn root_options(&self)->Value{
+        let name=|p:&Path|p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut roots=vec![json!({"id":"primary","name":name(self.root)})];
+        roots.extend(self.additional_roots.iter().map(|r|json!({"id":r.id,"name":name(&r.root)})));
+        json!(roots)
+    }
+    pub(super) fn receipt_path(&self,path:&str)->String{
+        if self.multi_root(){format!("{}/{}",self.selected_root.as_deref().unwrap_or("unselected"),path)}else{path.to_owned()}
+    }
+    fn project_instructions(guard:&super::remote_fs::Root)->io::Result<String>{
+        let bytes=match guard.read(Path::new("AGENTS.md"),48*1024){
+            Ok((_,bytes))=>bytes,
+            Err(error) if error.kind()==io::ErrorKind::NotFound=>Vec::new(),
+            Err(error)=>return Err(error),
+        };
+        String::from_utf8(bytes).map_err(|_|invalid("Remote AGENTS.md is not UTF-8"))
+    }
+    pub(super) fn select_root(&mut self,id:&str)->io::Result<Value>{
+        self.check()?;
+        if !self.multi_root()||self.root_selected(){return Err(invalid("Project root is already fixed for this Work message"))}
+        let (root,guard)=if id=="primary"{
+            (self.root,self.root_guard.duplicate(self.root)?)
+        }else{
+            let roots=self.additional_roots;
+            let extra=roots.iter().find(|r|r.id==id).ok_or_else(||invalid("Unknown approved root ID"))?;
+            (extra.root.as_path(),extra.guard.duplicate(&extra.root)?)
+        };
+        if validate_root(root)?!=root{return Err(invalid("Saved workspace path changed"))}
+        let text=Self::project_instructions(&guard)?;
+        self.admission.check()?;guard.check()?;
+        self.root=root;self.root_guard=guard;self.selected_root=Some(id.to_owned());
+        Ok(json!({"root_id":id,"project_agents_md":text,"message":"Root fixed for this Work message. All paths and terminal commands are relative to this root."}))
+    }
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
@@ -173,6 +210,7 @@ impl Workspace<'_> {
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.check()?;
         if !self.permits(request["tool"].as_str().unwrap_or_default()){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
+        if !self.root_selected()&&!matches!(request["tool"].as_str(),Some("hello"|"instructions"|"status"|"load_skill"|"set_session_mode")){return Err(invalid("Select an approved project root before using project tools"))}
         match request["tool"].as_str() {
             Some("hello") => {
                 let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
@@ -261,12 +299,7 @@ impl Workspace<'_> {
                     if !review{self.mcp_run=settings.mcp_runtime.snapshot(settings.mcp_store()).ok();}
                 }
                 let context=self.agent_context.as_ref().expect("agent context");
-                let bytes = match self.root_guard.read(Path::new("AGENTS.md"), 48 * 1024) {
-                    Ok((_, bytes)) => bytes,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(error) => return Err(error),
-                };
-                let text = String::from_utf8(bytes).map_err(|_| invalid("Remote AGENTS.md is not UTF-8"))?;
+                let text=if self.root_selected(){Self::project_instructions(&self.root_guard)?}else{String::new()};
                 Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog,"mcp_available":self.mcp_available()}))
             }
             Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
@@ -548,16 +581,16 @@ fn check_compute(compute:Option<&lyra_protocol::client_link::Handle>)->io::Resul
 /// Local Pi only. The project owner's existing native_checks flag is
 /// captured with the pinned workspace grant. A peer cannot set it.
 pub(super) fn with_pi_workspace<T>(
-    root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
+    root:&Path,pinned:super::remote_fs::Root,additional_roots:&[super::projects::PinnedRoot],admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&Arc<std::sync::atomic::AtomicBool>,review:bool,
     compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
     run:impl FnOnce(&mut Workspace<'_>)->io::Result<T>,
 )->io::Result<T>{
-    with_local_workspace(root,pinned,admission,lease,stop,review,compute,permissions,terminal_scope,run)
+    with_local_workspace(root,pinned,additional_roots,admission,lease,stop,review,compute,permissions,terminal_scope,run)
 }
 fn with_local_workspace<T>(
-    root:&Path,pinned:super::remote_fs::Root,admission:&super::node_access::Admission,
+    root:&Path,pinned:super::remote_fs::Root,additional_roots:&[super::projects::PinnedRoot],admission:&super::node_access::Admission,
     lease:Arc<ProjectLease>,stop:&Arc<std::sync::atomic::AtomicBool>,review:bool,
     compute:Option<&lyra_protocol::client_link::Handle>,permissions:super::workspace_policy::Permissions,
     terminal_scope:super::workspace_policy::TerminalScope,
@@ -569,7 +602,7 @@ fn with_local_workspace<T>(
     // Missing native isolation disables native tools, not guarded file Work.
     // Launch still revalidates the native policy, pinned directory and grant.
     let root_guard=pinned.duplicate(root)?;
-    let mut workspace=Workspace{root,root_guard,versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
+    let mut workspace=Workspace{root,root_guard,additional_roots,selected_root:additional_roots.is_empty().then(||"primary".to_owned()),versions:FileVersions::default(),claims:Some(FileClaims::new(lease.clone())),lease:Some(lease),
         native_backend,permissions,terminal_scope,terminal:None,terminal_observer:None,compute,disconnected:stop,admission,mode:Some(review),agent_context:None,mcp_run:None};
     workspace.check()?;
     run(&mut workspace)
