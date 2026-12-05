@@ -392,6 +392,9 @@ impl Root {
     }
 
     #[cfg(all(windows,test))]
+    pub(crate) fn stage_root_path_fixture(&self)->&Path{&self.path}
+
+    #[cfg(all(windows,test))]
     pub(crate) fn stage_entry_identity_fixture(&self,relative:&Path,directory:bool)->io::Result<crate::windows_acl_recovery::Identity>{
         let target=self.resolve(relative,directory)?;
         if target==self.path{return Err(denied("Cannot select stage root as an entry"))}
