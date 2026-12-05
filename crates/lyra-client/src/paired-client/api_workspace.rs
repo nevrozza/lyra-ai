@@ -55,7 +55,6 @@ pub(super) struct Scope{pub project_id:String,pub mode:Mode}
 pub(super) struct Access{
     admission:Admission,
     root:PathBuf,guard:remote_fs::Root,additional_roots:Arc<Vec<projects::PinnedRoot>>,lease:Arc<ProjectLease>,mode:Mode,role:&'static str,permissions:Permissions,task:String,preview_queue:Option<Arc<task_queue::Queue>>,group:Option<(Arc<task_queue::Queue>,String,String)>,
-    image_scope:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 impl Access{
     pub(super) fn acquire_assignment(projects:&projects::Live,queue:&task_queue::Queue,task:&str,api:&str,scope:&Scope)->io::Result<Self>{
@@ -163,6 +162,7 @@ impl Access{
 }
 struct ProjectTools<'a,'b>{
     workspace:&'a mut node::Workspace<'b>,review:bool,prepared:BTreeMap<String,String>,receipt:Option<Value>,mutations:BTreeSet<String>,native_closed:bool,group:Option<(Arc<task_queue::Queue>,String,String)>,
+    image_scope:Option<(Arc<task_queue::Queue>,String,String)>,
 }
 fn validate_path(path:&str,root_allowed:bool)->bool{
     if root_allowed&&(path=="."||path.strip_suffix("/.").is_some_and(|id|id=="primary"||id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))){return true}
