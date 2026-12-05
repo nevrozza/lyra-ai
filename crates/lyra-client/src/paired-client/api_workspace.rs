@@ -295,11 +295,11 @@ impl ProjectTools<'_,'_>{
         if let Err(error)=self.validate(&name,&args){
             return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false}))
         }
-        let result=self.execute(&name,args)?;
+        let mut result=self.execute(&name,args)?;
         if result["ok"]!=true{
             return Ok(json!({"ok":false,"error":result["error"],"message":result["message"].as_str().or_else(||result["error"].as_str()).unwrap_or("Guarded tool rejected"),"guidance":result["guidance"],"mutation_applied":result["mutation_applied"]}))
         }
-        let mut value=result.get("result").cloned().unwrap_or(result);
+        let mut value=match result.as_object_mut().and_then(|fields|fields.remove("result")){Some(value)=>value,None=>result};
         if !value.is_object(){value=json!({"result":value});}
         value["ok"]=json!(true);
         Ok(value)
