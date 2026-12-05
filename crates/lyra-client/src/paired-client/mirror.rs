@@ -36,7 +36,7 @@ pub(super) fn snapshot(queue:&Queue,text:&Chats,approved:&[Approved],ids:&BTreeS
             if matching.is_empty(){continue}
             if matching.len()>8{truncated=true;}
             let last=matching.last().expect("matching turn");
-            let mut item=json!({"id":chat_id,"name":short(&chat["name"],480),"group_id":chat["group_id"],"mode":last["mode"],"status":last["status"],"turns":[]});
+            let mut item=json!({"id":chat_id,"name":short(&chat["name"],480),"group_id":chat["group_id"],"creation_order":chat["creation_order"],"mode":last["mode"],"status":last["status"],"turns":[]});
             let mut turns=Vec::new();
             for t in matching.iter().rev().take(8){
                 let row=turn(t);let size=serde_json::to_vec(&row)?.len()+8;
@@ -50,7 +50,7 @@ pub(super) fn snapshot(queue:&Queue,text:&Chats,approved:&[Approved],ids:&BTreeS
         }
         chats.sort_by_key(|(order,_)|*order);
         let chats=chats.into_iter().map(|(_,item)|item).collect::<Vec<_>>();
-        let groups=catalog["groups"].as_array().into_iter().flatten().filter(|g|chats.iter().any(|c|c["group_id"]==g["id"])).map(|g|json!({"id":g["id"],"name":short(&g["name"],480)})).collect::<Vec<_>>();
+        let groups=catalog["groups"].as_array().into_iter().flatten().filter(|g|chats.iter().any(|c|c["group_id"]==g["id"])).map(|g|json!({"id":g["id"],"creation_order":g["creation_order"],"name":short(&g["name"],480)})).collect::<Vec<_>>();
         let extra=serde_json::to_vec(&project)?.len()+serde_json::to_vec(&groups)?.len()+32;
         if used+extra>BUDGET{truncated=true;break}
         used+=extra;project["groups"]=json!(groups);project["chats"]=json!(chats);projects.push(project);
