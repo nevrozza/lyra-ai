@@ -575,6 +575,25 @@ impl Queue {
         let snapshot=runtime.poll(id)?;
         crate::terminal_archive::save(&self.history_dir,task,launch,&snapshot,|stream,file|runtime.copy_completed_log(id,stream,file))
     }
+    /// An owner preview is only available for an image actually referenced
+    /// by this exact project/task. Deleted history cannot authorize retrieval.
+    pub(super) fn read_work_image(&self,project:&str,task:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+        if !project_id(project)||!project_id(task)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+            return Err(invalid("Invalid Work image identity"))
+        }
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let task=data.batches.iter().filter(|b|b.input.client_project_id==project)
+            .flat_map(|b|b.tasks.iter()).find(|t|t.id==task&&t.remote_project_id.is_none())
+            .ok_or_else(||invalid("Unknown local Work task"))?;
+        let live=self.live.lock().map_err(|_|invalid("Work history unavailable"))?;
+        let referenced=|rows:&[Value]|rows.iter().any(|r|r["image_assets"].as_array().is_some_and(|assets|
+            assets.iter().any(|asset|asset["id"].as_str()==Some(id))));
+        let in_live=live.get(&task.id).is_some_and(|p|referenced(&p.ui_tools));
+        let in_saved=if in_live||referenced(&task.ui_tools){true}else{referenced(&read_history(&self.history_dir,&task.id)?.ui_tools)};
+        if !in_saved{return Err(invalid("Image not referenced by Work history"))}
+        drop(live);
+        crate::pi_runner::media_store::read_asset(&crate::data_directory(),project,id)
+    }
     pub(super) fn read_terminal_archive(&self,task:&str,launch:&str,stream:lyra_workspace::terminal::Stream,offset:u64)->io::Result<Value>{
         let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==task&&t.remote_project_id.is_none())){return Err(invalid("Unknown local terminal task"))}
