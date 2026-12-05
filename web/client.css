@@ -392,3 +392,19 @@
 .client-conversation-tree .client-conversation-entry>.react-chat-row{flex:1;min-width:0;}
 .client-redesign .react-project-action-menu button.project-delete-action{color:var(--danger,#b0807c);}
 .client-chat-surface .compute-archive-notice{width:min(calc(100% - 44px),var(--reading-width));margin:0 auto 14px;flex:none;}
+
+/* Local MCP wait diagnostics: only refresh while the disclosure is open. */
+.client-mcp-waits{border-top:1px solid var(--line);padding-top:10px;min-width:0;}
+.client-mcp-waits>summary{cursor:pointer;color:var(--text);font-size:.84rem;}
+.client-mcp-waits-body{display:grid;gap:8px;padding-top:10px;min-width:0;}
+.client-mcp-wait-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.client-mcp-wait-row{display:grid;gap:5px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:0;}
+.client-mcp-wait-target{font-size:.72rem;overflow-wrap:anywhere;}
+.client-mcp-wait-state{font-size:.73rem;color:var(--muted);}
+.client-mcp-wait-state[data-outcome="waiting"]{color:var(--accent);}
+.client-mcp-wait-state[data-outcome="settled"]{color:var(--success,#829987);}
+.client-mcp-wait-state[data-outcome="attention"],.client-mcp-wait-state[data-outcome="error"]{color:var(--danger,#e38b82);}
+.client-mcp-wait-state[data-outcome="timeout"],.client-mcp-wait-state[data-outcome="request_dropped"]{color:var(--warning,#d5b477);}
+.client-mcp-wait-metrics{display:flex;flex-wrap:wrap;gap:5px 12px;font-size:.73rem;color:var(--muted);font-variant-numeric:tabular-nums;}
+.client-mcp-wait-metrics strong{color:var(--text);font-weight:500;}
+.client-mcp-wait-history{display:grid;gap:6px;max-height:420px;overflow:auto;}

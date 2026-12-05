@@ -12,3 +12,9 @@ test('archive lifecycle uses the exact owner POST route',()=>{
   assert.equal(clientPathAllowed(path,false),false);
  }
 });
+
+test('MCP wait diagnostics is an exact owner GET route',()=>{
+ assert.equal(clientPathAllowed('/local/mcp-waits',false),true);
+ assert.equal(clientPathAllowed('/local/mcp-waits',true),false);
+ assert.equal(clientPathAllowed('/local/mcp-waits?x=1',false),false);
+});
