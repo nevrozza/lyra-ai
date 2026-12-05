@@ -57,8 +57,8 @@ function SkillImport({close}:{close():void}){
     if(!files.length)return;
     setFolder('');setError('');
     const next=files.map(file=>({path:file.webkitRelativePath?file.webkitRelativePath.split('/').slice(1).join('/'):file.name,file}));
-    if(!next.some(entry=>entry.path==='SKILL.md')||next.length>2048||next.reduce((sum,entry)=>sum+entry.file.size,0)>16*1024*1024){
-      setEntries([]);setError('Нужен SKILL.md в корне; до 2048 файлов и 16 МБ.');return;
+    if(!next.some(entry=>entry.path==='SKILL.md')||next.length>2048||next.reduce((sum,entry)=>sum+entry.file.size,0)>32*1024*1024){
+      setEntries([]);setError('Нужен SKILL.md в корне; до 2048 файлов и 32 МиБ.');return;
     }
     setEntries(next);
   }
@@ -75,7 +75,7 @@ function SkillImport({close}:{close():void}){
     <input type="file" multiple hidden ref={node=>{if(node){node.setAttribute('webkitdirectory','');}directory.current=node;}} onChange={e=>{choose(e.target.files);e.target.value='';}}/>
     <p className="secondary">Для скилла с ресурсами выбери всю папку с SKILL.md. Lyra сохранит её структуру, включая шрифты, изображения и скрипты.</p><div className="skill-import-controls"><button className="unload" disabled={busy} onClick={()=>input.current?.click()}>Выбрать SKILL.md</button>
     <button className="unload" disabled={busy} onClick={()=>directory.current?.click()}>Загрузить папку</button>
-    </div><label>Или абсолютный путь к папке на Client<input value={folder} disabled={busy} placeholder="/Users/me/skills/my-skill" onChange={e=>{setFolder(e.target.value);setEntries([]);}}/></label><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 16 МБ. Отдельный SKILL.md не включает зависимости.</p>
+    </div><label>Или абсолютный путь к папке на Client<input value={folder} disabled={busy} placeholder="/Users/me/skills/my-skill" onChange={e=>{setFolder(e.target.value);setEntries([]);}}/></label><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 32 МиБ. Отдельный SKILL.md не включает зависимости.</p>
     <p className="secondary">{folder|| (entries.length?entries.length+' файлов · '+(entries.reduce((sum,entry)=>sum+entry.file.size,0)/1024/1024).toFixed(2)+' МБ':'Выбери скилл')}</p>
     {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
     <footer><button className="unload" disabled={busy} onClick={close}>Отмена</button><button disabled={busy||!toolWritable()||(!folder&&!entries.length)} onClick={()=>void install()}>{busy?'Загрузка…':'Установить'}</button></footer>

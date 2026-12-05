@@ -1,7 +1,7 @@
 //! Orchestrator proposals are not owner authorization. Only /local owner routes
 //! may approve the exact stored payload; no approval MCP tool exists.
 use super::{Settings, Error};
-use axum::{Json,extract::State,http::StatusCode};
+use axum::{Json,extract::{Path,State},http::StatusCode};
 use base64::{Engine,engine::general_purpose::STANDARD};
 use lyra_workspace::{skills::UploadedFile,mcp_settings::{self,Server}};
 use serde::Deserialize;
@@ -11,7 +11,10 @@ use crate::http::StateData;
 
 const TTL:Duration=Duration::from_secs(900);
 const MAX_REQUESTS:usize=16;
-const MAX_PACKAGE:usize=1024*1024;
+const MAX_PACKAGE:usize=lyra_workspace::skills::UPLOAD_LIMIT;
+pub(crate) const MCP_BODY_LIMIT:usize=48*1024*1024;
+const MAX_PENDING_BYTES:usize=MCP_BODY_LIMIT;
+const INLINE_PREVIEW_LIMIT:usize=64*1024;
 const MUTATIONS:&[&str]=&["install_skill","update_skill","set_skill_enabled","remove_skill","install_mcp_server","set_mcp_server_enabled","remove_mcp_server","test_mcp_server"];
 pub(crate) fn handles(name:&str)->bool{
     MUTATIONS.contains(&name)||matches!(name,"list_skills"|"list_mcp_servers"|"get_agent_tool_request")
@@ -19,14 +22,22 @@ pub(crate) fn handles(name:&str)->bool{
 
 #[derive(Default)]
 pub(super) struct Queue(Mutex<BTreeMap<String,Entry>>);
-struct Entry{created:Instant,tool:String,args:Value,revision:Option<String>,status:String,result:Option<Value>}
+struct Entry{created:Instant,tool:String,args:Value,revision:Option<String>,status:String,result:Option<Value>,bytes:usize}
 impl Queue{
     fn clean(entries:&mut BTreeMap<String,Entry>){
         entries.retain(|_,entry|entry.status=="running"||entry.created.elapsed()<TTL);
     }
     fn view(id:&str,e:&Entry,owner:bool)->Value{
         let mut row=json!({"request_id":id,"tool":e.tool,"status":e.status,"result":e.result});
-        if owner&&e.status=="pending"{row["arguments"]=e.args.clone();}
+        if owner&&e.status=="pending"{
+            if e.bytes<=INLINE_PREVIEW_LIMIT{row["arguments"]=e.args.clone();}
+            else{
+                row["large"]=json!(true);
+                row["size_bytes"]=json!(e.bytes);
+                row["name"]=e.args["name"].clone();
+                row["files"]=json!(e.args["files"].as_array().into_iter().flatten().map(|f|json!({"path":f["path"],"bytes":f["text"].as_str().map_or(0,str::len)})).collect::<Vec<_>>());
+            }
+        }
         row
     }
     fn submit(&self,tool:&str,args:Value,revision:Option<String>)->Result<Value,String>{
@@ -35,9 +46,13 @@ impl Queue{
         if entries.len()>=MAX_REQUESTS{return Err("Request queue full; wait for expiration".into())}
         // Deduplicate retries without changing the exact owner-reviewed payload.
         if let Some((id,e))=entries.iter().find(|(_,e)|e.status=="pending"&&e.tool==tool&&e.args==args&&e.revision==revision){return Ok(Self::view(id,e,false))}
+        let bytes=serde_json::to_vec(&args).map_err(|_|"Cannot serialize request")?.len();
+        if bytes>MAX_PENDING_BYTES.saturating_sub(entries.values().map(|e|e.bytes).sum::<usize>()){
+            return Err("Pending request byte budget exceeded; resolve existing requests first".into());
+        }
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|"Cannot generate request ID")?;
         let id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        let entry=Entry{created:Instant::now(),tool:tool.into(),args,revision,status:"pending".into(),result:None};
+        let entry=Entry{created:Instant::now(),tool:tool.into(),args,revision,status:"pending".into(),result:None,bytes};
         let result=Self::view(&id,&entry,false);
         entries.insert(id,entry);Ok(result)
     }
@@ -51,12 +66,18 @@ impl Queue{
         Self::clean(&mut entries);
         Ok(entries.iter().filter(|(_,e)|e.status=="pending").map(|(id,e)|Self::view(id,e,true)).collect())
     }
+    fn details(&self,id:&str)->Result<Value,String>{
+        let mut entries=self.0.lock().map_err(|_|"Request queue unavailable")?;
+        Self::clean(&mut entries);
+        entries.get(id).filter(|e|e.status=="pending").map(|e|e.args.clone()).ok_or_else(||"Request no longer pending".into())
+    }
     fn claim(&self,id:&str,approve:bool)->Result<Option<(String,Value,Option<String>)>,String>{
         let mut entries=self.0.lock().map_err(|_|"Request queue unavailable")?;
         Self::clean(&mut entries);
         let e=entries.get_mut(id).filter(|e|e.status=="pending").ok_or("Request already decided or expired")?;
         e.status=if approve{"running"}else{"denied"}.into();
         let args=std::mem::take(&mut e.args);
+        if !approve{e.bytes=0;}
         Ok(approve.then(||(e.tool.clone(),args,e.revision.clone())))
     }
     fn finish(&self,id:&str,result:Result<Value,String>){
@@ -64,7 +85,7 @@ impl Queue{
             e.status=if result.is_ok(){"completed"}else{"failed"}.into();
             // Never disclose process stderr, response bodies, or stored credentials.
             e.result=Some(result.unwrap_or_else(|_|json!({"error":"Operation failed; inspect Client settings. Do not retry blindly."})));
-            e.created=Instant::now();
+            e.created=Instant::now();e.bytes=0;
         }}
     }
 }
@@ -110,7 +131,7 @@ fn package_valid(p:&Package)->Result<(),String>{
         if !p.files.is_empty()||!segment(&g.owner)||!segment(&g.repo)||g.commit.len()!=40||!g.commit.bytes().all(|b|b.is_ascii_hexdigit())||(!g.directory.is_empty()&&!path_ok(&g.directory)){return Err("Use an explicit GitHub repository and immutable 40-character commit".into())}
         g.paths.iter().map(String::as_str).collect()
     }else{
-        if p.files.iter().try_fold(0usize,|n,f|n.checked_add(f.text.len())).is_none_or(|n|n>MAX_PACKAGE){return Err("Skill package exceeds 1 MiB".into())}
+        if p.files.iter().try_fold(0usize,|n,f|n.checked_add(f.text.len())).is_none_or(|n|n>MAX_PACKAGE){return Err("Skill package exceeds 32 MiB".into())}
         p.files.iter().map(|f|f.path.as_str()).collect()
     };
     let unique=paths.iter().map(|s|s.to_ascii_lowercase()).collect::<BTreeSet<_>>();
@@ -134,7 +155,7 @@ fn package_files(p:Package)->Result<Vec<UploadedFile>,String>{
             if response.status()!=200{return Err("GitHub file unavailable".into())}
             let mut data=Vec::new();
             response.into_reader().take((remaining+1) as u64).read_to_end(&mut data).map_err(|_|"GitHub read failed")?;
-            remaining=remaining.checked_sub(data.len()).ok_or("Skill package exceeds 1 MiB")?;
+            remaining=remaining.checked_sub(data.len()).ok_or("Skill package exceeds 32 MiB")?;
             files.push(parse(&json!({"path":path,"data":STANDARD.encode(data)}))?);
         }
     }else{
@@ -231,6 +252,9 @@ async fn execute(settings:Arc<Settings>,tool:String,args:Value,revision:Option<S
 pub(super) async fn owner_list(State(state):State<Arc<StateData>>)->Result<Json<Vec<Value>>,Error>{
     state.agent_settings.requests.pending().map(Json).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))
 }
+pub(super) async fn owner_details(State(state):State<Arc<StateData>>,Path(id):Path<String>)->Result<Json<Value>,Error>{
+    state.agent_settings.requests.details(&id).map(Json).map_err(|e|(StatusCode::NOT_FOUND,e))
+}
 pub(super) async fn owner_decide(State(state):State<Arc<StateData>>,Json(input):Json<Decision>)->Result<Json<Value>,Error>{
     let settings=state.agent_settings.clone();
     let id=input.request_id;
@@ -252,7 +276,7 @@ pub(crate) fn tools()->Vec<Value>{
         ("list_skills","List installed Client skills.",json!({}),json!([]),true),
         ("list_mcp_servers","List Client MCP server names, enabled and verification status; never credentials.",json!({}),json!([]),true),
         ("get_agent_tool_request","Read the exact request status. Pending is not installed. Ask owner to review Client settings; do not repeatedly poll or resubmit denied/expired requests.",json!({"request_id":name}),json!(["request_id"]),true),
-        ("install_skill","Propose installation of a Client skill: inline UTF-8 files OR exact public GitHub commit and explicit relative file paths, including SKILL.md. Owner approval required; no arbitrary host paths.",package.clone(),json!(["name"]),false),
+        ("install_skill","Propose installation of a Client skill: inline UTF-8 files OR exact public GitHub commit and explicit relative file paths, including SKILL.md. Up to 32 MiB decoded package, 64 files, and 48 MiB encoded RPC body. Owner approval required; no arbitrary host paths.",package.clone(),json!(["name"]),false),
         ("update_skill","Propose replacement of an existing custom skill; same manifest name, preserve enabled setting. Owner approval required.",package,json!(["name"]),false),
         ("set_skill_enabled","Propose enabling or disabling a Client skill. Owner approval required.",json!({"name":name,"enabled":{"type":"boolean"}}),json!(["name","enabled"]),false),
         ("remove_skill","Propose removal of a custom skill. Owner approval required.",json!({"name":name}),json!(["name"]),false),
@@ -284,6 +308,22 @@ mod tests{
         for path in ["../SKILL.md","/SKILL.md","a\\SKILL.md","a/%2e%2e/SKILL.md"]{assert!(!path_ok(path))}
         let p=json!({"name":"demo","github":{"owner":"demo","repo":"demo","commit":"main","paths":["SKILL.md"]}});
         assert!(validate("install_skill",&p).is_err());
+    }
+    #[test]fn large_request_is_not_repeated_in_owner_poll(){
+        let q=Queue::default();
+        let args=json!({"name":"example","files":[{"path":"SKILL.md","text":"x".repeat(INLINE_PREVIEW_LIMIT)}]});
+        let row=q.submit("install_skill",args.clone(),None).unwrap();
+        let id=row["request_id"].as_str().unwrap();
+        let pending=q.pending().unwrap();
+        assert_eq!(pending[0]["large"],true);
+        assert!(pending[0].get("arguments").is_none());
+        assert_eq!(q.details(id).unwrap(),args);
+        q.claim(id,false).unwrap();
+        assert!(q.details(id).is_err());
+    }
+    #[test]fn decoded_limit_is_shared_with_browser_store(){
+        assert_eq!(MAX_PACKAGE,32*1024*1024);
+        assert!(MCP_BODY_LIMIT>MAX_PACKAGE*4/3);
     }
     #[test]fn management_has_no_owner_approval_tool(){
         assert!(!handles("approve_agent_tool_request"));

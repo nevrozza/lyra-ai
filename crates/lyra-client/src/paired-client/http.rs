@@ -102,7 +102,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/project-approvals/{id}", post(project_decision))
         .route("/local/approvals/{id}", post(decide))
         .route("/local/approvals/{id}/stop", post(stop))
-        .route("/mcp", post(mcp))
+        .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(super::agent_settings::requests::MCP_BODY_LIMIT)))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state)

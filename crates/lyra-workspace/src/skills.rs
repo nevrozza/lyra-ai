@@ -35,7 +35,7 @@ fn is_builtin(name: &str) -> bool {
 pub fn is_role_skill(name: &str) -> bool {
     matches!(name, "lyra-implement" | "lyra-fix" | "lyra-review")
 }
-const UPLOAD_LIMIT: usize = 16 * 1024 * 1024;
+pub const UPLOAD_LIMIT: usize = 32 * 1024 * 1024;
 
 pub struct Store {
     directory: PathBuf,
@@ -178,7 +178,7 @@ impl Store {
             remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
                 (
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "Скилл превышает 16 МБ.".into(),
+                    "Скилл превышает 32 МиБ.".into(),
                 )
             })?;
             fs::create_dir_all(path.parent().expect("upload parent")).map_err(source_error)?;
