@@ -312,7 +312,7 @@ pub(crate) fn attach_image_region(args:&Value,result:&mut Value){
     }
 }
 
-pub(super) fn quality_result(base:&Path,project:&str,id:&str,quality:&str)->io::Result<Value>{
+pub(crate) fn quality_result(base:&Path,project:&str,id:&str,quality:&str)->io::Result<Value>{
     let (media,bytes)=read_asset(base,project,id)?;
     Ok(serde_json::json!({"ok":true,"image":STANDARD.encode(bytes),"mime":media,"lyra_image_id":id,"lyra_quality":quality}))
 }
