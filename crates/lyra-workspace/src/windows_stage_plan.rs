@@ -465,3 +465,304 @@ fn windows_appcontainer_foundation_stage_edit_crash_recovery(){
     assert_eq!(fs::read(other.join("data.txt")).unwrap(),partial);
     assert_eq!(recovery::fixture_object_snapshot(&file).unwrap(),acl);
 }
+
+
+// Batch fixture: a single published manifest covers every intended
+// existing-file edit. All target handles are retained before any write.
+// This is NOT a filesystem transaction, nor a production authorization.
+const MAX_BATCH_FILES:usize=16;
+const MAX_BATCH_BYTES:usize=8*1024*1024;
+
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRecord{
+    version:u32,
+    roots:Vec<String>,
+    edits:Vec<EditRecord>,
+}
+fn validate_batch(record:&BatchRecord)->io::Result<()>{
+    if record.version!=1||record.roots.is_empty()||record.roots.len()>8||
+        record.edits.is_empty()||record.edits.len()>MAX_BATCH_FILES{
+        return Err(refused("Invalid batch manifest bounds"))
+    }
+    let mut total=0usize;
+    for (i,edit) in record.edits.iter().enumerate(){
+        let path=key(&edit.relative)?;
+        if edit.version!=2||!record.roots.contains(&edit.root_identity)||
+            edit.before.len()>MAX_EDIT_BYTES||edit.after.len()>MAX_EDIT_BYTES||edit.before==edit.after{
+            return Err(refused("Invalid batch edit record"))
+        }
+        total=total.checked_add(edit.before.len()).and_then(|n|n.checked_add(edit.after.len()))
+            .ok_or_else(||refused("Batch byte budget overflow"))?;
+        if total>MAX_BATCH_BYTES{return Err(refused("Batch byte budget exceeded"))}
+        for previous in &record.edits[..i]{
+            if previous.file_identity==edit.file_identity||
+                (previous.root_identity==edit.root_identity&&key(&previous.relative)?==path){
+                return Err(refused("Duplicate batch target"))
+            }
+        }
+    }
+    for (i,root) in record.roots.iter().enumerate(){
+        if record.roots[..i].contains(root){return Err(refused("Duplicate batch root"))}
+    }
+    Ok(())
+}
+
+impl EditBaseline{
+    fn apply_batch(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
+        check_access:impl Fn()->io::Result<()>)->io::Result<Vec<Change>>{
+        self.apply_batch_with(roots,stage,backup,check_access,|_|{})
+    }
+    fn apply_batch_with(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
+        check_access:impl Fn()->io::Result<()>,after_edit:impl Fn(usize))->io::Result<Vec<Change>>{
+        use crate::windows_acl_recovery as recovery;
+        if roots.len()!=self.identities.len(){return Err(refused("Baseline root mapping mismatch"))}
+        check_access()?;
+        let lock=recovery::JournalLock::acquire(backup)?;
+        let mut live=Vec::new();
+        for (root,identity) in roots.iter().zip(&self.identities){
+            if root.identity()?!=*identity{return Err(refused("Baseline root identity mismatch"))}
+            live.push(root.stage_snapshot_fixture()?);
+        }
+        let changes=plan(&self.snapshots,stage,&live)?;
+        if changes.is_empty()||changes.len()>MAX_BATCH_FILES{return Err(refused("Invalid batch change count"))}
+        // No mixed create/delete/type-change plans. Reject the entire
+        // plan before even acquiring write handles.
+        let mut total=0usize;
+        for change in &changes{
+            let (Some(Entry::File(before)),Some(Entry::File(after)))=(&change.before,&change.after)else{
+                return Err(refused("Batch accepts existing-file edits only"))
+            };
+            total=total.checked_add(before.len()).and_then(|n|n.checked_add(after.len()))
+                .ok_or_else(||refused("Batch byte budget overflow"))?;
+            if total>MAX_BATCH_BYTES{return Err(refused("Batch byte budget exceeded"))}
+        }
+        let mut pinned=Vec::new();
+        let mut edits=Vec::new();
+        for change in &changes{
+            let root=&roots[change.root];
+            let (Some(Entry::File(before)),Some(Entry::File(after)))=(&change.before,&change.after)else{unreachable!()};
+            let mut handle=root.pin_existing_write_fixture(&change.path)?;
+            if root.identity()?!=self.identities[change.root]||read_edit_bytes(&mut handle.file)?!=*before{
+                return Err(refused("Batch target changed during admission"))
+            }
+            edits.push(EditRecord{version:2,root_identity:self.identities[change.root].clone(),
+                file_identity:recovery::identity(&handle.file)?,relative:change.path.clone(),
+                before:before.clone(),after:after.clone()});
+            pinned.push(handle);
+        }
+        let record=BatchRecord{version:1,roots:self.identities.clone(),edits};
+        validate_batch(&record)?;
+        let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
+        if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized batch journal"))}
+        check_access()?;
+        lock.publish(&encoded)?;
+        // Recheck every target after journal publication, before the
+        // first write, while all target handles are retained.
+        let verify=|index:usize,file:&mut std::fs::File|->io::Result<()>{
+            let edit=&record.edits[index];
+            if roots[changes[index].root].identity()?!=edit.root_identity||
+                recovery::identity(file)?!=edit.file_identity||read_edit_bytes(file)?!=edit.before{
+                return Err(refused("Batch target changed before write"))
+            }
+            Ok(())
+        };
+        check_access()?;
+        for (i,handle) in pinned.iter_mut().enumerate(){verify(i,&mut handle.file)?;}
+        let mut touched=0usize;
+        let result=(||->io::Result<()>{
+            for (i,handle) in pinned.iter_mut().enumerate(){
+                check_access()?;
+                verify(i,&mut handle.file)?;
+                // Include a partially written current file in rollback.
+                touched=i+1;
+                write_edit_bytes(&mut handle.file,&record.edits[i].after,||{})?;
+                after_edit(i);
+            }
+            for (i,handle) in pinned.iter_mut().enumerate(){
+                if recovery::identity(&handle.file)?!=record.edits[i].file_identity||
+                    read_edit_bytes(&mut handle.file)?!=record.edits[i].after{
+                    return Err(refused("Batch final verification failed"))
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error)=result{
+            // Best-effort cleanup of this writer's own mutations while
+            // the exclusive handles are still held. Retain all journal
+            // evidence even when rollback succeeds. Never touch files
+            // not yet attempted by the writer.
+            let mut rollback_errors=Vec::new();
+            for i in (0..touched).rev(){
+                let file=&mut pinned[i].file;
+                let edit=&record.edits[i];
+                let restored=(||->io::Result<()>{
+                    if recovery::identity(file)?!=edit.file_identity{return Err(refused("Rollback identity changed"))}
+                    write_edit_bytes(file,&edit.before,||{})
+                })();
+                if let Err(e)=restored{rollback_errors.push(format!("{}: {e}",edit.relative.display()));}
+            }
+            return Err(io::Error::other(format!("Batch failed: {error}; rollback errors: {rollback_errors:?}; backup retained")))
+        }
+        Ok(changes)
+    }
+}
+
+// Read-only crash inspection. It deliberately does not replay or roll
+// back a batch, even when all observed files have known contents.
+fn inspect_batch(roots:&[crate::remote_fs::Root],backup:&Path)->io::Result<Vec<EditRecovery>>{
+    use std::io::Read;
+    use crate::windows_acl_recovery as recovery;
+    let lock=recovery::JournalLock::acquire(backup)?;
+    let mut file=recovery::open_journal(&lock.path)?;
+    let mut encoded=Vec::new();
+    (&mut file).take(MAX_EDIT_RECORD+1).read_to_end(&mut encoded)?;
+    if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized batch journal"))}
+    let record:BatchRecord=serde_json::from_slice(&encoded).map_err(io::Error::other)?;
+    validate_batch(&record)?;
+    if roots.len()!=record.roots.len(){return Err(refused("Batch recovery root mapping mismatch"))}
+    for (root,identity) in roots.iter().zip(&record.roots){
+        if root.identity()?!=*identity{return Err(refused("Batch recovery root identity mismatch"))}
+    }
+    let mut pinned=Vec::new();
+    for edit in &record.edits{
+        let index=record.roots.iter().position(|id|id==&edit.root_identity).unwrap();
+        let handle=roots[index].pin_existing_write_fixture(&edit.relative)?;
+        if recovery::identity(&handle.file)?!=edit.file_identity{return Err(refused("Batch recovery file identity mismatch"))}
+        pinned.push(handle);
+    }
+    let mut states=Vec::new();
+    for (edit,handle) in record.edits.iter().zip(&mut pinned){
+        let current=read_edit_bytes(&mut handle.file)?;
+        if current==edit.before{states.push(EditRecovery::Original);}
+        else if current==edit.after{states.push(EditRecovery::Applied);}
+        else{
+            let mut intermediate=edit.before.clone();
+            if edit.after.len()>=intermediate.len(){return Err(refused("Batch recovery conflict: unknown contents"))}
+            intermediate[..edit.after.len()].copy_from_slice(&edit.after);
+            if current!=intermediate{return Err(refused("Batch recovery conflict: unknown contents"))}
+            states.push(EditRecovery::NeedsApproval);
+        }
+    }
+    Ok(states)
+}
+
+#[test]
+fn windows_appcontainer_foundation_stage_batch_edits(){
+    use std::fs;
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    let temp=tempfile::tempdir().unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let private=temp.path().join("private");
+    for dir in [&first,&second,&private]{fs::create_dir(dir).unwrap();}
+    let a=first.join("a.txt");
+    let b=second.join("b.txt");
+    let independent=second.join("keep.txt");
+    fs::write(&a,b"first long").unwrap();
+    fs::write(&b,b"second long").unwrap();
+    fs::write(&independent,b"keep").unwrap();
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    let baseline=EditBaseline::capture(&roots).unwrap();
+    let mut stage=baseline.snapshots.clone();
+    stage[0][0].1=Some(b"A".to_vec());
+    stage[1].iter_mut().find(|(p,_)|p==Path::new("b.txt")).unwrap().1=Some(b"BB".to_vec());
+    let acl=[recovery::fixture_object_snapshot(&a).unwrap(),recovery::fixture_object_snapshot(&b).unwrap()];
+    let backup=private.join("batch.json");
+    let check_original=||{
+        assert_eq!(fs::read(&a).unwrap(),b"first long");
+        assert_eq!(fs::read(&b).unwrap(),b"second long");
+    };
+    fs::write(&b,b"user conflict").unwrap();
+    assert!(baseline.apply_batch(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&a).unwrap(),b"first long");
+    assert_eq!(fs::read(&b).unwrap(),b"user conflict");
+    assert!(!backup.exists());
+    fs::write(&b,b"second long").unwrap();
+    let writer=fs::OpenOptions::new().write(true).open(&b).unwrap();
+    assert!(baseline.apply_batch(&roots,&stage,&backup,||Ok(())).is_err());
+    assert!(!backup.exists());
+    drop(writer);
+    check_original();
+    let mut mixed=stage.clone();
+    mixed[0].push(("new.txt".into(),Some(b"new".to_vec())));
+    assert!(baseline.apply_batch(&roots,&mixed,&backup,||Ok(())).is_err());
+    assert!(!backup.exists());
+    check_original();
+    fs::write(&backup,b"existing").unwrap();
+    assert!(baseline.apply_batch(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&backup).unwrap(),b"existing");
+    fs::remove_file(&backup).unwrap();
+    // Revoke permission after the first real write. The second must
+    // remain untouched and the first must be restored under its handle.
+    let revoked=std::cell::Cell::new(false);
+    let error=baseline.apply_batch_with(&roots,&stage,&backup,||{
+        if revoked.get(){Err(refused("policy revoked"))}else{Ok(())}
+    },|i|{assert_eq!(i,0);revoked.set(true);}).unwrap_err();
+    assert!(error.to_string().contains("policy revoked"));
+    assert!(error.to_string().contains("rollback errors: []"));
+    check_original();
+    assert_eq!(inspect_batch(&roots,&backup).unwrap(),vec![EditRecovery::Original,EditRecovery::Original]);
+    fs::remove_file(&backup).unwrap();
+    // Independent edits survive a complete successful batch.
+    fs::write(&independent,b"user edit").unwrap();
+    let changes=baseline.apply_batch(&roots,&stage,&backup,||Ok(())).unwrap();
+    assert_eq!(changes.len(),2);
+    assert_eq!(fs::read(&a).unwrap(),b"A");
+    assert_eq!(fs::read(&b).unwrap(),b"BB");
+    assert_eq!(fs::read(&independent).unwrap(),b"user edit");
+    assert_eq!(inspect_batch(&roots,&backup).unwrap(),vec![EditRecovery::Applied,EditRecovery::Applied]);
+    assert_eq!([recovery::fixture_object_snapshot(&a).unwrap(),recovery::fixture_object_snapshot(&b).unwrap()],acl);
+    assert!(baseline.apply_batch(&roots,&stage,&private.join("replay.json"),||Ok(())).is_err());
+    assert!(!private.join("replay.json").exists());
+    fs::write(&b,b"later user edit").unwrap();
+    assert!(inspect_batch(&roots,&backup).is_err());
+    assert_eq!(fs::read(&b).unwrap(),b"later user edit");
+}
+
+#[test]
+#[ignore="fixed batch writer child exits after its first completed edit"]
+fn windows_stage_batch_crash_child(){
+    use crate::remote_fs::Root;
+    let first=PathBuf::from(std::env::var_os("LYRA_BATCH_FIRST").unwrap());
+    let second=PathBuf::from(std::env::var_os("LYRA_BATCH_SECOND").unwrap());
+    let backup=PathBuf::from(std::env::var_os("LYRA_BATCH_JOURNAL").unwrap());
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    let baseline=EditBaseline::capture(&roots).unwrap();
+    let mut stage=baseline.snapshots.clone();
+    stage[0][0].1=Some(b"A".to_vec());
+    stage[1][0].1=Some(b"BB".to_vec());
+    baseline.apply_batch_with(&roots,&stage,&backup,||Ok(()),|i|{
+        if i==0{std::process::exit(74);}
+    }).unwrap();
+    panic!("batch crash checkpoint not reached");
+}
+
+#[test]
+fn windows_appcontainer_foundation_stage_batch_crash(){
+    use std::{fs,process::Command};
+    use crate::remote_fs::Root;
+    let temp=tempfile::tempdir().unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let private=temp.path().join("private");
+    for dir in [&first,&second,&private]{fs::create_dir(dir).unwrap();}
+    fs::write(first.join("a.txt"),b"first long").unwrap();
+    fs::write(second.join("b.txt"),b"second long").unwrap();
+    let backup=private.join("batch.json");
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    let result=Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_stage_plan::windows_stage_batch_crash_child","--test-threads=1","--nocapture"])
+        .env("LYRA_BATCH_FIRST",&first).env("LYRA_BATCH_SECOND",&second).env("LYRA_BATCH_JOURNAL",&backup).output().unwrap();
+    assert_eq!(result.status.code(),Some(74),"batch writer checkpoint: {}; {}",
+        String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    let journal=fs::read(&backup).unwrap();
+    assert_eq!(inspect_batch(&roots,&backup).unwrap(),vec![EditRecovery::Applied,EditRecovery::Original]);
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
+    assert_eq!(fs::read(second.join("b.txt")).unwrap(),b"second long");
+    assert_eq!(fs::read(&backup).unwrap(),journal);
+    fs::write(second.join("b.txt"),b"user edit after crash").unwrap();
+    assert!(inspect_batch(&roots,&backup).is_err());
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
+    assert_eq!(fs::read(second.join("b.txt")).unwrap(),b"user edit after crash");
+}
