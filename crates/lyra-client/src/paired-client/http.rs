@@ -1418,7 +1418,7 @@ fn scoped_image_files_validate_relative_paths_and_snapshot_exact_bytes(){
     std::fs::write(root.path().join("frame.png"),STANDARD.decode(png).unwrap()).unwrap();
     std::fs::write(root.path().join("note.txt"),"not an image").unwrap();
     let root_path=root.path().canonicalize().unwrap();
-    let guard=lyra_workspace::remote_fs::Root::open(&root_path).unwrap();
+    let guard=lyra_workspace::remote_fs::Root::capture(&root_path).unwrap();
     let files:Vec<ScopedImageFile>=serde_json::from_value(json!([{"path":"frame.png"}])).unwrap();
     let images=read_scoped_image_files(&guard,&[],&files).unwrap();
     let assets=crate::pi_runner::media_store::attachment_manifest(&images).unwrap();
@@ -1428,6 +1428,12 @@ fn scoped_image_files_validate_relative_paths_and_snapshot_exact_bytes(){
     assert_eq!(crate::pi_runner::media_store::read_asset(base.path(),&project,assets[0].id()).unwrap().1,STANDARD.decode(png).unwrap());
     for path in ["../frame.png","/frame.png","C:/frame.png",".git/frame.png","a/../frame.png"]{
         assert!(!image_file_selection_valid(&[ScopedImageFile{root_id:None,path:path.into()}]));
+    }
+    #[cfg(unix)]{
+        let outside=tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.png"),STANDARD.decode(png).unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("outside.png"),root.path().join("alias.png")).unwrap();
+        assert!(read_scoped_image_files(&guard,&[],&[ScopedImageFile{root_id:None,path:"alias.png".into()}]).is_err());
     }
     assert!(read_scoped_image_files(&guard,&[],&[ScopedImageFile{root_id:None,path:"note.txt".into()}]).is_err());
     assert!(read_scoped_image_files(&guard,&[],&[ScopedImageFile{root_id:Some("b".repeat(32)),path:"frame.png".into()}]).is_err());
