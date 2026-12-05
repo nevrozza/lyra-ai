@@ -473,8 +473,8 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
             command.args(["--ro-bind", path, path]);
         }
     }
-    for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime"] {
-        if Path::new(path).is_file() { command.args(["--ro-bind", path, path]); }
+    for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime", "/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/nsswitch.conf"] {
+        if Path::new(path).is_file()||Path::new(path).is_dir() { command.args(["--ro-bind", path, path]); }
     }
     command.arg(if project_writable{"--bind"}else{"--ro-bind"}).arg(workspace).arg("/workspace");
     for root in roots {

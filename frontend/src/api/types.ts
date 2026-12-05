@@ -46,7 +46,7 @@ export interface ReadRequestTrace {
   id:string;phase:string;status:string;arguments?:string;result?:string;execution_ms?:number;
 }
 export interface TerminalPreview {
-  id:number;approval_id?:string;archive_id?:string;archive_task?:string;archive_error?:string;timeout_secs?:number;started_at_ms?:number;isolated_network?:boolean;publication_requested?:boolean;published_address?:string|null;command?:string;command_clipped?:boolean;status:string;exit_code?:number|null;error?:string|null;stopping?:boolean;
+  id:number;approval_id?:string;archive_id?:string;archive_task?:string;archive_error?:string;timeout_secs?:number;started_at_ms?:number;isolated_network?:boolean;internet?:boolean;publication_requested?:boolean;published_address?:string|null;command?:string;command_clipped?:boolean;status:string;exit_code?:number|null;error?:string|null;stopping?:boolean;
   stdout?:{bytes:number;truncated:boolean};stderr?:{bytes:number;truncated:boolean};stdout_tail?:string|null;stderr_tail?:string|null;stdout_clipped?:boolean;stderr_clipped?:boolean;
 }
 export interface ToolTrace {

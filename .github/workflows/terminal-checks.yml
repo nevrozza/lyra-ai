@@ -48,6 +48,6 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client approval_wait_returns_without_settling_worker
       - run: cargo +stable test --locked -p lyra-client client_file_locks_hide_and_reject_mutating_tools
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap slirp4netns nftables iproute2
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked -p lyra-workspace native_terminal_ -- --ignored --nocapture

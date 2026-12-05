@@ -90,6 +90,15 @@ mod tests {
             assert!(serde_json::from_value::<TerminalMode>(serde_json::json!(value)).is_err());
         }
     }
+    #[test]fn internet_requires_explicit_owner_grant_and_never_review(){
+        let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
+        assert!(!p.terminal_internet_available(false));
+        p.terminal_internet=true;
+        assert_eq!(p.terminal_internet_available(false),lyra_workspace::sandbox::internet_available());
+        assert!(!p.terminal_internet_available(true));
+        p.terminal=TerminalMode::Disabled;
+        assert!(!p.terminal_internet_available(false));
+    }
     #[test]fn long_terminal_grant_is_owner_scoped_and_review_remains_bounded(){
         let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false};
         assert_eq!(p.terminal_max_secs(false),TERMINAL_DEFAULT_SECS);

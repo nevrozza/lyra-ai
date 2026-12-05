@@ -711,6 +711,43 @@ PY"#;
         assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err());
     }
 
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    #[ignore = "requires unprivileged user namespaces, nftables, slirp4netns and public network access"]
+    async fn native_terminal_public_internet_blocks_private_destinations(){
+        let (_data,_project,mut runtime)=runtime();
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=listener.local_addr().unwrap().port();
+        let script=format!(r#"python3 - <<'PY'
+import socket, ssl
+# The slirp gateway, metadata network and representative LAN addresses
+# must not accept connections. No attempt is made to contact a real LAN
+# service: the kernel firewall should reject/drop before leaving the namespace.
+for address, port in [('10.0.2.2',{port}),('169.254.169.254',80),('192.168.1.1',80)]:
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        try:
+            result=sock.connect_ex((address,port))
+            assert result != 0, (address,port)
+        except TimeoutError:
+            pass
+# Public DNS and a real TLS handshake use normal application sockets.
+with socket.create_connection(('example.com',443),timeout=10) as raw:
+    with ssl.create_default_context().wrap_socket(raw,server_hostname='example.com') as tls:
+        assert tls.version()
+print('public-internet-ok')
+PY"#);
+        let policy=sandbox::Policy::default().internet().unwrap();
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(60),false).unwrap().id;
+        let s=tokio::time::timeout(Duration::from_secs(65),async{
+            loop{let s=runtime.poll(id).unwrap();if s.status!=Status::Running{break s}tokio::time::sleep(Duration::from_millis(50)).await;}
+        }).await.unwrap();
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(s.exit_code,Some(0),"{s:?}; {out:?}; {err:?}");
+        assert_eq!(out.text.trim(),"public-internet-ok");
+    }
+
     #[test]
     fn rejects_overlapping_private_data() {
         let dir = tempfile::tempdir().unwrap();
