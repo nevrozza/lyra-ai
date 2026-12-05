@@ -102,7 +102,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/project-approvals/{id}", post(project_decision))
         .route("/local/approvals/{id}", post(decide))
         .route("/local/approvals/{id}/stop", post(stop))
-        .route("/mcp", post(mcp))
+        .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(super::agent_settings::requests::MCP_BODY_LIMIT)))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state)
@@ -1006,6 +1006,10 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
         let args=message["params"].get("arguments").cloned().unwrap_or_else(||json!({}));
         return tool_reply(&message["id"],lyra_protocol::orchestrator_skill::setup(args));
     }
+    if message["method"] == "tools/call" && let Some(name)=message["params"]["name"].as_str().filter(|name|super::agent_settings::requests::handles(name)) {
+        let args=message["params"].get("arguments").cloned().unwrap_or_else(||json!({}));
+        return tool_reply(&message["id"],super::agent_settings::requests::call(&state.agent_settings,name,args).await);
+    }
     // Never forward local authority operations to the compute peer.
     if message["method"] == "tools/call" && message["params"]["name"] == "register_project" {
         return register_project(&state, &message);
@@ -1045,6 +1049,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline, with owner orchestration_strategy, parallel_allowed and node duties. Read the strategy before planning work. Use stable client_project_id for all submissions. Archived projects, groups and chats are read-only; only the owner can restore or delete them in Client.");}}
                 tools.push(lyra_protocol::orchestrator_skill::setup_tool());
                 tools.extend(conversation_tools());
+                tools.extend(super::agent_settings::requests::tools());
                 tools.extend(terminal_approval_tools());
                 tools.push(registration_tool());
                 tools.push(json!({"name":"list_execution_nodes","description":"List client-owned execution nodes and their current availability, independent of any compute connection. Only ready nodes with execution_enabled:true can run work; inspection_available indicates a live inspect connection even when project access is disabled. Check project_ids for synchronized project grants and schedule for durable reservations, queued counts and last observed Compute busy state. available_now is a snapshot, not a guarantee. Ungranted PCs and external APIs are inspection-only. API targets have separate explicit project data grants, exact models and configured request slots; no native commands. Open WebUI Work requires a distinct project Work grant and a confirmed exact model in models; chat_enabled and chat_models are not Work eligibility.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));

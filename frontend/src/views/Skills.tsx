@@ -6,6 +6,7 @@ import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
 import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
+import { AgentToolRequests } from '../components/AgentToolRequests';
 interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template:boolean;package_files?:number;package_bytes?:number}
 interface Entry{path:string;file:File}
 function fileData(file:File):Promise<string>{
@@ -21,6 +22,7 @@ export function Skills(){
   const groups=[{id:'custom',name:'Кастомные скиллы',items:skills.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:skills.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:skills.filter(s=>s.role_template)}];
   function rows(items:Skill[],name:string){return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}><div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div><div className="settings-actions"><Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>{!skill.builtin&&<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}</div></li>)}</ul>;}
   return <CollapsiblePanel name="skills-title" title="Скиллы" className="tool-panel" bodyClass="skills-body" actions={<button className="unload settings-add" disabled={disabled} onClick={()=>setImporting(true)}>＋ Добавить</button>}>
+    <AgentToolRequests kind="skill"/>
     <QueryState data={query.data} pending={query.isPending} error={query.error}>
       {groups.filter(group=>group.id!=='role'||group.items.length).map(group=>{
         const heading=<><h3>{group.name}</h3><span className="secondary">{group.items.filter(s=>s.enabled).length}/{group.items.length}</span></>;
@@ -55,8 +57,8 @@ function SkillImport({close}:{close():void}){
     if(!files.length)return;
     setFolder('');setError('');
     const next=files.map(file=>({path:file.webkitRelativePath?file.webkitRelativePath.split('/').slice(1).join('/'):file.name,file}));
-    if(!next.some(entry=>entry.path==='SKILL.md')||next.length>2048||next.reduce((sum,entry)=>sum+entry.file.size,0)>16*1024*1024){
-      setEntries([]);setError('Нужен SKILL.md в корне; до 2048 файлов и 16 МБ.');return;
+    if(!next.some(entry=>entry.path==='SKILL.md')||next.length>2048||next.reduce((sum,entry)=>sum+entry.file.size,0)>32*1024*1024){
+      setEntries([]);setError('Нужен SKILL.md в корне; до 2048 файлов и 32 МиБ.');return;
     }
     setEntries(next);
   }
@@ -73,7 +75,7 @@ function SkillImport({close}:{close():void}){
     <input type="file" multiple hidden ref={node=>{if(node){node.setAttribute('webkitdirectory','');}directory.current=node;}} onChange={e=>{choose(e.target.files);e.target.value='';}}/>
     <p className="secondary">Для скилла с ресурсами выбери всю папку с SKILL.md. Lyra сохранит её структуру, включая шрифты, изображения и скрипты.</p><div className="skill-import-controls"><button className="unload" disabled={busy} onClick={()=>input.current?.click()}>Выбрать SKILL.md</button>
     <button className="unload" disabled={busy} onClick={()=>directory.current?.click()}>Загрузить папку</button>
-    </div><label>Или абсолютный путь к папке на Client<input value={folder} disabled={busy} placeholder="/Users/me/skills/my-skill" onChange={e=>{setFolder(e.target.value);setEntries([]);}}/></label><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 16 МБ. Отдельный SKILL.md не включает зависимости.</p>
+    </div><label>Или абсолютный путь к папке на Client<input value={folder} disabled={busy} placeholder="/Users/me/skills/my-skill" onChange={e=>{setFolder(e.target.value);setEntries([]);}}/></label><p className="secondary">Прямой импорт с диска подходит для больших пакетов. Загрузка через браузер — до 32 МиБ. Отдельный SKILL.md не включает зависимости.</p>
     <p className="secondary">{folder|| (entries.length?entries.length+' файлов · '+(entries.reduce((sum,entry)=>sum+entry.file.size,0)/1024/1024).toFixed(2)+' МБ':'Выбери скилл')}</p>
     {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
     <footer><button className="unload" disabled={busy} onClick={close}>Отмена</button><button disabled={busy||!toolWritable()||(!folder&&!entries.length)} onClick={()=>void install()}>{busy?'Загрузка…':'Установить'}</button></footer>

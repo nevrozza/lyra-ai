@@ -5,12 +5,14 @@ use lyra_workspace::{skills::{self,Skill,UploadedFile},mcp_settings::{self,Confi
 use serde::Deserialize;
 use serde_json::{Value,json};
 use crate::http::StateData;
+#[path = "agent_tool_requests.rs"]
+pub(crate) mod requests;
 const DEFAULT_AGENTS:&str=include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../defaults/AGENTS.md"));
 const MAX_AGENTS:usize=48*1024;
 type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
-pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,requests:requests::Queue}
 static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
 pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
     let settings=Arc::new(Settings::open(data)?);
@@ -68,7 +70,7 @@ impl Settings{
             Err(e) if e.kind()==io::ErrorKind::NotFound=>true,
             Err(e)=>return Err(e),
         };
-        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode)})
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),requests:requests::Queue::default()})
     }
 }
 fn read_agents(path:&Path)->io::Result<String>{
@@ -94,11 +96,14 @@ struct Enable{name:String,enabled:bool}
 struct Remove{name:String}
 pub(super) fn routes()->Router<Arc<StateData>>{
     Router::new()
+        .route("/local/agent-tool-requests",get(requests::owner_list))
+        .route("/local/agent-tool-requests/decision",post(requests::owner_decide))
+        .route("/local/agent-tool-requests/{id}",get(requests::owner_details))
         .route("/local/skills",get(list).post(install))
         .route("/local/agents/code-mode",post(set_code_mode))
         .route("/local/skills/enabled",post(enable))
         .route("/local/skills/remove",post(remove))
-        .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(24*1024*1024)))
+        .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(48*1024*1024)))
         .route("/local/skills/agents",get(agents).post(set_agents))
         .route("/local/settings/mcp-servers",get(mcp).post(set_mcp).layer(DefaultBodyLimit::max(64*1024)))
         .route("/local/settings/mcp-servers/probe",post(probe_mcp).layer(DefaultBodyLimit::max(4096)))
