@@ -18,7 +18,7 @@ pub(super) struct Observer{
 }
 
 pub(super) enum Request {
-    Start { command: String, stdin: bool, timeout_secs: u64, isolated_network:bool, pending: Pending, owned:BTreeSet<PathBuf>, call_id:String },
+    Start { command: String, stdin: bool, timeout_secs: u64, isolated_network:bool, publication:Option<lyra_workspace::sandbox::Publication>, pending: Pending, owned:BTreeSet<PathBuf>, call_id:String },
     Poll(u64, u64),
     List,
     Read(u64, Stream, u64, usize),
@@ -90,7 +90,7 @@ fn task_or_link_stopped(stop:&AtomicBool,compute:Option<&lyra_protocol::client_l
 }
 
 const PREVIEW_BYTES:u64=4096;
-struct Preview{call_id:String,command:String,timeout_secs:u64,isolated_network:bool,started_at_ms:u64,last:Option<Value>,last_at:Option<std::time::Instant>,archive:Option<Result<(),String>>}
+struct Preview{call_id:String,command:String,timeout_secs:u64,isolated_network:bool,publishing:bool,started_at_ms:u64,last:Option<Value>,last_at:Option<std::time::Instant>,archive:Option<Result<(),String>>}
 pub(super) fn display_text(s:&str)->String{
     // Render control characters as inert text, never terminal escape actions.
     s.chars().filter_map(|c|match c{'\r'=>Some('\n'),'\n'|'\t'=>Some(c),'\x1b'=>Some('␛'),c if c.is_control()=>None,c=>Some(c)}).collect()
@@ -110,7 +110,8 @@ async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut P
     if !force&&s.status==Status::Running&&preview.last_at.is_some_and(|t|t.elapsed()<Duration::from_millis(250)){return}
     let mut stamp=match serde_json::to_value(&s){Ok(v)=>v,Err(_)=>return};
     stamp["stopping"]=json!(pending.stopped());
-    stamp["timeout_secs"]=json!(preview.timeout_secs);stamp["isolated_network"]=json!(preview.isolated_network);stamp["started_at_ms"]=json!(preview.started_at_ms);
+    stamp["timeout_secs"]=json!(preview.timeout_secs);stamp["isolated_network"]=json!(preview.isolated_network);
+    if preview.publishing{stamp["published_address"]=json!(runtime.published_address(id).map(|a|a.to_string()));stamp["publication_requested"]=json!(true);}stamp["started_at_ms"]=json!(preview.started_at_ms);
     if s.status!=Status::Running&&preview.archive.is_none(){
         preview.archive=Some((observer.archive)(runtime,id,pending.id()).map_err(|e|e.to_string()));
     }
@@ -158,7 +159,7 @@ async fn serve(
                 let result = async {
                     if revoked() { return Err(invalid("Terminal workspace revoked")); }
                     match request {
-                        Request::Start { command, stdin, timeout_secs, isolated_network,pending, owned,call_id } => {
+                        Request::Start { command, stdin, timeout_secs, isolated_network,publication,pending, owned,call_id } => {
                             if active.is_some() { return Err(invalid("A native terminal command is already active")); }
                             let lock = lease.native.try_write().map_err(|_| invalid("WORKSPACE_BUSY: another guarded operation is active"))?;
                             if workspace_writable{lease.check_native_write_claims(&owned)?;}
@@ -167,16 +168,18 @@ async fn serve(
                             if cancelled() { return Err(invalid("Terminal approval revoked or stopped")); }
                             let policy=if workspace_writable{crate::sandbox::Policy::project(&root)?}else{crate::sandbox::Policy::default()};
                             let policy=if isolated_network{policy.isolated_network()?}else{policy};
+                            let policy=if let Some(publication)=publication{policy.publish(publication)?}else{policy};
                             if cancelled(){return Err(invalid("Terminal approval revoked or stopped"))}
                             let snapshot = runtime.start_native(&command, &policy,
                                 Duration::from_secs(timeout_secs), stdin)?;
                             let started_at_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                            let mut preview=Preview{call_id,command,timeout_secs,isolated_network,started_at_ms,last:None,last_at:None,archive:None};
+                            let mut preview=Preview{call_id,command,timeout_secs,isolated_network,publishing:publication.is_some(),started_at_ms,last:None,last_at:None,archive:None};
                             refresh_preview(&runtime,snapshot.id,&pending,&mut preview,observer.as_ref(),true).await;
                             active = Some((snapshot.id, pending, lock,preview));
                             if revoked(){let _=runtime.stop(snapshot.id);return Err(invalid("Terminal workspace revoked during launch"))}
-                            let mut value=serde_json::to_value(snapshot)?;
+                            let mut value=serde_json::to_value(&snapshot)?;
                             value["workspace_writable"]=json!(workspace_writable);value["isolated_network"]=json!(isolated_network);
+                            if publication.is_some(){value["published_address"]=json!(runtime.published_address(snapshot.id).map(|a|a.to_string()));}
                             Ok(value)
                         }
                         Request::Poll(id, wait_ms) => {
