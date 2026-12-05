@@ -74,7 +74,7 @@ pub struct Bundle {
     pub enrollment_token: Token,
 }
 
-/// The paired transport supports explicit private IPv4 addresses and loopback.
+/// Restrict Compute listener addresses and legacy bundle offers to private IPv4 and loopback.
 pub fn allowed_endpoint(endpoint: SocketAddr) -> bool {
     matches!(endpoint, SocketAddr::V4(address) if address.port() != 0
         && (address.ip().is_private() || address.ip().is_loopback()))
