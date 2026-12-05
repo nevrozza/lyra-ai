@@ -17,7 +17,7 @@ import {HistoryDisclosureContext} from '../components/MessageMeta';
 import {LiveChatView,type WatchdogTiming} from '../components/LiveChatView';
 import {CompactPopover} from '../components/CompactPopover';
 import {ClientModelPicker} from './ClientModelPicker';
-import {projectTreeState} from './project-queue';
+import {newestFirst,projectTreeState} from './project-queue';
 import {confirmAction} from '../components/confirm';
 import {modelLabel,thinkingModeLabel} from '../state/model-label';
 import type {Status} from './types';
@@ -67,14 +67,14 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
   const groups=result?.groups??[],chats=result?.chats??[];
   const archived=(c:ChatRow)=>!p.enabled||!!c.archived||!!groups.find(g=>g.id===c.group_id)?.archived;
   const filtered=chats.filter(c=>archived(c)===archiveView);
-  return {chats:filtered,groups:groups.filter(g=>(!p.enabled||!!g.archived)===archiveView||filtered.some(c=>c.group_id===g.id))};
+  return {chats:filtered,groups:newestFirst(groups.filter(g=>(!p.enabled||!!g.archived)===archiveView||filtered.some(c=>c.group_id===g.id)))};
  }
- const projects=allProjects.filter(p=>{
+ const projects=newestFirst(allProjects.filter(p=>{
   if(!archiveView)return p.enabled;
   if(!p.enabled)return true;
   const result=summary(p.id)?.data;
   return !result||visibleRows(p,result).chats.length>0||visibleRows(p,result).groups.length>0;
- });
+ }));
  const project=projects.find(p=>p.id===projectId)??projects[0];
  const id=project?.id??'',selection=selected[id];
  const projectSummary=summary(id)?.data;
@@ -238,7 +238,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
       </div>
       {open&&<div className="client-local-chat-list">
        {treeError&&!result?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
-        {chats.filter(c=>!c.group_id).map(c=>chatRow(p.id,c))}
+        {newestFirst(chats.filter(c=>!c.group_id)).map(c=>chatRow(p.id,c))}
         {projectGroups.map(g=>{const members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
          <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members} expanded={expanded}/><Chevron/></button>
          <ProjectTreeMenu name={g.name} disabled={!status||pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat',group:g.id}):undefined}>
