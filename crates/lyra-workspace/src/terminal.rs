@@ -450,6 +450,38 @@ mod tests {
         assert_eq!(finished(&runtime, timed).await.status, Status::TimedOut);
     }
 
+    // Deliberately separate from portable supervisor tests: this must run
+    // under an unprivileged user with a working native sandbox, not merely
+    // simulate permission denial or count an unavailable backend as success.
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox"]
+    async fn native_terminal_cannot_mutate_project_files() {
+        let (_data, project, mut runtime) = runtime();
+        let original = project.path().join("original.txt");
+        fs::write(&original, b"original\n").unwrap();
+        let script = r#"
+            test "$(cat original.txt)" = original || exit 80
+            printf ok > "$TMPDIR/probe" || exit 81
+            if (printf changed > original.txt) 2>/dev/null; then exit 82; fi
+            if rm -f original.txt 2>/dev/null; then exit 83; fi
+            if mv original.txt renamed.txt 2>/dev/null; then exit 84; fi
+            if touch created.txt 2>/dev/null; then exit 85; fi
+            if mkdir created-dir 2>/dev/null; then exit 86; fi
+            test "$(cat original.txt)" = original || exit 87
+            printf sandbox-ok
+        "#;
+        let id = runtime.start_native(script, &sandbox::Policy::default(), Duration::from_secs(10), false).unwrap().id;
+        let snapshot = finished(&runtime, id).await;
+        let out = runtime.read(id, Stream::Stdout, 0, 4096).await.unwrap();
+        let err = runtime.read(id, Stream::Stderr, 0, 4096).await.unwrap();
+        assert_eq!(snapshot.exit_code, Some(0), "sandbox failed: {snapshot:?}; stdout={out:?}; stderr={err:?}");
+        assert_eq!(out.text, "sandbox-ok");
+        assert_eq!(fs::read(&original).unwrap(), b"original\n");
+        for name in ["renamed.txt", "created.txt", "created-dir"] {
+            assert!(!project.path().join(name).exists(), "unexpected project mutation: {name}");
+        }
+    }
+
     #[test]
     fn rejects_overlapping_private_data() {
         let dir = tempfile::tempdir().unwrap();

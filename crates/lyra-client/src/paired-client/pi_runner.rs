@@ -1072,6 +1072,13 @@ mod tests{
         args["tool"]=json!(name);args["tool_call_id"]=json!(id);
         json!({"title":"lyra:remote-file","placeholder":args.to_string()})
     }
+    #[test]fn client_file_locks_hide_and_reject_mutating_tools(){
+        let cap=Capabilities{work:true,deny_delete:true,..Default::default()};
+        assert!(allowed_tool("write",cap));assert!(!allowed_tool("delete",cap));
+        let read_only=Capabilities{deny_write:true,..cap};
+        for name in ["write","edit","mkdir","prepare_write","delete"]{assert!(!allowed_tool(name,read_only));}
+        assert!(allowed_tool("read",read_only));assert!(allowed_tool("ls",read_only));
+    }
     #[test]fn client_tool_round_requires_matching_confirmed_unique_call(){
         let cap=Capabilities{work:true,..Default::default()};
         let mut g=TurnGuard::default();g.start_round().unwrap();

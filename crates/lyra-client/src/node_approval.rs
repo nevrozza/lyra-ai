@@ -49,7 +49,7 @@ pub(super) struct Request {
 impl Request {
     fn wait(&self)->Duration{if self.project_id.is_some(){TERMINAL_WAIT}else{WAIT}}
     fn live(&self,time:u64,running:bool)->bool{
-        let seconds=self.wait().as_secs()+if running{self.timeout_secs.unwrap_or(300)+40}else{0};
+        let seconds=self.wait().as_secs().saturating_add(if running{self.timeout_secs.unwrap_or(300).saturating_add(40)}else{0});
         self.created<=time&&time-self.created<seconds
     }
 }
