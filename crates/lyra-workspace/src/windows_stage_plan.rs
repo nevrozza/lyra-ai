@@ -896,3 +896,165 @@ fn windows_appcontainer_foundation_stage_batch_crash(){
     assert_eq!(fs::read(&original).unwrap(),b"second long");
     assert_eq!(fs::read(&backup).unwrap(),journal);
 }
+
+
+// A creation intent records absence at admission and proposed content.
+// It is NOT proof that any subsequently observed object was created by
+// this operation. No automatic replay or deletion of such objects.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateRecord{
+    version:u32,
+    root_identity:String,
+    relative:PathBuf,
+    data:Option<Vec<u8>>,
+}
+impl EditBaseline{
+    fn apply_single_creation(&self,roots:&[crate::remote_fs::Root],stage:&[Snapshot],backup:&Path,
+        check_access:impl Fn()->io::Result<()>)->io::Result<Change>{
+        use crate::windows_acl_recovery as recovery;
+        if roots.len()!=self.identities.len(){return Err(refused("Baseline root mapping mismatch"))}
+        check_access()?;
+        let lock=recovery::JournalLock::acquire(backup)?;
+        let mut live=Vec::new();
+        for (root,identity) in roots.iter().zip(&self.identities){
+            if root.identity()?!=*identity{return Err(refused("Baseline root identity mismatch"))}
+            live.push(root.stage_snapshot_fixture()?);
+        }
+        let mut changes=plan(&self.snapshots,stage,&live)?;
+        if changes.len()!=1{return Err(refused("Single new object required"))}
+        let change=changes.pop().unwrap();
+        if change.before.is_some(){return Err(refused("Creation cannot replace an existing object"))}
+        let data=match &change.after{
+            Some(Entry::Directory)=>None,
+            Some(Entry::File(bytes))=>Some(bytes.clone()),
+            None=>return Err(refused("Creation requires a proposed object")),
+        };
+        let root=&roots[change.root];
+        let record=CreateRecord{version:1,root_identity:self.identities[change.root].clone(),
+            relative:change.path.clone(),data};
+        key(&record.relative)?;
+        let encoded=serde_json::to_vec(&record).map_err(io::Error::other)?;
+        if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized creation intent"))}
+        check_access()?;
+        lock.publish(&encoded)?;
+        root.create_stage_entry_fixture(&record.relative,record.data.as_deref(),||{
+            check_access()?;
+            if root.identity()?!=record.root_identity{return Err(refused("Creation root identity mismatch"))}
+            Ok(())
+        })?;
+        // Never delete a possibly foreign object after an interrupted
+        // create. Even an exact content match cannot establish ownership.
+        Ok(change)
+    }
+}
+
+#[test]
+fn windows_appcontainer_foundation_stage_exclusive_creation(){
+    use std::{fs,cell::Cell};
+    use crate::{remote_fs::Root,windows_acl_recovery as recovery};
+    let temp=tempfile::tempdir().unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let private=temp.path().join("private");
+    let outside=temp.path().join("outside");
+    for dir in [&first,&second,&private,&outside]{fs::create_dir(dir).unwrap();}
+    fs::create_dir(first.join("nested")).unwrap();
+    fs::write(first.join("nested/keep.txt"),b"keep").unwrap();
+    fs::write(second.join("existing.txt"),b"second").unwrap();
+    fs::write(outside.join("sentinel.txt"),b"private").unwrap();
+    let roots=[Root::capture(&first.canonicalize().unwrap()).unwrap(),Root::capture(&second.canonicalize().unwrap()).unwrap()];
+    let baseline=EditBaseline::capture(&roots).unwrap();
+    let mut stage=baseline.snapshots.clone();
+    stage[0].push(("nested/new.txt".into(),Some(b"new contents".to_vec())));
+    let backup=private.join("create.json");
+    let target=first.join("nested/new.txt");
+    let parent_acl=recovery::fixture_object_snapshot(&first.join("nested")).unwrap();
+    let keep_acl=recovery::fixture_object_snapshot(&first.join("nested/keep.txt")).unwrap();
+    // Reject a conflict before journal publication.
+    fs::write(&target,b"user file").unwrap();
+    assert!(baseline.apply_single_creation(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&target).unwrap(),b"user file");
+    assert!(!backup.exists());
+    fs::remove_file(&target).unwrap();
+    let mut mixed=stage.clone();
+    mixed[1][0].1=Some(b"edit".to_vec());
+    assert!(baseline.apply_single_creation(&roots,&mixed,&backup,||Ok(())).is_err());
+    assert!(!backup.exists());
+    // Simulate name collision at the final permission check, AFTER
+    // publishing the record and verifying the target was absent.
+    let checks=Cell::new(0);
+    assert!(baseline.apply_single_creation(&roots,&stage,&backup,||{
+        checks.set(checks.get()+1);
+        if checks.get()==3{fs::write(&target,b"late user file")?;}
+        Ok(())
+    }).is_err());
+    assert_eq!(checks.get(),3);
+    assert_eq!(fs::read(&target).unwrap(),b"late user file");
+    assert!(backup.exists());
+    fs::remove_file(&target).unwrap();
+    fs::remove_file(&backup).unwrap();
+    // Revocation at the same final boundary must create nothing.
+    checks.set(0);
+    assert!(baseline.apply_single_creation(&roots,&stage,&backup,||{
+        checks.set(checks.get()+1);
+        if checks.get()==3{Err(refused("creation access revoked"))}else{Ok(())}
+    }).is_err());
+    assert_eq!(checks.get(),3);
+    assert!(!target.exists());
+    assert!(backup.exists());
+    fs::remove_file(&backup).unwrap();
+    // An existing journal is never replaced.
+    fs::write(&backup,b"existing intent").unwrap();
+    assert!(baseline.apply_single_creation(&roots,&stage,&backup,||Ok(())).is_err());
+    assert_eq!(fs::read(&backup).unwrap(),b"existing intent");
+    assert!(!target.exists());
+    fs::remove_file(&backup).unwrap();
+    fs::write(second.join("existing.txt"),b"user edit").unwrap();
+    let change=baseline.apply_single_creation(&roots,&stage,&backup,||Ok(())).unwrap();
+    assert_eq!(change.root,0);
+    assert_eq!(change.path,Path::new("nested/new.txt"));
+    assert_eq!(fs::read(&target).unwrap(),b"new contents");
+    assert_eq!(fs::read(second.join("existing.txt")).unwrap(),b"user edit");
+    assert_eq!(recovery::fixture_object_snapshot(&first.join("nested")).unwrap(),parent_acl);
+    assert_eq!(recovery::fixture_object_snapshot(&first.join("nested/keep.txt")).unwrap(),keep_acl);
+    let intent:CreateRecord=serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    assert_eq!(intent.root_identity,roots[0].identity().unwrap());
+    assert_eq!(intent.data,Some(b"new contents".to_vec()));
+    assert!(baseline.apply_single_creation(&roots,&stage,&private.join("replay.json"),||Ok(())).is_err());
+    assert!(!private.join("replay.json").exists());
+
+    // Directory creation uses the same no-replacement policy.
+    let baseline=EditBaseline::capture(&roots).unwrap();
+    let mut stage=baseline.snapshots.clone();
+    stage[1].push(("generated".into(),None));
+    let dir=second.join("generated");
+    let backup=private.join("directory.json");
+    let checks=Cell::new(0);
+    assert!(baseline.apply_single_creation(&roots,&stage,&backup,||{
+        checks.set(checks.get()+1);
+        if checks.get()==3{fs::create_dir(&dir)?;fs::write(dir.join("user.txt"),b"user")?;}
+        Ok(())
+    }).is_err());
+    assert_eq!(fs::read(dir.join("user.txt")).unwrap(),b"user");
+    fs::remove_file(dir.join("user.txt")).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    fs::remove_file(&backup).unwrap();
+    let change=baseline.apply_single_creation(&roots,&stage,&backup,||Ok(())).unwrap();
+    assert_eq!(change.root,1);
+    assert_eq!(change.after,Some(Entry::Directory));
+    assert!(dir.is_dir()&&fs::read_dir(&dir).unwrap().next().is_none());
+    // Missing parents and traversal are not recursively manufactured.
+    assert!(roots[0].create_stage_entry_fixture(Path::new("missing/new.txt"),Some(b"x"),||Ok(())).is_err());
+    assert!(roots[0].create_stage_entry_fixture(Path::new("../outside/new.txt"),Some(b"x"),||Ok(())).is_err());
+    let junction=first.join("junction");
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let result=std::process::Command::new(system.join(r"System32\cmd.exe"))
+        .args(["/D","/C","mklink","/J"]).arg(&junction).arg(&outside).output().unwrap();
+    assert!(result.status.success(),"junction fixture: {}; {}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(roots[0].create_stage_entry_fixture(Path::new("junction/new.txt"),Some(b"x"),||Ok(())).is_err());
+    fs::remove_dir(junction).unwrap();
+    assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(),b"private");
+    assert!(!outside.join("new.txt").exists());
+    assert!(!first.join("missing").exists());
+}

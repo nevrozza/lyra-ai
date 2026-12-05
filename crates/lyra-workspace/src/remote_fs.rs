@@ -313,6 +313,84 @@ impl Root {
         Ok(WindowsWriteFixture{file,_directories:directories})
     }
 
+    // Test-only exclusive creation under an existing, pinned parent.
+    // No overwrite, recursive mkdir, ACL modification or host fallback
+    // for an arbitrary command. Path-based creation is not a general
+    // race-proof NT namespace API; the caller owns the disposable fixture.
+    #[cfg(all(windows,test))]
+    pub(crate) fn create_stage_entry_fixture(&self,relative:&Path,data:Option<&[u8]>,
+        check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        use std::{io::Write,os::windows::fs::OpenOptionsExt,path::Component};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+        if relative.as_os_str().is_empty()||!relative.components().all(|c|matches!(c,Component::Normal(_))){
+            return Err(denied("Invalid stage creation path"))
+        }
+        let target=self.resolve(relative,data.is_none())?;
+        let parent=target.parent().ok_or_else(||denied("Missing creation parent"))?;
+        let parent_relative=parent.strip_prefix(&self.path).map_err(|_|denied("Creation parent outside root"))?;
+        let mut path=self.path.clone();
+        let mut pinned=Vec::new();
+        let pin_dir=|path:&Path|->io::Result<fs::File>{
+            let handle=fs::OpenOptions::new().read(true).share_mode(3)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+            check_handle(&handle,&self.handle)?;
+            if !handle.metadata()?.is_dir()||windows_final_path(&handle)?!=path{
+                return Err(denied("Creation parent changed"))
+            }
+            Ok(handle)
+        };
+        let root=pin_dir(&path)?;
+        if !same_identity(&root,&self.handle)?{return Err(denied("Creation root changed"))}
+        pinned.push(root);
+        for component in parent_relative.components(){
+            path.push(component);
+            pinned.push(pin_dir(&path)?);
+        }
+        let verify_parent=||->io::Result<()>{
+            self.check()?;
+            if self.resolve(relative,data.is_none())?!=target||
+                windows_final_path(pinned.last().unwrap())?!=parent{
+                return Err(denied("Creation path changed"))
+            }
+            Ok(())
+        };
+        verify_parent()?;
+        match fs::symlink_metadata(&target){
+            Ok(_)=>return Err(denied("Creation conflict: destination exists")),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e),
+        }
+        check_access()?;
+        verify_parent()?;
+        // The exclusive OS operation remains the final collision guard,
+        // even if another local writer wins the name after the preflight.
+        if let Some(data)=data{
+            let mut file=fs::OpenOptions::new().read(true).write(true).create_new(true).share_mode(1)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&target)?;
+            check_handle(&file,&self.handle)?;
+            if !file.metadata()?.is_file()||windows_final_path(&file)?!=target{
+                return Err(denied("Created file identity or path changed"))
+            }
+            file.write_all(data)?;
+            file.sync_all()?;
+            use std::io::{Seek,SeekFrom};
+            file.seek(SeekFrom::Start(0))?;
+            let mut actual=Vec::new();
+            (&mut file).take(data.len() as u64+1).read_to_end(&mut actual)?;
+            if actual!=data{return Err(denied("Created file contents differ"))}
+            verify_parent()?;
+        }else{
+            fs::create_dir(&target)?;
+            let child=pin_dir(&target)?;
+            verify_parent()?;
+            if fs::read_dir(&target)?.next().is_some(){return Err(denied("Created directory is not empty"))}
+            drop(child);
+        }
+        // No unlink-on-error: a partial new object is retained for
+        // inspection, rather than deleting an unproven pathname.
+        Ok(())
+    }
+
     #[cfg(windows)]
     pub(crate) fn delete_entry(&self,relative:&Path,directory:bool,expected:Option<&[u8]>,limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
