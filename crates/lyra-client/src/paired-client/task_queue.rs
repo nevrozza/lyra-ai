@@ -866,7 +866,7 @@ impl Queue {
         Ok(self.claim_target(node,1,|project|projects.contains(project),|project,shared,model|models.iter().any(|m|m==model)&&available(project,shared))?)
     }
     #[cfg(test)]
-    pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
+    pub(super) fn claim_api(&self,node:&str,projects:&BTreeSet<String>,models:&[String],available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
         self.claim_api_slots(node,projects,models,1,available)
     }
     pub(super) fn claim_api_slots(&self,node:&str,projects:&BTreeSet<String>,models:&[String],capacity:usize,mut available:impl FnMut(&str,bool)->bool)->io::Result<Option<ApiDispatch>>{
