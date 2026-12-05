@@ -23,7 +23,20 @@ pub(crate) struct ImageAsset{
     byte_size:usize,
 }
 
-impl ImageAsset{pub(crate) fn id(&self)->&str{&self.id}}
+impl ImageAsset{
+    pub(crate) fn id(&self)->&str{&self.id}
+    pub(crate) fn valid(&self)->bool{
+        hex_identity(&self.id,64)&&matches!(self.mime_type.as_str(),"image/png"|"image/jpeg"|"image/webp"|"image/gif")&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)
+    }
+}
+pub(crate) fn validate_delegated_images(assets:&[ImageAsset])->io::Result<()>{
+    let mut ids=std::collections::BTreeSet::new();
+    if assets.len()>MAX_ATTACHMENTS||assets.iter().any(|a|!a.valid()||!ids.insert(a.id()))||
+        assets.iter().map(|a|a.byte_size).sum::<usize>()>MAX_ATTACHMENT_BYTES{
+        return Err(invalid("Invalid, duplicated or oversized delegated image manifest"))
+    }
+    Ok(())
+}
 
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
 fn hex_identity(value:&str,len:usize)->bool{
