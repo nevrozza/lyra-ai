@@ -766,11 +766,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
-                        // Store admitted image bytes separately from the durable
-                        // UI timeline. Capture failure must never re-run an MCP call
-                        // or change its result to the model.
+                        // Only compact references enter the durable timeline.
                         if !captured.assets.is_empty(){row["image_assets"]=json!(captured.assets);}
                         if captured.omitted{row["image_assets_omitted"]=json!(true);}
+                        if captured.model_omitted>0{row["image_model_omitted"]=json!(captured.model_omitted);}
 
                         if name=="list_mcp_tools"&&result["ok"]==true{
                             let names=result["result"]["servers"].as_array().into_iter().flatten().flat_map(|server|server["tools"].as_array().into_iter().flatten().filter_map(move|tool|Some(format!("{} / {}",server["name"].as_str()?,tool["name"].as_str()?)))).collect::<Vec<_>>().join("\n");
