@@ -1,0 +1,76 @@
+.orc-shell{display:grid;grid-template-columns:clamp(170px,22%,240px) minmax(0,1fr);height:clamp(460px,calc(100dvh - 146px),1050px);padding:0!important;overflow:hidden;min-width:0}
+.orc-sidebar{display:flex;flex-direction:column;gap:12px;padding:17px 10px 12px;background:var(--surface-inset);border-right:1px solid var(--line);min-width:0;min-height:0}
+.orc-side-heading{display:grid;gap:13px;padding:1px 9px 5px}
+.orc-side-heading strong{font-size:.92rem;letter-spacing:-.02em}
+.orc-side-heading span,.orc-eyebrow{font-size:.7rem;letter-spacing:.055em;text-transform:uppercase;color:var(--muted)}
+.orc-sidebar nav{display:grid;gap:3px;overflow:auto;align-content:start}
+.orc-sidebar .orc-project{display:flex;align-items:center;text-align:left;gap:8px;min-width:0;padding:9px 8px;border:1px solid transparent;background:transparent;box-shadow:none;color:var(--muted);font-weight:500;font-size:.82rem}
+.orc-project svg{flex:none}
+.orc-project span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.orc-sidebar .orc-project:hover,.orc-sidebar .orc-project[aria-pressed=true]{background:var(--surface-selected);color:var(--text);border-color:var(--line-subtle)}
+.orc-sidebar .orc-project[aria-pressed=true] svg{color:var(--accent)}
+.orc-side-foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:10px 5px 1px;border-top:1px solid var(--line-subtle);min-width:0}
+.orc-side-foot div{display:grid;gap:3px;min-width:0}
+.orc-side-foot strong{font-size:.76rem}
+.orc-side-foot small{font-size:.69rem;color:var(--muted);line-height:1.4}
+.orc-chat{min-width:0;min-height:0!important;height:100%;display:flex;flex-direction:column;overflow:hidden}
+.orc-chat .orc-header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex:none;padding:15px 20px!important}
+.orc-header-main{display:grid;gap:4px;min-width:0}
+.orc-header-main h2{margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:1.12rem!important}
+.orc-subtitle{color:var(--muted);font-size:.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.orc-header-actions{display:flex;align-items:center;gap:5px;flex:none}
+.orc-header-actions button,.orc-notice button{background:transparent;color:var(--muted);border:1px solid var(--line-subtle);box-shadow:none;font-size:.75rem;padding:7px 9px}
+.orc-header-actions button:hover,.orc-notice button:hover{color:var(--text);background:var(--surface-hover)}
+.orc-header-actions .orc-icon-button{display:grid;place-items:center;width:34px;height:34px;padding:0}
+.orc-reading{position:relative;display:flex;flex:1;min-height:0}
+.orc-shell .orc-chat .orc-messages{flex:1;min-height:0;max-height:none!important;overflow:auto;overscroll-behavior:contain;display:flex;gap:26px;padding:24px clamp(15px,4vw,36px);scrollbar-gutter:stable}
+.orc-turn{display:grid;gap:20px;min-width:0}
+.orc-answer{display:grid;gap:9px;min-width:0}
+.orc-answer-head{display:flex;gap:8px;align-items:center;font-size:.85rem}
+.orc-answer-head small{color:var(--muted);font-size:.72rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.orc-mini-mark{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;background:var(--surface-selected);color:var(--accent);font-size:1.1rem;flex:none}
+.orc-answer .compute-history-message>.compute-message-author{display:none}
+.orc-answer .compute-message-content{padding-right:34px}
+.orc-welcome{width:min(100%,520px)!important;margin:auto!important;display:grid;justify-items:center;align-content:center;gap:14px;text-align:center;padding:24px 12px}
+.orc-mark{display:grid;place-items:center;width:64px;height:64px;border:1px solid var(--line);background:var(--surface-selected);border-radius:19px;color:var(--accent)}
+.orc-welcome h2{margin:3px 0 0;font-size:clamp(1.3rem,2.4vw,1.9rem);font-weight:620;letter-spacing:-.045em;line-height:1.25}
+.orc-welcome p{margin:0;color:var(--muted);font-size:.88rem;line-height:1.6;max-width:400px}
+.orc-suggestions{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;margin-top:8px}
+.orc-suggestions button{background:transparent;border:1px solid var(--line);box-shadow:none;color:var(--text);font-size:.76rem;font-weight:450;padding:9px 11px;display:flex;align-items:center;gap:9px}
+.orc-suggestions button:hover{background:var(--surface-hover)}
+.orc-suggestions button span{color:var(--muted)}
+.orc-loading{text-align:center;color:var(--muted);margin:auto!important;font-size:.85rem}
+.orc-activity{border:1px solid var(--line-subtle);border-radius:9px;background:var(--surface-inset);overflow:hidden}
+.orc-activity summary{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 11px;cursor:pointer;font-size:.77rem;list-style:none}
+.orc-activity summary::-webkit-details-marker{display:none}
+.orc-activity summary>span:first-child{display:flex;align-items:center;gap:7px}
+.orc-activity summary>span:first-child:before{content:'';display:block;width:6px;height:6px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.orc-activity[open] summary>span:first-child:before{transform:rotate(45deg)}
+.orc-activity summary small{color:var(--muted);font-size:.7rem}
+.orc-tool-list{max-height:240px;overflow:auto;border-top:1px solid var(--line-subtle);padding:5px 10px}
+.orc-tool{display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:8px;font-size:.77rem;padding:6px 1px}
+.orc-tool span:nth-child(2){overflow-wrap:anywhere}
+.orc-tool small{font-size:.69rem;color:var(--muted)}
+.orc-tool-dot,.orc-pulse{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
+.orc-tool-dot[data-state=completed]{background:var(--accent)}
+.orc-tool-dot[data-state=error]{background:#df8383}
+.orc-tool-dot[data-state=running],.orc-pulse{background:var(--accent);animation:orc-pulse 1.5s ease-in-out infinite}
+@keyframes orc-pulse{50%{opacity:.35}}
+.orc-live{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:.79rem}
+.orc-notice{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:.78rem;color:var(--muted);overflow-wrap:anywhere;border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+.orc-notice[data-error=true]{border-color:#a55757;color:#e3a0a0}
+.orc-bottom{padding:9px 0 0;flex:none;display:grid;gap:8px;background:var(--panel)}
+.orc-bottom>.orc-notice{width:min(calc(100% - 44px),var(--reading-width,760px));margin-inline:auto}
+.orc-shell .orc-bottom .react-composer{margin-bottom:13px}
+.orc-shell .orc-bottom .compute-composer-box{min-width:0}
+.orc-shell .orc-bottom .compute-model-picker{max-width:42%;min-width:0}
+.orc-shell .orc-bottom .compute-model-picker-name,.orc-locked-model{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.75rem;color:var(--muted)}
+.orc-locked-model{flex:0 1 36%;padding:5px}
+.orc-composer-meta{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;color:var(--muted);font-size:.68rem;padding:2px 3px}
+.orc-composer-meta>span:first-child{display:flex;align-items:center;gap:7px}
+.orc-slot-icon{display:inline-flex;gap:3px}
+.orc-slot-icon i{height:9px;width:5px;border:1px solid var(--line);border-radius:2px}
+.orc-slot-icon i[data-used=true]{background:var(--accent);border-color:var(--accent)}
+.orc-jump{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);width:32px;height:32px;padding:0;border-radius:50%;background:var(--surface-raised);border:1px solid var(--line);color:var(--text)}
+@media(max-width:700px){.orc-shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);height:clamp(470px,calc(100dvh - 155px),900px)}.orc-sidebar{border-right:0;border-bottom:1px solid var(--line);padding:8px;gap:4px}.orc-side-heading,.orc-side-foot{display:none}.orc-sidebar nav{display:flex;overflow-x:auto}.orc-sidebar .orc-project{flex:none;max-width:190px}.orc-chat .orc-header{padding:10px 12px!important}.orc-header-actions .orc-quiet{font-size:.68rem;padding:6px}.orc-shell .orc-chat .orc-messages{padding:14px 12px}.orc-shell .orc-bottom .compute-model-picker-name,.orc-locked-model{max-width:105px}.orc-welcome{padding:15px 8px}.orc-mark{width:48px;height:48px}.orc-welcome h2{font-size:1.35rem}.orc-composer-meta>span:last-child{display:none}}
+@media(prefers-reduced-motion:reduce){.orc-tool-dot,.orc-pulse{animation:none}}
