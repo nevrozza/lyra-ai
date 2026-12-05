@@ -427,3 +427,117 @@ fn windows_appcontainer_foundation_multiple_roots(){
     listener.set_nonblocking(true).unwrap();
     assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
 }
+
+
+#[test]
+#[ignore="host-side crash simulation, called only by ACL recovery test"]
+fn windows_acl_crash_child(){
+    use std::path::PathBuf;
+    let path=PathBuf::from(std::env::var_os("LYRA_ACL_TARGET").unwrap());
+    let journal=PathBuf::from(std::env::var_os("LYRA_ACL_JOURNAL").unwrap());
+    let sid=std::env::var("LYRA_ACL_SID").unwrap();
+    crate::windows_acl_recovery::grant(&path,&journal,&sid).unwrap();
+    // Exit without unwinding or running any destructors, leaving the
+    // flushed journal and modified DACL behind for a fresh recovery call.
+    std::process::exit(77);
+}
+#[test]
+#[ignore="fixed AppContainer read fixture for ACL recovery test"]
+fn windows_acl_recovery_reader(){
+    let path=std::env::var_os("LYRA_ACL_TARGET").unwrap();
+    let mode=std::env::var("LYRA_ACL_MODE").unwrap();
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    if mode=="granted"{
+        assert_eq!(std::fs::read(&path).unwrap(),b"private");
+    }else{
+        assert_eq!(mode,"revoked");
+        assert!(std::fs::read(&path).is_err(),"recovered ACL still allows reading");
+    }
+    assert!(std::fs::write(&path,b"unexpected").is_err());
+    std::process::exit(42);
+}
+#[test]
+fn windows_appcontainer_foundation_acl_crash_recovery(){
+    use std::{fs,path::PathBuf,process::Command};
+    use crate::windows_acl_recovery as recovery;
+    let temp=tempfile::Builder::new().prefix("lyra-ac-recover-").tempdir().unwrap();
+    let name=format!("Lyra.Recovery.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy());
+    let profile=Profile::new(&name).unwrap();
+    let second=Profile::new(&format!("{name}.Conflict")).unwrap();
+    let sid=profile.sid_string().unwrap();
+    let second_sid=second.sid_string().unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+
+    let runner=temp.path().join("runner");
+    fs::create_dir(&runner).unwrap();
+    let exe=runner.join("reader.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    let read=format!("*{sid}:(OI)(CI)RX");
+    fixture_acl(&system,&runner,&["/grant",&read]);
+
+    let target=temp.path().join("target.txt");
+    fs::write(&target,b"private").unwrap();
+    fixture_acl(&system,&target,&["/inheritance:d"]);
+    let target=target.canonicalize().unwrap();
+    let journal=temp.path().join("recovery.json");
+    let conflict=temp.path().join("conflict.json");
+    let before=recovery::snapshot(&target).unwrap();
+    let run=|mode:&str|{
+        let env=environment(&[
+            ("LOCALAPPDATA",local.as_os_str()),
+            ("LYRA_ACL_TARGET",target.as_os_str()),
+            ("LYRA_ACL_MODE",OsStr::new(mode)),
+            ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+        ]).unwrap();
+        let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_acl_recovery_reader --test-threads=1",exe.display());
+        let child=launch(&profile,&exe,OsStr::new(&line),&runner,&env).unwrap();
+        assert_eq!(child.wait(30000).unwrap(),42,"reader {mode} failed");
+    };
+    run("revoked");
+    // A separate ordinary host process represents the interrupted Client.
+    let result=Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_acl_crash_child","--test-threads=1"])
+        .env("LYRA_ACL_TARGET",&target).env("LYRA_ACL_JOURNAL",&journal)
+        .env("LYRA_ACL_SID",&sid).output().unwrap();
+    assert_eq!(result.status.code(),Some(77),"crash fixture: {}; {}",
+        String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+    assert!(journal.is_file());
+    let granted=recovery::snapshot(&target).unwrap();
+    assert_ne!(before,granted);
+    run("granted");
+
+    // A third-party ACL change must not be overwritten blindly. Simulate
+    // it with a different fresh SID and independently journal its grant.
+    recovery::grant(&target,&conflict,&second_sid).unwrap();
+    let changed=recovery::snapshot(&target).unwrap();
+    assert_ne!(changed,granted);
+    assert!(recovery::recover(&target,&journal).is_err());
+    assert_eq!(recovery::snapshot(&target).unwrap(),changed);
+    assert!(journal.is_file());
+    recovery::recover(&target,&conflict).unwrap();
+    assert_eq!(recovery::snapshot(&target).unwrap(),granted);
+
+    // Refuse to apply the old ACL to a replacement at the same path.
+    let moved=temp.path().join("moved.txt");
+    fs::rename(&target,&moved).unwrap();
+    fs::write(&target,b"replacement").unwrap();
+    assert!(recovery::recover(&target,&journal).is_err());
+    assert_eq!(fs::read(&target).unwrap(),b"replacement");
+    assert!(journal.is_file());
+    fs::remove_file(&target).unwrap();
+    fs::rename(&moved,&target).unwrap();
+
+    // Recovery uses the exact original object and checks the resulting DACL.
+    // Also simulate a crash after restore but before deleting the journal.
+    let saved=fs::read(&journal).unwrap();
+    recovery::recover(&target,&journal).unwrap();
+    assert_eq!(recovery::snapshot(&target).unwrap(),before);
+    assert!(!journal.exists());
+    fs::write(&journal,saved).unwrap();
+    recovery::recover(&target,&journal).unwrap();
+    assert_eq!(recovery::snapshot(&target).unwrap(),before);
+    assert!(!journal.exists());
+    run("revoked");
+    assert_eq!(fs::read(&target).unwrap(),b"private");
+}
