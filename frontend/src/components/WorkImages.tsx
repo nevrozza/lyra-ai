@@ -1,0 +1,44 @@
+import {useEffect,useState} from 'react';
+import type {WorkImageAsset,WorkImageScope} from '../api/types';
+import {clientWorkImage} from '../client/api';
+import {Dialog} from './Dialog';
+
+const PAGE_SIZE=6;
+const formatSize=(bytes:number)=>bytes>=1024*1024?(bytes/(1024*1024)).toFixed(1)+' МиБ':Math.ceil(bytes/1024)+' КиБ';
+
+function ImageCard({asset,scope,index}:{asset:WorkImageAsset;scope:WorkImageScope;index:number}){
+ const [url,setUrl]=useState<string>(),[error,setError]=useState(''),[attempt,retry]=useState(0),[expanded,setExpanded]=useState(false);
+ const [dimensions,setDimensions]=useState('');
+ const {project_id,task_id}=scope;
+ const {id,mime_type,byte_size}=asset;
+ useEffect(()=>{
+  const controller=new AbortController();
+  let objectUrl:string|undefined;
+  setUrl(undefined);setError('');setDimensions('');setExpanded(false);
+  void clientWorkImage({project_id,task_id},{id,mime_type,byte_size},controller.signal).then(blob=>{
+   if(controller.signal.aborted)return;
+   objectUrl=URL.createObjectURL(blob);setUrl(objectUrl);
+  }).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error?e.message:String(e));});
+  return ()=>{controller.abort();if(objectUrl)URL.revokeObjectURL(objectUrl);};
+ },[project_id,task_id,id,mime_type,byte_size,attempt]);
+ const label='Изображение '+index;
+ const description=[mime_type.replace('image/','').toUpperCase(),dimensions,formatSize(byte_size)].filter(Boolean).join(' · ');
+ return <div className="work-image-item">
+  {error?<div className="settings-feedback" data-error="true">{error} <button type="button" onClick={()=>retry(n=>n+1)}>Повторить</button></div>:url?<button type="button" className="work-image-button" aria-label={'Открыть '+label.toLowerCase()} onClick={()=>setExpanded(true)}>
+   <img src={url} alt={label} decoding="async" onLoad={e=>setDimensions(e.currentTarget.naturalWidth+'×'+e.currentTarget.naturalHeight)} onError={()=>{setExpanded(false);setError('Не удалось декодировать изображение.');}}/>
+  </button>:<p className="secondary">Загружаем изображение…</p>}
+  <span className="secondary">{description}</span>
+  {expanded&&url&&!error&&<Dialog title={label+' · '+description} busy={false} onClose={()=>setExpanded(false)} className="work-image-dialog"><img src={url} alt={label}/></Dialog>}
+ </div>;
+}
+
+export function WorkImages({scope,assets,omitted}:{scope:WorkImageScope;assets:WorkImageAsset[];omitted?:boolean}){
+ const [page,setPage]=useState(0);
+ const last=Math.max(0,Math.ceil(assets.length/PAGE_SIZE)-1);
+ const current=Math.min(page,last);
+ return <section aria-label="Изображения результата">
+  <div className="work-image-grid">{assets.slice(current*PAGE_SIZE,(current+1)*PAGE_SIZE).map((asset,i)=><ImageCard key={scope.project_id+':'+scope.task_id+':'+(current*PAGE_SIZE+i)+':'+asset.id} asset={asset} scope={scope} index={current*PAGE_SIZE+i+1}/>)}</div>
+  {last>0&&<div className="terminal-archive-controls"><button type="button" disabled={current===0} onClick={()=>setPage(current-1)}>Назад</button><span className="secondary">{current+1} / {last+1}</span><button type="button" disabled={current===last} onClick={()=>setPage(current+1)}>Далее</button></div>}
+  {omitted&&<p className="tool-code-note">Часть изображений не удалось сохранить. Результат инструмента не запускался повторно.</p>}
+ </section>;
+}

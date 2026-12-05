@@ -82,3 +82,19 @@ test('skill name remains visible in live and saved Work actions without raw argu
  assert.equal(saved.entries[0].tool.arguments,undefined);
  assert.equal(saved.entries[0].tool.status,'ok');
 });
+
+test('images survive history projection and grouped reads without copying bytes',()=>{
+ const asset={id:'a'.repeat(64),mime_type:'image/png',byte_size:123};
+ const second={...asset,id:'b'.repeat(64)};
+ const scope={project_id:'p',task_id:'t'};
+ const row={kind:'tool',id:'a',phase:'returned',name:'read',target:'frame.png',status:'ok',argument_bytes:0,image_assets:[asset]};
+ for(const live of [true,false]){
+  const result=workTimeline([row,{...row,id:'b',image_assets:[second],image_assets_omitted:true}], 'model','msg',live,undefined,scope);
+  assert.equal(result.entries.length,1);
+  assert.deepEqual(result.entries[0].tool.image_assets,[asset,second]);
+  assert.deepEqual(result.entries[0].tool.image_scope,scope);
+  assert.equal(result.entries[0].tool.image_assets_omitted,true);
+ }
+ const mcp=workTimeline([{...row,name:'call_mcp_tool'}],'model','msg',false,undefined,scope);
+ assert.deepEqual(mcp.entries[0].tool.image_assets,[asset]);
+});

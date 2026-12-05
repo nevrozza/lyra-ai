@@ -280,7 +280,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
        const labelsForModel=n?.inference_model_labels;
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
        const rows=ordered?traces:traces.filter(row=>'name' in row&&(!live||row.phase==='returned'));
-       const timeline=workTimeline(rows,t.model,t.request_id,live,undefined);
+       const timeline=workTimeline(rows,t.model,t.request_id,live,undefined,t.task_id?{project_id:id,task_id:t.task_id}:undefined);
        const blocks=groupHistory(timeline.entries,true);
        const fallbackLiveTools=traces.filter((row):row is ToolPreview=>'name' in row&&row.phase!=='returned');
        const liveTools=ordered?undefined:fallbackLiveTools.length?fallbackLiveTools:t.progress?.tools?.map((tool,index)=>({id:t.request_id+':'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0}));
