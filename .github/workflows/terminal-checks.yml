@@ -30,11 +30,14 @@ jobs:
       - run: npm run build
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
+      - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client workspace_policy::tests
       - run: cargo +stable test --locked -p lyra-client node_approval::tests
       - run: cargo +stable test --locked -p lyra-client terminal_args_are_scoped_and_bounded
       - run: cargo +stable test --locked -p lyra-client legacy_projects_keep_existing_permissions
       - run: cargo +stable test --locked -p lyra-client approval_wait_returns_without_settling_worker
       - run: cargo +stable test --locked -p lyra-client client_file_locks_hide_and_reject_mutating_tools
-      - if: runner.os == 'macOS'
-        run: cargo +stable test --locked -p lyra-workspace native_terminal_cannot_mutate_project_files -- --ignored --nocapture
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - if: runner.os != 'Windows'
+        run: cargo +stable test --locked -p lyra-workspace native_terminal_ -- --ignored --nocapture

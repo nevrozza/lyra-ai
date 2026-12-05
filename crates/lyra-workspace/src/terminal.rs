@@ -489,9 +489,72 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox"]
+    async fn native_terminal_preserves_host_boundary() {
+        let (data, project, mut runtime) = runtime();
+        let private = data.path().canonicalize().unwrap().join("private-sentinel");
+        fs::write(&private, b"private\n").unwrap();
+        std::os::unix::fs::symlink(&private, project.path().join("external-link")).unwrap();
+        let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
+        let mut script = format!(r#"
+            test "$(id -u)" != 0 || exit 90
+            if (cat {private} >/dev/null) 2>/dev/null; then exit 91; fi
+            if (printf changed > {private}) 2>/dev/null; then exit 92; fi
+            if (cat external-link >/dev/null) 2>/dev/null; then exit 93; fi
+            if (printf changed > external-link) 2>/dev/null; then exit 94; fi
+            if command -v sudo >/dev/null 2>&1 && sudo -n /usr/bin/true >/dev/null 2>&1; then exit 95; fi
+        "#, private=quote(&private));
+        // These are non-destructive probes: no real disk, service, system
+        // configuration or installed executable is modified by this test.
+        #[cfg(target_os="linux")]
+        {
+            script.push_str(r#"
+                grep -Eq '^NoNewPrivs:[[:space:]]*1 {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Runtime::new(dir.path(), dir.path()).is_err());
+    }
+}
+ /proc/self/status || exit 96
+                test ! -e /dev/sda && test ! -e /dev/nvme0n1 && test ! -e /dev/mem || exit 97
+                python3 -c 'import socket, errno
+try:
+    socket.socket(socket.AF_UNIX)
+except OSError as e:
+    assert e.errno == errno.EPERM
+else:
+    raise RuntimeError("Unix socket creation was allowed")' || exit 98
+            "#);
+        }
+        script.push_str("\nprintf host-boundary-ok\n");
+        let id = runtime.start_native(&script,&sandbox::Policy::default(),Duration::from_secs(10),false).unwrap().id;
+        let snapshot=finished(&runtime,id).await;
+        let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,4096).await.unwrap();
+        assert_eq!(snapshot.exit_code,Some(0),"host boundary failed: {snapshot:?}; stdout={out:?}; stderr={err:?}");
+        assert_eq!(out.text,"host-boundary-ok");
+        assert_eq!(fs::read(&private).unwrap(),b"private\n");
+    }
+
     #[test]
     fn rejects_overlapping_private_data() {
         let dir = tempfile::tempdir().unwrap();
         assert!(Runtime::new(dir.path(), dir.path()).is_err());
+    }
+}
+
+
+#[cfg(all(test,windows))]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn unsupported_windows_native_sandbox_never_launches() {
+        let data=tempfile::tempdir().unwrap();
+        let project=tempfile::tempdir().unwrap();
+        let mut runtime=Runtime::new(data.path(),project.path()).unwrap();
+        // Windows has no supported project-scoped native terminal backend
+        // yet. A harmless command must fail before creating any session.
+        assert!(runtime.start_native("echo sentinel",&sandbox::Policy::default(),Duration::from_secs(1),false).is_err());
+        assert!(runtime.list().unwrap().is_empty());
     }
 }
