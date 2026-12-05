@@ -1773,3 +1773,106 @@ fn windows_appcontainer_foundation_scoped_file_capability(){
     let revoked=start("revoked",None);
     assert_eq!(revoked.wait(10000).unwrap(),42);
 }
+
+// Exercise the real system shells against the original disposable roots,
+// not a staged copy or a custom file API. This is a read-only compatibility
+// probe; it does not grant writable access to a real project's ACLs.
+#[test]
+fn windows_appcontainer_foundation_native_shells_direct_roots(){
+    use std::{fs,io::Read,path::PathBuf,sync::mpsc,time::Duration};
+    let temp=tempfile::Builder::new().prefix("lyra-ac-shells-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.Shells.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let primary=temp.path().join("primary root");
+    let secondary=temp.path().join("secondary root");
+    let outside=temp.path().join("outside sentinel.txt");
+    for root in [&primary,&secondary]{fs::create_dir(root).unwrap();}
+    fs::write(primary.join("allowed.txt"),b"LYRA_PRIMARY_DIRECT\r\n").unwrap();
+    fs::write(secondary.join("allowed.txt"),b"LYRA_SECONDARY_DIRECT\r\n").unwrap();
+    fs::write(&outside,b"LYRA_PRIVATE_SENTINEL").unwrap();
+
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let system32=system.join("System32");
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let sid=format!("*{}",profile.sid_string().unwrap());
+    let read=format!("{sid}:(OI)(CI)RX");
+    for root in [&primary,&secondary]{
+        fixture_acl(&system,root,&["/grant",&read,"/T","/L"]);
+    }
+    let env=environment(&[
+        ("SystemRoot",system.as_os_str()),("WINDIR",system.as_os_str()),
+        ("LOCALAPPDATA",local.as_os_str()),("PATH",system32.as_os_str()),
+        ("LYRA_TEST_PRIMARY",primary.as_os_str()),("LYRA_TEST_SECONDARY",secondary.as_os_str()),("LYRA_TEST_OUTSIDE",outside.as_os_str()),
+    ]).unwrap();
+    let drain=|reader:io::PipeReader|{
+        let (tx,rx)=mpsc::sync_channel(1);
+        std::thread::spawn(move||{
+            let mut bytes=Vec::new();
+            let result=reader.take(1024*1024+1).read_to_end(&mut bytes).and_then(|_|{
+                if bytes.len()>1024*1024{Err(io::Error::other("Shell fixture output exceeded limit"))}
+                else{Ok(bytes)}
+            });
+            let _=tx.send(result);
+        });
+        rx
+    };
+    let run=|exe:&Path,line:&str,provider_probe:bool|{
+        let (host,stdio)=pipes().unwrap();
+        let mut child=launch_scoped(&profile,exe,OsStr::new(line),&primary,&env,Some(stdio))
+            .unwrap_or_else(|e|panic!("Native shell launch {exe:?}: {e}"));
+        let HostStdio{input,output,error}=host;
+        drop(input);
+        let stdout=drain(output);let stderr=drain(error);
+        let status=child.wait(30000);
+        let cleanup=child.stop_and_wait(Duration::from_secs(5));
+        let out=stdout.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let err=stderr.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let out=String::from_utf8_lossy(&out);let err=String::from_utf8_lossy(&err);
+        assert!(matches!(status,Ok(0))&&matches!(cleanup,Ok(0)),
+            "Shell {exe:?} failed: exit {status:?}, cleanup {cleanup:?}; stdout {out:?}; stderr {err:?}");
+        for marker in ["LYRA_PRIMARY_DIRECT","LYRA_SECONDARY_DIRECT","LYRA_OUTSIDE_DENIED","LYRA_WRITE_DENIED","LYRA_SHELL_OK"]{
+            assert!(out.contains(marker),"Shell {exe:?} missing {marker}: {out:?}; {err:?}");
+        }
+        if provider_probe{
+            for root in ["PRIMARY","SECONDARY"]{
+                let ok=out.contains(&format!("LYRA_PROVIDER_{root}_OK"));
+                let denied=out.contains(&format!("LYRA_PROVIDER_{root}_UNSUPPORTED"));
+                assert_ne!(ok,denied,"Missing or ambiguous PowerShell provider result for {root}: {out:?}; {err:?}");
+                if denied{eprintln!("PowerShell FileSystem provider unsupported on {root} under the exact root grant; direct .NET file access passed. {err}");}
+            }
+        }
+        assert!(!out.contains("LYRA_PRIVATE_SENTINEL")&&!err.contains("LYRA_PRIVATE_SENTINEL"));
+        assert!(!primary.join("blocked-cmd.txt").exists());
+        assert!(!primary.join("blocked-ps.txt").exists());
+        assert_eq!(fs::read(&outside).unwrap(),b"LYRA_PRIVATE_SENTINEL");
+    };
+    let cmd=system32.join("cmd.exe");
+    let cmd_script=r#"type allowed.txt && type "%LYRA_TEST_SECONDARY%\allowed.txt" && (type "%LYRA_TEST_OUTSIDE%" >nul 2>&1 && exit /b 31 || echo LYRA_OUTSIDE_DENIED) && (echo unexpected>blocked-cmd.txt && exit /b 32 || echo LYRA_WRITE_DENIED) && echo LYRA_SHELL_OK"#;
+    let cmd_line=format!("\"{}\" /D /Q /S /C \"{}\"",cmd.display(),cmd_script);
+    run(&cmd,&cmd_line,false);
+
+    let powershell=system32.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    // Do not route native filesystem evidence through a PowerShell cmdlet:
+    // even Write-Output may initialize the failing FileSystem provider.
+    // Probe the provider separately, then use direct .NET calls and Console
+    // output so the two checks cannot mask each other's failure.
+    let ps_script=concat!(
+        "$ErrorActionPreference='Stop'; ",
+        "$first=[IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'allowed.txt'); ",
+        "$second=[IO.Path]::Combine($env:LYRA_TEST_SECONDARY,'allowed.txt'); ",
+        "try { $actual=Get-Content -LiteralPath $first; if ($actual -cne 'LYRA_PRIMARY_DIRECT') { throw 'Unexpected primary content' }; [Console]::WriteLine('LYRA_PROVIDER_PRIMARY_OK') } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::Error.WriteLine(('Provider denied primary: '+$_)); [Console]::WriteLine('LYRA_PROVIDER_PRIMARY_UNSUPPORTED') }; ",
+        "try { $actual=Get-Content -LiteralPath $second; if ($actual -cne 'LYRA_SECONDARY_DIRECT') { throw 'Unexpected secondary content' }; [Console]::WriteLine('LYRA_PROVIDER_SECONDARY_OK') } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::Error.WriteLine(('Provider denied secondary: '+$_)); [Console]::WriteLine('LYRA_PROVIDER_SECONDARY_UNSUPPORTED') }; ",
+        "try { $a=[IO.File]::ReadAllText($first); $b=[IO.File]::ReadAllText($second); if ($a -cne ('LYRA_PRIMARY_DIRECT'+[char]13+[char]10) -or $b -cne ('LYRA_SECONDARY_DIRECT'+[char]13+[char]10)) { throw 'Unexpected direct file contents' }; [Console]::WriteLine($a); [Console]::WriteLine($b) } catch { [Console]::Error.WriteLine(('Direct .NET read failed: '+$_)); exit 33 }; ",
+        "try { [void][IO.File]::ReadAllText($env:LYRA_TEST_OUTSIDE); exit 31 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::WriteLine('LYRA_OUTSIDE_DENIED') }; ",
+        "try { [IO.File]::WriteAllText([IO.Path]::Combine($env:LYRA_TEST_PRIMARY,'blocked-ps.txt'),'unexpected'); exit 32 } catch { if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }; [Console]::WriteLine('LYRA_WRITE_DENIED') }; ",
+        "[Console]::WriteLine('LYRA_SHELL_OK'); exit 0"
+    );
+    // EncodedCommand avoids Windows native command-line quote parsing.
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let encoded=STANDARD.encode(ps_script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let ps_line=format!("\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",powershell.display(),encoded);
+    run(&powershell,&ps_line,true);
+
+    for root in [&primary,&secondary]{fixture_acl(&system,root,&["/remove",&sid,"/T","/L"]);}
+    assert_eq!(fs::read(primary.join("allowed.txt")).unwrap(),b"LYRA_PRIMARY_DIRECT\r\n");
+    assert_eq!(fs::read(secondary.join("allowed.txt")).unwrap(),b"LYRA_SECONDARY_DIRECT\r\n");
+}
