@@ -74,6 +74,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/launcher", post(launcher_action))
         .route("/local/pi-runtime/install",post(install_client_pi))
         .route("/local/project-chat",post(project_chat))
+        .route("/local/work-send-images",post(work_send_images).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/terminal-log",post(terminal_log))
         .route("/local/work-image",post(work_image))
@@ -762,6 +763,34 @@ async fn work_image(State(state):State<Shared>,Json(input):Json<WorkImageInput>)
     Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
         (axum::http::header::CONTENT_DISPOSITION,"attachment"),
         (axum::http::HeaderName::from_static("x-lyra-image-type"),media)],bytes).into_response())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageChatSend{
+    input:task_queue::ChatSend,
+    images:Vec<crate::pi_runner::media_store::UserImage>,
+}
+async fn work_send_images(State(state):State<Shared>,Json(request):Json<ImageChatSend>)->Result<Json<Value>,ApiError>{
+    // Large bodies are isolated from the ordinary conversation endpoint.
+    // Decode/hash/write off the async reactor, using the same owner admission
+    // and scheduling checks as a regular Work message.
+    tokio::task::spawn_blocking(move||{
+        if request.images.is_empty()||request.images.len()>crate::pi_runner::media_store::MAX_ATTACHMENTS{
+            return Err((StatusCode::BAD_REQUEST,"Attach one to four images".into()))
+        }
+        let input=request.input;
+        let project=input.project_id.clone();
+        let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+        let (local,_)=state.projects.view();
+        if !local.as_array().into_iter().flatten().any(|p|p["id"].as_str()==Some(project.as_str())){
+            return Err((StatusCode::NOT_FOUND,"Unknown local project".into()))
+        }
+        require_working_project(&state,&project).map_err(failed)?;
+        let context=conversation_context(&state,&input,"work").map_err(failed)?;
+        let authorized=chat_target(&state,&input);
+        let result=state.queue.send_chat_with_images(input,authorized,Some(context),"implement",&request.images,Some(&crate::data_directory())).map_err(failed)?;
+        conversation_view(&state,&project,result["chat_id"].as_str()).map(Json).map_err(failed)
+    }).await.map_err(failed)?
 }
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
