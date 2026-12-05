@@ -344,6 +344,7 @@ async fn status(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
         "code_mode_enabled":state.agent_settings.code_mode_enabled(),
         "native_checks_available":super::sandbox::backend().is_ok(),
         "terminal_isolated_network_available":lyra_workspace::sandbox::isolated_network_available(),
+        "terminal_publication_available":lyra_workspace::sandbox::publication_available(),
         "projects": projects,
         "client_queue": state.queue.recent(),
         "api_connections": state.api_catalog.view(),
@@ -528,10 +529,10 @@ async fn set_project_orchestration(State(state):State<Shared>,Json(input):Json<P
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProjectSettingsInput{client_project_id:String,name:String,native_checks:bool,terminal_mode:Option<super::workspace_policy::TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>,#[serde(default)] confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_isolated_network:Option<bool>}
+struct ProjectSettingsInput{client_project_id:String,name:String,native_checks:bool,terminal_mode:Option<super::workspace_policy::TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>,#[serde(default)] confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_isolated_network:Option<bool>,terminal_publish_address:Option<String>}
 async fn set_project_settings(State(state):State<Shared>,Json(input):Json<ProjectSettingsInput>)->Result<StatusCode,ApiError>{
     let _lock=state.pairing_lock.lock().await;
-    state.projects.set_settings(&input.client_project_id,&input.name,input.native_checks,input.terminal_mode,input.file_write,input.file_delete,input.confirm_terminal_root,input.terminal_long_commands,input.terminal_isolated_network).map_err(failed)?;
+    state.projects.set_settings(&input.client_project_id,&input.name,input.native_checks,input.terminal_mode,input.file_write,input.file_delete,input.confirm_terminal_root,input.terminal_long_commands,input.terminal_isolated_network,input.terminal_publish_address).map_err(failed)?;
     for control in all_controllers(&state){if let Some(handle)=control.handle(){handle.close();}}
     Ok(StatusCode::NO_CONTENT)
 }

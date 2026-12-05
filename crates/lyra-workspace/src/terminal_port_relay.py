@@ -93,7 +93,7 @@ try:
                     except BlockingIOError:
                         pass
                 if p[2] and p[3] and not pending:
-                    close(ident)
+                    close(ident, False)
             except OSError:
                 close(ident)
         time.sleep(0.005)
