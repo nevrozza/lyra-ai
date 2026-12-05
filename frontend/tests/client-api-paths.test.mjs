@@ -70,3 +70,11 @@ test('Chat image send and preview are exact owner POST paths',()=>{
   assert.equal(clientPathAllowed(path+'?id=x',true),false);
  }
 });
+
+test('orchestrator attachment endpoints are exact owner POST paths',()=>{
+ for(const path of ['/local/orchestrator-send-images','/local/orchestrator-image']){
+  assert.equal(clientPathAllowed(path,true),true);
+  assert.equal(clientPathAllowed(path,false),false);
+  assert.equal(clientPathAllowed(path+'?id=x',true),false);
+ }
+});
