@@ -398,6 +398,18 @@ fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result
 pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,allow_inherited:bool,mut after_apply:impl FnMut(usize))->io::Result<()>{
     let lock=JournalLock::acquire(journal)?;
     let (roots,pinned)=collect_tree(roots,&lock.path,allow_inherited)?;
+    // SetSecurityInfo can upgrade a legacy descriptor to the automatic
+    // inheritance model (0x0400) even without propagating child ACEs.
+    // The documented API does not promise a reversible upgrade. Refuse
+    // such objects BEFORE publishing a journal or changing any ACL.
+    if allow_inherited{
+        for p in &pinned{
+            if p.inheritance&0x0500!=0x0400{
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied,format!(
+                    "Unsupported inheritance control flags {:#06x} on {:?}; no grant applied",p.inheritance,p.path)))
+            }
+        }
+    }
     let mut sid=ptr::null_mut();
     let mut wide=sid_text.encode_utf16().collect::<Vec<_>>();wide.push(0);
     if unsafe{ConvertStringSidToSidW(wide.as_ptr(),&mut sid)}==0{return Err(io::Error::last_os_error())}
@@ -471,7 +483,10 @@ pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)-
     for (p,e) in pinned.iter().zip(&record.entries){
         e.before.aligned()?;e.after.aligned()?;
         if e.directory&&!allow_inherited{e.before.directory_is_noninheriting()?;e.after.directory_is_noninheriting()?;}
-        if allow_inherited{e.before.verify_single_explicit_grant(&e.after,FILE_GENERIC_READ|if e.directory{FILE_GENERIC_EXECUTE}else{0})?;}
+        if allow_inherited{
+            if e.inheritance&0x0500!=0x0400{return Err(denied("Unsupported inheritance state in recovery journal"))}
+            e.before.verify_single_explicit_grant(&e.after,FILE_GENERIC_READ|if e.directory{FILE_GENERIC_EXECUTE}else{0})?;
+        }
         if p.path!=e.path||p.directory!=e.directory||p.identity!=e.identity||
             (allow_inherited&&p.inheritance!=e.inheritance)||(p.acl!=e.before&&p.acl!=e.after){
             return Err(denied("Tree recovery conflict: identity or DACL changed"))
@@ -522,6 +537,20 @@ pub(super) fn fixture_protect(path:&Path,user:&str)->io::Result<()>{
 pub(super) fn tree_snapshot(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<Vec<(PathBuf,u16,Vec<u8>)>>{
     let (_,pinned)=collect_tree(roots,journal,allow_inherited)?;
     Ok(pinned.into_iter().map(|p|(p.path,if allow_inherited{p.inheritance}else{p.inheritance&0x1000},p.acl.0)).collect())
+}
+// Disposable fixture only: demonstrate the documented one-way upgrade
+// before taking the baseline. Do not normalize user projects to gain access.
+pub(super) fn fixture_prepare_auto_inherited(path:&Path)->io::Result<()>{
+    let path=path.canonicalize()?;
+    let file=open_object_scoped(&path,fs::metadata(&path)?.is_dir(),true)?;
+    let (before,flags)=Acl::read_state(&file,true)?;
+    if flags&0x0500==0x0400{return Ok(())}
+    before.write_dacl(&file)?;
+    let (after,actual)=Acl::read_state(&file,true)?;
+    if before!=after||flags&0x1000!=actual&0x1000||actual&0x0500!=0x0400{
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,format!("Fixture auto-inheritance preparation changed ACEs/protection or did not stabilize: {path:?}, {flags:#06x} -> {actual:#06x}")))
+    }
+    Ok(())
 }
 pub(super) fn fixture_object_snapshot(path:&Path)->io::Result<(u16,Vec<u8>)>{
     let (acl,inheritance)=Acl::read_state(&open_object(&path.canonicalize()?,fs::metadata(path)?.is_dir())?,true)?;
