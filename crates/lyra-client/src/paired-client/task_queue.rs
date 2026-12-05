@@ -1409,6 +1409,30 @@ mod tests{
         assert!(!attach_terminal_preview(&mut next,"c",&json!({"approval_id":"b".repeat(32)})));
         settle_preview_rows(&mut next);assert!(next[0]["terminal"]["approval_id"].is_null());assert_eq!(next[0]["terminal"]["status"],"exited");
     }
+    #[test]fn terminal_preview_updates_live_chat_and_survives_history_reload(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let initial=q.enqueue(batch).unwrap();
+        let chat=initial["tasks"][0]["chat_id"].as_str().unwrap().to_owned();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        let mut rows=vec![json!({"id":"launch","kind":"tool","name":"terminal_exec","call_id":"c","phase":"executing","status":"pending"})];
+        q.publish_work_preview(&work.id,&node,"","",&[],&rows,None,None);
+        let mut preview=json!({"approval_id":"a".repeat(32),"status":"running","stdout_tail":"private console"});
+        q.update_terminal_preview(&work.id,"c",&preview);
+        assert_eq!(q.read_chat(&p,Some(&chat)).unwrap()["turns"][0]["progress"]["ui_tools"][0]["terminal"]["stdout_tail"],"private console");
+        rows[0]["phase"]=json!("returned");rows[0]["status"]=json!("ok");
+        rows.push(json!({"id":"next","kind":"thinking","body":"next step","phase":"returned"}));
+        q.publish_work_preview(&work.id,&node,"","",&[],&rows,None,None);
+        preview["status"]=json!("exited");preview["exit_code"]=json!(0);preview["stdout_tail"]=json!("final console");
+        q.update_terminal_preview(&work.id,"c",&preview);
+        q.record_cancelled(&work.id,&node).unwrap();q.clear_progress(&work.id);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        let view=q.read_chat(&p,Some(&chat)).unwrap();let terminal=&view["turns"][0]["ui_tools"][0]["terminal"];
+        assert_eq!(terminal["stdout_tail"],"final console");assert_eq!(terminal["exit_code"],0);
+        assert!(terminal["approval_id"].is_null());
+        assert_eq!(view["turns"][0]["ui_tools"][1]["body"],"next step");
+        assert!(!q.snapshot(None,None,true).to_string().contains("final console"));
+    }
     #[test]fn restart_preserves_checkpointed_work_and_keeps_partial_text_out_of_receipt(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
         let batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();

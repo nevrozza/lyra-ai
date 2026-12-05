@@ -206,6 +206,9 @@ async fn serve(
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn console_preview_control_characters_are_inert(){
+        assert_eq!(display_text("a\x1b[31m\r\nb\t\x00\x07"),"a␛[31m\n\nb\t");
+    }
     #[test]fn external_terminal_observes_task_cancellation_without_compute(){
         let queue_stop=Arc::new(AtomicBool::new(false));
         let terminal_stop=queue_stop.clone();
