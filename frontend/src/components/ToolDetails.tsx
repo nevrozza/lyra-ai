@@ -1,6 +1,7 @@
 import {memo,useMemo,useState,useRef,useLayoutEffect} from 'react';
-import type {Delegation,Message,ReadRequestTrace,ToolWireStream} from '../api/types';
+import type {Delegation,Message,ReadRequestTrace,ToolWireStream,TerminalPreview} from '../api/types';
 import {livePreview,savedPreview,codeLanguage,toolFields,actionLabel,toolExecutionDuration} from '../state/tool-preview';
+import {clientRequest} from '../client/api';
 import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
 function Output({label,text,clipped=false,error=false}:{label:string;text:string;clipped?:boolean;error?:boolean}){
   return <div className="tool-output" data-error={error}><h4>{label}</h4><CopyAction text={text}/><pre dir="ltr"><code>{text||'(пусто)'}</code></pre>{clipped&&<p className="tool-code-note">Показана только часть содержимого.</p>}</div>;
@@ -81,10 +82,49 @@ export const LiveToolPreview=memo(function LiveToolPreview({tool,metadataOnly=fa
   </details>;
 });
 
+const terminalStatus:Record<string,string>={running:'Выполняется',exited:'Завершено',stopped:'Остановлено',timed_out:'Истекло время',io_error:'Ошибка процесса',unknown:'Исход неизвестен'};
+function TerminalTail({label,body,bytes,clipped,running}:{label:string;body?:string|null;bytes?:number;clipped?:boolean;running:boolean}){
+  const ref=useRef<HTMLPreElement>(null),follow=useRef(true);
+  useLayoutEffect(()=>{if(follow.current&&ref.current)ref.current.scrollTop=ref.current.scrollHeight;},[body]);
+  return <div className="terminal-stream"><div className="terminal-stream-head"><span>{label}{bytes!=null?' · '+size(bytes):''}</span>{body&&<CopyAction text={body} label={'Копировать '+label}/>}</div>
+    <pre ref={ref} dir="ltr" onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<24;}}><code>{body??(clipped?'Предпросмотр сокращён для хранения.':'Вывод недоступен.')}{body===''?(running?'Ожидаем вывод…':'(пусто)'):''}</code></pre>
+    {clipped&&<p className="tool-code-note">Показан ограниченный конец сохранённого вывода, не полный лог.</p>}
+  </div>;
+}
+const TerminalConsole=memo(function TerminalConsole({message,terminal}:{message:Message;terminal:TerminalPreview}){
+  const id=message.tool!.id;
+  const [open,setOpen]=useHistoryDisclosure('terminal:'+id,false);
+  const [requested,setRequested]=useState(false),[error,setError]=useState('');
+  const running=terminal.status==='running';
+  const stopping=running&&(requested||terminal.stopping);
+  const status=stopping?'Останавливается…':terminal.status==='exited'&&terminal.exit_code==null?'Завершено без кода':terminalStatus[terminal.status]??terminal.status;
+  async function stop(){
+    if(!running||stopping||!terminal.approval_id)return;
+    setRequested(true);setError('');
+    try{await clientRequest('/local/approvals/'+encodeURIComponent(terminal.approval_id)+'/stop',{});}
+    catch(e){setRequested(false);setError(e instanceof Error?e.message:String(e));}
+  }
+  return <details className="project-tool terminal-console" data-status={message.tool!.status} open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary><span className="project-tool-label"><span className="project-tool-name">Терминал</span>{terminal.command&&<span className="project-tool-target" title={terminal.command}>{terminal.command}</span>}</span><span className="project-tool-duration">{status}{terminal.exit_code!=null?' · код '+terminal.exit_code:''}</span><span className="project-tool-indicator" aria-hidden="true">{running?'…':terminal.exit_code===0?'✓':terminal.status==='stopped'?'–':'!'}</span></summary>
+    {open&&<div className="project-tool-body">
+      <div className="terminal-console-controls"><span className="secondary">Сессия #{terminal.id}</span>{running&&terminal.approval_id&&<button type="button" className="unload" disabled={!!stopping} onClick={()=>void stop()}>{stopping?'Останавливается…':'Остановить команду'}</button>}</div>
+      {terminal.command&&<Output label="Команда" text={terminal.command}/>}
+      {terminal.command_clipped&&<p className="tool-code-note">Команда сокращена при сохранении истории.</p>}
+      <TerminalTail label="stdout" body={terminal.stdout_tail} bytes={terminal.stdout?.bytes} clipped={terminal.stdout_clipped} running={running}/>
+      <TerminalTail label="stderr" body={terminal.stderr_tail} bytes={terminal.stderr?.bytes} clipped={terminal.stderr_clipped} running={running}/>
+      {(error||terminal.error)&&<p className="settings-feedback" data-error="true">{error||terminal.error}</p>}
+    </div>}
+  </details>;
+});
+
 /** Keep the same timeline row across a tool's live -> returned transition.
  * Retain only the last live preview during the short exit animation. Neither
  * the saved disclosure preference nor the tool's actual result is changed. */
 export const TimelineTool=memo(function TimelineTool({message,liveTool}:{message:Message;liveTool?:Tool}){
+  if(message.tool?.terminal)return <TerminalConsole message={message} terminal={message.tool.terminal}/>;
+  return <OrdinaryTimelineTool message={message} liveTool={liveTool}/>;
+});
+const OrdinaryTimelineTool=memo(function OrdinaryTimelineTool({message,liveTool}:{message:Message;liveTool?:Tool}){
   const [lastLive,setLastLive]=useState<Tool|undefined>(liveTool);
   useLayoutEffect(()=>{
     if(liveTool){setLastLive(liveTool);return;}

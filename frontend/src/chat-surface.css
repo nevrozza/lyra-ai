@@ -71,3 +71,10 @@
 .active-chat-status > .secondary { margin:0; }
 .active-chat-status .settings-feedback { margin:5px 0 0; }
 .compute-send.compute-stop { border-radius:50%; flex-shrink:0; }
+
+/* Native terminal previews are part of the existing tool timeline. */
+.terminal-console .project-tool-body{display:grid;gap:10px;min-width:0;}
+.terminal-console-controls,.terminal-stream-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;}
+.terminal-stream-head{font-size:12px;opacity:.85;}
+.terminal-stream{min-width:0;}
+.terminal-stream pre{max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;margin:6px 0;padding:10px;border:1px solid var(--border,rgba(127,127,127,.25));border-radius:8px;font-size:12px;line-height:1.55;}

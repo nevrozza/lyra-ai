@@ -135,6 +135,7 @@ async fn serve(
         if let Some((id, pending, _lock,preview)) = active.as_mut() {
             refresh_preview(&runtime,*id,pending,preview,observer.as_ref(),false).await;
             if runtime.poll(*id).is_ok_and(|s| s.status != Status::Running) {
+                refresh_preview(&runtime,*id,pending,preview,observer.as_ref(),true).await;
                 active = None;
             } else if pending.stopped() || revoked() {
                 let _ = runtime.stop(*id);

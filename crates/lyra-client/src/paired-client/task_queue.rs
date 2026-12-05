@@ -36,7 +36,7 @@ fn compact_timeline(rows:&mut [Value],limit:usize){
 }
 fn merge_terminal_previews(rows:&mut [Value],old:&[Value]){
     let by_id:BTreeMap<_,_>=old.iter().filter_map(|r|Some((r["id"].as_str()?,r.get("terminal")?))).collect();
-    for row in rows{if row["name"]=="terminal_exec"{if let Some(value)=row["id"].as_str().and_then(|id|by_id.get(id)){row["terminal"]=(*value).clone();}}}
+    for row in rows{if row["name"]=="terminal_exec"{if let Some(value)=row["id"].as_str().and_then(|id|by_id.get(id)){row["terminal"]=(**value).clone();}}}
 }
 fn attach_terminal_preview(rows:&mut [Value],call:&str,preview:&Value)->bool{
     let Some(approval)=preview["approval_id"].as_str().filter(|id|project_id(id))else{return false};
