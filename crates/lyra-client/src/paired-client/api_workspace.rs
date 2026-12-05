@@ -70,7 +70,7 @@ impl Access{
         let lease=queue.admit_workspace(node,&scope.project_id,|shared|workspace_locks::project_lease(&scope.project_id,shared))?;
         admission.check()?;
         let additional_roots=projects.additional_roots(&scope.project_id,&admission)?;
-        Ok(Self{admission,root,guard,additional_roots,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),preview_queue:None,group:None})
+        Ok(Self{admission,root,guard,additional_roots,lease,mode:scope.mode,role:if scope.mode==Mode::Review{"review"}else{"implement"},permissions,task:task.to_owned(),node_id:node.to_owned(),preview_queue:None,group:None})
     }
     pub(super) fn with_group(mut self,queue:Arc<task_queue::Queue>,project:&str,group:Option<String>)->Self{
         self.preview_queue=Some(queue.clone());self.group=group.map(|id|(queue,project.to_owned(),id));self
