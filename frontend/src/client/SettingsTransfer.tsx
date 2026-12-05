@@ -3,13 +3,13 @@ import {Dialog} from '../components/Dialog';
 import {clientRequest,clientOwnerWritable} from './api';
 import {clientQueries,useClientAction} from './state';
 import type {Status,PortableProjectPreferences} from './types';
-import {exportPortableUi,importPortableUi,parsePortableUi,type PortableUi} from './portable-ui';
+import {exportPortableUi,importPortableUi,parsePortableUi,exportPortableTreeUi,importPortableTreeUi,parsePortableTreeUi,type PortableUi,type PortableTreeUi,type ProjectMapping,type HistoryMapping} from './portable-ui';
 import {archiveCryptoAvailable,archiveLimit,encryptedArchiveLimit,isEncryptedArchive,openArchive,sealArchive,validArchivePassword} from './portable-archive-crypto';
 
 type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string;preferences?:PortableProjectPreferences|null};
-type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown;secrets?:unknown;ui?:PortableUi};
+type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown;secrets?:unknown;ui?:PortableUi;tree_ui?:PortableTreeUi};
 type Section='agents'|'skills'|'mcp'|'connections'|'ui';
-type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string};
+type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string;project_mappings?:ProjectMapping[];group_ids?:string[]};
 const names:Record<string,string>={agents:'Агенты, AGENTS.md и Code Mode',skills:'Пользовательские скиллы',mcp:'MCP-серверы',projects:'Проекты',history:'История проекта',connections:'API-провайдеры и подключения',connection_hints:'Адреса Compute и Open WebUI',connection_vision:'Настройки моделей API',ui:'Настройки интерфейса'};
 const sections:Section[]=['agents','skills','mcp','connections','ui'];
 const limit=archiveLimit;
@@ -19,6 +19,7 @@ function parseArchive(text:string):Archive{
  if(!a||a.format!=='lyra-client-settings'||![1,2,3,4,5].includes(a.version)||!Array.isArray(a.projects)||a.projects.length>64)throw new Error('Неподдерживаемый архив Lyra Client.');
  if(a.history!=null&&(typeof a.history!=='object'||Array.isArray(a.history)||Object.keys(a.history).length>64))throw new Error('Некорректная история проектов.');
  if(a.ui!==undefined)a.ui=parsePortableUi(a.ui);
+ if(a.tree_ui!==undefined)a.tree_ui=parsePortableTreeUi(a.tree_ui);
  const ids=new Set<string>();
  for(const p of a.projects){
   if(!p||typeof p.id!=='string'||ids.has(p.id)||typeof p.name!=='string'||typeof p.root!=='string'||!Array.isArray(p.additional_roots)||p.additional_roots.length>7||p.additional_roots.some(r=>typeof r!=='string'))throw new Error('Некорректный список проектов.');
@@ -38,8 +39,9 @@ export function SettingsTransfer({status}:{status?:Status}){
  const [keepPreferences,setKeepPreferences]=useState(true);
  const [includeSecrets,setIncludeSecrets]=useState(false),[password,setPassword]=useState(''),[repeatPassword,setRepeatPassword]=useState('');
  const [reloadUi,setReloadUi]=useState(false);
+ const [restoredProjects,setRestoredProjects]=useState<ProjectMapping[]>([]),[restoredHistories,setRestoredHistories]=useState<HistoryMapping[]>([]);
  function clearPassword(){setPassword('');setRepeatPassword('');setIncludeSecrets(false);}
- function closeTransfer(){clearPassword();setLockedFile(undefined);setArchive(undefined);setMode(undefined);setError('');}
+ function closeTransfer(){setRestoredProjects([]);setRestoredHistories([]);clearPassword();setLockedFile(undefined);setArchive(undefined);setMode(undefined);setError('');}
  const [projectNames,setProjectNames]=useState<Record<string,string>>({});
  const [paths,setPaths]=useState<Record<string,string[]>>({});
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[results,setResults]=useState<Result[]>([]);
@@ -61,10 +63,10 @@ export function SettingsTransfer({status}:{status?:Status}){
   clearPassword();setLockedFile(undefined);setEncryptAll(cryptoAvailable);setOpenedEncrypted(false);setReloadUi(false);setError('');setResults([]);setArchive(undefined);setProjects((status?.projects??[]).map(p=>p.id));setSelection({agents:true,skills:true,mcp:true,connections:true,ui:true});setHistory(true);setMode('export');
  }
  function prepareImport(a:Archive){
-  setArchive(a);setProjects(a.projects.map(p=>p.id));setKeepPreferences(true);
+  setRestoredProjects([]);setRestoredHistories([]);setArchive(a);setProjects(a.projects.map(p=>p.id));setKeepPreferences(true);
   setIncludeSecrets(a.secrets!=null&&(a.connections!=null||a.mcp!=null));
   setHistory(Object.keys(a.history??{}).length>0);setProjectNames(Object.fromEntries(a.projects.map(p=>[p.id,p.name])));
-  setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null,ui:a.ui!==undefined});
+  setSelection({agents:a.agents!=null,skills:a.skills!=null,mcp:a.mcp!=null,connections:a.connections!=null,ui:a.ui!==undefined||a.tree_ui!==undefined});
   setPaths(Object.fromEntries(a.projects.map(p=>[p.id,Array.from({length:1+p.additional_roots.length},()=> '')])));
   setMode('import');
  }
@@ -101,7 +103,7 @@ export function SettingsTransfer({status}:{status?:Status}){
   try{
    if(mode==='export'){
     const a=await clientRequest<Archive>('/local/settings-transfer/export',{...serverSelection,project_ids:projects,history,password:secretPassword});
-    if(ui)a.ui=exportPortableUi(localStorage);
+    if(ui){a.ui=exportPortableUi(localStorage);a.tree_ui=exportPortableTreeUi(localStorage,a.projects.map(p=>p.id),history);}
     let blob=new Blob([JSON.stringify(a)],{type:'application/json'});
     if(blob.size>limit)throw new Error('Архив превышает 96 МиБ.');
     if(encryptAll){const plain=await blob.arrayBuffer();try{blob=await sealArchive(plain,password);}finally{new Uint8Array(plain).fill(0);}}
@@ -110,9 +112,18 @@ export function SettingsTransfer({status}:{status?:Status}){
     closeTransfer();
    }else if(archive){
     const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean),keep_preferences:keepPreferences}));
-    const {ui:portableUi,...backup}=archive;
+    const {ui:portableUi,tree_ui:treeUi,...backup}=archive;
     const reply=await clientRequest<{results:Result[]}>('/local/settings-transfer/import',{backup,projects:imports,...serverSelection,history,password:secretPassword});
-    if(ui&&portableUi){try{const count=importPortableUi(localStorage,portableUi);reply.results.push({section:'ui',ok:true,count});setReloadUi(true);}catch(e){reply.results.push({section:'ui',ok:false,error:e instanceof Error?e.message:String(e)});}}
+    const mapped=[...restoredProjects,...reply.results.filter(r=>r.section==='projects'&&r.ok).flatMap(r=>r.project_mappings??[])];
+    const histories=[...restoredHistories,...reply.results.flatMap(r=>r.section==='history'&&r.ok&&r.source_id&&r.project_id&&r.group_ids?[{source_id:r.source_id,project_id:r.project_id,group_ids:r.group_ids}]:[])];
+    setRestoredProjects(mapped);setRestoredHistories(histories);
+    // Registration failure is retryable; don't consume the UI section before
+    // its source-to-target mapping exists.
+    const registrationFailed=reply.results.some(r=>r.section==='projects'&&!r.ok);
+    if(ui&&!registrationFailed&&(portableUi||treeUi)){try{
+     const count=(portableUi?importPortableUi(localStorage,portableUi):0)+(treeUi?importPortableTreeUi(localStorage,treeUi,mapped,histories):0);
+     reply.results.push({section:'ui',ok:true,count});setReloadUi(true);
+    }catch(e){reply.results.push({section:'ui',ok:false,error:e instanceof Error?e.message:String(e)});}}
     setResults(reply.results);
     await clientQueries.invalidateQueries({queryKey:['client-owner']});
     // Do not allow a second application of already imported project templates.
@@ -143,7 +154,7 @@ export function SettingsTransfer({status}:{status?:Status}){
   </Dialog>}
   {(mode==='export'||mode==='import')&&<Dialog title={importing?'Импорт настроек':'Экспорт настроек'} busy={busy||!!pick} onClose={closeTransfer}>
    <div className="react-editor-body">
-    {sections.map(section=><label key={section}><input type="checkbox" checked={selection[section]} disabled={busy||(importing&&archive?.[section]==null)} onChange={e=>setSelection(old=>({...old,[section]:e.target.checked}))}/>{names[section]}</label>)}
+    {sections.map(section=><label key={section}><input type="checkbox" checked={selection[section]} disabled={busy||(importing&&archive?.[section]==null&&!(section==='ui'&&archive?.tree_ui!=null))} onChange={e=>setSelection(old=>({...old,[section]:e.target.checked}))}/>{names[section]}</label>)}
     {!importing&&<><label><input type="checkbox" checked={encryptAll} disabled={busy||!cryptoAvailable} onChange={e=>setEncryptAll(e.target.checked)}/>Зашифровать весь архив</label>
      {!cryptoAvailable&&<p className="secondary">Полное шифрование доступно через localhost или HTTPS.</p>}
     </>}
@@ -155,7 +166,7 @@ export function SettingsTransfer({status}:{status?:Status}){
      <p className="secondary">Минимум 12 символов. Используй длинную уникальную парольную фразу. Потерянный пароль восстановить нельзя.</p>
     </div>}
     <p className="secondary">{!importing&&encryptAll?'Весь скачиваемый файл защищён паролем, включая историю, вложения, скиллы, папки и настройки.':importing&&openedEncrypted?'Архив был защищён целиком. После импорта данные хранятся по обычным правилам Client.':'Без полного шифрования история, команды, аргументы, URL и скиллы остаются открытыми и могут содержать секреты.'} Токены авторизации браузера, pairing, сессии Open WebUI и активная работа не переносятся.</p>
-    {selection.ui&&<p className="secondary">Ширина панели, её видимость и раскрытие разделов сохраняются в текущем браузере. После импорта обнови страницу. Состояние дерева конкретных проектов и чатов не переносится, потому что их идентификаторы меняются.</p>}
+    {selection.ui&&<p className="secondary">Ширина панели, её видимость и раскрытие разделов сохраняются в текущем браузере. После импорта обнови страницу. Раскрытие выбранных проектов и успешно восстановленных групп переносится на новые идентификаторы. Существующие проекты не затрагиваются.</p>}
     {importing&&<p className="secondary">Новые MCP и скиллы будут отключены до проверки. Существующие одноимённые записи не заменяются. AGENTS.md и Code Mode заменяются с локальной резервной копией.</p>}
     <div className="react-composer-actions"><strong>Проекты</strong><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects(available.map(p=>p.id))}>Выбрать все</button><button type="button" className="unload" disabled={busy||!!pick} onClick={()=>setProjects([])}>Снять все</button></div>
     <p className="secondary">{importing?'Сними галочку, чтобы пропустить проект. Укажи новые пути вручную или через системный диалог. Пустые дополнительные пути не импортируются.':'Отметь нужные проекты. Файлы проекта и активные очереди не переносятся.'}</p>

@@ -421,6 +421,12 @@ pub(super) struct PortableWork {
 }
 
 impl PortableWork{
+    /// Group IDs are scoped to a project, so importing a new project
+    /// preserves these IDs (including legacy batch-backed groups).
+    pub(super) fn group_ids(&self)->BTreeSet<String>{
+        self.data.groups.iter().map(|g|g.id.clone())
+            .chain(self.data.chats.iter().filter_map(|c|c.group_id.clone())).collect()
+    }
     pub(super) fn chat_names(&self)->impl Iterator<Item=(&str,&str)>{
         self.data.chats.iter().map(|c|(c.id.as_str(),c.name.as_str()))
     }
