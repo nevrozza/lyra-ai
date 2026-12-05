@@ -1,0 +1,439 @@
+//! Session-scoped native terminal supervision. This is a runtime primitive,
+//! not an authorization boundary: the Client must authorize every launch,
+//! stdin grant and session operation, and revoke the runtime with its lease.
+//! No unrestricted shell fallback is provided.
+use std::{
+    collections::BTreeMap, fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use serde::Serialize;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    process::{Child, ChildStdin, Command},
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+use crate::{process_tree, sandbox};
+
+const MAX_SESSIONS: usize = 16;
+const LOG_LIMIT: u64 = 64 * 1024 * 1024;
+const READ_LIMIT: usize = 16 * 1024;
+const INPUT_LIMIT: usize = 4096;
+const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+
+fn invalid(message: &str) -> io::Error { io::Error::other(message) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status { Running, Exited, Stopped, TimedOut, IoError }
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream { Stdout, Stderr }
+
+impl Stream {
+    fn file(self) -> &'static str {
+        match self { Self::Stdout => "stdout.log", Self::Stderr => "stderr.log" }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LogState {
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Snapshot {
+    pub id: u64,
+    pub status: Status,
+    pub exit_code: Option<i32>,
+    pub stdout: LogState,
+    pub stderr: LogState,
+    pub error: Option<String>,
+    pub stdin_allowed: bool,
+}
+
+impl Snapshot {
+    fn log(&self, stream: Stream) -> &LogState {
+        match stream { Stream::Stdout => &self.stdout, Stream::Stderr => &self.stderr }
+    }
+    fn log_mut(&mut self, stream: Stream) -> &mut LogState {
+        match stream { Stream::Stdout => &mut self.stdout, Stream::Stderr => &mut self.stderr }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LogPage {
+    pub offset: u64,
+    pub next_offset: u64,
+    pub text: String,
+    pub more: bool,
+    pub truncated: bool,
+}
+
+struct Session {
+    state: Arc<Mutex<Snapshot>>,
+    logs: Arc<tempfile::TempDir>,
+    stop: watch::Sender<bool>,
+    stdin: Option<mpsc::Sender<Option<Vec<u8>>>>,
+    worker: JoinHandle<()>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        // Dropping the worker future releases its process-tree guard.
+        self.worker.abort();
+    }
+}
+
+/// One instance per authorized Client run, never shared across projects or
+/// callers. IDs are local to this instance. Logs live until forget/drop.
+pub struct Runtime {
+    data: PathBuf,
+    workspace: PathBuf,
+    sessions: BTreeMap<u64, Session>,
+    next_id: u64,
+}
+
+impl Runtime {
+    pub fn new(data: &Path, workspace: &Path) -> io::Result<Self> {
+        let workspace = workspace.canonicalize()?;
+        let data = data.canonicalize()?;
+        if !workspace.is_dir() || !data.is_dir()
+            || crate::paths_overlap(&crate::path_key(&workspace), &crate::path_key(&data))
+        {
+            return Err(invalid("Terminal workspace overlaps private runtime data"));
+        }
+        Ok(Self { data, workspace, sessions: BTreeMap::new(), next_id: 1 })
+    }
+
+    /// The caller must enforce the current project lease, approval, read/write
+    /// policy and network policy before invoking this method. Native sandbox
+    /// preparation is fail-closed. Stdin is a separate capability: approving
+    /// an exact shell command does not implicitly authorize interactive input.
+    pub fn start_native(
+        &mut self, script: &str, policy: &sandbox::Policy,
+        deadline: Duration, allow_stdin: bool,
+    ) -> io::Result<Snapshot> {
+        self.validate_start(deadline)?;
+        let mut prepared = sandbox::prepare(&self.data, &self.workspace, script, policy)?;
+        let launch = self.launch(&mut prepared.command, allow_stdin)?;
+        self.register(launch, Some(prepared), deadline, allow_stdin)
+    }
+
+    fn validate_start(&self, deadline: Duration) -> io::Result<()> {
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(invalid("Terminal session limit reached; forget completed sessions"));
+        }
+        if deadline.is_zero() || deadline > MAX_TIMEOUT || self.next_id == u64::MAX {
+            return Err(invalid("Invalid terminal deadline or exhausted session IDs"));
+        }
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| invalid("Terminal requires an active Tokio runtime"))?;
+        Ok(())
+    }
+
+    fn launch(&self, command: &mut Command, allow_stdin: bool) -> io::Result<Launch> {
+        let base = self.data.join("terminal-logs");
+        fs::create_dir_all(&base)?;
+        let base = base.canonicalize()?;
+        if !base.starts_with(&self.data)
+            || crate::paths_overlap(&crate::path_key(&self.workspace), &crate::path_key(&base))
+        {
+            return Err(invalid("Unsafe terminal log directory"));
+        }
+        let logs = Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(base)?);
+        let stdout = fs::File::create(logs.path().join(Stream::Stdout.file()))?;
+        let stderr = fs::File::create(logs.path().join(Stream::Stderr.file()))?;
+        command.stdin(if allow_stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let child = command.spawn()?;
+        let tree = process_tree::Tree::attach(&child)?;
+        Ok(Launch { child, tree, logs, stdout, stderr })
+    }
+
+    fn register(
+        &mut self, launch: Launch, prepared: Option<sandbox::Prepared>,
+        deadline: Duration, allow_stdin: bool,
+    ) -> io::Result<Snapshot> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let snapshot = Snapshot {
+            id, status: Status::Running, exit_code: None,
+            stdout: LogState::default(), stderr: LogState::default(),
+            error: None, stdin_allowed: allow_stdin,
+        };
+        let state = Arc::new(Mutex::new(snapshot.clone()));
+        let logs = launch.logs.clone();
+        let (stop, stop_rx) = watch::channel(false);
+        let (input, input_rx) = mpsc::channel(16);
+        let state_for_worker = state.clone();
+        let worker = tokio::spawn(async move {
+            // Keep the native sandbox scratch directory alive until cleanup.
+            let _prepared = prepared;
+            supervise(launch, state_for_worker, stop_rx, input_rx, deadline).await;
+        });
+        self.sessions.insert(id, Session {
+            state, logs, stop, stdin: allow_stdin.then_some(input), worker,
+        });
+        Ok(snapshot)
+    }
+
+    fn session(&self, id: u64) -> io::Result<&Session> {
+        self.sessions.get(&id).ok_or_else(|| invalid("Unknown terminal session"))
+    }
+
+    pub fn poll(&self, id: u64) -> io::Result<Snapshot> {
+        Ok(self.session(id)?.state.lock().map_err(|_| invalid("Terminal state poisoned"))?.clone())
+    }
+
+    pub fn list(&self) -> io::Result<Vec<Snapshot>> {
+        self.sessions.keys().map(|id| self.poll(*id)).collect()
+    }
+
+    /// Write at most INPUT_LIMIT bytes, or close stdin with None. Never wait
+    /// on a child that is not reading input: backpressure is explicit.
+    pub fn stdin(&mut self, id: u64, input: Option<Vec<u8>>) -> io::Result<()> {
+        if self.poll(id)?.status != Status::Running {
+            return Err(invalid("Terminal session is not running"));
+        }
+        if input.as_ref().is_some_and(|b| b.len() > INPUT_LIMIT) {
+            return Err(invalid("Terminal stdin exceeds input limit"));
+        }
+        let session = self.sessions.get_mut(&id).ok_or_else(|| invalid("Unknown terminal session"))?;
+        let closing = input.is_none();
+        let sender = session.stdin.as_ref().ok_or_else(|| invalid("Terminal stdin not granted or closed"))?;
+        sender.try_send(input).map_err(|_| invalid("Terminal stdin closed or busy"))?;
+        if closing { session.stdin = None; }
+        Ok(())
+    }
+
+    pub fn stop(&self, id: u64) -> io::Result<()> {
+        self.session(id)?.stop.send_replace(true);
+        Ok(())
+    }
+
+    pub fn stop_all(&self) {
+        for session in self.sessions.values() { session.stop.send_replace(true); }
+    }
+
+    /// Read bounded pages by byte offset. Text is lossy UTF-8; offsets always
+    /// refer to the original bytes, including incomplete UTF-8 at boundaries.
+    pub async fn read(&self, id: u64, stream: Stream, offset: u64, limit: usize) -> io::Result<LogPage> {
+        let session = self.session(id)?;
+        let snapshot = self.poll(id)?;
+        let log = snapshot.log(stream);
+        if offset > log.bytes || limit == 0 || limit > READ_LIMIT {
+            return Err(invalid("Invalid terminal log offset or page size"));
+        }
+        let size = (log.bytes - offset).min(limit as u64) as usize;
+        let mut file = tokio::fs::File::open(session.logs.path().join(stream.file())).await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut bytes = vec![0; size];
+        file.read_exact(&mut bytes).await?;
+        let next_offset = offset + size as u64;
+        Ok(LogPage {
+            offset, next_offset, text: String::from_utf8_lossy(&bytes).into_owned(),
+            more: next_offset < log.bytes, truncated: log.truncated,
+        })
+    }
+
+    pub fn forget(&mut self, id: u64) -> io::Result<()> {
+        if self.poll(id)?.status == Status::Running {
+            return Err(invalid("Stop and collect a running session before forgetting it"));
+        }
+        self.sessions.remove(&id);
+        Ok(())
+    }
+}
+
+struct Launch {
+    child: Child,
+    tree: process_tree::Tree,
+    logs: Arc<tempfile::TempDir>,
+    stdout: fs::File,
+    stderr: fs::File,
+}
+
+async fn capture(
+    mut source: impl AsyncRead + Unpin, file: fs::File,
+    state: Arc<Mutex<Snapshot>>, stream: Stream,
+) -> io::Result<()> {
+    let mut file = tokio::fs::File::from_std(file);
+    let mut chunk = [0u8; 8192];
+    let mut written = 0u64;
+    loop {
+        let n = source.read(&mut chunk).await?;
+        if n == 0 { return Ok(()); }
+        let keep = (LOG_LIMIT - written).min(n as u64) as usize;
+        if keep != 0 {
+            file.write_all(&chunk[..keep]).await?;
+            file.flush().await?;
+            written += keep as u64;
+        }
+        let mut snapshot = state.lock().map_err(|_| invalid("Terminal state poisoned"))?;
+        let log = snapshot.log_mut(stream);
+        log.bytes = written;
+        log.truncated |= keep < n;
+        // Continue draining after the quota to avoid blocking the child.
+    }
+}
+
+async fn feed(mut stdin: Option<ChildStdin>, mut rx: mpsc::Receiver<Option<Vec<u8>>>) -> io::Result<()> {
+    let Some(mut stdin) = stdin.take() else { return Ok(()); };
+    while let Some(Some(bytes)) = rx.recv().await {
+        stdin.write_all(&bytes).await?;
+        stdin.flush().await?;
+    }
+    stdin.shutdown().await
+}
+
+async fn supervise(
+    launch: Launch, state: Arc<Mutex<Snapshot>>, mut stop: watch::Receiver<bool>,
+    input: mpsc::Receiver<Option<Vec<u8>>>, deadline: Duration,
+) {
+    let Launch { mut child, tree, logs: _logs, stdout, stderr } = launch;
+    let out = child.stdout.take().expect("piped stdout");
+    let err = child.stderr.take().expect("piped stderr");
+    let stdin = child.stdin.take();
+    let drain = async {
+        tokio::try_join!(
+            capture(out, stdout, state.clone(), Stream::Stdout),
+            capture(err, stderr, state.clone(), Stream::Stderr),
+        ).map(|_| ())
+    };
+    let feed = feed(stdin, input);
+    tokio::pin!(drain, feed);
+    let mut drained = false;
+    let mut fed = false;
+    let (mut status, exit_code, mut error) = {
+        let wait = async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|requested| *requested) => (Status::Stopped, None, None),
+                result = tokio::time::timeout(deadline, child.wait()) => match result {
+                    Ok(Ok(exit)) => (Status::Exited, exit.code(), None),
+                    Ok(Err(err)) => (Status::IoError, None, Some(err.to_string())),
+                    Err(_) => (Status::TimedOut, None, None),
+                }
+            }
+        };
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                result = &mut wait => break result,
+                result = &mut drain, if !drained => {
+                    drained = true;
+                    if let Err(err) = result { break (Status::IoError, None, Some(err.to_string())); }
+                },
+                result = &mut feed, if !fed => {
+                    fed = true;
+                    if let Err(err) = result {
+                        // An early child exit can close its input; do not
+                        // replace the actual exit status with BrokenPipe.
+                        if err.kind() != io::ErrorKind::BrokenPipe {
+                            break (Status::IoError, None, Some(err.to_string()));
+                        }
+                    }
+                },
+            }
+        }
+    };
+    drop(tree);
+    if status != Status::Exited {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    }
+    if !drained {
+        match tokio::time::timeout(Duration::from_secs(1), &mut drain).await {
+            Ok(Ok(())) => {},
+            Ok(Err(err)) => { status = Status::IoError; error = Some(err.to_string()); },
+            Err(_) => {
+                if let Ok(mut snapshot) = state.lock() {
+                    snapshot.stdout.truncated = true;
+                    snapshot.stderr.truncated = true;
+                }
+            },
+        }
+    }
+    if let Ok(mut snapshot) = state.lock() {
+        snapshot.status = status;
+        snapshot.exit_code = exit_code;
+        snapshot.error = error;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn runtime() -> (tempfile::TempDir, tempfile::TempDir, Runtime) {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(data.path(), project.path()).unwrap();
+        (data, project, runtime)
+    }
+
+    fn start(runtime: &mut Runtime, script: &str, stdin: bool, deadline: Duration) -> u64 {
+        // Test the supervisor without depending on CI having a native sandbox.
+        // Production has no public unrestricted launch method.
+        runtime.validate_start(deadline).unwrap();
+        let mut command = process_tree::shell(script).unwrap();
+        command.current_dir(&runtime.workspace);
+        let launch = runtime.launch(&mut command, stdin).unwrap();
+        runtime.register(launch, None, deadline, stdin).unwrap().id
+    }
+
+    async fn finished(runtime: &Runtime, id: u64) -> Snapshot {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = runtime.poll(id).unwrap();
+                if snapshot.status != Status::Running { return snapshot; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn input_paging_and_exit_code() {
+        let (_data, _project, mut runtime) = runtime();
+        let id = start(&mut runtime, "read line; printf '%s' \"$line\"; printf err >&2; exit 7", true, Duration::from_secs(5));
+        runtime.stdin(id, Some(b"hello\n".to_vec())).unwrap();
+        runtime.stdin(id, None).unwrap();
+        assert!(runtime.stdin(id, Some(vec![1])).is_err());
+        let snapshot = finished(&runtime, id).await;
+        assert_eq!(snapshot.status, Status::Exited);
+        assert_eq!(snapshot.exit_code, Some(7));
+        let page = runtime.read(id, Stream::Stdout, 0, 2).await.unwrap();
+        assert_eq!(page.text, "he");
+        assert!(page.more);
+        assert_eq!(runtime.read(id, Stream::Stdout, page.next_offset, 3).await.unwrap().text, "llo");
+        assert_eq!(runtime.read(id, Stream::Stderr, 0, 3).await.unwrap().text, "err");
+        assert!(runtime.read(id, Stream::Stdout, 6, 1).await.is_err());
+        runtime.forget(id).unwrap();
+        assert!(runtime.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_timeout_and_stdin_denial() {
+        let (_data, _project, mut runtime) = runtime();
+        let stopped = start(&mut runtime, "sleep 30", false, Duration::from_secs(10));
+        assert!(runtime.stdin(stopped, Some(vec![1])).is_err());
+        assert!(runtime.forget(stopped).is_err());
+        runtime.stop(stopped).unwrap();
+        assert_eq!(finished(&runtime, stopped).await.status, Status::Stopped);
+        let timed = start(&mut runtime, "sleep 30", false, Duration::from_millis(50));
+        assert_eq!(finished(&runtime, timed).await.status, Status::TimedOut);
+    }
+
+    #[test]
+    fn rejects_overlapping_private_data() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Runtime::new(dir.path(), dir.path()).is_err());
+    }
+}
