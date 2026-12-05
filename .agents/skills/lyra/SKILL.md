@@ -109,3 +109,8 @@ Extension approval requests are intentionally in RAM only. After Client restart 
 For outbound LAN, if the worker advertises an owner-configured private IPv4 TCP endpoint, request lan=true only for the approved service, with explicit owner confirmation. No arbitrary destination selection, LAN-wide scans, host services or routing through the allowed service. On macOS use the advertised authenticated CONNECT proxy and exact numeric IPv4:port; for HTTP services curl --proxytunnel works with HTTP_PROXY. Direct LAN sockets and non-proxy-aware clients are unsupported. Internet is independent; without internet=true public dependency downloads remain unavailable. Inbound port publication cannot be combined with routed modes.
 
 For a project with additional_roots, all owner-approved roots are available in one Work message. Delegate work across them without requesting selection or switching. Workers use root-qualified guarded file paths (primary or advertised opaque ID followed by / and relative path) and the provided native sandbox paths; one terminal command may access all authorized roots. Never request parent-directory or unrelated paths. Qualify shared context and receipt paths by root ID. The primary project ID, group, queue and owner permissions remain shared.
+
+
+### Visual delegation
+
+When a settled worker message exposes `available_images`, pass selected saved originals to another authorized worker via `send_chat_message.image_refs` (exact source chat_id, message_id, image_id in this project). Use a Vision-capable worker for visual analysis. Metadata is not a visual observation; avoid unnecessary recapture and never embed Base64 in task text. See [project pipelines](references/project-pipelines.md).
