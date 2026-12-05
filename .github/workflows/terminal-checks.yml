@@ -48,6 +48,8 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client media_store::tests
       - run: cargo +stable test --locked -p lyra-workspace large_scoped_images_are_read_only_and_non_image_limit_is_unchanged
       - run: cargo +stable test --locked -p lyra-client work_image_reference_is_scoped_to_live_and_saved_task
+      - run: cargo +stable test --locked -p lyra-client worker_image_catalog_only_sees_current_and_earlier_same_chat_turns
+      - run: cargo +stable test --locked -p lyra-client vision_preferences_are_exact_per_node_and_model
       - run: cargo +stable test --locked -p lyra-client guarded_pi_image_is_not_limited_as_text
       - run: cargo +stable test --locked -p lyra-client workspace_policy::tests
       - run: cargo +stable test --locked -p lyra-client external_terminal_observes_task_cancellation_without_compute
