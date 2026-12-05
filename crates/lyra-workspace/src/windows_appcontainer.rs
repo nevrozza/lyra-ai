@@ -925,6 +925,10 @@ fn tree_crash_recovery(inherited:bool){
     assert!(!journal.exists());
     assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
     run("revoked");
+    guardian_dual_crash_fixture(&profile,&runner,&roots,&journal,&outside,inherited);
+    assert!(!journal.exists());
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
+    run("revoked");
     assert_eq!(recovery::fixture_object_snapshot(&outside).unwrap(),outside_acl);
     assert_eq!(recovery::fixture_object_snapshot(temp.path()).unwrap(),parent_acl);
 }
@@ -1320,7 +1324,7 @@ fn guardian_coverage(job:&Handle,observed:usize)->io::Result<()>{
         "Guardian lacks complete lifetime process coverage: {observed} handles, {total} associations; retain journal")))}
     Ok(())
 }
-fn guardian_pin_members(job:&Handle,profile:&Profile,payloads:&[u32],processes:&mut Vec<(u32,Handle)>)->io::Result<Vec<u32>>{
+fn guardian_pin_members(job:&Handle,profile_sid:PSID,payloads:&[u32],processes:&mut Vec<(u32,Handle)>)->io::Result<Vec<u32>>{
     use windows_sys::Win32::System::Threading::{OpenProcess,PROCESS_SYNCHRONIZE,PROCESS_QUERY_LIMITED_INFORMATION};
     let members=guardian_job_pids(job)?;
     if !payloads.iter().all(|pid|members.contains(pid)){return Err(io::Error::other("Missing expected payload in job"))}
@@ -1336,7 +1340,7 @@ fn guardian_pin_members(job:&Handle,profile:&Profile,payloads:&[u32],processes:&
         if member==0{return Err(io::Error::other("Census PID is not in the exact private job"))}
         let image=guardian_image(&process)?;
         eprintln!("guardian job member {pid}: {image}; payload={}",payloads.contains(&pid));
-        let sid=verify_profile_sid(process.0,profile.sid);
+        let sid=verify_profile_sid(process.0,profile_sid);
         if payloads.contains(&pid){sid?;}
         else if let Err(error)=sid{
             if !image.eq_ignore_ascii_case(&conhost.to_string_lossy()){
@@ -1347,7 +1351,7 @@ fn guardian_pin_members(job:&Handle,profile:&Profile,payloads:&[u32],processes:&
     }
     for pid in payloads{
         let (_,process)=processes.iter().find(|(known,_)|known==pid).ok_or_else(||io::Error::other("Missing pinned payload"))?;
-        verify_profile_sid(process.0,profile.sid)?;
+        verify_profile_sid(process.0,profile_sid)?;
         if unsafe{WaitForSingleObject(process.0,0)}!=258{return Err(io::Error::other("Expected payload is not alive"))}
     }
     if guardian_job_pids(job)?!=members{return Err(io::Error::other("Membership changed during fixture census"))}
@@ -1356,6 +1360,11 @@ fn guardian_pin_members(job:&Handle,profile:&Profile,payloads:&[u32],processes:&
 }
 
 fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool){
+    guardian_crash_run(profile.sid,&profile.sid_string().unwrap(),runner,roots,journal,outside,inherited,|_,_|{});
+}
+fn guardian_crash_run(profile_sid:PSID,sid:&str,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool,
+    before_terminate:impl FnOnce(&Handle,&[u32])){
+
     use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio},sync::mpsc,time::{Duration,Instant}};
     use crate::windows_acl_recovery as recovery;
     use windows_sys::Win32::{
@@ -1369,12 +1378,11 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     // Guardian holds the lease and its own job reference BEFORE allowing
     // the supervised Client to create a payload. Drop order is deliberate:
     // terminate supervisor, then close job, then release the lease.
-    let sid=profile.sid_string().unwrap();
-    let lease=recovery::TreeLease::acquire(roots,journal,&sid,inherited).unwrap();
+    let lease=recovery::TreeLease::acquire(roots,journal,sid,inherited).unwrap();
     let job=create_job().unwrap();
     let mut supervisor=Supervisor(Command::new(std::env::current_exe().unwrap())
         .args(["--ignored","--exact","windows_appcontainer::windows_guardian_supervisor","--test-threads=1","--nocapture"])
-        .env("LYRA_GUARDIAN_RUNNER",runner).env("LYRA_GUARDIAN_SID",&sid)
+        .env("LYRA_GUARDIAN_RUNNER",runner).env("LYRA_GUARDIAN_SID",sid)
         .env("LYRA_TREE_FIRST",&roots[0]).env("LYRA_TREE_SECOND",&roots[1])
         .env("LYRA_TREE_JOURNAL",journal).env("LYRA_TREE_OUTSIDE",outside)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap());
@@ -1407,7 +1415,7 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     let mut pids=parse_pair(&initial).to_vec();
     assert_ne!(pids[0],pids[1]);
     let mut processes=Vec::new();
-    let initial_members=guardian_pin_members(&job,profile,&pids,&mut processes).unwrap();
+    let initial_members=guardian_pin_members(&job,profile_sid,&pids,&mut processes).unwrap();
     let initial_count=processes.len();
     // Incomplete historical coverage is explicitly rejected even if a
     // later PID list or accounting query would report no live members.
@@ -1418,7 +1426,7 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     let (expanded,additional)=rx.recv_timeout(Duration::from_secs(20)).expect("guardian payload did not expand");
     assert!(expanded);
     for pid in parse_pair(&additional){assert!(!pids.contains(&pid));pids.push(pid);}
-    let members=guardian_pin_members(&job,profile,&pids,&mut processes).unwrap();
+    let members=guardian_pin_members(&job,profile_sid,&pids,&mut processes).unwrap();
     assert!(initial_members.iter().all(|pid|members.contains(pid)));
     assert!(processes.len()>=initial_count+2,"new descendants were not pinned");
     eprintln!("guardian tracked growth: {initial_count} -> {} members",processes.len());
@@ -1437,6 +1445,7 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
         if pids.contains(pid){assert_eq!(unsafe{WaitForSingleObject(process.0,0)},258,"payload {pid} exited early");}
     }
     assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    before_terminate(&job,&pids);
     check(unsafe{TerminateJobObject(job.0,1)}).unwrap();
     let deadline=Instant::now()+Duration::from_secs(10);
     for (pid,process) in &processes{
@@ -1461,5 +1470,136 @@ fn guardian_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathB
     assert!(journal.exists());
     assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
     lease.restore().unwrap();
+    assert!(!journal.exists());
+}
+
+
+// The outer fixture acts as an independent, surviving witness. It owns
+// no job handle at the instant of guardian death. This is NOT a persistent
+// witness across reboot or loss of all processes.
+#[test]
+#[ignore="trusted fixed guardian child for dual crash witness fixture"]
+fn windows_guardian_dual_crash_child(){
+    use std::{io::Write,path::PathBuf,time::Duration};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    let sid_text=std::env::var("LYRA_GUARDIAN_SID").unwrap();
+    let mut raw=ptr::null_mut();
+    check(unsafe{ConvertStringSidToSidW(wide(&sid_text).unwrap().as_ptr(),&mut raw)}).unwrap();
+    struct Sid(PSID);
+    impl Drop for Sid{fn drop(&mut self){unsafe{LocalFree(self.0);}}}
+    let sid=Sid(raw);
+    let runner=PathBuf::from(std::env::var_os("LYRA_GUARDIAN_RUNNER").unwrap());
+    let roots=["LYRA_TREE_FIRST","LYRA_TREE_SECOND"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    let journal=PathBuf::from(std::env::var_os("LYRA_TREE_JOURNAL").unwrap());
+    let outside=PathBuf::from(std::env::var_os("LYRA_TREE_OUTSIDE").unwrap());
+    let inherited=std::env::var("LYRA_TREE_INHERITED").unwrap()=="1";
+    guardian_crash_run(sid.0,&sid_text,&runner,&roots,&journal,&outside,inherited,|job,pids|{
+        // At this point the actual Client supervisor has already been
+        // forcibly terminated and waited. The guardian still owns its
+        // private job and locked ACL journal; all fixed payloads are live.
+        let payloads=pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        println!("LYRA_DUAL_READY={}:{payloads}",job.0 as usize);
+        io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("dual crash fixture did not terminate guardian");
+    });
+    panic!("guardian must not reach normal restore");
+}
+
+struct DualCrashWitness{processes:Vec<(u32,Handle)>,journal:crate::windows_acl_recovery::JournalWitness}
+impl DualCrashWitness{
+    // Private constructor, for the fixed, quiescent process tree only.
+    // The complete lifetime count must match our independent census.
+    fn capture(job:&Handle,profile:&Profile,payloads:&[u32],journal:&Path)->io::Result<Self>{
+        let mut processes=Vec::new();
+        guardian_pin_members(job,profile.sid,payloads,&mut processes)?;
+        guardian_coverage(job,processes.len())?;
+        if processes.is_empty(){return Err(io::Error::other("Empty crash witness"))}
+        Ok(Self{processes,journal:crate::windows_acl_recovery::JournalWitness::capture(journal)?})
+    }
+    fn confirm_exited(&self,timeout:std::time::Duration)->io::Result<()>{
+        use std::time::Instant;
+        let deadline=Instant::now()+timeout;
+        for (pid,process) in &self.processes{
+            let remaining=deadline.saturating_duration_since(Instant::now());
+            if unsafe{WaitForSingleObject(process.0,remaining.as_millis().min(u32::MAX as u128-1) as u32)}!=WAIT_OBJECT_0{
+                return Err(io::Error::other(format!("Unconfirmed process exit {pid}; retain ACL journal")))
+            }
+        }
+        Ok(())
+    }
+}
+fn restore_after_dual_crash(roots:&[std::path::PathBuf],journal:&Path,inherited:bool,
+    witness:Option<&DualCrashWitness>,timeout:std::time::Duration)->io::Result<()>{
+    let witness=witness.ok_or_else(||io::Error::new(io::ErrorKind::PermissionDenied,"Missing independent process-death witness; retain ACL journal"))?;
+    witness.confirm_exited(timeout)?;
+    witness.journal.recover(roots,journal,inherited)
+}
+
+fn guardian_dual_crash_fixture(profile:&Profile,runner:&Path,roots:&[std::path::PathBuf],journal:&Path,outside:&Path,inherited:bool){
+    use std::{io::{BufRead,BufReader},process::{Command,Stdio},sync::mpsc,time::Duration};
+    use crate::windows_acl_recovery as recovery;
+    use windows_sys::Win32::{Foundation::{DuplicateHandle,DUPLICATE_SAME_ACCESS},System::Threading::GetCurrentProcess};
+    struct Guardian(std::process::Child);
+    impl Drop for Guardian{
+        fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}
+    }
+    let mut guardian=Guardian(Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","windows_appcontainer::windows_guardian_dual_crash_child","--test-threads=1","--nocapture"])
+        .env("LYRA_GUARDIAN_RUNNER",runner).env("LYRA_GUARDIAN_SID",profile.sid_string().unwrap())
+        .env("LYRA_TREE_FIRST",&roots[0]).env("LYRA_TREE_SECOND",&roots[1])
+        .env("LYRA_TREE_JOURNAL",journal).env("LYRA_TREE_OUTSIDE",outside)
+        .env("LYRA_TREE_INHERITED",if inherited{"1"}else{"0"})
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap());
+    let stdout=guardian.0.stdout.take().unwrap();
+    let (tx,rx)=mpsc::sync_channel(1);
+    std::thread::spawn(move||{
+        for line in BufReader::new(stdout).lines(){
+            let Ok(line)=line else{break};
+            if let Some((_,data))=line.split_once("LYRA_DUAL_READY="){
+                let _=tx.send(data.to_owned());break
+            }
+        }
+    });
+    let ready=rx.recv_timeout(Duration::from_secs(45)).expect("dual crash guardian did not reach post-Client-death barrier");
+    let (remote,payloads)=ready.split_once(':').unwrap();
+    let remote=remote.parse::<usize>().unwrap() as HANDLE;
+    let payloads=payloads.split(',').map(|pid|pid.parse::<u32>().unwrap()).collect::<Vec<_>>();
+    assert_eq!(payloads.len(),4);
+    let mut local=ptr::null_mut();
+    check(unsafe{DuplicateHandle(guardian.0.as_raw_handle(),remote,GetCurrentProcess(),&mut local,0,0,DUPLICATE_SAME_ACCESS)}).unwrap();
+    assert!(!local.is_null());
+    let job=Handle(local);
+    let witness=DualCrashWitness::capture(&job,profile,&payloads,journal).unwrap();
+    // Only the guardian holds a job reference after this drop. Our
+    // independent process handles do not keep the job handle open.
+    drop(job);
+    let granted=recovery::tree_snapshot(roots,journal,inherited).unwrap();
+    assert!(restore_after_dual_crash(roots,journal,inherited,Some(&witness),Duration::ZERO).is_err());
+    assert!(restore_after_dual_crash(roots,journal,inherited,None,Duration::ZERO).is_err());
+    assert!(journal.exists());
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    // Real abrupt death of the second controlling process, with no
+    // destructor-based cleanup, and no explicit TerminateJobObject call.
+    guardian.0.kill().unwrap();
+    guardian.0.wait().unwrap();
+    witness.confirm_exited(Duration::from_secs(10)).unwrap();
+    // The journal lock is now available, but losing the proof still
+    // blocks recovery through this entry point.
+    assert!(restore_after_dual_crash(roots,journal,inherited,None,Duration::ZERO).is_err());
+    assert!(journal.exists());
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    // Even identical bytes at the same path cannot reuse a witness
+    // associated with another journal object. Keep the original file
+    // alive while creating the replacement to avoid file ID reuse.
+    let backup=journal.with_extension("backup");
+    std::fs::rename(journal,&backup).unwrap();
+    std::fs::copy(&backup,journal).unwrap();
+    let err=restore_after_dual_crash(roots,journal,inherited,Some(&witness),Duration::from_secs(1)).unwrap_err();
+    assert!(err.to_string().contains("different journal"),"{err}");
+    assert_eq!(recovery::tree_snapshot(roots,journal,inherited).unwrap(),granted);
+    std::fs::remove_file(journal).unwrap();
+    std::fs::rename(&backup,journal).unwrap();
+    restore_after_dual_crash(roots,journal,inherited,Some(&witness),Duration::from_secs(1)).unwrap();
     assert!(!journal.exists());
 }

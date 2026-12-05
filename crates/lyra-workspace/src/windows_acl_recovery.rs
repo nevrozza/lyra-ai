@@ -479,6 +479,28 @@ pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)-
     let lock=JournalLock::acquire(journal)?;
     recover_tree_locked(roots,&lock,allow_inherited)
 }
+// Bind the independent test witness to the exact published journal.
+// A byte-identical replacement is not the same recovery record.
+pub(super) struct JournalWitness{path:PathBuf,identity:Identity,bytes:Vec<u8>}
+impl JournalWitness{
+    pub(super) fn capture(path:&Path)->io::Result<Self>{
+        let path=path.canonicalize()?;
+        let file=open_journal(&path)?;
+        let identity=identity(&file)?;
+        let mut bytes=Vec::new();
+        file.take(MAX_JOURNAL+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64>MAX_JOURNAL{return Err(denied("Oversized witnessed journal"))}
+        Ok(Self{path,identity,bytes})
+    }
+    pub(super) fn recover(&self,roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<()>{
+        let lock=JournalLock::acquire(journal)?;
+        let current=Self::capture(&lock.path)?;
+        if self.path!=current.path||self.identity!=current.identity||self.bytes!=current.bytes{
+            return Err(denied("Recovery witness belongs to a different journal"))
+        }
+        recover_tree_locked(roots,&lock,allow_inherited)
+    }
+}
 fn recover_tree_locked(roots:&[PathBuf],lock:&JournalLock,allow_inherited:bool)->io::Result<()>{
     let record:TreeRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
     if record.version!=3||record.allow_inherited!=allow_inherited||record.entries.is_empty()||record.entries.len()>MAX_TREE_OBJECTS{return Err(denied("Invalid tree recovery record"))}
