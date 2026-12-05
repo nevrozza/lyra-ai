@@ -608,9 +608,17 @@ impl EditBaseline{
     }
 }
 
-// Read-only crash inspection. It deliberately does not replay or roll
-// back a batch, even when all observed files have known contents.
+// Read-only compatibility wrapper: inspection never approves mutation.
 fn inspect_batch(roots:&[crate::remote_fs::Root],backup:&Path)->io::Result<Vec<EditRecovery>>{
+    reconcile_batch(roots,backup,|_|Ok(false),||Ok(()))
+}
+
+// The approval callback sees the entire bounded observed state while
+// the journal and all file handles are retained. This is a trusted test
+// callback, not an interactive production approval API or a transaction.
+fn reconcile_batch(roots:&[crate::remote_fs::Root],backup:&Path,
+    approve:impl FnOnce(&[EditRecovery])->io::Result<bool>,
+    check_access:impl Fn()->io::Result<()>)->io::Result<Vec<EditRecovery>>{
     use std::io::Read;
     use crate::windows_acl_recovery as recovery;
     let lock=recovery::JournalLock::acquire(backup)?;
@@ -620,6 +628,7 @@ fn inspect_batch(roots:&[crate::remote_fs::Root],backup:&Path)->io::Result<Vec<E
     if encoded.len() as u64>MAX_EDIT_RECORD{return Err(refused("Oversized batch journal"))}
     let record:BatchRecord=serde_json::from_slice(&encoded).map_err(io::Error::other)?;
     validate_batch(&record)?;
+    check_access()?;
     if roots.len()!=record.roots.len(){return Err(refused("Batch recovery root mapping mismatch"))}
     for (root,identity) in roots.iter().zip(&record.roots){
         if root.identity()?!=*identity{return Err(refused("Batch recovery root identity mismatch"))}
@@ -632,6 +641,7 @@ fn inspect_batch(roots:&[crate::remote_fs::Root],backup:&Path)->io::Result<Vec<E
         pinned.push(handle);
     }
     let mut states=Vec::new();
+    let mut observed=Vec::new();
     for (edit,handle) in record.edits.iter().zip(&mut pinned){
         let current=read_edit_bytes(&mut handle.file)?;
         if current==edit.before{states.push(EditRecovery::Original);}
@@ -643,7 +653,55 @@ fn inspect_batch(roots:&[crate::remote_fs::Root],backup:&Path)->io::Result<Vec<E
             if current!=intermediate{return Err(refused("Batch recovery conflict: unknown contents"))}
             states.push(EditRecovery::NeedsApproval);
         }
+        observed.push(current);
     }
+    // A fully applied or fully original batch is settled. Never undo
+    // a completed batch merely because a retained record exists.
+    if states.iter().all(|s|*s==EditRecovery::Original)||
+        states.iter().all(|s|*s==EditRecovery::Applied){return Ok(states)}
+    // The writer visits records in order. Only an applied prefix,
+    // optionally one known intermediate, and an original suffix are
+    // consistent with the forward writer or reverse restoration.
+    // Unknown/non-prefix outcomes are never offered for automatic writes.
+    let mut suffix=false;
+    for state in &states{
+        match state{
+            EditRecovery::Applied if !suffix=>{},
+            EditRecovery::NeedsApproval if !suffix=>{suffix=true;},
+            EditRecovery::Original=>{suffix=true;},
+            _=>return Err(refused("Batch recovery conflict: inconsistent write order")),
+        }
+    }
+    if !approve(&states)?{return Ok(states)}
+    check_access()?;
+    // Revalidate all observed bytes and identities before touching any
+    // file. The exact manifest is still held open with no share-write
+    // or share-delete; the approval cannot be reused for another record.
+    let verify=|index:usize,file:&mut std::fs::File,expected:&[u8]|->io::Result<()>{
+        let edit=&record.edits[index];
+        let root=record.roots.iter().position(|id|id==&edit.root_identity).unwrap();
+        if roots[root].identity()?!=edit.root_identity||
+            recovery::identity(file)?!=edit.file_identity||
+            read_edit_bytes(file)?!=expected{
+            return Err(refused("Batch recovery target changed; journal retained"))
+        }
+        Ok(())
+    };
+    for (i,handle) in pinned.iter_mut().enumerate(){verify(i,&mut handle.file,&observed[i])?;}
+    // Reverse the interrupted writer's known prefix. Original files
+    // are not rewritten. If restoration fails or access is revoked,
+    // stop immediately and retain the record; do not pretend atomicity.
+    for i in (0..pinned.len()).rev(){
+        if states[i]==EditRecovery::Original{continue}
+        check_access()?;
+        let file=&mut pinned[i].file;
+        verify(i,file,&observed[i])?;
+        if let Err(e)=write_edit_bytes(file,&record.edits[i].before,||{}){
+            return Err(io::Error::other(format!("Batch restoration stopped at {}: {e}; journal retained",record.edits[i].relative.display())))
+        }
+        states[i]=EditRecovery::Restored;
+    }
+    for (i,handle) in pinned.iter_mut().enumerate(){verify(i,&mut handle.file,&record.edits[i].before)?;}
     Ok(states)
 }
 
@@ -712,6 +770,8 @@ fn windows_appcontainer_foundation_stage_batch_edits(){
     assert_eq!(fs::read(&b).unwrap(),b"BB");
     assert_eq!(fs::read(&independent).unwrap(),b"user edit");
     assert_eq!(inspect_batch(&roots,&backup).unwrap(),vec![EditRecovery::Applied,EditRecovery::Applied]);
+    assert_eq!(reconcile_batch(&roots,&backup,|_|panic!("Completed batch must not request rollback"),||Ok(())).unwrap(),
+        vec![EditRecovery::Applied,EditRecovery::Applied]);
     assert_eq!([recovery::fixture_object_snapshot(&a).unwrap(),recovery::fixture_object_snapshot(&b).unwrap()],acl);
     assert!(baseline.apply_batch(&roots,&stage,&private.join("replay.json"),||Ok(())).is_err());
     assert!(!private.join("replay.json").exists());
@@ -765,4 +825,46 @@ fn windows_appcontainer_foundation_stage_batch_crash(){
     assert!(inspect_batch(&roots,&backup).is_err());
     assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
     assert_eq!(fs::read(second.join("b.txt")).unwrap(),b"user edit after crash");
+    assert!(reconcile_batch(&roots,&backup,|_|panic!("Conflict must precede approval"),||Ok(())).is_err());
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
+    fs::write(second.join("b.txt"),b"second long").unwrap();
+    // Wrong root order and an active journal owner must block all writes.
+    let swapped=[roots[1].duplicate(&second.canonicalize().unwrap()).unwrap(),
+        roots[0].duplicate(&first.canonicalize().unwrap()).unwrap()];
+    assert!(reconcile_batch(&swapped,&backup,|_|Ok(true),||Ok(())).is_err());
+    let owner=crate::windows_acl_recovery::JournalLock::acquire(&backup).unwrap();
+    assert!(reconcile_batch(&roots,&backup,|_|Ok(true),||Ok(())).is_err());
+    drop(owner);
+    // A byte-identical replacement is not the original native object.
+    let original=second.join("b.txt");
+    let moved=second.join("saved.txt");
+    fs::rename(&original,&moved).unwrap();
+    fs::write(&original,b"second long").unwrap();
+    assert!(reconcile_batch(&roots,&backup,|_|panic!("Replacement must precede approval"),||Ok(())).is_err());
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
+    fs::remove_file(&original).unwrap();
+    fs::rename(&moved,&original).unwrap();
+    let acl=[crate::windows_acl_recovery::fixture_object_snapshot(&first.join("a.txt")).unwrap(),
+        crate::windows_acl_recovery::fixture_object_snapshot(&original).unwrap()];
+    // An explicit refusal and revoked access after approval do not
+    // modify even the first already-applied file.
+    assert_eq!(reconcile_batch(&roots,&backup,|states|{
+        assert_eq!(states,&[EditRecovery::Applied,EditRecovery::Original]);Ok(false)
+    },||Ok(())).unwrap(),vec![EditRecovery::Applied,EditRecovery::Original]);
+    let revoked=std::cell::Cell::new(false);
+    assert!(reconcile_batch(&roots,&backup,|_|{revoked.set(true);Ok(true)},||{
+        if revoked.get(){Err(refused("recovery access revoked"))}else{Ok(())}
+    }).is_err());
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"A");
+    assert_eq!(fs::read(&original).unwrap(),b"second long");
+    assert_eq!(reconcile_batch(&roots,&backup,|states|{
+        assert_eq!(states,&[EditRecovery::Applied,EditRecovery::Original]);Ok(true)
+    },||Ok(())).unwrap(),vec![EditRecovery::Restored,EditRecovery::Original]);
+    assert_eq!(fs::read(first.join("a.txt")).unwrap(),b"first long");
+    assert_eq!(fs::read(&original).unwrap(),b"second long");
+    assert_eq!([crate::windows_acl_recovery::fixture_object_snapshot(&first.join("a.txt")).unwrap(),
+        crate::windows_acl_recovery::fixture_object_snapshot(&original).unwrap()],acl);
+    assert_eq!(reconcile_batch(&roots,&backup,|_|panic!("Original batch must not request rollback"),||Ok(())).unwrap(),
+        vec![EditRecovery::Original,EditRecovery::Original]);
+    assert_eq!(fs::read(&backup).unwrap(),journal);
 }
