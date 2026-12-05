@@ -560,7 +560,8 @@ fn windows_acl_tree_crash_child(){
     let roots=["LYRA_TREE_FIRST","LYRA_TREE_SECOND"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
     let journal=PathBuf::from(std::env::var_os("LYRA_TREE_JOURNAL").unwrap());
     let sid=std::env::var("LYRA_TREE_SID").unwrap();
-    crate::windows_acl_recovery::grant_tree(&roots,&journal,&sid,|count|{
+    let inherited=std::env::var("LYRA_TREE_INHERITED").unwrap()=="1";
+    crate::windows_acl_recovery::grant_tree(&roots,&journal,&sid,inherited,|count|{
         if count==2{std::process::exit(77)}
     }).unwrap();
     panic!("expected crash after two ACL changes");
@@ -596,7 +597,10 @@ fn windows_acl_tree_reader(){
 }
 
 #[test]
-fn windows_appcontainer_foundation_tree_crash_recovery(){
+fn windows_appcontainer_foundation_tree_crash_recovery(){tree_crash_recovery(false)}
+#[test]
+fn windows_appcontainer_foundation_inherited_tree_crash_recovery(){tree_crash_recovery(true)}
+fn tree_crash_recovery(inherited:bool){
     use std::{fs,path::PathBuf,process::Command};
     use crate::windows_acl_recovery as recovery;
     let temp=tempfile::Builder::new().prefix("lyra-ac-tree-").tempdir().unwrap();
@@ -623,7 +627,7 @@ fn windows_appcontainer_foundation_tree_crash_recovery(){
 
     // Ordinary inherited DACLs are deliberately unsupported; reject before
     // publishing any journal or mutating any object.
-    assert!(recovery::grant_tree(&roots,&journal,&sid,|_|{}).is_err());
+    assert!(recovery::grant_tree(&roots,&journal,&sid,false,|_|{}).is_err());
     assert!(!journal.exists());
 
     // Prepare only disposable fixtures with explicit, non-inheriting host
@@ -633,16 +637,46 @@ fn windows_appcontainer_foundation_tree_crash_recovery(){
     let csv=String::from_utf8_lossy(&who.stdout);
     let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
     assert!(user.starts_with("S-1-")&&user.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'S'|b'-')));
-    for root in [&first,&second]{
-        // Bottom-up; each disposable object gets an exact protected DACL,
-        // with no inherited or inheritable ACEs from the runner's temp tree.
-        for path in [root.join("nested/allowed.txt"),root.join("nested"),root.to_path_buf()]{
-            recovery::fixture_protect(&path,user)
-                .unwrap_or_else(|e|panic!("prepare protected fixture {path:?}: {e}"));
+    if !inherited{
+        for root in [&first,&second]{
+            // Original strict-mode fixture; do not normalize real projects.
+            for path in [root.join("nested/allowed.txt"),root.join("nested"),root.to_path_buf()]{
+                recovery::fixture_protect(&path,user)
+                    .unwrap_or_else(|e|panic!("prepare protected fixture {path:?}: {e}"));
+            }
+        }
+    }else{
+        // Preserve the OS's inherited ACLs on the ordinary temporary tree,
+        // except for one protected file to exercise a mixed tree.
+        recovery::fixture_protect(&second.join("nested/allowed.txt"),user).unwrap();
+        // Exercise rejection of real legacy descriptors before any ACL
+        // change. Some hosts create modern descriptors from the outset.
+        let original=recovery::tree_snapshot(&roots,&journal,true).unwrap();
+        if original.iter().any(|(_,flags,_)|flags&0x0500!=0x0400){
+            let err=recovery::grant_tree(&roots,&journal,&sid,true,|_|panic!("legacy grant modified ACL")).unwrap_err();
+            assert!(err.to_string().contains("Unsupported inheritance control flags"),"{err}");
+            assert!(!journal.exists());
+            assert_eq!(recovery::tree_snapshot(&roots,&journal,true).unwrap(),original);
+        }
+        // Only on disposable fixtures, explicitly establish modern
+        // automatic-inheritance metadata before recording the baseline.
+        // This is NOT a migration or workaround for actual projects.
+        for root in [&first,&second]{
+            for path in [root.to_path_buf(),root.join("nested"),root.join("nested/allowed.txt")]{
+                recovery::fixture_prepare_auto_inherited(&path)
+                    .unwrap_or_else(|e|panic!("prepare modern inherited fixture {path:?}: {e}"));
+            }
         }
     }
-    let before=recovery::tree_snapshot(&roots,&journal).unwrap();
+    let before=recovery::tree_snapshot(&roots,&journal,inherited).unwrap();
     assert_eq!(before.len(),6);
+    if inherited{
+        assert!(before.iter().all(|(_,flags,_)|flags&0x0500==0x0400),"fixture has unsupported inheritance metadata");
+        assert!(before.iter().any(|(_,flags,_)|flags&0x1000==0),"no unprotected ACL in inherited fixture");
+        assert!(before.iter().any(|(_,flags,_)|flags&0x1000!=0),"no protected ACL in mixed fixture");
+    }
+    let outside_acl=recovery::fixture_object_snapshot(&outside).unwrap();
+    let parent_acl=recovery::fixture_object_snapshot(temp.path()).unwrap();
     let run=|mode:&str|{
         let env=environment(&[
             ("LOCALAPPDATA",local.as_os_str()),
@@ -660,34 +694,37 @@ fn windows_appcontainer_foundation_tree_crash_recovery(){
     let crash=Command::new(std::env::current_exe().unwrap())
         .args(["--ignored","--exact","windows_appcontainer::windows_acl_tree_crash_child","--test-threads=1"])
         .env("LYRA_TREE_FIRST",&roots[0]).env("LYRA_TREE_SECOND",&roots[1])
-        .env("LYRA_TREE_JOURNAL",&journal).env("LYRA_TREE_SID",&sid).output().unwrap();
+        .env("LYRA_TREE_JOURNAL",&journal).env("LYRA_TREE_SID",&sid)
+        .env("LYRA_TREE_INHERITED",if inherited{"1"}else{"0"}).output().unwrap();
     assert_eq!(crash.status.code(),Some(77),"tree crash fixture: {}; {}",
         String::from_utf8_lossy(&crash.stdout),String::from_utf8_lossy(&crash.stderr));
     assert!(journal.is_file());
-    let partial=recovery::tree_snapshot(&roots,&journal).unwrap();
+    let partial=recovery::tree_snapshot(&roots,&journal,inherited).unwrap();
     assert_eq!(before.iter().zip(&partial).filter(|(a,b)|a!=b).count(),2);
-    recovery::recover_tree(&roots,&journal).unwrap();
-    assert_eq!(recovery::tree_snapshot(&roots,&journal).unwrap(),before);
+    recovery::recover_tree(&roots,&journal,inherited).unwrap();
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
     assert!(!journal.exists());
     run("revoked");
 
-    recovery::grant_tree(&roots,&journal,&sid,|_|{}).unwrap();
-    let granted=recovery::tree_snapshot(&roots,&journal).unwrap();
+    recovery::grant_tree(&roots,&journal,&sid,inherited,|_|{}).unwrap();
+    let granted=recovery::tree_snapshot(&roots,&journal,inherited).unwrap();
     assert_eq!(before.iter().zip(&granted).filter(|(a,b)|a!=b).count(),6);
     run("granted");
     // Changed manifests are conflicts, not permission to overwrite ACLs.
     let extra=roots[1].join("extra.txt");
     fs::write(&extra,b"external edit").unwrap();
-    assert!(recovery::recover_tree(&roots,&journal).is_err());
+    assert!(recovery::recover_tree(&roots,&journal,inherited).is_err());
     assert!(journal.is_file());
     fs::remove_file(extra).unwrap();
-    assert_eq!(recovery::tree_snapshot(&roots,&journal).unwrap(),granted);
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),granted);
     let saved=fs::read(&journal).unwrap();
-    recovery::recover_tree(&roots,&journal).unwrap();
-    assert_eq!(recovery::tree_snapshot(&roots,&journal).unwrap(),before);
+    recovery::recover_tree(&roots,&journal,inherited).unwrap();
+    assert_eq!(recovery::tree_snapshot(&roots,&journal,inherited).unwrap(),before);
     fs::write(&journal,saved).unwrap();
-    recovery::recover_tree(&roots,&journal).unwrap();
+    recovery::recover_tree(&roots,&journal,inherited).unwrap();
     assert!(!journal.exists());
     run("revoked");
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
+    assert_eq!(recovery::fixture_object_snapshot(&outside).unwrap(),outside_acl);
+    assert_eq!(recovery::fixture_object_snapshot(temp.path()).unwrap(),parent_acl);
 }
