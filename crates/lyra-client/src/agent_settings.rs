@@ -12,7 +12,7 @@ const MAX_AGENTS:usize=48*1024;
 type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
-pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,requests:requests::Queue}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,vision_file:PathBuf,vision_models:Mutex<BTreeSet<(String,String)>>,requests:requests::Queue}
 static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
 pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
     let settings=Arc::new(Settings::open(data)?);
@@ -36,6 +36,21 @@ impl Settings{
         if *current==enabled{return Ok(())}
         crate::storage::write_json(&self.code_mode_file,&enabled)?;
         *current=enabled;Ok(())
+    }
+    pub(super) fn vision_enabled(&self,node:&str,model:&str)->bool{
+        self.vision_models.lock().expect("Vision settings").contains(&(node.to_owned(),model.to_owned()))
+    }
+    pub(super) fn vision_models(&self)->Vec<(String,String)>{
+        self.vision_models.lock().expect("Vision settings").iter().cloned().collect()
+    }
+    fn set_vision(&self,node:String,model:String,enabled:bool)->io::Result<()>{
+        if !valid_vision_key(&node,&model){return Err(invalid("Invalid node or model identity"))}
+        let mut current=self.vision_models.lock().map_err(|_|invalid("Vision settings unavailable"))?;
+        let mut next=current.clone();
+        if enabled{next.insert((node,model));}else{next.remove(&(node,model));}
+        if next.len()>512||serde_json::to_vec(&next)?.len()>MAX_AGENTS{return Err(invalid("Vision settings limit reached"))}
+        crate::storage::write_json(&self.vision_file,&next)?;
+        *current=next;Ok(())
     }
     pub(super) fn global(&self)->io::Result<String>{read_agents(&self.agents)}
     pub(super) fn mcp_store(&self)->&mcp_settings::Store{&self.mcp}
@@ -70,8 +85,19 @@ impl Settings{
             Err(e) if e.kind()==io::ErrorKind::NotFound=>true,
             Err(e)=>return Err(e),
         };
-        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),requests:requests::Queue::default()})
+        let vision_file=data.join("vision-models.json");
+        let vision_models:BTreeSet<(String,String)>=match read_agents(&vision_file){
+            Ok(text)=>serde_json::from_str(&text)?,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>BTreeSet::new(),
+            Err(e)=>return Err(e),
+        };
+        if vision_models.len()>512||vision_models.iter().any(|(node,model)|!valid_vision_key(node,model)){return Err(invalid("Invalid vision model settings"))}
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),vision_file,vision_models:Mutex::new(vision_models),requests:requests::Queue::default()})
     }
+}
+fn valid_vision_key(node:&str,model:&str)->bool{
+    !node.trim().is_empty()&&node.len()<=128&&!node.chars().any(char::is_control)&&
+    !model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)
 }
 fn read_agents(path:&Path)->io::Result<String>{
     let meta=fs::symlink_metadata(path)?;
@@ -101,6 +127,7 @@ pub(super) fn routes()->Router<Arc<StateData>>{
         .route("/local/agent-tool-requests/{id}",get(requests::owner_details))
         .route("/local/skills",get(list).post(install))
         .route("/local/agents/code-mode",post(set_code_mode))
+        .route("/local/agents/vision-model",post(set_vision_model))
         .route("/local/skills/enabled",post(enable))
         .route("/local/skills/remove",post(remove))
         .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(48*1024*1024)))
@@ -114,6 +141,14 @@ pub(super) fn routes()->Router<Arc<StateData>>{
 struct CodeModeInput{enabled:bool}
 async fn set_code_mode(State(state):State<Arc<StateData>>,Json(input):Json<CodeModeInput>)->Result<StatusCode,Error>{
     state.agent_settings.set_code_mode(input.enabled).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VisionInput{node_id:String,model:String,enabled:bool}
+async fn set_vision_model(State(state):State<Arc<StateData>>,Json(input):Json<VisionInput>)->Result<StatusCode,Error>{
+    if !valid_vision_key(&input.node_id,&input.model){return Err((StatusCode::BAD_REQUEST,"Invalid node or model".into()))}
+    state.agent_settings.set_vision(input.node_id,input.model,input.enabled).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn list(State(state):State<Arc<StateData>>)->Result<Json<Vec<Skill>>,Error>{
