@@ -30,11 +30,17 @@ fn object_identity(file:&File,directory:bool)->io::Result<Identity>{
         birth_high:i.ftCreationTime.dwHighDateTime,birth_low:i.ftCreationTime.dwLowDateTime})
 }
 fn identity(file:&File)->io::Result<Identity>{object_identity(file,false)}
-fn open_object(path:&Path,directory:bool)->io::Result<File>{
+fn open_object(path:&Path,directory:bool)->io::Result<File>{open_object_scoped(path,directory,false)}
+fn open_object_scoped(path:&Path,directory:bool,nonpropagating:bool)->io::Result<File>{
     if path.canonicalize()?!=path{return Err(denied("Recovery target is not canonical"))}
-    // READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES; no data write, no
-    // DELETE, no share-delete. All ACL operations use this exact handle.
-    let f=OpenOptions::new().access_mode(0x00060080).share_mode(3)
+    // Strict mode uses READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES.
+    // In the inherited-tree experiment, use the documented MAXIMUM_ALLOWED
+    // handle mode: SetSecurityInfo does not propagate ACEs to descendants
+    // when the handle was opened with this mask. See Microsoft SetSecurityInfo
+    // remarks. This broader host-only handle is never inherited or passed
+    // to the sandbox; the experiment remains test-only.
+    let access=if nonpropagating{0x02000000}else{0x00060080};
+    let f=OpenOptions::new().access_mode(access).share_mode(3)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0}).open(path)?;
     object_identity(&f,directory)?;
     Ok(f)
@@ -359,7 +365,7 @@ fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result
                 let relative=path.strip_prefix(root).map_err(|_|denied("Tree path outside root"))?;
                 guard.resolve(relative,directory)?;
             }
-            let file=open_object(&path,directory)?;
+            let file=open_object_scoped(&path,directory,allow_inherited)?;
             let id=object_identity(&file,directory)?;
             // Reject volume crossings and duplicate identities, even if a
             // different spelling or root were supplied.
@@ -419,8 +425,9 @@ pub(super) fn grant_tree(roots:&[PathBuf],journal:&Path,sid_text:&str,allow_inhe
         // any success or simulating a crash. This is intentionally bounded.
         if allow_inherited{
             for (j,(object,expected)) in pinned.iter().zip(&record.entries).enumerate(){
-                if !tree_matches(object,expected,if j<=i{&expected.after}else{&expected.before},true)?{
-                    return Err(denied("Unexpected DACL propagation during tree grant"))
+                let desired=if j<=i{&expected.after}else{&expected.before};
+                if !tree_matches(object,expected,desired,true)?{
+                    return Err(tree_mismatch(object,expected,desired,"Unexpected DACL propagation during tree grant"))
                 }
             }
         }
@@ -433,12 +440,23 @@ fn tree_matches(p:&Pinned,e:&TreeEntry,expected:&Acl,allow_inherited:bool)->io::
     let (acl,control)=Acl::read_state(&p.file,allow_inherited)?;
     Ok(acl==*expected&&if allow_inherited{control==e.inheritance}else{control&0x1000==e.inheritance&0x1000})
 }
+fn tree_mismatch(p:&Pinned,e:&TreeEntry,expected:&Acl,stage:&str)->io::Error{
+    // Do not accept normalization blindly. Surface exact flags and ordered
+    // ACE bytes in the disposable-fixture CI log so differences can be
+    // diagnosed without weakening the restoration equality checks.
+    match Acl::read_state(&p.file,true){
+        Ok((actual,flags))=>io::Error::new(io::ErrorKind::PermissionDenied,format!(
+            "{stage}: {:?}: inheritance expected {:#06x}, actual {:#06x}; ACL revision expected {}, actual {}; expected ACEs {:02x?}; actual ACEs {:02x?}",
+            p.path,e.inheritance,flags,expected.0[0],actual.0[0],expected.ace_bytes(),actual.ace_bytes())),
+        Err(error)=>io::Error::new(io::ErrorKind::PermissionDenied,format!("{stage}: {:?}: readback: {error}",p.path))
+    }
+}
 fn tree_set(p:&Pinned,e:&TreeEntry,acl:&Acl,allow_inherited:bool)->io::Result<()>{
     if allow_inherited{
         // No PROTECTED/UNPROTECTED flag changes. Do not normalize the
         // directory's existing inheritance policy for the new grant.
         acl.write_dacl(&p.file)?;
-        if !tree_matches(p,e,acl,true)?{return Err(denied("Tree DACL or inheritance verification failed"))}
+        if !tree_matches(p,e,acl,true)?{return Err(tree_mismatch(p,e,acl,"Tree DACL or inheritance verification failed"))}
         Ok(())
     }else{acl.set(&p.file)}
 }
@@ -464,7 +482,7 @@ pub(super) fn recover_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)-
         else if !tree_matches(p,e,&e.before,allow_inherited)?{return Err(denied("Tree DACL changed during recovery"))}
     }
     for (p,e) in pinned.iter().zip(&record.entries){
-        if !tree_matches(p,e,&e.before,allow_inherited)?{return Err(denied("Tree restoration verification failed"))}
+        if !tree_matches(p,e,&e.before,allow_inherited)?{return Err(tree_mismatch(p,e,&e.before,"Tree restoration verification failed"))}
     }
     fs::remove_file(&lock.path)
 }
