@@ -1,10 +1,12 @@
-//! Project Chat is text-only. It never acquires workspace capabilities or
-//! creates a Work assignment. Only confirmed visible text crosses adapters.
+//! Project Chat has no tools or workspace capabilities. Explicit owner
+//! attachments are admitted separately from confirmed visible text history.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use lyra_protocol::client_link::Handle;
 use super::{api_catalog::Reservation,api_stream::{Output,MAX_OUTPUT},node_access::Admission,task_queue::{self,ChatSend}};
+
+use super::pi_runner::media_store::{self,ImageAsset,UserImage,ChatImageQuality};
 
 const MAX_DISK:usize=32*1024*1024;
 const MAX_CHATS:usize=256;
@@ -28,6 +30,8 @@ struct Turn{
     request_id:String,node_id:String,model:String,prompt:String,status:Phase,
     #[serde(default,skip_serializing_if="Option::is_none")] thinking_mode:Option<String>,
     #[serde(default)] sequence:u64,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] image_attachments:Vec<ImageAsset>,
+    #[serde(default,skip_serializing_if="Option::is_none")] image_quality:Option<ChatImageQuality>,
     #[serde(default,skip_serializing_if="Option::is_none")] phase:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>,
     text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
@@ -48,7 +52,7 @@ struct Chat{id:String,project:String,name:String,turns:Vec<Turn>}
 struct Data{chats:Vec<Chat>}
 struct State{data:Data,active:BTreeMap<String,Arc<AtomicBool>>,storage_failed:bool}
 pub(super) struct Chats{path:PathBuf,state:Mutex<State>}
-struct Run{started:std::time::Instant,project:String,chat:String,request:String,model:String,thinking:Option<String>,sequence:u64,previous_completed:bool,messages:Vec<Value>,stop:Arc<AtomicBool>}
+struct Run{started:std::time::Instant,project:String,chat:String,request:String,model:String,thinking:Option<String>,sequence:u64,previous_completed:bool,messages:Vec<Value>,image_attachments:Vec<ImageAsset>,image_quality:Option<ChatImageQuality>,stop:Arc<AtomicBool>}
 enum Adapter{Api(Reservation,lyra_workspace::pi_runtime::Runtime),Compute(Handle,lyra_workspace::pi_runtime::Runtime),Webui(Arc<super::webui_session::Reservation>,lyra_workspace::pi_runtime::Runtime)}
 fn text_node(id:&str)->bool{task_queue::node_id(id)||super::webui_session::webui_node(id)}
 
@@ -146,6 +150,16 @@ impl Chats{
     pub(super) fn read(&self,project:&str,id:Option<&str>)->io::Result<Value>{
         view(&self.state.lock().expect("text chats"),project,id)
     }
+    pub(super) fn read_chat_image(&self,project:&str,id:&str,request:&str,asset:&str)->io::Result<(&'static str,Vec<u8>)>{
+        self.with_chat_image_reference(project,id,request,asset,||media_store::read_asset(self.path.parent().ok_or_else(||invalid("Invalid chat storage path"))?,project,asset))
+    }
+    fn with_chat_image_reference<T>(&self,project:&str,id:&str,request:&str,asset:&str,read:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        if !identity(project)||!identity(id)||!request_id(request){return Err(invalid("Invalid Chat image scope"))}
+        let state=self.state.lock().map_err(|_|invalid("Chat history unavailable"))?;
+        let turn=chat(&state.data,project,id)?.turns.iter().find(|t|t.request_id==request).ok_or_else(||invalid("Unknown Chat message"))?;
+        if !turn.image_attachments.iter().any(|a|a.id()==asset){return Err(invalid("Image is not attached to this Chat message"))}
+        let result=read();drop(state);result
+    }
     pub(super) fn create(&self,project:&str,id:&str,name:&str)->io::Result<Value>{
         if !identity(project)||!identity(id)||!name_ok(name){return Err(invalid("Invalid conversation identity or name"))}
         let mut s=self.state.lock().expect("text chats");
@@ -159,22 +173,32 @@ impl Chats{
         self.commit(&mut s,next)?;view(&s,project,Some(id))
     }
     pub(super) fn existing(&self,input:&ChatSend)->io::Result<Option<Value>>{
+        self.existing_images(input,&[],None)
+    }
+    pub(super) fn existing_images(&self,input:&ChatSend,assets:&[ImageAsset],quality:Option<ChatImageQuality>)->io::Result<Option<Value>>{
         let s=self.state.lock().expect("text chats");
         let c=chat(&s.data,&input.project_id,&input.chat_id)?;
         if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
-            if !t.matches(input){return Err(invalid("Request ID already belongs to a different message"))}
+            if !t.matches(input)||t.image_attachments!=assets||t.image_quality!=quality{return Err(invalid("Request ID already belongs to a different message"))}
             return Ok(Some(view(&s,&input.project_id,Some(&input.chat_id))?))
         }
         Ok(None)
     }
     #[cfg(test)]
     fn begin(&self,input:ChatSend)->io::Result<(Value,Option<Run>)>{self.begin_with_context(input,None)}
+    #[cfg(test)]
     fn begin_with_context(&self,input:ChatSend,context:Option<super::http::ConversationContext>)->io::Result<(Value,Option<Run>)>{
+        self.begin_with_images(input,context,&[],None)
+    }
+    fn begin_with_images(&self,input:ChatSend,context:Option<super::http::ConversationContext>,images:&[UserImage],quality:Option<ChatImageQuality>)->io::Result<(Value,Option<Run>)>{
+        let assets=media_store::attachment_manifest(images)?;
+        if assets.is_empty()!=quality.is_none(){return Err(invalid("Image quality requires image attachments"))}
+        if let Some(q)=quality{media_store::validate_chat_quality(&assets,q)?;}
         if !request_id(&input.request_id)||!prompt_ok(&input.prompt)||!text_node(&input.node_id)||input.model.trim().is_empty()||input.model.len()>512{return Err(invalid("Invalid text chat message or execution node"))}
         let mut s=self.state.lock().expect("text chats");
         let c=chat(&s.data,&input.project_id,&input.chat_id)?;
         if let Some(t)=c.turns.iter().find(|t|t.request_id==input.request_id){
-            if !t.matches(&input){return Err(invalid("Request ID already belongs to a different message"))}
+            if !t.matches(&input)||t.image_attachments!=assets||t.image_quality!=quality{return Err(invalid("Request ID already belongs to a different message"))}
             return Ok((view(&s,&input.project_id,Some(&input.chat_id))?,None))
         }
         if s.active.contains_key(&c.id)||c.turns.iter().any(|t|t.status==Phase::Running){return Err(invalid("Wait for the current text generation"))}
@@ -186,14 +210,19 @@ impl Chats{
         let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
-        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,phase:None,watchdog:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None,duration_ms:None});
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,image_attachments:assets.clone(),image_quality:quality,phase:None,watchdog:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None,duration_ms:None});
         if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
+        // Store the originals before the durable receipt; no request is
+        // admitted on partial storage failure. Pixels never enter chat JSON.
+        if !images.is_empty(){
+            media_store::save_attachments(self.path.parent().ok_or_else(||invalid("Invalid chat storage path"))?,&input.project_id,images)?;
+        }
         // Durable receipt before any network request; no retry on restart.
         self.commit(&mut s,next)?;
         let stop=Arc::new(AtomicBool::new(false));
         s.active.insert(input.chat_id.clone(),stop.clone());
         let initial=view(&s,&input.project_id,Some(&input.chat_id))?;
-        Ok((initial,Some(Run{started:std::time::Instant::now(),project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,thinking:input.thinking,sequence,previous_completed,messages,stop})))
+        Ok((initial,Some(Run{started:std::time::Instant::now(),project:input.project_id,chat:input.chat_id,request:input.request_id,model:input.model,thinking:input.thinking,sequence,previous_completed,messages,image_attachments:assets,image_quality:quality,stop})))
     }
     fn publish(&self,run:&Run,out:&Output){
         let mut s=self.state.lock().expect("text chats");
@@ -232,30 +261,52 @@ impl Chats{
         view(&s,project,Some(id))
     }
     pub(super) fn start(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
+        self.start_images(input,reservation,admission,context,&[],None)
+    }
+    pub(super) fn start_images(self:&Arc<Self>,input:ChatSend,reservation:Reservation,admission:Admission,context:super::http::ConversationContext,images:&[UserImage],quality:Option<ChatImageQuality>)->io::Result<Value>{
         if !reservation.models.contains(&input.model){return Err(invalid("Select an exact discovered API model"))}
         let runtime=super::client_runtime::selected(&crate::data_directory())?;
-        self.start_adapter(input,Adapter::Api(reservation,runtime),admission,context)
+        self.start_adapter(input,Adapter::Api(reservation,runtime),admission,context,images,quality)
     }
     pub(super) fn start_compute(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
+        self.start_compute_images(input,handle,admission,context,&[],None)
+    }
+    pub(super) fn start_compute_images(self:&Arc<Self>,input:ChatSend,handle:Handle,admission:Admission,context:super::http::ConversationContext,images:&[UserImage],quality:Option<ChatImageQuality>)->io::Result<Value>{
         if !handle.compute_status().is_some_and(|s|s["client_pi"]==true){return Err(invalid("Update selected Compute for Client-owned Pi"))}
         let runtime=super::client_runtime::selected(&crate::data_directory())?;
-        self.start_adapter(input,Adapter::Compute(handle,runtime),admission,context)
+        self.start_adapter(input,Adapter::Compute(handle,runtime),admission,context,images,quality)
     }
     pub(super) fn start_webui(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
-        let runtime=super::client_runtime::selected(&crate::data_directory())?;
-        self.start_adapter(input,Adapter::Webui(Arc::new(reservation),runtime),admission,context)
+        self.start_webui_images(input,reservation,admission,context,&[],None)
     }
-    fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission,context:super::http::ConversationContext)->io::Result<Value>{
+    pub(super) fn start_webui_images(self:&Arc<Self>,input:ChatSend,reservation:super::webui_session::Reservation,admission:Admission,context:super::http::ConversationContext,images:&[UserImage],quality:Option<ChatImageQuality>)->io::Result<Value>{
+        let runtime=super::client_runtime::selected(&crate::data_directory())?;
+        self.start_adapter(input,Adapter::Webui(Arc::new(reservation),runtime),admission,context,images,quality)
+    }
+    fn start_adapter(self:&Arc<Self>,input:ChatSend,adapter:Adapter,admission:Admission,context:super::http::ConversationContext,images:&[UserImage],quality:Option<ChatImageQuality>)->io::Result<Value>{
         admission.check()?;
         if input.thinking.as_deref().is_some_and(|mode|!lyra_protocol::client_link::valid_thinking_mode(mode))||
             (input.thinking.is_some()&&!matches!(&adapter,Adapter::Compute(..))){
             return Err(invalid("Thinking mode override is invalid or unsupported by this node"));
         }
-        let (initial,run)=self.begin_with_context(input,Some(context))?;
+        if !images.is_empty()&&!crate::agent_settings::current()?.vision_enabled(&input.node_id,&input.model){
+            return Err(invalid("Enable Vision for the selected node/model before sending Chat images"))
+        }
+        let (initial,run)=self.begin_with_images(input,Some(context),images,quality)?;
         let Some(run)=run else{return Ok(initial)};
         let run=Arc::new(run);let this=self.clone();
         tokio::spawn(async move{
-            let result=if let Adapter::Compute(handle,runtime)=&adapter{
+            let result=if let Some(quality)=run.image_quality{
+                let (runtime,target,tokens)=match &adapter{
+                    Adapter::Compute(handle,runtime)=>(runtime,super::pi_broker::Target::Compute(handle.clone()),None),
+                    Adapter::Api(reservation,runtime)=>(runtime,super::pi_broker::Target::Api(reservation.profile.clone()),Some(reservation.profile.pi_context_tokens)),
+                    Adapter::Webui(reservation,runtime)=>(runtime,super::pi_broker::Target::Webui(reservation.clone()),Some(reservation.pi_context_tokens(&run.model))),
+                };
+                let guard=admission.clone();let check=Arc::new(move||guard.check());
+                super::pi_runner::run_visual_chat(runtime,target,tokens,&run.project,&run.model,&run.messages,&run.image_attachments,quality,run.thinking.clone(),check,&run.stop,|out|{
+                    if admission.revoked(){run.stop.store(true,Ordering::Release);}else{this.publish(&run,out);}
+                }).await
+            }else if let Adapter::Compute(handle,runtime)=&adapter{
                 let guard=admission.clone();
                 let check=Arc::new(move||guard.check());
                 super::pi_runner::run_chat(runtime,handle.clone(),&run.project,&run.chat,&run.model,
