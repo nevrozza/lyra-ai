@@ -6,6 +6,30 @@ use serde_json::{Value,json};
 use super::{api_stream::Output,node,projects,task_queue,workspace_locks::{self,ProjectLease},node_access::Admission,remote_fs,workspace_policy::{Permissions,TerminalScope}};
 
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
+// Commands run on the Client that owns the project, not the inference provider.
+// Keep the platform description independent of whether the terminal is authorized.
+fn execution_platform_context(os:&str,arch:&str,native_checks:bool,roots:&Value)->String{
+    let (platform,syntax)=match os{
+        "windows"=>("Windows","Windows paths and platform-specific build entry points (e.g. gradlew.bat). Do not assume POSIX shell commands."),
+        "macos"=>("macOS","POSIX paths and macOS-compatible commands; do not assume GNU-only flags."),
+        "linux"=>("Linux","POSIX paths and Linux-compatible commands; do not assume macOS-specific utilities."),
+        _=>(os,"Use only commands compatible with the advertised execution environment."),
+    };
+    let mut context=format!("\n# Client execution environment\nProject files are on the Lyra Client, not on the inference server or Compute node. Client OS: {platform} ({os}); architecture: {arch}. {syntax} Guarded file tools always use forward-slash relative paths, regardless of the Client OS. These facts are not permission grants.");
+    if native_checks{
+        let shell=match os{
+            "linux"|"macos"=>"POSIX /bin/sh (not necessarily Bash).",
+            // The currently supported native Windows local adapter uses PowerShell.
+            // Do not advertise a Windows Work shell until a production backend exists.
+            _=>"Use the actual native backend's advertised command syntax.",
+        };
+        context.push_str(&format!(" Native terminal command syntax: {shell} Commands start in the primary project root. Approved terminal paths (JSON data): {roots}. Use these exact paths rather than inference-host paths."));
+    }else{
+        context.push_str(" Native terminal unavailable for this run; do not attempt shell commands through other tools.");
+    }
+    context
+}
+
 const GUARDED_RESULT_LIMIT:usize=lyra_workspace::write_scope::SCOPED_READ_RESULT_LIMIT;
 
 // Admit the original only into the Client. Pi's separate inline budget
@@ -137,8 +161,9 @@ impl Access{
                 format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches are governed by the owner-selected approval policy; host networking is blocked. Internet available: {terminal_internet}. Request internet=true only if the command requires public internet (e.g. ordinary Gradle, Cargo, npm, or pip). Each such request requires owner approval. With no grant, dependency downloads fail; do not bypass the policy. {network_rule} No separate package download tool. Owner-configured LAN TCP endpoint: {lan_description}. If advertised, lan=true requests only that exact destination, with separate owner approval. It does not grant public internet unless internet=true is also granted. Never use an approved service as a proxy to other destinations. Cannot combine LAN with port publication. Isolated loopback available: {terminal_isolated_network}. If advertised, request isolated_network=true only for tests that start and connect to a server within the same command. Separate commands cannot share that network. Port publication available: {terminal_publication}. If advertised, request isolated_network=true and publish_port=<one TCP port 1024..65535> to expose an application to the owner-selected Client interface, subject to explicit owner approval. {local_rule} Never expose credentials or unsafe services. Publication ends with the command; it never enables outbound host or internet access. Default command timeout is 300 seconds; this project permits up to {terminal_max_secs} seconds per command. For slow commands use terminal_poll with wait_ms=30000 instead of busy polling; the wait returns early on exit or cancellation. Commands remain attached to this task and cannot survive its completion. Stop watchers after verification; do not start a detached service. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Never retry denied or uncertain operations. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
             }else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed.".to_owned()};
             let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
+            instructions.push_str(&execution_platform_context(std::env::consts::OS,std::env::consts::ARCH,native_checks,&workspace.root_options()));
             let multi_root=workspace.multi_root();
-            if multi_root{instructions.push_str(&format!("\nAll these project roots are available at once: {}. For guarded file tools and Code Mode, use root ID followed by / and relative path, including primary. List . to discover all roots; list primary/. or <root ID>/. for a root's contents. Use exact root-qualified paths for reading, preparation and mutation. Before modifying a secondary root, read its AGENTS.md if present. Terminal commands start in the primary root and can use all advertised terminal_path values in a single command. Never access a non-approved root. No root selection tool is needed.",workspace.root_options()));}
+            if multi_root{instructions.push_str(&format!("\nAll these project roots are available at once: {}. For guarded file tools and Code Mode, use root ID followed by / and relative path, including primary. List . to discover all roots; list primary/. or <root ID>/. for a root's contents. Use exact root-qualified paths for reading, preparation and mutation. Before modifying a secondary root, read its AGENTS.md if present. When native terminal tools are available, commands can use all advertised terminal_path values in a single command. Never access a non-approved root. No root selection tool is needed.",workspace.root_options()));}
             if mcp{instructions.push_str("\nClient MCP is available: use list_mcp_tools for complete schemas and call_mcp_tool for the exact advertised server/name/arguments. Resource operations appear as resources/list, resources/templates/list and resources/read in the same catalog. External MCP is outside the filesystem sandbox; respect its independent owner policy, never use it to bypass the task scope, and do not replay denied or uncertain operations. After successful read-only calls, repeat only if a fresh observation is necessary.");}
             if !permissions.file_write {instructions.push_str("\nProject owner disabled file writes and deletions. Do not attempt mutations.");}
             else if !permissions.file_delete {instructions.push_str("\nProject owner disabled file deletion. Do not attempt deletion or simulate it by overwriting contents.");}
@@ -490,6 +515,24 @@ mod tests{
         assert!(result["guidance"].as_str().unwrap().contains("prepare_write"));
         assert!(recoverable_file_error(&invalid("Remote file was published but temporary name cleanup failed")).is_none());
         assert!(recoverable_file_error(&invalid("EDIT_NOT_FOUND: untyped error")).is_none());
+    }
+    #[test]fn execution_platform_context_uses_client_platform_and_real_terminal_availability(){
+        let linux=execution_platform_context("linux","x86_64",true,&json!([{"id":"primary","terminal_path":"/workspace"},{"id":"extra","terminal_path":"/workspaces/extra"}]));
+        assert!(linux.contains("Linux (linux); architecture: x86_64"));
+        assert!(linux.contains("/bin/sh"));
+        assert!(linux.contains("/workspaces/extra"));
+        assert!(linux.contains("not on the inference server or Compute node"));
+        let mac=execution_platform_context("macos","aarch64",true,&json!([{"id":"primary","terminal_path":"/Users/test/project"}]));
+        assert!(mac.contains("macOS (macos); architecture: aarch64"));
+        assert!(mac.contains("/Users/test/project"));
+        assert!(mac.contains("GNU-only"));
+        let windows=execution_platform_context("windows","x86_64",false,&json!([{"id":"primary","terminal_path":"C:/test/project"}]));
+        assert!(windows.contains("Windows (windows); architecture: x86_64"));
+        assert!(windows.contains("gradlew.bat"));
+        assert!(windows.contains("forward-slash relative paths"));
+        assert!(windows.contains("Native terminal unavailable"));
+        assert!(!windows.contains("/bin/sh"));
+        assert!(!windows.contains("C:/test/project"));
     }
     #[test]fn terminal_args_are_scoped_and_bounded(){
         assert!(valid_terminal_args("terminal_exec",&json!({"command":"cargo check","stdin":false}),false,300));
