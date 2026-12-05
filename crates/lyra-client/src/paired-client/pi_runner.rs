@@ -8,6 +8,8 @@ use serde_json::{Value,json};
 use super::{api_stream::{Output,MAX_OUTPUT},pi_broker::{self,Broker,Target}};
 #[path="loop_detector.rs"]
 pub(super) mod loop_detector;
+#[path="media_store.rs"]
+mod media_store;
 use loop_detector::{Signal,Tools as ToolLoop,Text as TextLoop};
 type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
@@ -756,6 +758,13 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
+                        // Store admitted image bytes separately from the durable
+                        // UI timeline. Capture failure must never re-run an MCP call
+                        // or change its result to the model.
+                        let captured=media_store::capture(crate::CLIENT_DATA.get().map(|p|p.as_path()),spec.project,&name,&result);
+                        if !captured.assets.is_empty(){row["image_assets"]=json!(captured.assets);}
+                        if captured.omitted{row["image_assets_omitted"]=json!(true);}
+
                         if name=="list_mcp_tools"&&result["ok"]==true{
                             let names=result["result"]["servers"].as_array().into_iter().flatten().flat_map(|server|server["tools"].as_array().into_iter().flatten().filter_map(move|tool|Some(format!("{} / {}",server["name"].as_str()?,tool["name"].as_str()?)))).collect::<Vec<_>>().join("\n");
                             let (output,clipped)=preview_text(&names,4096);row["result"]=json!(if clipped{format!("{output}\n…")}else{output.to_owned()});
