@@ -625,8 +625,8 @@ need manual verification.
 If the compute PC receives a new LAN IP, restart its paired listener
 on the new address (the Windows launcher selects the current physical
 LAN address). Read the current address from the local compute dashboard.
-On the laptop, choose **Изменить адрес**, enter the new private IPv4
-address and port, and confirm the reconnect.
+On the laptop, choose **Изменить адрес**, enter the new IPv4 address and
+port (including the public address of a TCP relay), and confirm the reconnect.
 
 The client owner actor stops and joins the old connection supervisor
 before opening another. It authenticates to the new endpoint using the
@@ -1098,7 +1098,7 @@ lifecycle behavior still require real-device verification.
 This section supersedes the older JSON-bundle and separate HTTPS viewer procedures above for the normal owner dashboards. Existing saved device credentials, certificate pins and per-enrollment catalogs are unchanged.
 
 1. On the PC, enable remote access, then create a code in Devices. The code has six symbols (XXX-XXX), expires after five minutes, and allows at most five enrollment attempts. Creating a replacement invalidates the preceding offer; cancelling the code does not revoke a successfully enrolled device.
-2. In Lyra Client, enter the PC's private IPv4 address and port (default 8789). Check the connection, then enter the code. Discovery returns only an untrusted public certificate candidate and cannot generate a code. SPAKE2 with directional HMAC confirmation bound to the TLS exporter authenticates the channel before any permanent device credential is sent or saved. The existing pinned TLS reconnect protocol remains unchanged.
+2. In Lyra Client, enter the Compute PC's IPv4 address and port (default 8789), or the public IPv4 address and port of a TCP relay forwarding to that listener. Check the connection, then enter the code. Discovery returns only an untrusted public certificate candidate and cannot generate a code. SPAKE2 with directional HMAC confirmation bound to the TLS exporter authenticates the channel before any permanent device credential is sent or saved. The existing pinned TLS reconnect protocol remains unchanged.
 3. Explicitly grant workspace access in Lyra Client. The pairing code never grants filesystem access by itself.
 4. Optionally enable Network dashboard on the PC and open the viewer from the authenticated local Lyra Client UI. The viewer reads the existing bounded status stream, requires a live ready link and fresh host-authorized telemetry, and exports only resource information and approved client project names. It does not open port 8791 or require browser certificate installation, an IP allowlist or a separate access link. The toggle is reflected on the next telemetry update; disconnected/expired status is rejected.
 

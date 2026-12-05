@@ -16,7 +16,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}},
 };
 
-use crate::{client_link::{Handle, Incoming, Link, Role}, client_pairing::{Bundle, Offer, ShortOffer, Token, allowed_endpoint, normalize_code}};
+use crate::{client_link::{Handle, Incoming, Link, Role}, client_pairing::{Bundle, Offer, ShortOffer, Token, normalize_code}};
 
 const NAME: &str = "lyra-compute.local";
 const ALPN: &[u8] = b"lyra-client/1";
@@ -80,6 +80,11 @@ impl Identity {
     pub fn private_key_der(&self) -> &[u8] { &self.key }
 }
 
+fn allowed_peer_endpoint(endpoint: SocketAddr) -> bool {
+    matches!(endpoint, SocketAddr::V4(address) if address.port() != 0
+        && (1..=223).contains(&address.ip().octets()[0]) && !address.ip().is_link_local())
+}
+
 /// A pinned public certificate and network endpoint. This is safe to persist
 /// alongside the private device credential. An endpoint change retains the
 /// exact pinned certificate; a different identity requires re-pairing.
@@ -90,7 +95,7 @@ pub struct Peer {
 
 impl Peer {
     pub fn from_der(endpoint: SocketAddr, certificate: Vec<u8>) -> io::Result<Self> {
-        if !allowed_endpoint(endpoint)
+        if !allowed_peer_endpoint(endpoint)
             || certificate.is_empty() || certificate.len() > MAX_CERT {
             return Err(invalid());
         }
@@ -101,11 +106,10 @@ impl Peer {
     }
 
     /// Owner-directed relocation of the same identity, not a new pairing.
-    /// Match the paired host's explicit private IPv4 listener restriction.
     pub fn relocated(&self, endpoint: SocketAddr) -> io::Result<Self> {
-        if !allowed_endpoint(endpoint) {
+        if !allowed_peer_endpoint(endpoint) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "Use the compute PC's private IPv4 address and port"));
+                "Use a unicast IPv4 address and nonzero TCP port for Compute"));
         }
         Self::from_der(endpoint, self.certificate.clone())
     }
@@ -241,7 +245,7 @@ fn verify_proof(key: &[u8], binding: &[u8; 32], client_side: bool, candidate: &s
 /// never creates a code or exposes credentials. PAKE authenticates the
 /// exact TLS channel before the certificate is persisted.
 pub async fn discover(endpoint: SocketAddr) -> io::Result<Peer> {
-    if !allowed_endpoint(endpoint) { return Err(invalid()); }
+    if !allowed_peer_endpoint(endpoint) { return Err(invalid()); }
     timed(async move {
         let mut stream = TcpStream::connect(endpoint).await?;
         stream.write_all(DISCOVERY).await?;
@@ -609,6 +613,25 @@ impl HostLink {
 #[cfg(test)]
 mod pairing_proof_tests {
     use super::*;
+    #[test]
+    fn public_relay_address_preserves_the_pinned_compute_identity() {
+        let local = "127.0.0.1:8789".parse().unwrap();
+        let relay = "78.17.98.102:8789".parse().unwrap();
+        let certificate = Identity::generate().unwrap().certificate_der().to_vec();
+        let peer = Peer::from_der(local, certificate.clone()).unwrap();
+
+        assert_eq!(Peer::from_der(relay, certificate).unwrap().endpoint(), relay);
+        let relocated = peer.relocated(relay).unwrap();
+        assert_eq!(relocated.endpoint(), relay);
+        assert_eq!(relocated.certificate_der(), peer.certificate_der());
+        assert!(!crate::client_pairing::allowed_endpoint(relay));
+
+        for invalid in ["0.0.0.0:8789", "169.254.1.1:8789", "224.0.0.1:8789",
+            "255.255.255.255:8789", "[::1]:8789", "78.17.98.102:0"] {
+            assert!(peer.relocated(invalid.parse().unwrap()).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn discovery_does_not_create_offer_and_enrollment_requires_code() {
         let host = Host::new(Identity::generate().unwrap(), vec![]);
