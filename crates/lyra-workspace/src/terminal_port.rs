@@ -100,7 +100,6 @@ fn serve(listener:TcpListener,mut incoming:File,mut outgoing:File,stop:&AtomicBo
                     Ok(None)=>{},Err(_)=>{closed.push(id);continue}
                 }
             }
-            if p.read_eof&&p.write_eof&&p.pending.is_empty(){/* cleaned below without a hard CLOSE */}
         }
         for id in closed{peers.remove(&id);frame(&mut tx,CLOSE,id,&[])?;}
         peers.retain(|_,p|!(p.read_eof&&p.write_eof&&p.pending.is_empty()));

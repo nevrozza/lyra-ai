@@ -660,6 +660,57 @@ PY"#);
         assert_eq!(out.text.trim(),"isolated-network-ok");
     }
 
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox and Python 3"]
+    async fn native_terminal_published_port_is_inbound_only_and_closes_on_stop(){
+        use std::{io::{Read,Write},net::{Ipv4Addr,Shutdown,TcpStream}};
+        let (_data,_project,mut runtime)=runtime();
+        let script=r#"python3 -u - <<'PY'
+import socket
+with socket.socket() as server:
+    server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    server.bind(('127.0.0.1', 18281))
+    server.listen(4)
+    print('ready',flush=True)
+    while True:
+        peer,_=server.accept()
+        with peer:
+            data=b''
+            while True:
+                chunk=peer.recv(4096)
+                if not chunk: break
+                data+=chunk
+            peer.sendall(b'reply:'+data)
+PY"#;
+        let policy=sandbox::Policy::default().isolated_network().unwrap().publish(sandbox::Publication{address:Ipv4Addr::LOCALHOST,port:18281}).unwrap();
+        let id=runtime.start_native(script,&policy,Duration::from_secs(30),false).unwrap().id;
+        let addr=runtime.published_address(id).unwrap();
+        assert_eq!(addr.ip(),std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        tokio::time::timeout(Duration::from_secs(5),async{
+            loop{
+                let s=runtime.poll(id).unwrap();
+                assert_eq!(s.status,Status::Running,"{s:?}; {:?}",runtime.read(id,Stream::Stderr,0,4096).await);
+                if runtime.read(id,Stream::Stdout,0,4096).await.unwrap().text.contains("ready"){break}
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        tokio::task::spawn_blocking(move||{
+            for message in [b"first".as_slice(),b"second".as_slice()]{
+                let mut socket=TcpStream::connect_timeout(&addr,Duration::from_secs(2)).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                socket.write_all(message).unwrap();socket.shutdown(Shutdown::Write).unwrap();
+                let mut reply=Vec::new();socket.read_to_end(&mut reply).unwrap();
+                assert_eq!(reply,[b"reply:".as_slice(),message].concat());
+            }
+        }).await.unwrap();
+        runtime.stop(id).unwrap();assert_eq!(finished(&runtime,id).await.status,Status::Stopped);
+        assert!(runtime.published_address(id).is_none());
+        runtime.shutdown().await;
+        assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(100)).is_err());
+    }
+
     #[test]
     fn rejects_overlapping_private_data() {
         let dir = tempfile::tempdir().unwrap();

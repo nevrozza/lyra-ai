@@ -30,6 +30,9 @@ jobs:
       - run: npm run build
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
+      - run: cargo +stable test --locked -p lyra-workspace publication_tests
+      - if: runner.os == 'Linux'
+        run: cargo +stable test --locked -p lyra-workspace terminal_port::tests
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client workspace_policy::tests
       - run: cargo +stable test --locked -p lyra-client external_terminal_observes_task_cancellation_without_compute
