@@ -22,6 +22,8 @@ pub(super) struct ImageAsset{
     byte_size:usize,
 }
 
+impl ImageAsset{pub(super) fn id(&self)->&str{&self.id}}
+
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
 fn hex_identity(value:&str,len:usize)->bool{
     value.len()==len&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
@@ -264,7 +266,7 @@ mod tests{
         let mut result=json!({"ok":true,"image":encoded,"mime":"image/png"});
         let capture=prepare_visual_result(Some(base.path()),PROJECT,"read",&mut result).unwrap();
         let id=&capture.assets[0].id;
-        assert_eq!(result["lyra_image_id"],*id);
+        assert_eq!(result["lyra_image_id"].as_str(),Some(id.as_str()));
         assert_eq!(result["lyra_quality"],"preview");
         assert_eq!(result["image"],encoded);
         let full=quality_result(base.path(),PROJECT,id,"original").unwrap();
