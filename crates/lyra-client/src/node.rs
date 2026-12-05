@@ -92,6 +92,10 @@ impl<'a> Workspace<'a> {
     }
     pub(super) fn permits(&self,name:&str)->bool{self.permissions.permits(name)}
     pub(super) fn mcp_available(&self)->bool{self.permits("call_mcp_tool")&&self.mode==Some(false)&&self.mcp_run.as_ref().is_some_and(|run|run.available())}
+    pub(super) fn mcp_diagnostics(&self)->String{
+        if self.mode!=Some(false){return "MCP недоступен в Review".into()}
+        match super::agent_settings::current(){Ok(settings)=>settings.mcp_runtime.diagnostics(settings.mcp_store(),self.mcp_run.as_ref()),Err(_)=>"Настройки MCP недоступны".into()}
+    }
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
     pub(super) fn terminal_lan(&self)->Option<std::net::SocketAddrV4>{self.permissions.terminal_lan(self.mode!=Some(false))}
     pub(super) fn terminal_internet_available(&self)->bool{self.permissions.terminal_internet_available(self.mode!=Some(false))}
@@ -306,7 +310,7 @@ impl<'a> Workspace<'a> {
                 }
                 let settings=super::agent_settings::current()?;
                 let mut run=self.mcp_run.take().expect("MCP run");
-                let result=run.call(&settings.mcp_runtime,settings.mcp_store(),self.root,request,&||self.check());
+                let result=run.call(&settings.mcp_runtime,settings.mcp_store(),self.root,&self.terminal_scope,request,&||self.check());
                 self.mcp_run=Some(run);
                 result
             }

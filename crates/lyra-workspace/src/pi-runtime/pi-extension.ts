@@ -136,7 +136,7 @@ export default async function (pi) {
             ...(clientSkills ? [["load_skill","Read an enabled Client skill manifest or relative UTF-8 package resource. Offset is a byte position; use next_offset to continue. No binary copies or script execution.",Type.Object({name:Type.String(),resource:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0}))})]] : []),
             ...(clientMcp ? [
                 ["list_mcp_tools","List live tools from owner-verified Client MCP servers. Keeps the same server session throughout Work. After a tool changes toolsets, list again before calling newly enabled tools. For large catalogs use optional server and offset=next_offset until null. Complete argument schemas are returned.",Type.Object({server:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0,maximum:8192}))})],
-                ["call_mcp_tool","Invoke one currently advertised external Client MCP tool with exact arguments on the same live session; requires owner approval. After changing toolsets, refresh with list_mcp_tools. Do not retry or bypass project restrictions.",Type.Object({server:Type.String(),name:Type.String(),arguments:Type.Record(Type.String(),Type.Unknown())})],
+                ["call_mcp_tool","Invoke one currently advertised external Client MCP tool or resource operation with exact arguments on the same live session; follows the configured access policy. After changing toolsets, refresh with list_mcp_tools. Do not retry or bypass project restrictions.",Type.Object({server:Type.String(),name:Type.String(),arguments:Type.Record(Type.String(),Type.Unknown())})],
             ] : []),
             ...(prepareWrite ? [["prepare_write", "Before generating mutation content, reserve this exact file for the current session and validate the read version. Read first for edit/replace; list parent for create. No file is changed. Wait for success in a separate call, then call write/edit directly. File remains reserved until session ends.", Type.Object({ path, intent: Type.Union([Type.Literal("create"), Type.Literal("edit"), Type.Literal("replace")]) })]] : []),
             ...(!review ? [
@@ -160,6 +160,13 @@ export default async function (pi) {
                     const content = result.image
                         ? [{ type: "image", data: result.image, mimeType: result.mime }]
                         : [{ type: "text", text: ["load_skill","list_mcp_tools","call_mcp_tool","read_group_context","update_group_context"].includes(name) ? JSON.stringify(result) : name === "read" ? result.text : name === "ls" ? JSON.stringify(result.entries) + (result.truncated ? "\n[Listing truncated]" : "") : name === "prepare_write" ? "Reserved " + args.path + " for " + args.intent + "; no file changed. Call write/edit now, generating the code only inside its arguments." : name === "delete" ? "Deleted " + args.path : "Updated " + args.path }];
+                    if (name === "call_mcp_tool" && Array.isArray(result.result?.result?.images)) {
+                        const payload = result.result.result;
+                        const images = payload.images;
+                        // Never serialize base64 into the model's text context.
+                        const summary = {...result,result:{...result.result,result:{...payload,images:images.map(({mimeType})=>({mimeType}))}}};
+                        content.splice(0, content.length, {type:"text",text:JSON.stringify(summary)}, ...images.map(({data,mimeType})=>({type:"image",data,mimeType})));
+                    }
                     return { content: result.loop_warning ? [...content, {type: "text", text: result.loop_warning}] : content, details: {} };
                 },
             });

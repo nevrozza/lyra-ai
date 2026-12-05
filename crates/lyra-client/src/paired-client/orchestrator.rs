@@ -300,6 +300,7 @@ fn same_node_assignment(name:&str,args:&Value,node:&str)->bool{
 fn asks_orchestrator(state:&StateData,project:&str)->bool{
     let (rows,_)=state.projects.view();
     rows.as_array().into_iter().flatten().any(|row|row["id"]==project&&row["terminal_mode"]=="ask_orchestrator")
+        ||state.agent_settings.mcp_store().load_blocking().is_ok_and(|config|config.mcp_servers.values().any(|s|s.enabled&&s.access==lyra_workspace::mcp_settings::AccessMode::AskOrchestrator))
 }
 async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcript:Vec<Record>,recovery:bool,switched:bool,flag:&Arc<AtomicBool>)->Result<(),String>{
     let list=rpc(&state,"tools/list",json!({})).await?;
@@ -355,7 +356,7 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
             let result=if !scoped(&call.name,&args,project){
                 json!({"isError":true,"content":[{"type":"text","text":"Tool or project outside the owner-selected orchestration scope"}]})
             }else if slots==1&&same_node_assignment(&call.name,&args,node)&&asks_orchestrator(&state,project){
-                json!({"isError":true,"content":[{"type":"text","text":"This project requires orchestrator terminal approval. A single-slot orchestrator node cannot also host its waiting worker. Choose another eligible node or ask the owner to configure at least two slots."}]})
+                json!({"isError":true,"content":[{"type":"text","text":"This project or an enabled MCP server requires orchestrator approval. A single-slot orchestrator node cannot also host its waiting worker. Choose another eligible node or ask the owner to configure at least two slots."}]})
             }else if call.name=="inspect"&&!execution_nodes(&state).as_array().into_iter().flatten().any(|row|row["id"]==args["node_id"]&&visible_node(row,project)){
                 json!({"isError":true,"content":[{"type":"text","text":"Node not granted to this project"}]})
             }else{

@@ -39,6 +39,14 @@ pub struct Server {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
+    #[serde(default)]
+    pub access: AccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_args_kib: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_result_kib: Option<usize>,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -63,6 +71,24 @@ pub enum Exposure {
     Hidden,
 }
 
+/// Independent, owner-selected policy. External MCP is not a filesystem sandbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Disabled,
+    #[default]
+    AskUser,
+    AskOrchestrator,
+    Allowed,
+}
+pub const MAX_TIMEOUT_SECS: u32 = 600;
+pub const MAX_ARGS_KIB: usize = 16;
+pub const MAX_RESULT_KIB: usize = 768;
+impl Server {
+    pub fn args_limit(&self) -> usize { self.max_args_kib.unwrap_or(8).clamp(1, MAX_ARGS_KIB) * 1024 }
+    pub fn result_limit(&self) -> usize { self.max_result_kib.unwrap_or(256).clamp(1, MAX_RESULT_KIB) * 1024 }
+    pub fn calls_limit(&self) -> usize { self.max_calls.unwrap_or(64).clamp(1, 512) }
+}
 fn enabled() -> bool {
     true
 }
@@ -136,8 +162,15 @@ impl Server {
             }
             _ => return Err("Укажите либо command для stdio, либо url для Streamable HTTP."),
         }
-        if self.timeout == Some(0) {
+        if self.timeout.is_some_and(|v| v == 0) {
             return Err("Таймаут должен быть больше нуля.");
+        }
+        // Older configurations allowed arbitrary positive timeouts; retain
+        // compatibility and bound their effective deadline in the transport.
+        if self.max_calls.is_some_and(|v| !(1..=512).contains(&v))
+            || self.max_args_kib.is_some_and(|v| !(1..=MAX_ARGS_KIB).contains(&v))
+            || self.max_result_kib.is_some_and(|v| !(1..=MAX_RESULT_KIB).contains(&v)) {
+            return Err("Лимиты MCP выходят за допустимые границы.");
         }
         if self
             .env
@@ -250,6 +283,19 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn independent_access_modes_and_bounded_limits(){
+        let default:Server=serde_json::from_value(json!({"command":"node"})).unwrap();
+        assert_eq!(default.access,AccessMode::AskUser);
+        assert_eq!(default.calls_limit(),64);
+        assert_eq!(default.args_limit(),8192);
+        for access in ["disabled","ask_user","ask_orchestrator","allowed"]{
+            let s:Server=serde_json::from_value(json!({"command":"node","access":access,"maxCalls":512,"maxArgsKib":16,"maxResultKib":768})).unwrap();
+            assert!(s.validate().is_ok());assert_eq!(s.result_limit(),768*1024);
+        }
+        let s:Server=serde_json::from_value(json!({"command":"node","maxCalls":513})).unwrap();
+        assert!(s.validate().is_err());
+    }
     #[tokio::test]
     async fn replace_requires_current_revision() {
         let dir = tempfile::tempdir().unwrap();

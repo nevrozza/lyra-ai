@@ -166,6 +166,20 @@ pub(super) fn begin(workspace: &Path, script: &str, backend: &str, output_dirs: 
     check_access: impl Fn() -> io::Result<()>) -> io::Result<Pending> {
     begin_inner(workspace,script,backend,output_dirs,&[],review,false,None,false,false,None,false,None,Route::Owner,None,check_access)
 }
+fn mcp_route(access:lyra_workspace::mcp_settings::AccessMode)->io::Result<Route>{
+    use lyra_workspace::mcp_settings::AccessMode;
+    match access{
+        AccessMode::Disabled=>Err(invalid("MCP access disabled")),
+        AccessMode::AskUser=>Ok(Route::Owner),
+        AccessMode::AskOrchestrator=>Ok(Route::Orchestrator),
+        AccessMode::Allowed=>Ok(Route::Automatic),
+    }
+}
+pub(super) fn begin_mcp(workspace:&Path,script:&str,access:lyra_workspace::mcp_settings::AccessMode,timeout_secs:u64,scope:&TerminalScope,
+    check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
+    let route=mcp_route(access)?;
+    begin_inner(workspace,script,"mcp",&[],&[],false,false,Some(timeout_secs),false,false,None,false,None,route,Some(scope),check_access)
+}
 pub(super) fn begin_terminal(workspace:&Path,additional_project_roots:&[PathBuf],script:&str,backend:&str,review:bool,stdin_allowed:bool,timeout_secs:u64,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,lan:Option<std::net::SocketAddrV4>,mode:TerminalMode,scope:&TerminalScope,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
     if review&&(workspace_writable||isolated_network||publication.is_some()||internet||lan.is_some()){return Err(invalid("Review cannot grant writable terminal access"))}
@@ -297,6 +311,13 @@ pub(super) fn orchestrator_decide(id:&str,project:&str,task:&str,decision:Orches
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn mcp_policy_routes_are_independent(){
+        use lyra_workspace::mcp_settings::AccessMode;
+        assert!(mcp_route(AccessMode::Disabled).is_err());
+        assert_eq!(mcp_route(AccessMode::AskUser).unwrap(),Route::Owner);
+        assert_eq!(mcp_route(AccessMode::AskOrchestrator).unwrap(),Route::Orchestrator);
+        assert_eq!(mcp_route(AccessMode::Allowed).unwrap(),Route::Automatic);
+    }
     #[test]fn approval_route_cannot_broaden_terminal_permissions(){
         assert_eq!(route(TerminalMode::Sandbox,false).unwrap(),Route::Automatic);
         assert_eq!(route(TerminalMode::Sandbox,true).unwrap(),Route::Owner);

@@ -103,6 +103,7 @@ impl Access{
             }
             let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
             let mcp=workspace.mcp_available();
+            let mcp_diagnostics=workspace.mcp_diagnostics();
             let native_checks=workspace.native_available();
             let terminal_max_secs=workspace.terminal_max_secs();
             let terminal_isolated_network=workspace.terminal_network_available();
@@ -120,6 +121,7 @@ impl Access{
             let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             let multi_root=workspace.multi_root();
             if multi_root{instructions.push_str(&format!("\nAll these project roots are available at once: {}. For guarded file tools and Code Mode, use root ID followed by / and relative path, including primary. List . to discover all roots; list primary/. or <root ID>/. for a root's contents. Use exact root-qualified paths for reading, preparation and mutation. Before modifying a secondary root, read its AGENTS.md if present. Terminal commands start in the primary root and can use all advertised terminal_path values in a single command. Never access a non-approved root. No root selection tool is needed.",workspace.root_options()));}
+            if mcp{instructions.push_str("\nClient MCP is available: use list_mcp_tools for complete schemas and call_mcp_tool for the exact advertised server/name/arguments. Resource operations appear as resources/list, resources/templates/list and resources/read in the same catalog. External MCP is outside the filesystem sandbox; respect its independent owner policy, never use it to bypass the task scope, and do not replay denied or uncertain operations. After successful read-only calls, repeat only if a fresh observation is necessary.");}
             if !permissions.file_write {instructions.push_str("\nProject owner disabled file writes and deletions. Do not attempt mutations.");}
             else if !permissions.file_delete {instructions.push_str("\nProject owner disabled file deletion. Do not attempt deletion or simulate it by overwriting contents.");}
             let group_context=self.group.is_some();
@@ -131,7 +133,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},&mcp_diagnostics,
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
@@ -160,7 +162,7 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
         if review{return Err(invalid("MCP is not authorized in Review"))}
         let valid=if name=="list_mcp_tools"{fields(args,&[],&["server","offset"])&&args.get("server").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|n<=8192))}else{
-            fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=8*1024
+            fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=lyra_workspace::mcp_settings::MAX_ARGS_KIB*1024
         };
         return if valid{Ok(())}else{Err(invalid("Invalid Client MCP arguments"))}
     }
@@ -351,7 +353,7 @@ impl ProjectTools<'_,'_>{
                 Err(error) if name=="list_mcp_tools"=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
                 Err(error)=>return Err(error),
             };
-            if serde_json::to_vec(&result)?.len()>47*1024{
+            if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{800*1024}{
                 if name=="list_mcp_tools"{return Ok(json!({"ok":false,"message":"MCP catalog exceeds tool budget","mutation_applied":false}))}
                 return Err(invalid("MCP result exceeds tool budget; do not replay"))
             }

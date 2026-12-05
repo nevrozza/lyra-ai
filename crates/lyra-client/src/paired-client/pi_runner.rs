@@ -612,13 +612,13 @@ impl TurnGuard{
 }
 
 async fn run_text(spec:TextRun<'_>,publish:impl FnMut(&Output))->io::Result<Output>{
-    run_session(spec,Capabilities::default(),|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
+    run_session(spec,Capabilities::default(),None,|_|Err(invalid("No tools in Chat")),publish,|_,_|Err(invalid("No finish_task in Chat"))).await
 }
-pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
+pub(super) async fn run_work(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:&str,tools:impl FnMut(&Value)->io::Result<Value>,publish:impl FnMut(&Output),on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     if !cap.work{return Err(invalid("Work requires explicit capabilities"))}
-    run_session(spec,cap,tools,publish,on_finish).await
+    run_session(spec,cap,Some(mcp_diagnostics),tools,publish,on_finish).await
 }
-async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
+async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&str>,mut tools:impl FnMut(&Value)->io::Result<Value>,mut publish:impl FnMut(&Output),mut on_finish:impl FnMut(&Value,Option<Value>)->io::Result<()>)->io::Result<Output>{
     (spec.check)()?;
     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(SettledCancellation))}
     if spec.prompt.trim().is_empty()||spec.prompt.len()>128*1024{return Err(invalid("Invalid Client Pi prompt"))}
@@ -627,6 +627,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
     let api_target=matches!(&spec.target,pi_broker::Target::Api(_)|pi_broker::Target::Webui(_));
     let mut broker=Broker::new(spec.target,spec.project.into(),spec.model.into(),spec.context_tokens,cap.work,spec.thinking,spec.check.clone());
     let mut out=Output::default();
+    if let Some(summary)=mcp_diagnostics{
+        out.ui_tools.push(json!({"id":"mcp-diagnostics","kind":"tool","name":"mcp_diagnostics","round":0,"phase":"returned","status":"ok","target":if cap.mcp{"Доступен"}else{"Нет инструментов"},"argument_bytes":0,"result":summary}));
+        publish(&out);
+    }
     let mut guard=TurnGuard::default();
     let mut execution_usage=serde_json::Map::new();
     let mut possible_effects=false;
@@ -752,7 +756,12 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mut tools:impl FnMut(&Val
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
-                        if file_preview(&name)||name=="terminal_exec"&&result["ok"]!=true{
+                        if name=="list_mcp_tools"&&result["ok"]==true{
+                            let names=result["result"]["servers"].as_array().into_iter().flatten().flat_map(|server|server["tools"].as_array().into_iter().flatten().filter_map(move|tool|Some(format!("{} / {}",server["name"].as_str()?,tool["name"].as_str()?)))).collect::<Vec<_>>().join("\n");
+                            let (output,clipped)=preview_text(&names,4096);row["result"]=json!(if clipped{format!("{output}\n…")}else{output.to_owned()});
+                        }else if name=="list_mcp_tools"&&result["ok"]!=true{
+                            row["result"]=json!("MCP catalog unavailable; check the server status in Client settings");
+                        }else if file_preview(&name)||name=="terminal_exec"&&result["ok"]!=true{
                             let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
                             let (output,clipped)=preview_text(output,4096);
                             if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}
