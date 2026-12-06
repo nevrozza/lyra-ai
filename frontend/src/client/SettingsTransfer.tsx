@@ -6,7 +6,7 @@ import type {Status,PortableProjectPreferences} from './types';
 import {exportPortableUi,importPortableUi,parsePortableUi,exportPortableTreeUi,importPortableTreeUi,parsePortableTreeUi,type PortableUi,type PortableTreeUi,type ProjectMapping,type HistoryMapping} from './portable-ui';
 import {archiveCryptoAvailable,archiveLimit,encryptedArchiveLimit,isEncryptedArchive,openArchive,sealArchive,validArchivePassword} from './portable-archive-crypto';
 
-type ProjectTemplate={id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string;preferences?:PortableProjectPreferences|null};
+type ProjectTemplate={named_folders?:{name:string;purpose:string;path:string;root_index:number|null}[];id:string;name:string;root:string;additional_roots:string[];archived:boolean;parallel_allowed:boolean;orchestration_strategy:string;preferences?:PortableProjectPreferences|null};
 type Archive={format:string;version:number;agents:unknown|null;skills:unknown|null;mcp:unknown|null;projects:ProjectTemplate[];history?:Record<string,unknown>;connections?:unknown;secrets?:unknown;ui?:PortableUi;tree_ui?:PortableTreeUi};
 type Section='agents'|'skills'|'mcp'|'connections'|'ui';
 type Result={section:string;ok:boolean;count?:number;error?:string;source_id?:string;project_id?:string;project_mappings?:ProjectMapping[];group_ids?:string[];retryable?:boolean};
@@ -112,7 +112,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     const link=document.createElement('a');link.href=url;link.download=encryptAll?'lyra-client-settings-encrypted.lyra':'lyra-client-settings.lyra';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     closeTransfer();
    }else if(archive){
-    const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean),keep_preferences:keepPreferences}));
+    const imports=archive.projects.filter(p=>projects.includes(p.id)).map(project=>({project,roots:paths[project.id].map(p=>p.trim()).filter(Boolean),root_indices:paths[project.id].flatMap((p,i)=>p.trim()?[i]:[]),keep_preferences:keepPreferences}));
     const {ui:portableUi,tree_ui:treeUi,...backup}=archive;
     const reply=await clientRequest<{results:Result[]}>('/local/settings-transfer/import',{backup,projects:imports,...serverSelection,history,password:secretPassword});
     const mapped=[...restoredProjects,...reply.results.filter(r=>r.section==='projects'&&r.ok).flatMap(r=>r.project_mappings??[])];
@@ -203,6 +203,7 @@ export function SettingsTransfer({status}:{status?:Status}){
     {importing&&archive?.projects.some(p=>p.preferences)&&<><label><input type="checkbox" checked={keepPreferences} disabled={busy} onChange={e=>setKeepPreferences(e.target.checked)}/>Сохранить прежние права и обязанности нод для проверки</label><p className="secondary">Настройки появятся в каждом импортированном проекте как шаблон. Разрешения не выдаются до твоего подтверждения. После проверки шаблон можно удалить.</p></>}
     {available.map(p=><div className="client-item" key={p.id}>
      <label><input type="checkbox" checked={projects.includes(p.id)} disabled={busy||!!pick} onChange={e=>setProjects(old=>e.target.checked?[...old,p.id]:old.filter(id=>id!==p.id))}/>{p.name}{p.archived?' · Архив':''}{importing&&Object.prototype.hasOwnProperty.call(archive?.history??{},p.id)?' · Есть история':''}</label>
+     {importing&&projects.includes(p.id)&&!!(p as ProjectTemplate).named_folders?.length&&<p className="secondary">Именованные папки: {(p as ProjectTemplate).named_folders!.length}. Пропущенные корни и отсутствующие подпапки потребуют назначения в настройках проекта.</p>}
      {importing&&projects.includes(p.id)&&[p.root,...(p as ProjectTemplate).additional_roots].map((old,i)=><div key={i} className="react-editor-body">
       <label>{i===0?'Основная папка':'Дополнительная папка '+i}<small className="secondary">Было: {old}</small><input value={paths[p.id]?.[i]??''} disabled={busy||!!pick} placeholder={i===0?'Новый абсолютный путь':'Не переносить эту папку'} onChange={e=>setPaths(prev=>({...prev,[p.id]:prev[p.id].map((v,n)=>n===i?e.target.value:v)}))}/></label>
       {launcher?.available&&<button type="button" className="unload" disabled={busy||!!pick||picker.pending||launcher.pending} onClick={async()=>{const r=await picker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(r.ok)setPick({id:r.data.id,project:p.id,index:i});}}>Выбрать папку…</button>}

@@ -3,7 +3,7 @@ import {useEffect,useRef,useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
 import {Dialog} from '../components/Dialog';
-import type {Status,Project,ProjectApproval,CommandApproval,TerminalMode,OrchestrationStrategy} from './types';
+import type {Status,Project,ProjectApproval,CommandApproval,TerminalMode,OrchestrationStrategy,NamedFolder} from './types';
 
 export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
  const action=useClientAction('projects');
@@ -60,6 +60,10 @@ function rootContains(parent:string,child:string,windows:boolean){
 export function ProjectSettingsDialog({status,project,onClose}:{status:Status;project:Project;onClose():void}){
  const action=useClientAction('projects');
  const [name,setName]=useState(project.name);
+ const [folders,setFolders]=useState<NamedFolder[]>(()=> (project.named_folders??[]).map(f=>({...f,root_id:f.available===false?null:f.root_id})));
+ const initialFolders=(project.named_folders??[]).map(f=>({...f,root_id:f.available===false?null:f.root_id}));
+ const foldersChanged=JSON.stringify(folders)!==JSON.stringify(initialFolders);
+ function changeFolder(index:number,patch:Partial<NamedFolder>){setFolders(old=>old.map((f,i)=>i===index?{...f,...patch}:f));}
  const [section,setSection]=useState<'general'|'permissions'|'execution'|'nodes'|'imported'>('general');
  const initialRoots=(project.additional_roots??[]).map(r=>r.root);
  const [primaryRoot,setPrimaryRoot]=useState(project.root);
@@ -158,14 +162,15 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  });
  const dutiesChanges=Object.entries(drafts).filter(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
  const importChanged=!!prefs&&dismissImport;
- const hasChanges=settingsChanged||parallelChanged||strategyChanged||accessChanges.length>0||dutiesChanges.length>0||importChanged;
+ const hasChanges=foldersChanged||settingsChanged||parallelChanged||strategyChanged||accessChanges.length>0||dutiesChanges.length>0||importChanged;
  const dirty=rootPending||hasChanges;
  const invalidDuties=dutiesChanges.some(([,value])=>new TextEncoder().encode(value.trim()).length>8000||value.includes('\0'));
  const unavailableNode=[...accessChanges,...dutiesChanges].some(([id])=>{
   const node=nodes.find(n=>n.id===id);
   return !node||nodeLocked(node);
  });
- const blockedReason=rootError||(!name.trim()?'Укажи название проекта':invalidDuties?'Обязанности ноды: максимум 8000 байт, без нулевых символов':unavailableNode?'Изменённая нода сейчас недоступна':(parallelChanged||primaryChanged)&&unsettled?'Дождись завершения текущих задач для изменения основной папки или параллельной работы':'');
+ const folderError=foldersChanged&&(folders.some(f=>!f.name.trim()||!f.purpose.trim())||new Set(folders.map(f=>f.name.trim().toLowerCase())).size!==folders.length)?'Укажи уникальное название и назначение каждой папки':foldersChanged&&rootsChanged?'Сначала сохрани изменение разрешённых корней, затем настрой ссылки на папки':'';
+ const blockedReason=folderError||rootError||(!name.trim()?'Укажи название проекта':invalidDuties?'Обязанности ноды: максимум 8000 байт, без нулевых символов':unavailableNode?'Изменённая нода сейчас недоступна':(parallelChanged||primaryChanged)&&unsettled?'Дождись завершения текущих задач для изменения основной папки или параллельной работы':'');
  async function save(){
   if(savingRef.current||busy||!editable||rootPicking||blockedReason||!hasChanges)return;
   savingRef.current=true;setSaving(true);setSaveError('');
@@ -199,6 +204,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    const expansions=accessChanges.filter(([id,mode])=>rank[mode]>rank[currentAccess(nodes.find(n=>n.id===id)!)]);
    for(const [id,mode] of reductions)addAccess(id,mode);
    if(settingsChanged)steps.push({label:'Параметры проекта',path:'/local/project-settings',body:{client_project_id:projectId,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootsToSave}:{}),...(primaryChanged?{primary_root:primaryToSave}:{})},done:()=>{if(rootPending){setRootDrafts(rootsToSave);setPrimaryRoot(primaryToSave);setNewRoot('');}}});
+   if(foldersChanged)steps.push({label:'Именованные папки',path:'/local/project-named-folders',body:{client_project_id:projectId,folders:folders.map(({name,purpose,path,root_id})=>({name:name.trim(),purpose:purpose.trim(),path:path.trim(),root_id}))}});
    if(parallelChanged)steps.push({label:'Параллельная работа',path:'/local/project-parallel',body:{client_project_id:projectId,enabled:parallel},done:()=>setParallelDraft(undefined)});
    if(strategyChanged)steps.push({label:'Стратегия оркестрации',path:'/local/project-orchestration',body:{client_project_id:projectId,strategy},done:()=>setStrategyDraft(undefined)});
    for(const [id,value] of dutiesChanges)steps.push({label:'Обязанности: '+nodes.find(n=>n.id===id)!.name,path:'/local/node-duties',body:{client_project_id:projectId,node_id:id,duties:value.trim()},done:()=>setDrafts(old=>{const next={...old};delete next[id];return next;})});
@@ -251,6 +257,18 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    {!rootPending&&consolidations.map(({parent,children})=><p className="secondary" role="status" key={parent}>{parent} заменит {children.join(', ')}. Доступ расширится на всю родительскую папку.</p>)}
    {rootPicker.error&&<p className="settings-feedback" data-error="true">{rootPicker.error}</p>}
    <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта действуют во всех этих папках и их подпапках. Удаление доступа не удаляет файлы.</p>
+   </div>
+   <div className="project-settings-card"><div className="project-settings-card-title"><strong>Именованные папки</strong><span className="secondary">{folders.length} / 16</span></div>
+    <p className="secondary">Подскажи агентам, где лежат материалы. Ссылки не расширяют доступ к файлам.</p>
+    {folders.map((f,i)=><div className="generation-fields" key={i}>
+     <label className="project-settings-field">Название<input value={f.name} maxLength={120} disabled={!editable||busy} onChange={e=>changeFolder(i,{name:e.target.value})} placeholder="Референсы"/></label>
+     <label className="project-settings-field">Назначение<input value={f.purpose} maxLength={512} disabled={!editable||busy} onChange={e=>changeFolder(i,{purpose:e.target.value})} placeholder="Образцы стиля игры"/></label>
+     <label className="project-settings-field">Разрешённый корень<select value={f.root_id??''} disabled={!editable||busy} onChange={e=>changeFolder(i,{root_id:e.target.value||null})}><option value="">Не назначен</option><option value="primary">{project.root}</option>{(project.additional_roots??[]).map(r=><option key={r.id} value={r.id}>{r.root}</option>)}</select></label>
+     <label className="project-settings-field">Относительная папка<input value={f.path} maxLength={512} disabled={!editable||busy} onChange={e=>changeFolder(i,{path:e.target.value})} placeholder="assets/references (пусто — корень)"/></label>
+     {!f.root_id&&<p className="secondary">Назначь существующую папку. До этого ссылка не передаётся агентам.</p>}
+     {editable&&<button type="button" className="unload" disabled={busy} onClick={()=>setFolders(old=>old.filter((_,n)=>n!==i))}>Удалить ссылку</button>}
+    </div>)}
+    {editable&&<button type="button" className="unload" disabled={busy||folders.length>=16} onClick={()=>setFolders(old=>[...old,{name:'',purpose:'',path:'',root_id:'primary'}])}>＋ Именованная папка</button>}
    </div>
    {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
   </section>

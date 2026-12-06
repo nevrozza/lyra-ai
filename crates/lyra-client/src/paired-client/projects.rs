@@ -28,6 +28,55 @@ pub(super) enum OrchestrationStrategy {
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdditionalRoot{id:String,root:PathBuf,identity:String}
+const MAX_NAMED_FOLDERS:usize=16;
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FolderReference{
+    name:String,
+    purpose:String,
+    path:String,
+    root_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    root_identity:Option<String>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableFolder{
+    name:String,purpose:String,path:String,root_index:Option<usize>,
+}
+fn validate_folder_text(name:&str,purpose:&str,path:&str)->io::Result<()>{
+    if name.trim().is_empty()||name.len()>120||name.chars().any(char::is_control)
+        ||purpose.trim().is_empty()||purpose.len()>512||purpose.chars().any(char::is_control)
+        ||path.len()>512||(!path.is_empty()&&!path.split('/').all(|part|{
+            !part.is_empty()&&!matches!(part,"."|"..")&&!part.ends_with(['.',' '])
+            &&part.chars().all(|c|!c.is_control()&&!matches!(c,'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*'))
+        })){return Err(invalid("Invalid named folder name, purpose or relative path"));}
+    Ok(())
+}
+fn validate_folders(folders:&[FolderReference])->io::Result<()>{
+    if folders.len()>MAX_NAMED_FOLDERS{return Err(invalid("Too many named folders"));}
+    let mut names=BTreeSet::new();
+    for f in folders{
+        validate_folder_text(&f.name,&f.purpose,&f.path)?;
+        if !names.insert(f.name.trim().to_lowercase())||f.root_id.as_ref().is_some_and(|id|id!="primary"&&(id.len()!=32||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))))
+            ||f.root_identity.as_ref().is_some_and(|id|id.is_empty()||id.len()>256)||f.root_identity.is_some()&&f.root_id.is_none(){
+            return Err(invalid("Invalid or duplicate named folder reference"));
+        }
+    }
+    Ok(())
+}
+fn folder_guard<'a>(entry:&'a Approved,id:&str)->Option<&'a remote_fs::Root>{
+    if id=="primary"{Some(&entry.guard)}else{entry.additional_roots.iter().find(|r|r.id==id).map(|r|&r.guard)}
+}
+fn folder_available(f:&FolderReference,approved:Option<&Approved>)->bool{
+    approved.and_then(|a|folder_guard(a,f.root_id.as_deref()?)).is_some_and(|guard|{
+        guard.check().is_ok()&&guard.identity().ok().as_ref()==f.root_identity.as_ref()
+            &&(f.path.is_empty()||guard.resolve(Path::new(&f.path),true).is_ok_and(|p|p.is_dir()))
+    })
+}
+fn folder_view(f:&FolderReference,approved:Option<&Approved>)->Value{
+    json!({"name":f.name,"purpose":f.purpose,"path":f.path,"root_id":f.root_id,"available":folder_available(f,approved)})
+}
 pub(super) struct PinnedRoot{pub(super) id:String,pub(super) root:PathBuf,pub(super) guard:remote_fs::Root}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +87,8 @@ struct Entry {
     identity: String,
     #[serde(default)]
     additional_roots:Vec<AdditionalRoot>,
+    #[serde(default)]
+    named_folders:Vec<FolderReference>,
     enabled: bool,
     native_checks: bool,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -290,6 +341,7 @@ impl Registry {
         }).collect();
         remote_workspaces::validate(&roots)?;
         for entry in &self.entries {
+            validate_folders(&entry.named_folders)?;
             if entry.additional_roots.len()>MAX_ADDITIONAL_ROOTS{return Err(invalid("Too many additional project roots"))}
             let mut ids=BTreeSet::new();
             for extra in &entry.additional_roots{
@@ -357,7 +409,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, _legacy_isolated_network:false, _legacy_publish_address:None, _legacy_internet:false, _legacy_lan:None, terminal_network:false, file_mutation:Some(true),legacy_write:None,legacy_delete:None, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), named_folders:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, _legacy_isolated_network:false, _legacy_publish_address:None, _legacy_internet:false, _legacy_lan:None, terminal_network:false, file_mutation:Some(true),legacy_write:None,legacy_delete:None, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
             Ok(id)
         }
     }
@@ -484,6 +536,8 @@ pub(super) struct PortableProject {
     name: String,
     root: String,
     additional_roots: Vec<String>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    named_folders:Vec<PortableFolder>,
     archived: bool,
     parallel_allowed: bool,
     orchestration_strategy: OrchestrationStrategy,
@@ -504,6 +558,8 @@ impl PortableProject{
 pub(super) struct ProjectImport {
     pub(super) project: PortableProject,
     roots: Vec<PathBuf>,
+    #[serde(default)]
+    root_indices:Option<Vec<usize>>,
     #[serde(default="keep_imported_preferences")]
     keep_preferences:bool,
 }
@@ -741,8 +797,13 @@ impl Live {
             "id": request.id, "root": request.root, "name": request.name,
         })).collect::<Vec<_>>();
         let mut projects = local.registry.view();
+        let approved=self.updates.borrow();
         if let Some(rows) = projects.as_array_mut() {
             for row in rows {
+                if let Some(entry)=local.registry.entries.iter().find(|e|row["id"]==e.id){
+                    let pinned=approved.iter().find(|p|p.project.id==entry.id);
+                    row["named_folders"]=json!(entry.named_folders.iter().map(|f|folder_view(f,pinned)).collect::<Vec<_>>());
+                }
                 if let Some(issue) = row["id"].as_str().and_then(|id| local.unavailable.get(id)) {
                     row["issue"] = json!(issue);
                 }
@@ -751,6 +812,37 @@ impl Live {
         (projects, json!(pending))
     }
 
+    /// Metadata only: never changes the set of approved workspace roots.
+    pub(super) fn set_named_folders(&self,id:&str,mut folders:Vec<FolderReference>)->io::Result<()>{
+        validate_folders(&folders)?;
+        let mut local=self.local.lock().expect("local projects");
+        let mut next=local.registry.clone();
+        if !next.entries.iter().any(|e|e.id==id&&e.enabled){return Err(invalid("Unknown or disabled project"));}
+        let approved=self.updates.borrow();
+        let pinned=approved.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
+        for f in &mut folders{
+            f.name=f.name.trim().into();f.purpose=f.purpose.trim().into();
+            // The browser cannot supply a trusted identity. Re-capture only
+            // the selected existing approved root, never an arbitrary path.
+            f.root_identity=None;
+            if let Some(root_id)=&f.root_id{
+                let guard=folder_guard(pinned,root_id).ok_or_else(||invalid("Select a current approved root"))?;
+                guard.check()?;
+                if !f.path.is_empty()&&!guard.resolve(Path::new(&f.path),true)?.is_dir(){return Err(invalid("Named folder must already exist"));}
+                f.root_identity=Some(guard.identity()?);
+            }
+        }
+        next.entries.iter_mut().find(|e|e.id==id).expect("existing entry").named_folders=folders;
+        drop(approved);
+        next.save(&self.data)?;local.registry=next;Ok(())
+    }
+    pub(super) fn named_folder_context(&self,id:&str)->Value{
+        let local=self.local.lock().expect("local projects");
+        let approved=self.updates.borrow();
+        let pinned=approved.iter().find(|p|p.project.id==id);
+        json!(local.registry.entries.iter().find(|e|e.id==id&&e.enabled).into_iter().flat_map(|e|&e.named_folders)
+            .filter(|f|folder_available(f,pinned)).map(|f|json!({"name":f.name,"purpose":f.purpose,"root_id":f.root_id,"path":f.path})).collect::<Vec<_>>())
+    }
     pub(super) fn parallel_allowed(&self,id:&str)->bool{
         self.local.lock().expect("local projects").registry.entries.iter().any(|e|e.id==id&&e.enabled&&e.parallel_allowed)
     }
@@ -977,6 +1069,14 @@ impl Live {
             result.push(PortableProject {
                 id:entry.id.clone(), name:entry.name.clone(), root:entry.root.to_string_lossy().into_owned(),
                 additional_roots:entry.additional_roots.iter().map(|r|r.root.to_string_lossy().into_owned()).collect(),
+                named_folders:entry.named_folders.iter().map(|f|{
+                    let root_index=match f.root_id.as_deref(){
+                        Some("primary") if f.root_identity.as_ref()==Some(&entry.identity)=>Some(0),
+                        Some(id)=>entry.additional_roots.iter().position(|r|r.id==id&&f.root_identity.as_ref()==Some(&r.identity)).map(|i|i+1),
+                        None=>None,
+                    };
+                    PortableFolder{name:f.name.clone(),purpose:f.purpose.clone(),path:f.path.clone(),root_index}
+                }).collect(),
                 archived:!entry.enabled, parallel_allowed:entry.parallel_allowed, orchestration_strategy:entry.orchestration_strategy,
                 preferences:Some(preferences),
             });
@@ -1000,6 +1100,14 @@ impl Live {
             if project.id.len()!=32 || !project.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) || !source_ids.insert(project.id.clone()) || input.roots.is_empty() || project.additional_roots.len()>MAX_ADDITIONAL_ROOTS || input.roots.len()>project.additional_roots.len()+1 {
                 return Err(invalid("Invalid imported project selection or roots"));
             }
+            let indices=input.root_indices.unwrap_or_else(||if input.roots.len()==project.additional_roots.len()+1{(0..input.roots.len()).collect()}else{vec![0]});
+            // Legacy compact imports can omit intermediate roots. Only map
+            // additional folder references if explicit source indices exist.
+            if indices.first()!=Some(&0)||indices.len()>input.roots.len()||indices.iter().any(|i|*i>project.additional_roots.len())||indices.windows(2).any(|p|p[0]>=p[1])||
+                (indices.len()!=input.roots.len()&&indices!=[0]){
+                return Err(invalid("Invalid imported root mapping"));
+            }
+            if project.named_folders.len()>MAX_NAMED_FOLDERS{return Err(invalid("Too many imported named folders"));}
             let name = project.name.trim();
             if name.is_empty() || name.chars().count()>120 || name.chars().any(char::is_control) { return Err(invalid("Invalid imported project name")); }
             let root = node::validate_root(&input.roots[0])?;
@@ -1022,6 +1130,21 @@ impl Live {
                 entry.additional_roots.push(AdditionalRoot{id:random.iter().map(|b|format!("{b:02x}")).collect(),root,identity:guard.identity()?});
             }
             let pinned = Registry::approve(entry)?;
+            for folder in project.named_folders{
+                validate_folder_text(&folder.name,&folder.purpose,&folder.path)?;
+                let target=folder.root_index.and_then(|i|indices.iter().position(|old|*old==i));
+                let root_id=target.and_then(|i|if i==0{Some("primary".to_owned())}else{entry.additional_roots.get(i-1).map(|r|r.id.clone())});
+                let mut reference=FolderReference{name:folder.name,purpose:folder.purpose,path:folder.path,root_id:None,root_identity:None};
+                if let Some(id)=root_id{
+                    if let Some(guard)=folder_guard(&pinned,&id){
+                        if reference.path.is_empty()||guard.resolve(Path::new(&reference.path),true).is_ok_and(|p|p.is_dir()){
+                            reference.root_id=Some(id);reference.root_identity=Some(guard.identity()?);
+                        }
+                    }
+                }
+                entry.named_folders.push(reference);
+            }
+            validate_folders(&entry.named_folders)?;
             if entry.enabled { approved.push(pinned); }
             ids.push(id);
         }
@@ -1130,8 +1253,12 @@ mod hub_policy_tests {
         fs::create_dir(&primary).unwrap();
         fs::create_dir(&extra).unwrap();
         let live=Live::open(data).unwrap();
-        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed,preferences:None};
-        let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()],keep_preferences:true}]).unwrap();
+        fs::create_dir(extra.join("refs")).unwrap();
+        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],named_folders:vec![
+            PortableFolder{name:"References".into(),purpose:"Art style".into(),path:"refs".into(),root_index:Some(1)},
+            PortableFolder{name:"Missing".into(),purpose:"Audio".into(),path:"missing".into(),root_index:Some(0)}
+        ],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed,preferences:None};
+        let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()],root_indices:None,keep_preferences:true}]).unwrap();
         assert_eq!(result.len(),1);
         assert_ne!(result[0],source.id);
         assert!(live.check_import_source(&result[0],&source.id).is_ok());
@@ -1140,12 +1267,20 @@ mod hub_policy_tests {
         let e=&local.registry.entries[0];
         assert_eq!(e.root,primary.canonicalize().unwrap());
         assert_eq!(e.additional_roots[0].root,extra.canonicalize().unwrap());
+        assert_eq!(e.named_folders[0].root_id.as_deref(),Some(e.additional_roots[0].id.as_str()));
+        assert!(e.named_folders[1].root_id.is_none());
+        assert!(validate_folder_text("Escape","Test","../outside").is_err());
+        assert!(validate_folder_text("Escape","Test","C:/outside").is_err());
         assert!(!e.mutation_allowed()&&!e.native_checks&&!e.terminal_root_approved);
         assert!(e.worker_nodes.is_empty()&&e.api_grants.is_empty()&&!e.parallel_allowed);
         assert_eq!(e.orchestration_strategy,OrchestrationStrategy::Speed);
         drop(local);
-        assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary],keep_preferences:true}]).is_err());
-        assert_eq!(live.export_portable(&result).unwrap().len(),1);
+        assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary],root_indices:None,keep_preferences:true}]).is_err());
+        let exported=live.export_portable(&result).unwrap();
+        assert_eq!(exported.len(),1);
+        assert_eq!(exported[0].named_folders[0].root_index,Some(1));
+        assert_eq!(exported[0].named_folders[1].root_index,None);
+        assert_eq!(live.named_folder_context(&result[0]).as_array().unwrap().len(),1);
         assert!(live.export_portable(&[]).unwrap().is_empty());
     }
     #[test]
@@ -1165,10 +1300,10 @@ mod hub_policy_tests {
                     "name":"Source Compute","duties":"Build game","granted":true,"webui_work":false}]}
         })).unwrap();
         let mut malformed=source.clone();malformed.preferences.as_mut().unwrap().legacy_write=Some(false);
-        assert!(live.import_portable(vec![ProjectImport{project:malformed,roots:vec![root.clone()],keep_preferences:true}]).is_err());
+        assert!(live.import_portable(vec![ProjectImport{project:malformed,roots:vec![root.clone()],root_indices:None,keep_preferences:true}]).is_err());
         assert!(live.local.lock().unwrap().registry.entries.is_empty());
-        let id=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![root],keep_preferences:true}]).unwrap().remove(0);
-        let skipped=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![other],keep_preferences:false}]).unwrap().remove(0);
+        let id=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![root],root_indices:None,keep_preferences:true}]).unwrap().remove(0);
+        let skipped=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![other],root_indices:None,keep_preferences:false}]).unwrap().remove(0);
         {
             let local=live.local.lock().unwrap();
             let entry=local.registry.entries.iter().find(|e|e.id==id).unwrap();
