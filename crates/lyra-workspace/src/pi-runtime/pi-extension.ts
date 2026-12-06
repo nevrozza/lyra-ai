@@ -78,7 +78,6 @@ export default async function (pi) {
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
     const terminalMaxSecs = nativeChecks && !review && process.env.LYRA_PI_TERMINAL_LONG === "1" ? 3600 : 300;
     const clientMcp = remote && !textOnly && !review && process.env.LYRA_PI_CLIENT_MCP === "1";
-    const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
     const fileMutation = !review && process.env.LYRA_PI_CLIENT_DENY_MUTATION !== "1" && process.env.LYRA_PI_CLIENT_DENY_WRITE !== "1" && process.env.LYRA_PI_CLIENT_DENY_DELETE !== "1";
     const prepareWrite = remote && fileMutation && !textOnly && process.env.LYRA_PI_PREPARE_WRITE === "1";
     const guardedWrite = process.env.LYRA_PI_GUARDED_WRITE === "1" && !textOnly && !review;
@@ -249,13 +248,12 @@ export default async function (pi) {
             },
         });
     }
-    if (nativeChecks && !textOnly) for (const name of ["run_sandboxed_check", ...(nativeBuilds ? ["run_sandboxed_build"] : [])]) {
-        const description = name === "run_sandboxed_build"
-            ? "Run a native offline build on the remote device. Only owner-authorized output directories and private scratch are writable; no network or unrestricted fallback. Edit source through guarded tools. The laptop owner may need to approve this exact command. Do not retry denied, expired or stopped commands without new owner authorization."
-            : "Run a native offline shell check on the remote device in its OS sandbox. Read the actual workspace, write only private scratch (TMPDIR), no network or native unsandboxed fallback. Source changes require guarded file tools. The laptop owner may need to approve this exact command. Do not retry denied, expired or stopped commands without new owner authorization.";
+    if (nativeChecks && !textOnly) {
+        const name = "run_sandboxed_check";
+        const description = "Run a native offline shell check on the remote device in its OS sandbox. Read the actual workspace, write only private scratch (TMPDIR), no network or native unsandboxed fallback. Source changes require guarded file tools. The laptop owner may need to approve this exact command. Do not retry denied, expired or stopped commands without new owner authorization.";
         guardedDescriptions.set(name, description);
         pi.registerTool({
-            name, label: name === "run_sandboxed_build" ? "Run sandboxed build" : "Run native sandboxed check", description, executionMode: "sequential",
+            name, label: "Run native sandboxed check", description, executionMode: "sequential",
             parameters: Type.Object({ command: Type.String({ minLength: 1, maxLength: 4000 }) }),
             async execute(id, args, signal, _onUpdate, ctx) {
                 const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
@@ -392,7 +390,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientImageQuality ? ["read_image_quality","list_work_images"] : []), ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(nativeBuilds ? ["run_sandboxed_build"] : []), ...(fileMutation ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientImageQuality ? ["read_image_quality","list_work_images"] : []), ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(fileMutation ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();
