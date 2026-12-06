@@ -149,7 +149,8 @@ fn verify_gguf_bytes(inventory: &serde_json::Value, model: &str, directory: &Pat
 }
 
 fn profile_identity_for(model: &str, gpus: &[crate::telemetry::Gpu], directory: &Path, models: &[Model],
-    inventory: &serde_json::Value, executable: &Fingerprint) -> Result<(String, u64), String> {
+    inventory: &serde_json::Value, executable: &Fingerprint, baseline: &serde_json::Value,
+    tuning: &serde_json::Value, load_options: &BTreeMap<String, serde_json::Value>) -> Result<(String, u64), String> {
     let [gpu] = gpus else { return Err("Auto requires one measurable NVIDIA GPU".into()); };
     let vram = gpu.vram.as_ref().ok_or("GPU telemetry unavailable")?;
     if gpu.uuid.is_empty() || gpu.driver_version.is_empty() { return Err("GPU identity unavailable".into()); }
@@ -157,13 +158,18 @@ fn profile_identity_for(model: &str, gpus: &[crate::telemetry::Gpu], directory: 
     verify_gguf(inventory, model, directory, &local)?;
     let file = file_fingerprint(&local.path)?;
     if file.0 != local.path || file.1 != local.bytes { return Err("GGUF changed during inspection".into()); }
-    let options = &inventory["options"];
-    if options["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
-    let value = serde_json::json!({
+    if inventory["options"]["gpu"].as_bool() != Some(true) { return Err("Engine GPU mode unavailable".into()); }
+    let options = baseline;
+    let mut value = serde_json::json!({
         "schema": 3, "profile_protocol": "hybrid_v1", "model": model, "file": file, "executable": executable,
         "gpu": [&gpu.uuid, &gpu.driver_version], "vram": vram.total,
         "kv": options["kv"], "cache_ram": options["cache_ram"], "vram_margin": options["vram_margin"],
     });
+    if !load_options.is_empty() || tuning != &serde_json::json!([null, null, []]) {
+        value["schema"] = serde_json::json!(4);
+        value["server_tuning"] = tuning.clone();
+        value["load_options"] = serde_json::json!(load_options);
+    }
     Ok((crate::benchmark::stable_revision(&serde_json::to_vec(&value).map_err(|error| error.to_string())?), file.1))
 }
 
@@ -262,14 +268,17 @@ impl Models {
 
     // All mutating callers hold a reservation in Lyra's task snapshot or
     // context_admission. The upstream server is one runner, not a model pool.
-    pub(super) fn prepare(&self, provider: &PiProvider, model: &str, tokens: u32) -> Result<bool, String> {
+    pub(super) fn prepare(&self, app: &App, provider: &PiProvider, model: &str, tokens: u32) -> Result<bool, String> {
+        let options = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.strata_load_options;
+        let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
         {
-            let state = self.state.lock().map_err(|error| error.to_string())?;
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
             if !pin_allows(state.pinned.as_ref(), model, tokens) {
                 return Err("Unpin the current RustingStrata model before replacing it or changing its context".into());
             }
+            state.configure_load_options(&settings, &self.data, provider, &options, || app.task.borrow().closed())?;
         }
-        let reused = provider.prepare_model(model, tokens)?;
+        let reused = provider.prepare_model(model, tokens, &options)?;
         Ok(reused)
     }
 
@@ -349,7 +358,12 @@ impl Models {
         }
         if action.uses_context() {
             let tokens = tokens.ok_or("RustingStrata requires a selected context for load/pin")?;
-            self.prepare(&provider, model, tokens)?;
+            if matches!(action, ModelAction::Pin) && app.strata_benchmarks.get(model)
+                .map_err(|error| error.to_string())?.strata_load_options.get("auto_unload")
+                .and_then(serde_json::Value::as_u64).unwrap_or(0) > 0 {
+                return Err("Disable RustingStrata auto-unload before pinning this model".into());
+            }
+            self.prepare(app, &provider, model, tokens)?;
             let mut state = self.state.lock().map_err(|error| error.to_string())?;
             if matches!(action, ModelAction::Pin) { state.pinned = Some((model.to_owned(), tokens)); }
             return Ok(true);
@@ -407,22 +421,31 @@ impl Models {
         }
     }
 
-    pub(super) fn profile_identity(&self, provider: &PiProvider, model: &str, gpus: &[crate::telemetry::Gpu]) -> Result<(String, u64), String> {
+    pub(super) fn profile_identity(&self, app: &App, provider: &PiProvider, model: &str, gpus: &[crate::telemetry::Gpu]) -> Result<(String, u64), String> {
         let (settings, directory, models) = self.local_catalog()?;
         let inventory = provider.strata_inventory()?;
         let executable = file_fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
-        profile_identity_for(model, gpus, &directory, &models, &inventory, &executable)
+        let baseline = self.state.lock().map_err(|error| error.to_string())?.baseline_options()
+            .unwrap_or_else(|| inventory["options"].clone());
+        let options = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.strata_load_options;
+        profile_identity_for(model, gpus, &directory, &models, &inventory, &executable, &baseline, &settings.tuning_identity(), &options)
     }
 
     // Global inspect compares many models. Discover the directory, executable
     // and live inventory once, not once per candidate. Dispatch still rechecks.
-    pub(super) fn profile_identities(&self, provider: &PiProvider, names: &[String], gpus: &[crate::telemetry::Gpu]) -> BTreeMap<String, String> {
+    pub(super) fn profile_identities(&self, app: &App, provider: &PiProvider, names: &[String], gpus: &[crate::telemetry::Gpu]) -> BTreeMap<String, String> {
         let read = || -> Result<BTreeMap<String, String>, String> {
             let (settings, directory, models) = self.local_catalog()?;
             let inventory = provider.strata_inventory()?;
             let executable = file_fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
-            Ok(names.iter().filter_map(|name| profile_identity_for(name, gpus, &directory, &models, &inventory, &executable)
-                .ok().map(|(identity, _)| (name.clone(), identity))).collect())
+            let baseline = self.state.lock().map_err(|error| error.to_string())?.baseline_options()
+                .unwrap_or_else(|| inventory["options"].clone());
+            let tuning = settings.tuning_identity();
+            Ok(names.iter().filter_map(|name| {
+                let options = app.strata_benchmarks.get(name).ok()?.strata_load_options;
+                profile_identity_for(name, gpus, &directory, &models, &inventory, &executable, &baseline, &tuning, &options)
+                    .ok().map(|(identity, _)| (name.clone(), identity))
+            }).collect())
         };
         read().unwrap_or_default()
     }
@@ -456,7 +479,7 @@ impl Models {
         if let Some(resident)=resident_name.as_ref().filter(|name|name.as_str()!=model){
             names.push(resident.clone());
         }
-        let identities=self.profile_identities(&provider,&names,gpus);
+        let identities=self.profile_identities(app,&provider,&names,gpus);
         let identity=identities.get(model).ok_or_else(||unavailable("model or GPU identity unavailable"))?;
         if identity != &profile.identity { return Err(unavailable("profile identity changed; rerun benchmark")); }
         let [gpu] = gpus else { return Err(unavailable("single GPU telemetry required")); };
