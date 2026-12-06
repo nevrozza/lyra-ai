@@ -1651,3 +1651,20 @@ dialog::backdrop { background: #090b0da8; }
 @keyframes lyra-reconnecting-pulse { 50% { opacity: .35; } }
 @media (max-width: 600px) { .device-notifications { top: 16px; right: 16px; } }
 @media (prefers-reduced-motion: reduce) { .device-toast, .lyra-reconnecting-dot { animation: none; } }
+
+
+/* RustingStrata 1.5.2: model load overrides remain subordinate to context. */
+.rs-model-options { grid-column: 1 / -1; margin: 4px 0; }
+.rs-model-options-body { display: grid; gap: 12px; padding: 12px; min-width: 0; }
+.rs-model-options-body > p { margin: 0; }
+.rs-option-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(100px, 42%); align-items: center; gap: 10px; }
+.rs-option-row label { display: grid; gap: 3px; font-size: .79rem; font-weight: 550; min-width: 0; overflow-wrap: anywhere; }
+.rs-option-row label small { color: var(--muted); font-weight: 400; font-size: .71rem; line-height: 1.35; }
+.rs-option-row :is(input, select) { width: 100%; min-width: 0; min-height: 34px; padding: 7px 8px; border: 1px solid var(--line); border-radius: var(--radius-control); color: inherit; background: var(--bg); font: inherit; font-size: .78rem; }
+.rs-option-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--line-subtle); padding-top: 10px; }
+.rs-option-footer small { flex: 1; min-width: 120px; }
+.context-settings > .description-actions, .strata-import > .description-actions { justify-content: flex-end; }
+.rs-command-preview { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--bg); font: .75rem/1.5 var(--mono); user-select: text; }
+.rs-command-editor { width: 100%; resize: vertical; min-height: 80px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-control); padding: 10px; color: inherit; font: .78rem/1.5 var(--mono); }
+.rs-launch-advanced { min-width: 0; }
+.rs-launch-advanced > .react-editor-body { padding: 12px; display: grid; gap: 8px; }
