@@ -2109,6 +2109,12 @@ impl CombinedFixtureJobSession{
         let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
         Ok(Self{child,lease})
     }
+    fn start_recursive_mutation_fixture(profile:&Profile,exe:&Path,line:&OsStr,cwd:&Path,env:&[u16],stdio:ChildStdio,
+        roots:&[std::path::PathBuf],journal:&Path)->io::Result<Self>{
+        let lease=crate::windows_acl_recovery::CombinedTreeFixtureLease::acquire_recursive_mutation_fixture(roots,journal,&profile.sid_string()?)?;
+        let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
+        Ok(Self{child,lease})
+    }
     fn restore_automatic_after_empty(&self)->io::Result<()>{
         if self.child.active_processes()?!=0{
             return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot discover changes while job is active"))
@@ -2647,7 +2653,7 @@ fn windows_combined_directory_mutation_child(){
     assert!(fs::read(&outside).is_err());
     assert!(fs::write(&outside,b"unexpected").is_err());
     assert!(fs::read(&journal).is_err());
-    if mode=="granted"||mode=="granted-file-id"{
+    if mode=="granted"||mode=="granted-file-id"||mode=="granted-recursive"{
         let mut gate=String::new();
         io::stdin().read_line(&mut gate).unwrap();
         assert_eq!(gate.trim(),"run");
@@ -2655,10 +2661,16 @@ fn windows_combined_directory_mutation_child(){
         assert!(fs::rename(&source,roots[0].parent().unwrap().join("outside-directory")).is_err());
         fs::rename(&source,&destination).expect("relocate nonempty original directory");
         fs::write(destination.join("nested/value.txt"),b"modified directory file").unwrap();
-        if mode=="granted-file-id"{
+        if mode=="granted-file-id"||mode=="granted-recursive"{
             let deleted=destination.join("nested/delete.txt");
             assert_eq!(fs::read(&deleted).unwrap(),b"delete after directory move");
             fs::remove_file(&deleted).expect("unlink original file after ancestor rename with ID-opened witness");
+        }
+        if mode=="granted-recursive"{
+            let obsolete=destination.join("obsolete");
+            assert_eq!(fs::read(obsolete.join("deep/result.txt")).unwrap(),b"obsolete result");
+            // Native Rust recursive removal, not a host-side deletion.
+            fs::remove_dir_all(&obsolete).expect("remove original nonempty subtree after ancestor relocation");
         }
         assert!(fs::read_dir(&empty).unwrap().next().is_none());
         fs::remove_dir(&empty).expect("delete original empty directory with a host witness");
@@ -2683,13 +2695,17 @@ fn windows_combined_directory_mutation_child(){
 }
 #[test]
 fn windows_appcontainer_foundation_automatic_directory_mutations(){
-    combined_directory_mutation_fixture(false);
+    combined_directory_mutation_fixture(false,false);
 }
 #[test]
 fn windows_appcontainer_foundation_file_id_directory_mutations(){
-    combined_directory_mutation_fixture(true);
+    combined_directory_mutation_fixture(true,false);
 }
-fn combined_directory_mutation_fixture(file_id_witnesses:bool){
+#[test]
+fn windows_appcontainer_foundation_recursive_directory_deletion(){
+    combined_directory_mutation_fixture(true,true);
+}
+fn combined_directory_mutation_fixture(file_id_witnesses:bool,recursive:bool){
     use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
     use crate::windows_acl_recovery as recovery;
     let temp=tempfile::Builder::new().prefix("lyra-ac-directory-").tempdir().unwrap();
@@ -2711,12 +2727,22 @@ fn combined_directory_mutation_fixture(file_id_witnesses:bool){
     fs::write(&value,b"original directory file").unwrap();
     let deleted=nested.join("delete.txt");
     if file_id_witnesses{fs::write(&deleted,b"delete after directory move").unwrap();}
+    let obsolete=source.join("obsolete");
+    let deep=obsolete.join("deep");
+    let result_file=deep.join("result.txt");
+    if recursive{
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(&result_file,b"obsolete result").unwrap();
+    }
     let who=Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
     assert!(who.status.success());
     let csv=String::from_utf8_lossy(&who.stdout);
     let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
     recovery::fixture_prepare_combined_object(&empty,user).unwrap();
     if file_id_witnesses{recovery::fixture_prepare_combined_object(&deleted,user).unwrap();}
+    if recursive{
+        for p in [&result_file,&deep,&obsolete]{recovery::fixture_prepare_combined_object(p,user).unwrap();}
+    }
     let original_objects=[value.clone(),nested.clone(),source.clone(),first.clone(),second.clone()];
     for p in &original_objects{recovery::fixture_prepare_combined_object(p,user).unwrap();}
     let baseline:Vec<_>=original_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
@@ -2736,7 +2762,9 @@ fn combined_directory_mutation_fixture(file_id_witnesses:bool){
     ]).unwrap();
     let (host,stdio)=pipes().unwrap();
     let HostStdio{mut input,mut output,mut error}=host;
-    let mut session=if file_id_witnesses{
+    let mut session=if recursive{
+        CombinedFixtureJobSession::start_recursive_mutation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted-recursive"),stdio,&roots,&journal).unwrap()
+    }else if file_id_witnesses{
         CombinedFixtureJobSession::start_file_id_witness_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted-file-id"),stdio,&roots,&journal).unwrap()
     }else{
         CombinedFixtureJobSession::start_directory_mutation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap()
@@ -2760,6 +2788,9 @@ fn combined_directory_mutation_fixture(file_id_witnesses:bool){
     if file_id_witnesses{
         assert_eq!(fs::symlink_metadata(destination.join("nested/delete.txt")).unwrap_err().kind(),io::ErrorKind::NotFound);
     }
+    if recursive{
+        assert_eq!(fs::symlink_metadata(destination.join("obsolete")).unwrap_err().kind(),io::ErrorKind::NotFound);
+    }
     assert_eq!(fs::read(&final_objects[0]).unwrap(),b"modified directory file");
     let granted:Vec<_>=final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
     // A surviving directory moved outside the roots is not a deletion,
@@ -2770,6 +2801,18 @@ fn combined_directory_mutation_fixture(file_id_witnesses:bool){
     assert_eq!(fs::read(&journal).unwrap(),record);
     fs::rename(&absent,&destination).unwrap();
     assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+    if recursive{
+        // Reusing the original deleted subtree's path is still a conflict.
+        // The entire original root and surviving subtree must be unchanged.
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(source.join("obsolete")).unwrap();
+        assert!(session.restore_automatic_after_empty().is_err());
+        assert_eq!(fs::read(&journal).unwrap(),record);
+        assert!(source.join("obsolete").is_dir());
+        fs::remove_dir(source.join("obsolete")).unwrap();
+        fs::remove_dir(&source).unwrap();
+        assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+    }
     session.restore_automatic_after_empty().unwrap();
     assert!(!journal.exists());
     assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),baseline);
@@ -2780,6 +2823,7 @@ fn combined_directory_mutation_fixture(file_id_witnesses:bool){
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     assert!(!source.exists()&&!empty.exists());
     if file_id_witnesses{assert!(!destination.join("nested/delete.txt").exists());}
+    if recursive{assert!(!destination.join("obsolete").exists());}
     assert!(!temp.path().join("outside-directory").exists());
     for root in [&first,&second]{assert!(!root.with_extension("moved-root").exists());}
 }
