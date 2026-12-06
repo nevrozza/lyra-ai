@@ -16,7 +16,7 @@ export function useToolMutation(name:string){
  const [error,setError]=useState('');
  const mutation=useMutation({mutationKey:key,retry:false,gcTime:0,
    mutationFn:({path,body,etag}:{path:string;body?:unknown;etag?:string})=>toolRequest<unknown>(path,{body,etag}),
-   onSettled:async()=>{await clientQueries.invalidateQueries({queryKey:toolKey(name)});}});
+   onSettled:async()=>{await Promise.all([clientQueries.invalidateQueries({queryKey:toolKey(name)}),...(name==='skills'?[clientQueries.invalidateQueries({queryKey:toolKey('skills-groups')})]:[])]);}});
  async function perform<T=void>(path:string,body?:unknown,etag?:string){
   if(clientQueries.isMutating({mutationKey:key}))return {ok:false} as const;
   setError('');

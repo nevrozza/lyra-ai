@@ -1,6 +1,6 @@
 //! Skill packages and manifests are device-local data. Network adapters enforce owner access.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap,BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -66,6 +66,25 @@ struct SkillState {
     disabled: BTreeSet<String>,
     #[serde(default)]
     removed: BTreeSet<String>,
+    #[serde(default)]
+    groups: BTreeMap<String,BTreeSet<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+pub enum GroupAction {
+    Create { name:String, #[serde(default)] members:Vec<String> },
+    Rename { name:String, new_name:String },
+    SetEnabled { name:String, enabled:bool },
+    Move { skill:String, group:Option<String> },
+    Delete { name:String },
+}
+
+fn valid_group_name(name:&str)->bool{
+    !name.is_empty()&&name==name.trim()&&name.chars().count()<=80&&!name.chars().any(char::is_control)
+}
+impl SkillState{
+    fn ungroup(&mut self,skill:&str){for members in self.groups.values_mut(){members.remove(skill);}}
 }
 
 #[derive(Deserialize, Serialize)]
@@ -355,6 +374,63 @@ impl Store {
         Ok(skill)
     }
 
+    pub fn groups(&self)->io::Result<BTreeMap<String,BTreeSet<String>>>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        Ok(self.state()?.groups)
+    }
+
+    /// Groups organize existing skills. A group toggle writes every member's
+    /// individual enabled state in one atomic state update, not a second gate.
+    pub fn change_group(&self,action:GroupAction)->Result<BTreeMap<String,BTreeSet<String>>,HttpError>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        let mut state=self.state().map_err(storage_error)?;
+        let bad=|message:&str|(StatusCode::BAD_REQUEST,message.to_owned());
+        match action{
+            GroupAction::Create{name,members}=>{
+                if !valid_group_name(&name)||state.groups.contains_key(&name)||state.groups.len()>=64||members.len()>512{
+                    return Err(bad("Invalid, duplicate or excessive skill group"))
+                }
+                let members:BTreeSet<_>=members.into_iter().collect();
+                for skill in &members{
+                    self.installed_skill(skill)?;
+                    if state.removed.contains(skill){return Err(bad("Skill is not installed"))}
+                }
+                for skill in &members{state.ungroup(skill);}
+                state.groups.insert(name,members);
+            }
+            GroupAction::Rename{name,new_name}=>{
+                if !valid_group_name(&new_name)||state.groups.contains_key(&new_name){return Err(bad("Invalid or duplicate skill group name"))}
+                let members=state.groups.remove(&name).ok_or_else(||bad("Unknown skill group"))?;
+                state.groups.insert(new_name,members);
+            }
+            GroupAction::SetEnabled{name,enabled}=>{
+                let members=state.groups.get(&name).ok_or_else(||bad("Unknown skill group"))?.clone();
+                for skill in &members{
+                    self.installed_skill(skill)?;
+                    if state.removed.contains(skill){return Err(bad("Skill is not installed"))}
+                }
+                for skill in members{
+                    if enabled{state.disabled.remove(&skill);}else{state.disabled.insert(skill);}
+                }
+            }
+            GroupAction::Move{skill,group}=>{
+                self.installed_skill(&skill)?;
+                if state.removed.contains(&skill){return Err(bad("Skill is not installed"))}
+                if let Some(name)=&group{
+                    let target=state.groups.get(name).ok_or_else(||bad("Unknown skill group"))?;
+                    if target.len()>=512&&!target.contains(&skill){return Err(bad("Skill group is full"))}
+                }
+                state.ungroup(&skill);
+                if let Some(name)=group{state.groups.get_mut(&name).expect("validated group").insert(skill);}
+            }
+            GroupAction::Delete{name}=>{
+                state.groups.remove(&name).ok_or_else(||bad("Unknown skill group"))?;
+            }
+        }
+        self.save_state(&state).map_err(storage_error)?;
+        Ok(state.groups)
+    }
+
     fn state(&self) -> io::Result<SkillState> {
         match fs::read(self.directory.join(".skill-state.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
@@ -410,6 +486,7 @@ impl Store {
         let (target, _) = self.installed_skill(name)?;
         let mut state = self.state().map_err(storage_error)?;
         state.disabled.remove(name);
+        state.ungroup(name);
         let trash = staging(&self.directory)?;
         let package = trash.path().join("package");
         fs::rename(&target, &package).map_err(storage_error)?;
@@ -908,6 +985,32 @@ mod tests {
         assert!(directory.join("ast-index").join(MANIFEST).is_file());
         assert!(!store.enabled("ast-index").unwrap());
         assert!(store.state().unwrap().removed.is_empty());
+    }
+
+    #[test]
+    fn group_toggle_sets_all_members_and_preserves_independent_switches(){
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().join("skills");
+        let store=Store::new(directory.clone());store.install_defaults().unwrap();
+        let first="ast-index";let second="post-code-review";
+        store.set_enabled(second,false).unwrap();
+        store.change_group(GroupAction::Create{name:"Dev".into(),members:vec![first.into(),second.into()]}).unwrap();
+        assert!(store.enabled(first).unwrap());assert!(!store.enabled(second).unwrap());
+        store.change_group(GroupAction::SetEnabled{name:"Dev".into(),enabled:false}).unwrap();
+        assert!(!store.enabled(first).unwrap());assert!(!store.enabled(second).unwrap());
+        assert!(store.read_text(first,MANIFEST,0).is_err());
+        assert!(store.run_catalog("implement").unwrap().0.iter().all(|(name,_)|name!=first&&name!=second));
+        let reopened=Store::new(directory);
+        reopened.change_group(GroupAction::SetEnabled{name:"Dev".into(),enabled:true}).unwrap();
+        assert!(reopened.enabled(first).unwrap());assert!(reopened.enabled(second).unwrap());
+        reopened.set_enabled(second,false).unwrap();
+        assert!(reopened.enabled(first).unwrap());assert!(!reopened.enabled(second).unwrap());
+        reopened.change_group(GroupAction::Create{name:"Other".into(),members:vec![first.into()]}).unwrap();
+        assert!(!reopened.groups().unwrap()["Dev"].contains(first));
+        reopened.change_group(GroupAction::Rename{name:"Other".into(),new_name:"Tools".into()}).unwrap();
+        reopened.change_group(GroupAction::Delete{name:"Tools".into()}).unwrap();
+        assert!(reopened.enabled(first).unwrap());
+        assert!(!reopened.enabled(second).unwrap());
     }
 
     #[test]

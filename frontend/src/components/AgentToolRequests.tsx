@@ -23,7 +23,7 @@ export function AgentToolRequests({kind}:{kind:'skill'|'mcp'}){
    setFeedback('');
    const result=await action.perform<{status:string}>('/agent-tool-requests/decision',{request_id:r.request_id,approve});
    if(result.ok)setFeedback(result.data.status==='completed'?'Выполнено':result.data.status==='denied'?'Отклонено':'Не удалось выполнить запрос');
-   await Promise.all(['skills','mcp','mcp-status'].map(key=>clientQueries.invalidateQueries({queryKey:toolKey(key)})));
+   await Promise.all(['skills','skills-groups','mcp','mcp-status'].map(key=>clientQueries.invalidateQueries({queryKey:toolKey(key)})));
  }
  if(!toolWritable())return null;
  return <>{q.isError&&<p className="settings-feedback" data-error="true">Не удалось загрузить запросы оркестратора: {q.error.message} <button type="button" className="unload" onClick={()=>void q.refetch()}>Повторить</button></p>}{!q.isPending&&!q.isError&&!rows.length&&<p className="secondary">Нет ожидающих запросов оркестратора. После перезапуска Client отправь запрос заново из Codex.</p>}{rows.length>0&&<section className="skill-group"><div className="skill-group-heading"><h3>Запросы оркестратора</h3><span>{rows.length}</span></div>

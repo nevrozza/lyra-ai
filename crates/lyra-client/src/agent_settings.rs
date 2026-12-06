@@ -149,6 +149,7 @@ pub(super) fn routes()->Router<Arc<StateData>>{
         .route("/local/agents/code-mode",post(set_code_mode))
         .route("/local/agents/vision-model",post(set_vision_model))
         .route("/local/skills/enabled",post(enable))
+        .route("/local/skills/groups",get(skill_groups).post(change_skill_group))
         .route("/local/skills/remove",post(remove))
         .route("/local/skills/upload",post(upload).layer(DefaultBodyLimit::max(48*1024*1024)))
         .route("/local/skills/agents",get(agents).post(set_agents))
@@ -182,6 +183,12 @@ async fn upload(State(state):State<Arc<StateData>>,Json(files):Json<Vec<Uploaded
 }
 async fn enable(State(state):State<Arc<StateData>>,Json(input):Json<Enable>)->Result<Json<Skill>,Error>{
     tokio::task::spawn_blocking(move||state.agent_settings.skills.set_enabled(&input.name,input.enabled).map(Json)).await.map_err(failed)?
+}
+async fn skill_groups(State(state):State<Arc<StateData>>)->Result<Json<std::collections::BTreeMap<String,BTreeSet<String>>>,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.groups().map(Json).map_err(failed)).await.map_err(failed)?
+}
+async fn change_skill_group(State(state):State<Arc<StateData>>,Json(input):Json<skills::GroupAction>)->Result<Json<std::collections::BTreeMap<String,BTreeSet<String>>>,Error>{
+    tokio::task::spawn_blocking(move||state.agent_settings.skills.change_group(input).map(Json)).await.map_err(failed)?
 }
 async fn remove(State(state):State<Arc<StateData>>,Json(input):Json<Remove>)->Result<StatusCode,Error>{
     tokio::task::spawn_blocking(move||state.agent_settings.skills.remove(&input.name).map(|_|StatusCode::NO_CONTENT)).await.map_err(failed)?
