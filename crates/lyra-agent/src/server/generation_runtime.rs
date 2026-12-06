@@ -2,7 +2,7 @@
 //! graphs may enter here. Do not expose this as a raw graph RPC. The future
 //! chat-bound coordinator owns registration, artifact persistence and job IDs.
 use std::{sync::Arc, time::{Duration, Instant}};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
 use super::{App, inference_admission, providers::Provider};
@@ -108,6 +108,7 @@ fn execute_images(
     for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
         let image = client.download_image(&output)?;
+        if image.media_type != "image/png" { return Err("Registered workflow returned an unexpected media type".into()); }
         bytes = bytes.checked_add(image.bytes.len()).ok_or("Image batch too large")?;
         if bytes > MAX_OUTPUT_BYTES { return Err("Image batch exceeds staging limit".into()); }
         images.push(GeneratedImage { filename: output.filename().into(), media_type: image.media_type, bytes: image.bytes });
@@ -143,6 +144,7 @@ fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progres
             if client.health().is_ok() { break client; }
             std::thread::sleep(Duration::from_millis(400));
         };
+        super::generation_workflows::validate_inventory(&graph, &client.object_info()?)?;
         execute_images(&client, graph, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
@@ -164,10 +166,11 @@ fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progres
 /// The caller must retain the cancellation sender for the life of the job.
 /// No production submit route is wired until registered workflow and
 /// chat ownership checks are implemented.
-pub(super) fn spawn_approved_images(
-    app: Arc<App>, graph: Value, mut cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
+pub(super) fn spawn_registered_images(
+    app: Arc<App>, operation: String, revision: String, values: Map<String, Value>,
+    mut cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
 ) -> Result<tokio::task::JoinHandle<Result<Outcome, String>>, String> {
-    ComfyUi::validate_graph(&graph)?;
+    app.generation_workflows.prepare(&operation, &revision, &values)?;
     Ok(tokio::spawn(async move {
         progress.send_replace(Progress::Waiting);
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
@@ -176,6 +179,9 @@ pub(super) fn spawn_approved_images(
             _ = cancel.wait_for(|value| *value) => return Ok(Outcome::Cancelled),
         };
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
+        // Resolve again under admission: an owner may have replaced/removed
+        // the workflow while this job was waiting.
+        let graph = app.generation_workflows.prepare(&operation, &revision, &values)?;
         if !app.task.send_if_modified(|state| state.begin_generation()) {
             return Err("Compute is busy".into());
         }

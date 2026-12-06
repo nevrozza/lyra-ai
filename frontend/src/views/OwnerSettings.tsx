@@ -179,9 +179,50 @@ export function ComfyUiSettings(){
         {view.settings_error&&<p className="settings-feedback" data-error="true">{view.settings_error}</p>}
         {view.error&&<p className="settings-feedback" data-error="true">{view.error}</p>}
         <p className="secondary">Журнал: {view.log}</p>
-        <p className="secondary">Пока доступно управление процессом. Отправка заданий из Lyra ещё не подключена.</p>
+        <GenerationWorkflows running={view.status==='running'}/>
+        <p className="secondary">Отправка заданий из Client ещё не подключена.</p>
       </>}
       {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     </QueryState>
   </CollapsiblePanel>;
+}
+
+type GenerationOperation={id:string;revision:string;label:string;description?:string};
+type GenerationCatalog={schema_version:number;tabs:{id:string;label:string;operations:GenerationOperation[]}[]};
+function GenerationWorkflows({running}:{running:boolean}){
+  const query=useOwner<GenerationCatalog>('generation-workflows','/local/generation-workflows');
+  const action=useOwnerMutation('generation-workflows');
+  const [draft,setDraft]=useState('');
+  const [error,setError]=useState('');
+  const disabled=!ownerReady()||query.isError||query.isPending||action.pending;
+  const operations=query.data?.tabs.flatMap(tab=>tab.operations)??[];
+  async function register(){
+    setError('');
+    let workflow:unknown;
+    try{workflow=JSON.parse(draft);}catch{setError('Некорректный JSON.');return;}
+    const id=(workflow as {operation?:{id?:unknown}}|null)?.operation?.id;
+    if(typeof id!=='string'){setError('Укажи operation.id в описании workflow.');return;}
+    const existing=operations.find(op=>op.id===id);
+    if(!window.confirm((existing?'Заменить зарегистрированный workflow? ':'Зарегистрировать workflow? ')+'Граф и его custom nodes должны быть проверены владельцем.'))return;
+    const result=await action.perform('/local/generation-workflows',{action:'register',workflow,expected_revision:existing?.revision??null});
+    if(result.ok){setDraft('');await query.refetch();}
+  }
+  async function remove(op:GenerationOperation){
+    if(!window.confirm('Удалить workflow «'+op.label+'» из каталога?'))return;
+    setError('');
+    if((await action.perform('/local/generation-workflows',{action:'remove',id:op.id,revision:op.revision})).ok)await query.refetch();
+  }
+  return <details className="strata-disclosure"><summary><span>Workflow генерации</span><span className="secondary">{operations.length}</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+    <div className="react-editor-body">
+      <QueryState data={query.data} pending={query.isPending} error={query.error}>
+        {query.data?.tabs.map(tab=><section key={tab.id}><strong>{tab.label}</strong>{tab.operations.map(op=><div key={op.id} className="launcher-row"><div className="launcher-row-copy"><strong>{op.label}</strong><p className="secondary">{op.id} · {op.revision.slice(0,8)}</p>{op.description&&<p className="secondary">{op.description}</p>}</div><button type="button" className="unload" disabled={disabled} onClick={()=>void remove(op)}>Удалить</button></div>)}</section>)}
+        {query.data&&operations.length===0&&<p className="secondary">Нет зарегистрированных workflow.</p>}
+      </QueryState>
+      <label htmlFor="generation-workflow-json">Описание workflow (JSON)</label>
+      <textarea id="generation-workflow-json" rows={6} value={draft} maxLength={1024*1024} spellCheck={false} onChange={e=>setDraft(e.target.value)} placeholder="JSON: tab_id, tab_label, operation, graph, bindings"/>
+      <p className="secondary">{running?'Доступные ноды и параметры будут проверены по API ComfyUI.':'Запусти ComfyUI для проверки нод и моделей перед регистрацией.'}</p>
+      <button type="button" className="unload" disabled={disabled||!running||!draft.trim()} onClick={()=>void register()}>Зарегистрировать</button>
+      {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
+    </div>
+  </details>;
 }
