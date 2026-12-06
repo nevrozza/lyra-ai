@@ -33,6 +33,7 @@ pub struct Policy {
     additional_projects: Option<(PathBuf,Vec<(String,PathBuf,String)>)>,
     isolated_network:bool,
     internet:bool,
+    shared_caches:bool,
     lan:Option<std::net::SocketAddrV4>,
     publication:Option<Publication>,
     #[cfg(windows)]
@@ -162,6 +163,7 @@ impl Policy {
             additional_projects:None,
             isolated_network:false,
             internet:false,
+            shared_caches:false,
             lan:None,
             publication:None,
             #[cfg(windows)]
@@ -233,6 +235,11 @@ impl Policy {
     pub fn publish(mut self,publication:Publication)->io::Result<Self>{
         if self.internet||self.lan.is_some()||!publication_available()||!self.isolated_network||!publication_address_valid(publication.address)||publication.port<1024||self.requires_approval(){return Err(denied("Invalid or unavailable terminal port publication"))}
         self.publication=Some(publication);Ok(self)
+    }
+    /// Owner-only opt-in for writable, existing dependency caches.
+    pub fn with_shared_caches(mut self)->io::Result<Self>{
+        if !self.project_writable()||self.requires_approval(){return Err(denied("Shared caches require writable project permission"))}
+        self.shared_caches=true;Ok(self)
     }
     pub fn project_writable(&self)->bool{self.project.is_some()}
     pub fn writable(&self) -> bool { self.project_writable()||!self.roots.is_empty() }
@@ -415,7 +422,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     policy.check_project(&workspace)?;
     let roots = policy.resolve(&workspace)?;
     let project_paths=std::iter::once(workspace.as_path()).chain(extra.iter().map(|(_,root,_)|root.as_path())).collect::<Vec<_>>();
-    let environment=crate::terminal_environment::capture(data,&project_paths);
+    let environment=crate::terminal_environment::capture(data,&project_paths,policy.shared_caches);
     #[cfg(windows)]
     let start_gate = policy.windows.is_none();
     #[cfg(not(windows))]
@@ -711,6 +718,9 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     for index in 0..environment.read.len(){
         profile.push_str(&format!("\n(allow file-read* file-map-executable (subpath (param \"TOOL_{index}\")))\n"));
     }
+    for index in 0..environment.write.len(){
+        profile.push_str(&format!("\n(allow file-read* file-map-executable file-write* (subpath (param \"CACHE_{index}\")))\n(deny file-write-unlink (literal (param \"CACHE_{index}\")))\n"));
+    }
     profile.push_str("\n(deny file-link)\n");
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(profile)
@@ -727,6 +737,9 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     }
     for (index,root) in environment.read.iter().enumerate(){
         command.arg("-D").arg(parameter(&format!("TOOL_{index}"),root)?);
+    }
+    for (index,root) in environment.write.iter().enumerate(){
+        command.arg("-D").arg(parameter(&format!("CACHE_{index}"),root)?);
     }
     // Apply host environment only after Seatbelt is active, never to the
     // trusted launcher itself. Preserve command-local proxy and temp values.
@@ -793,6 +806,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
         command.arg("--bind").arg(root).arg(root);
     }
     for root in &environment.read{command.arg("--ro-bind").arg(root).arg(root);}
+    for root in &environment.write{command.arg("--bind").arg(root).arg(root);}
     command.arg("--bind").arg(scratch).arg("/scratch")
         // The synthetic namespace root is initially a writable tmpfs.
         // Freeze it after all mounts exist; this is non-recursive and
