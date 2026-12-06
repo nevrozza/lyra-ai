@@ -6,7 +6,7 @@ import {ClientConnection} from './Connection';
 import {ClientApprovals} from './Projects';
 import {ClientWorkspace} from './Workspace';
 import {ClientOrchestrator} from './Orchestrator';
-import {ClientWorkspaceAccess,ClientMcp,ClientPiRuntime,ClientCodeMode} from './Resources';
+import {ClientWorkspaceAccess,ClientMcp,ClientPiRuntime,ClientCodeMode,ClientVisionModels} from './Resources';
 import {ClientLauncher} from './Launcher';
 import {nodeSummary} from './node-summary';
 import {projectQueueAttention} from './project-queue';
@@ -63,7 +63,7 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
     {keep('orchestrator')&&<Activity mode={view==='orchestrator'?'visible':'hidden'}><ClientOrchestrator status={status} visible={view==='orchestrator'} onProjects={()=>navigate('projects')} onNodes={()=>navigate('connection')}/></Activity>}
     {keep('connection')&&<Activity mode={view==='connection'?'visible':'hidden'}><ClientConnection status={status} openViewer={openViewer}/></Activity>}
     <ClientApprovals status={status} visible={!workspaceVisible&&(approvals>0||Boolean(status?.approvals.some(a=>a.running)))}/>
-    {view==='agents'&&<><ClientCodeMode status={status}/><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы{skillRequests>0&&' · '+skillRequests}</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP{mcpRequests>0&&' · '+mcpRequests}</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
+    {view==='agents'&&<><ClientCodeMode status={status}/><ClientVisionModels status={status}/><nav className="client-subnav" aria-label="Разделы агентов"><button type="button" className="unload" aria-pressed={agentView==='skills'} onClick={()=>setAgentView('skills')}>Скиллы{skillRequests>0&&' · '+skillRequests}</button><button type="button" className="unload" aria-pressed={agentView==='mcp'} onClick={()=>setAgentView('mcp')}>MCP{mcpRequests>0&&' · '+mcpRequests}</button></nav><Activity mode={agentView==='skills'?'visible':'hidden'}><Skills/></Activity><Activity mode={agentView==='mcp'?'visible':'hidden'}><McpServers/></Activity></>}
     {keep('system')&&<Activity mode={view==='system'?'visible':'hidden'}><ClientMcp status={status}/><ClientWorkspaceAccess status={status}/><ClientPiRuntime status={status}/><ClientLauncher status={status}/></Activity>}
    </div>
   </div>
