@@ -23,6 +23,13 @@ jobs:
       - run: rustup update stable --no-self-update
       - name: Compile isolated pinned SDK probe
         run: cargo +stable build --manifest-path tools/mxc-probe/Cargo.toml
+      - name: Upload standalone diagnostic for local Windows verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyra-mxc-probe-windows-x64
+          path: tools/mxc-probe/target/debug/lyra-mxc-probe.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Exercise native PSEC (never an ACL fallback)
         shell: pwsh
         env:
