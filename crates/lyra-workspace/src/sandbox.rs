@@ -33,6 +33,7 @@ pub struct Policy {
     additional_projects: Option<(PathBuf,Vec<(String,PathBuf,String)>)>,
     isolated_network:bool,
     internet:bool,
+    host_network:bool,
     lan:Option<std::net::SocketAddrV4>,
     publication:Option<Publication>,
     #[cfg(windows)]
@@ -116,6 +117,15 @@ pub fn internet_available()->bool{
     #[cfg(not(any(target_os="macos",windows)))]
     {linux_internet_available()}
 }
+/// Full host IP networking is an independent, explicitly owner-granted
+/// permission. Filesystem confinement and process lifetime remain unchanged.
+pub fn host_network_available()->bool{
+    #[cfg(windows)]
+    {crate::mxc::host_network_available()}
+    #[cfg(not(windows))]
+    {backend().is_ok()}
+}
+
 pub fn lan_available()->bool{cfg!(any(target_os="linux",target_os="macos"))&&internet_available()}
 #[cfg(not(any(target_os="macos",windows)))]
 fn linux_internet_available()->bool{
@@ -162,6 +172,7 @@ impl Policy {
             additional_projects:None,
             isolated_network:false,
             internet:false,
+            host_network:false,
             lan:None,
             publication:None,
             #[cfg(windows)]
@@ -219,19 +230,26 @@ impl Policy {
 
     /// Only a private Linux namespace is supported; never share host networking.
     pub fn isolated_network(mut self)->io::Result<Self>{
-        if !isolated_network_available()||self.requires_approval()||!self.roots.is_empty(){return Err(denied("Isolated terminal networking unavailable"))}
+        if self.host_network||!isolated_network_available()||self.requires_approval()||!self.roots.is_empty(){return Err(denied("Isolated terminal networking unavailable"))}
         self.isolated_network=true;Ok(self)
     }
+    pub fn host_network(mut self)->io::Result<Self>{
+        if !host_network_available()||self.requires_approval()||!self.roots.is_empty()
+            ||self.isolated_network||self.internet||self.lan.is_some()||self.publication.is_some(){
+            return Err(denied("Full native network access unavailable or incompatible policy"));
+        }
+        self.host_network=true;Ok(self)
+    }
     pub fn internet(mut self)->io::Result<Self>{
-        if !internet_available()||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native internet unavailable"))}
+        if self.host_network||!internet_available()||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native internet unavailable"))}
         self.internet=true;Ok(self)
     }
     pub fn lan(mut self,endpoint:std::net::SocketAddrV4)->io::Result<Self>{
-        if !lan_available()||!lan_endpoint_valid(endpoint)||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native LAN unavailable or invalid endpoint"))}
+        if self.host_network||!lan_available()||!lan_endpoint_valid(endpoint)||self.requires_approval()||!self.roots.is_empty()||self.publication.is_some(){return Err(denied("Filtered native LAN unavailable or invalid endpoint"))}
         self.lan=Some(endpoint);Ok(self)
     }
     pub fn publish(mut self,publication:Publication)->io::Result<Self>{
-        if self.internet||self.lan.is_some()||!publication_available()||!self.isolated_network||!publication_address_valid(publication.address)||publication.port<1024||self.requires_approval(){return Err(denied("Invalid or unavailable terminal port publication"))}
+        if self.host_network||self.internet||self.lan.is_some()||!publication_available()||!self.isolated_network||!publication_address_valid(publication.address)||publication.port<1024||self.requires_approval(){return Err(denied("Invalid or unavailable terminal port publication"))}
         self.publication=Some(publication);Ok(self)
     }
     pub fn project_writable(&self)->bool{self.project.is_some()}
@@ -452,7 +470,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     #[cfg(all(not(windows),not(target_os="macos")))]
     let proxy_port=None;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan,proxy_port,socket_dir,&environment)?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.host_network,policy.lan,proxy_port,socket_dir,&environment)?;
     #[cfg(any(target_os="linux",target_os="macos"))]
     let bridge=policy.publication.map(|p|crate::terminal_port::Bridge::start(&scratch_path,p.address)).transpose()?;
     command.current_dir(&workspace).env_clear()
@@ -522,7 +540,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     }
     #[cfg(windows)]
     if start_gate {
-        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable(), policy.internet, &environment)?;
+        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable(), policy.internet, policy.host_network, &environment)?;
     }
     #[cfg(unix)]
     command.process_group(0);
@@ -593,7 +611,7 @@ denied(('127.0.0.1',int(os.environ['LYRA_PROBE_TCP_PORT'])),socket.AF_INET)
 "#;
             fs::write(scratch_path.join("probe.py"),fixture)?;
             let script=r#""$LYRA_PROBE_PYTHON" -I -S "$HOME/probe.py""#;
-            let mut command=platform_command(&scratch_path,&scratch_path,script,&[],&[],false,true,None,false,None,None,Some(local.path()),&crate::terminal_environment::Environment::default())?.into_std();
+            let mut command=platform_command(&scratch_path,&scratch_path,script,&[],&[],false,true,None,false,false,None,None,Some(local.path()),&crate::terminal_environment::Environment::default())?.into_std();
             command.current_dir(&scratch_path).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("HOME",&scratch_path).env("TMPDIR",&scratch_path)
                 .env("LYRA_PROBE_PYTHON",macos_python()?)
@@ -607,7 +625,7 @@ denied(('127.0.0.1',int(os.environ['LYRA_PROBE_TCP_PORT'])),socket.AF_INET)
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, proxy_port:Option<u16>, socket_dir:Option<&Path>, environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, host_network:bool, lan:Option<std::net::SocketAddrV4>, proxy_port:Option<u16>, socket_dir:Option<&Path>, environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
     if isolated_network!=socket_dir.is_some()||publication.is_some()&&(!isolated_network||internet||lan.is_some())||(internet||lan.is_some())!=proxy_port.is_some(){return Err(denied("Unsupported macOS terminal network mode"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
@@ -686,6 +704,24 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
             profile.push_str(&format!("\n(allow file-write* (subpath (param \"PROJECT_{index}\")))\n(deny file-write-unlink (literal (param \"PROJECT_{index}\")))\n"));
         }
     }
+    if host_network{
+        // Native TCP/UDP networking, without a proxy or port relay. Restrict
+        // socket families and keep the unrelated filesystem/IPC rules.
+        profile.push_str(r#"
+(allow system-socket (socket-domain AF_INET) (socket-domain AF_INET6))
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+(allow network-outbound (remote ip "*:*"))
+(allow mach-lookup
+    (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+    (global-name "com.apple.SystemConfiguration.configd")
+    (global-name "com.apple.networkd")
+    (global-name "com.apple.trustd.agent")
+    (global-name "com.apple.TrustEvaluationAgent"))
+(allow file-read* (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+    (literal "/private/etc/ssl/cert.pem") (literal "/private/etc/ssl/openssl.cnf"))
+"#);
+    }
     if socket_dir.is_some(){
         // Never grant IP bind/localhost access. Only command-private Unix
         // sockets are reachable. The directory itself cannot be removed.
@@ -747,7 +783,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, _proxy_port:Option<u16>, _socket_dir:Option<&Path>, environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, host_network:bool, lan:Option<std::net::SocketAddrV4>, _proxy_port:Option<u16>, _socket_dir:Option<&Path>, environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with the exact authorized project at its real host path.
     // A private PID namespace contains descendants, and a private network
@@ -773,7 +809,15 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
             command.arg("--ro-bind").arg(resolver).arg("/etc/resolv.conf");
         }
     }
-    add_seccomp_policy(&mut command, true,isolated_network||routed)?;
+    if host_network{
+        // Same host IP namespace as an ordinary shell. Retain every other
+        // namespace, seccomp, capability drop and filesystem mount rule.
+        command.arg("--share-net");
+        for path in ["/etc/resolv.conf","/etc/hosts","/etc/gai.conf"]{
+            if Path::new(path).is_file(){command.args(["--ro-bind",path,path]);}
+        }
+    }
+    add_seccomp_policy(&mut command, true,isolated_network||routed||host_network)?;
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         if Path::new(path).exists() {
             command.args(["--ro-bind", path, path]);
@@ -928,7 +972,7 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool,isolated_network:bool
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:&[(String,PathBuf,String)], _:bool, _:bool, _:Option<Publication>, _:bool, _:Option<std::net::SocketAddrV4>, _:Option<u16>, _ :Option<&Path>, _environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:&[(String,PathBuf,String)], _:bool, _:bool, _:Option<Publication>, _:bool, _:bool, _:Option<std::net::SocketAddrV4>, _:Option<u16>, _ :Option<&Path>, _environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
 

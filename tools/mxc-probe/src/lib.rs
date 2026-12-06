@@ -30,6 +30,8 @@ pub struct LaunchSpec {
     #[serde(default)]
     pub internet: bool,
     #[serde(default)]
+    pub host_network: bool,
+    #[serde(default)]
     pub environment: Vec<(String,String)>,
     #[serde(default)]
     pub read_roots: Vec<PathBuf>,
@@ -144,7 +146,17 @@ pub fn internet_available() -> Result<bool> {
     Ok(probe.probes.base_container_api_present && probe.error.is_none())
 }
 
+pub fn host_network_available()->Result<bool>{
+    if !native_available()?{return Ok(false)}
+    let mut request=ContainerRequest::new("cmd.exe /d /c exit 0");
+    request.containment=Containment::ProcessContainer(ProcessContainerConfig::default());
+    request.network=Some(network::host_network());
+    let probe=v1::probe(Some(&request))?;
+    Ok(probe.probes.base_container_api_present&&probe.error.is_none())
+}
+
 pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
+    if spec.host_network&&spec.internet{return Err("Conflicting MXC network modes".into())}
     if spec.script.trim().is_empty() || spec.script.len() > 4000 || spec.script.contains('\0') {
         return Err("Invalid MXC command".into());
     }
@@ -159,6 +171,7 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
     );
     let mut request=build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
         spec.writable, spec.timeout_ms, spec.internet)?;
+    if spec.host_network{request.network=Some(network::host_network());}
     let fs=request.filesystem.as_mut().ok_or("Missing filesystem policy")?;
     let env=request.environment.as_mut().ok_or("Missing workload environment")?;
     if spec.read_roots.len()>128 || spec.write_roots.len()>16 || spec.environment.len()>128 || spec.private_roots.len()>8{
@@ -221,7 +234,7 @@ mod environment_tests{
         for p in [&scratch,&project,&tools]{std::fs::create_dir_all(p).unwrap();}
         let mut spec=LaunchSpec{
             roots:vec![project.clone()],scratch:scratch.clone(),script:"exit 0".into(),
-            writable:true,timeout_ms:2000,internet:false,
+            writable:true,timeout_ms:2000,internet:false,host_network:false,
             environment:vec![("PATH".into(),path_string(&tools).unwrap()),("HOME".into(),path_string(t.path()).unwrap()),
                 ("LYRA_CLIENT_TOKEN".into(),"hidden".into()),("TEMP".into(),"bad".into())],
             read_roots:vec![tools.clone()],write_roots:vec![],private_roots:vec![data.clone()],

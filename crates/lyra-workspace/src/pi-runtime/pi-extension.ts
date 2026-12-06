@@ -76,10 +76,6 @@ export default async function (pi) {
     const clientSkills = remote && !textOnly && process.env.LYRA_PI_CLIENT_SKILLS === "1";
     const nativeChecks = remote && process.env.LYRA_PI_NATIVE_CHECKS === "1";
     const review = process.env.LYRA_PI_REVIEW === "1" && !textOnly;
-    const isolatedNetwork = nativeChecks && !review && process.env.LYRA_PI_TERMINAL_ISOLATED_NETWORK === "1";
-    const terminalPublication = isolatedNetwork && process.env.LYRA_PI_TERMINAL_PUBLICATION === "1";
-    const terminalLan = nativeChecks && !review && process.env.LYRA_PI_TERMINAL_LAN === "1";
-    const terminalInternet = nativeChecks && !review && process.env.LYRA_PI_TERMINAL_INTERNET === "1";
     const terminalMaxSecs = nativeChecks && !review && process.env.LYRA_PI_TERMINAL_LONG === "1" ? 3600 : 300;
     const clientMcp = remote && !textOnly && !review && process.env.LYRA_PI_CLIENT_MCP === "1";
     const nativeBuilds = nativeChecks && !review && process.env.LYRA_PI_NATIVE_BUILDS === "1";
@@ -272,8 +268,8 @@ export default async function (pi) {
         });
     }
     const terminalTools = nativeChecks && !textOnly ? [
-        ["terminal_exec", "Start one sandboxed native command with access to all owner-approved project roots. Project writes and deletes are available only when allowed by the owner; Review and locked projects are read-only. Returns session id after approval. Default timeout is 300 seconds; longer deadlines are available only with the project owner grant. All commands are stopped at task end; no detached services. No host network or unrestricted fallback. If internet is advertised, internet=true requests filtered public network access for this command (macOS: proxy-aware CONNECT clients only) and requires owner approval; otherwise downloads are offline. If lan is advertised, lan=true requests the exact owner-configured private IPv4 TCP endpoint (macOS: authenticated CONNECT to numeric IP only); never selects an arbitrary destination. If isolated_network is advertised, true enables Linux private loopback or macOS command-private Unix sockets in LYRA_LOCAL_SOCKET_DIR. If publish_port is advertised, requesting a single port together with isolated_network=true allows an inbound bridge only after explicit owner approval; on macOS bind the application to LYRA_LOCAL_SOCKET, not a TCP port. Optional stdin requires an explicit grant. Do not replay denied or uncertain commands.",
-            Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:terminalMaxSecs})),...(isolatedNetwork?{isolated_network:Type.Optional(Type.Boolean())}:{}),...(terminalPublication?{publish_port:Type.Optional(Type.Integer({minimum:1024,maximum:65535}))}:{}),...(terminalInternet?{internet:Type.Optional(Type.Boolean())}:{}),...(terminalLan?{lan:Type.Optional(Type.Boolean())}:{})})],
+        ["terminal_exec", "Start one native sandboxed shell command in the owner-approved project roots. Project mutation and full IP networking follow the project settings; Review is read-only and offline. Enabled networking includes internet, LAN, localhost and direct server binding. No extra network arguments, proxy or port relay. Returns a session id; all commands stop at task end. Optional stdin requires a grant. Do not replay denied or uncertain commands.",
+            Type.Object({command:Type.String({minLength:1,maxLength:4000}),stdin:Type.Optional(Type.Boolean()),timeout_secs:Type.Optional(Type.Integer({minimum:1,maximum:terminalMaxSecs}))})],
         ["terminal_poll", "Get terminal status, exit code and available log byte counts. Use wait_ms=30000 for slow commands. Returns early on exit or cancellation; avoid busy polling.",
             Type.Object({id:Type.Integer({minimum:1}),wait_ms:Type.Optional(Type.Integer({minimum:0,maximum:30000}))})],
         ["terminal_read", "Read a bounded terminal log page; use next_offset for more. Prefer relevant output only.",

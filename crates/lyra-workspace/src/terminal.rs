@@ -1341,3 +1341,116 @@ exit 0
         assert!(runtime.list().unwrap().is_empty());
     }
 }
+
+
+#[cfg(all(test,any(target_os="linux",target_os="macos",windows)))]
+mod manual_network_tests{
+    use super::*;
+    use std::{io::Read,net::{TcpListener,TcpStream}};
+
+    // Real owner-authorized native networking, not a proxy or port relay.
+    // The test is deliberately outside the automated native_terminal_ filter.
+    #[tokio::test]
+    #[ignore = "manual: requires a working native sandbox and host networking"]
+    async fn manual_native_host_network(){
+        let data=tempfile::tempdir().unwrap();
+        let project=tempfile::tempdir().unwrap();
+        let root=project.path().canonicalize().unwrap();
+        let mut runtime=Runtime::new(data.path(),&root).unwrap();
+        let host=TcpListener::bind("127.0.0.1:0").unwrap();
+        host.set_nonblocking(true).unwrap();
+        let port=host.local_addr().unwrap().port();
+        let policy=sandbox::Policy::default().host_network().expect("native host network unavailable");
+        #[cfg(unix)]
+        let script=format!(r#"python3 -c 'import socket
+with socket.create_connection(("127.0.0.1",{}),3) as c:
+    c.sendall(b"outbound")
+with socket.socket() as s:
+    s.bind(("127.0.0.1",0))
+    s.listen(1)
+    s.settimeout(15)
+    print("LISTEN:"+str(s.getsockname()[1]),flush=True)
+    c,_=s.accept()
+    with c:
+        c.sendall(b"inbound")'"#,port);
+        #[cfg(windows)]
+        let script=format!(r#"
+$ErrorActionPreference='Stop'
+$c=New-Object Net.Sockets.TcpClient
+$c.Connect('127.0.0.1',{})
+$b=[Text.Encoding]::ASCII.GetBytes('outbound')
+$c.GetStream().Write($b,0,$b.Length)
+$c.Dispose()
+$s=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$s.Start()
+try {{
+    [Console]::WriteLine('LISTEN:'+ $s.LocalEndpoint.Port)
+    $peer=$s.AcceptTcpClient()
+    try {{
+        $b=[Text.Encoding]::ASCII.GetBytes('inbound')
+        $peer.GetStream().Write($b,0,$b.Length)
+    }} finally {{$peer.Dispose()}}
+}} finally {{$s.Stop()}}
+exit 0
+"#,port);
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(40),false).unwrap().id;
+        let inside=tokio::time::timeout(Duration::from_secs(20),async{
+            loop{
+                let out=runtime.read(id,Stream::Stdout,0,4096).await.unwrap();
+                if let Some(port)=out.text.lines().find_map(|line|line.strip_prefix("LISTEN:").and_then(|p|p.trim().parse::<u16>().ok())){
+                    return port
+                }
+                let s=runtime.poll(id).unwrap();
+                assert_eq!(s.status,Status::Running,"early exit: {s:?}; {:?}",runtime.read(id,Stream::Stderr,0,4096).await.unwrap());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("no native listener");
+        let (mut client,_)=host.accept().expect("sandbox did not reach the original host listener");
+        client.set_nonblocking(false).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut outbound=[0u8;8];
+        client.read_exact(&mut outbound).unwrap();
+        assert_eq!(&outbound,b"outbound");
+        let mut connection=TcpStream::connect_timeout(&([127,0,0,1],inside).into(),Duration::from_secs(3)).expect("host could not reach the sandbox listener");
+        connection.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut inbound=[0u8;7];
+        connection.read_exact(&mut inbound).unwrap();
+        assert_eq!(&inbound,b"inbound");
+        let settled=tokio::time::timeout(Duration::from_secs(10),async{
+            loop{
+                let s=runtime.poll(id).unwrap();
+                if s.status!=Status::Running{return s}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(settled.exit_code,Some(0),"{settled:?}");
+        // No user-selected network permission: the same host listener must
+        // remain inaccessible. This is a separate actual native launch.
+        #[cfg(unix)]
+        let offline=format!(r#"python3 -c 'import socket,sys
+try:
+    c=socket.create_connection(("127.0.0.1",{}),2)
+except OSError:
+    sys.exit(0)
+else:
+    c.close()
+    sys.exit(9)'"#,port);
+        #[cfg(windows)]
+        let offline=format!(r#"
+$c=New-Object Net.Sockets.TcpClient
+try {{ $c.Connect('127.0.0.1',{}); exit 9 }}
+catch {{ if ($_.Exception.GetBaseException() -is [Net.Sockets.SocketException]) {{exit 0}}; throw }}
+finally {{ $c.Dispose() }}
+"#,port);
+        let id=runtime.start_native(&offline,&sandbox::Policy::default(),Duration::from_secs(15),false).unwrap().id;
+        let settled=tokio::time::timeout(Duration::from_secs(20),async{
+            loop{
+                let s=runtime.poll(id).unwrap();
+                if s.status!=Status::Running{return s}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(settled.exit_code,Some(0),"{settled:?}");
+        assert!(host.accept().is_err_and(|e|e.kind()==io::ErrorKind::WouldBlock));
+    }
+}

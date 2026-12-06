@@ -52,8 +52,11 @@ struct Entry {
     terminal_isolated_network:bool,
     #[serde(default)]
     terminal_publish_address:Option<std::net::Ipv4Addr>,
+    // Legacy filtered internet is deliberately not a full network grant.
     #[serde(default)]
     terminal_internet:bool,
+    #[serde(default)]
+    terminal_network:bool,
     #[serde(default)]
     terminal_lan:Option<std::net::SocketAddrV4>,
     #[serde(default="file_permission_default")]
@@ -87,7 +90,8 @@ impl Entry {
     fn roots(&self)->impl Iterator<Item=&Path>{std::iter::once(self.root.as_path()).chain(self.additional_roots.iter().map(|r|r.root.as_path()))}
     fn permissions(&self)->Permissions {
         let terminal=if self.native_checks { self.terminal_mode.unwrap_or(TerminalMode::AskUser) } else { TerminalMode::Disabled };
-        Permissions{terminal,file_write:self.file_write,file_delete:self.file_write&&self.file_delete,terminal_root_approved:self.terminal_root_approved,terminal_long_commands:self.terminal_long_commands,terminal_isolated_network:self.terminal_isolated_network,terminal_publish_address:self.terminal_publish_address,terminal_internet:self.terminal_internet,terminal_lan:self.terminal_lan}
+        let mutate=self.file_write&&self.file_delete;
+        Permissions{terminal,file_mutation:mutate,terminal_root_approved:self.terminal_root_approved,terminal_long_commands:self.terminal_long_commands,terminal_network:self.terminal_network}
     }
 }
 
@@ -267,7 +271,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_network:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
             Ok(id)
         }
     }
@@ -285,7 +289,7 @@ impl Registry {
             "id": entry.id, "name": entry.name, "root": entry.root,
             "imported_preferences":entry.imported_preferences,
             "additional_roots":entry.additional_roots.iter().map(|r|json!({"id":r.id,"root":r.root})).collect::<Vec<_>>(),
-            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":entry.terminal_isolated_network,"terminal_publish_address":entry.terminal_publish_address,"terminal_internet":entry.terminal_internet,"terminal_lan":entry.terminal_lan,"file_write":entry.permissions().file_write,"file_delete":entry.permissions().file_delete, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":false,"terminal_publish_address":null,"terminal_internet":false,"terminal_network":entry.terminal_network,"terminal_lan":null,"file_mutation":entry.permissions().file_mutation,"file_write":entry.permissions().file_mutation,"file_delete":entry.permissions().file_mutation, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -331,6 +335,8 @@ pub(super) struct PortablePreferences {
     terminal_isolated_network:bool,
     terminal_publish_address:Option<std::net::Ipv4Addr>,
     terminal_internet:bool,
+    #[serde(default)]
+    terminal_network:bool,
     terminal_lan:Option<std::net::SocketAddrV4>,
     nodes:Vec<PortableNodePreference>,
 }
@@ -349,9 +355,9 @@ impl PortablePreferences {
         let permissions=entry.permissions();
         let ids:BTreeSet<_>=entry.node_duties.keys().chain(entry.worker_nodes.iter()).chain(entry.api_grants.iter()).collect();
         Self{
-            terminal_mode:permissions.terminal,file_write:permissions.file_write,file_delete:permissions.file_delete,
-            terminal_long_commands:permissions.terminal_long_commands,terminal_isolated_network:permissions.terminal_isolated_network,
-            terminal_publish_address:permissions.terminal_publish_address,terminal_internet:permissions.terminal_internet,terminal_lan:permissions.terminal_lan,
+            terminal_mode:permissions.terminal,file_write:permissions.file_mutation,file_delete:permissions.file_mutation,
+            terminal_long_commands:permissions.terminal_long_commands,terminal_isolated_network:false,
+            terminal_publish_address:None,terminal_internet:false,terminal_network:permissions.terminal_network,terminal_lan:None,
             nodes:ids.into_iter().map(|id|PortableNodePreference{
                 source_id:id.clone(),name:None,duties:entry.node_duties.get(id).cloned().unwrap_or_default(),
                 granted:entry.worker_nodes.contains(id)||entry.api_grants.contains(id),
@@ -666,7 +672,7 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_write:Option<bool>,file_delete:Option<bool>,confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_isolated_network:Option<bool>,terminal_publish_address:Option<String>,terminal_internet:Option<bool>,terminal_lan:Option<String>,additional_roots:Option<Vec<PathBuf>>)->io::Result<()>{
+    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_mutation:Option<bool>,confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_network:Option<bool>,additional_roots:Option<Vec<PathBuf>>)->io::Result<()>{
         let name=name.trim();
         if name.is_empty()||name.chars().count()>120||name.chars().any(char::is_control){return Err(invalid("Invalid project name"))}
         let mut local=self.local.lock().expect("local projects");
@@ -675,33 +681,17 @@ impl Live {
         let previous=entry.permissions();
         let mode=terminal_mode.unwrap_or(if native_checks { if entry.native_checks { previous.terminal } else { TerminalMode::AskUser } } else { TerminalMode::Disabled });
         if native_checks!=mode.available(){return Err(invalid("Requested terminal mode is not available"))}
-        let write=file_write.unwrap_or(entry.file_write);
-        let delete=write&&file_delete.unwrap_or(entry.file_delete);
-        let root_approved=entry.terminal_root_approved||confirm_terminal_root&&native_checks&&write&&delete;
+        let write=file_mutation.unwrap_or(entry.file_write&&entry.file_delete);
+        let delete=write;
+        let root_approved=entry.terminal_root_approved||confirm_terminal_root&&native_checks&&write;
         let long_commands=terminal_long_commands.unwrap_or(entry.terminal_long_commands);
-        let isolated_network=terminal_isolated_network.unwrap_or(entry.terminal_isolated_network);
-        if isolated_network&&!entry.terminal_isolated_network&&!lyra_workspace::sandbox::isolated_network_available(){return Err(invalid("Isolated terminal networking unavailable on this device"))}
-        let publish_address=match terminal_publish_address.as_deref(){
-            None=>entry.terminal_publish_address,
-            Some("")=>None,
-            Some(text)=>Some(text.parse::<std::net::Ipv4Addr>().map_err(|_|invalid("Expected an IPv4 address of this Client"))?),
-        };
-        if let Some(address)=publish_address{
-            if !lyra_workspace::sandbox::publication_address_valid(address){return Err(invalid("Use localhost or a private IPv4 address, not a wildcard or public address"))}
-            if publish_address!=entry.terminal_publish_address&&!lyra_workspace::sandbox::publication_available(){return Err(invalid("Terminal port publication unavailable on this device"))}
+        let internet=terminal_network.unwrap_or(entry.terminal_network);
+        if internet&&!entry.terminal_network&&!lyra_workspace::sandbox::host_network_available(){
+            return Err(invalid("Full native network access unavailable on this device"))
         }
-        let publish_address=if isolated_network{publish_address}else{None};
-        let internet=terminal_internet.unwrap_or(entry.terminal_internet);
-        if internet&&!entry.terminal_internet&&!lyra_workspace::sandbox::internet_available(){return Err(invalid("Filtered terminal internet unavailable on this device"))}
-        let lan=match terminal_lan.as_deref(){
-            None=>entry.terminal_lan,
-            Some("")=>None,
-            Some(text)=>Some(text.parse::<std::net::SocketAddrV4>().map_err(|_|invalid("Expected private IPv4:TCP port"))?),
-        };
-        if let Some(endpoint)=lan{
-            if !lyra_workspace::sandbox::lan_endpoint_valid(endpoint){return Err(invalid("Invalid private LAN endpoint"))}
-            if lan!=entry.terminal_lan&&!lyra_workspace::sandbox::lan_available(){return Err(invalid("Filtered LAN unavailable on this device"))}
-        }
+        let isolated_network=false;
+        let publish_address=None;
+        let lan=None;
         // Never recapture an existing path under a new identity. Only
         // explicitly owner-added paths get new stable opaque root IDs.
         let roots=match additional_roots{
@@ -724,9 +714,9 @@ impl Live {
                 roots
             }
         };
-        if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_write:write,file_delete:delete,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_isolated_network:isolated_network,terminal_publish_address:publish_address,terminal_internet:internet,terminal_lan:lan}){return Ok(())}
+        if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_mutation:write,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_network:internet}){return Ok(())}
         self.check_approved(id)?;
-        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_isolated_network=isolated_network;entry.terminal_publish_address=publish_address;entry.terminal_internet=internet;entry.terminal_lan=lan;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
+        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_isolated_network=isolated_network;entry.terminal_publish_address=publish_address;entry.terminal_internet=false;entry.terminal_network=internet;entry.terminal_lan=lan;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
         let project=Registry::approve(entry)?;
         next.validate()?;
         // Compare with the original pinned root, not merely a path.
@@ -1112,6 +1102,21 @@ mod hub_policy_tests {
         let local=reopened.local.lock().unwrap();
         assert!(local.registry.entries.iter().find(|e|e.id==id).unwrap().imported_preferences.is_none());
     }
+    #[test]
+    fn old_network_and_split_file_permissions_do_not_expand_implicitly(){
+        let mut entry:Entry=serde_json::from_value(json!({
+            "id":"a".repeat(32),"name":"A","root":"/project","identity":"test","enabled":true,"native_checks":true,
+            "terminal_internet":true,"terminal_isolated_network":true,"terminal_lan":"192.168.1.10:80",
+            "file_write":true,"file_delete":false
+        })).unwrap();
+        let p=entry.permissions();
+        assert!(!p.terminal_network);
+        assert!(!p.file_mutation);
+        entry.file_delete=true;
+        entry.terminal_network=true;
+        let p=entry.permissions();
+        assert!(p.file_mutation&&p.terminal_network);
+    }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();
         let base=d.path().canonicalize().unwrap();
@@ -1135,10 +1140,10 @@ mod hub_policy_tests {
     }
     #[test]fn legacy_projects_keep_existing_permissions(){
         let mut e:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":true})).unwrap();
-        assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_write:true,file_delete:true,terminal_root_approved:false,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None});
+        assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_mutation:true,terminal_root_approved:false,terminal_long_commands:false,terminal_network:false});
         assert!(!e.permissions().terminal_writable(false));
         e.native_checks=false;assert_eq!(e.permissions().terminal,TerminalMode::Disabled);
-        e.file_write=false;assert!(!e.permissions().file_delete);
+        e.file_write=false;assert!(!e.permissions().file_mutation);
     }
     #[test]
     fn new_project_defaults_are_explicit_node_snapshots(){
