@@ -930,6 +930,7 @@ enum PipelineAction{
     GenerationVersion{project_id:String,chat_id:String,run_id:String,step:String,version:usize},
     Create{project_id:String,chat_id:String,run_id:String,plan:lyra_protocol::generation_pipeline::Plan,sources:std::collections::BTreeMap<String,String>},
     Advance{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
+    CloudAdvance{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     Decide{project_id:String,chat_id:String,run_id:String,revision:usize,decision:super::generation_jobs::PipelineDecision},
     DecisionBegin{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     DecisionSubmit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,attempt:u32,decision:super::generation_jobs::GateDecision},
@@ -1002,9 +1003,20 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             let anchor=view["turns"].as_array().into_iter().flatten().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0);
             state.generation_jobs.pipeline_create(Scope{project_id,chat_id,job_id:run_id},plan,sources,anchor,actor).map_err(failed)
         }
+        PipelineAction::CloudAdvance{project_id,chat_id,run_id,revision,step}=>{
+            if actor!=Actor::Manual{return Err(failed("Cloud image generation requires explicit owner launch"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(failed)?;
+            let scope=Scope{project_id,chat_id,job_id:run_id};
+            pipeline_chat(state,&scope.project_id,&scope.chat_id)?;
+            let (_,node)=state.generation_jobs.pipeline_source(&scope,revision,&step,actor).map_err(failed)?;
+            let (admission,_,_)=state.projects.api_access(&scope.project_id,&node).map_err(failed)?;
+            let reservation=state.api_catalog.reserve(&node).ok_or_else(||failed("API busy, key missing or models not discovered"))?;
+            state.generation_jobs.pipeline_start_cloud(&scope,revision,&step,&node,reservation,admission).map_err(failed)
+        }
         PipelineAction::Advance{project_id,chat_id,run_id,revision,step}=>{
             let scope=Scope{project_id,chat_id,job_id:run_id};
             let (_,node)=state.generation_jobs.pipeline_source(&scope,revision,&step,actor).map_err(failed)?;
+            if task_queue::api_node(&node){return Err(failed("Use the explicit owner cloud generation control")); }
             let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
             let value=match handle.call(Rpc::GenerationCapabilities{project_id:scope.project_id.clone()},Duration::from_secs(30)).await.map_err(failed)?{
                 Outcome::Ok(v)=>v,Outcome::Error(e)=>return Err(failed(e)),
@@ -1214,10 +1226,17 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
         }
         GenerationAction::Start{project_id,chat_id,job_id,node_id,submission}=>{
             let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
-            let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
-            let view=conversation_view(&state,&project_id,Some(&chat_id)).map_err(failed)?;
+            let view=pipeline_chat(state,&project_id,&chat_id)?;
             let after_sequence=view["turns"].as_array().into_iter().flatten().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0);
-            state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor).map_err(failed)
+            if task_queue::api_node(&node_id){
+                if actor!=super::generation_jobs::Actor::Manual{return Err(failed("Cloud image generation requires explicit owner launch"));}
+                let (admission,_,_)=state.projects.api_access(&project_id,&node_id).map_err(failed)?;
+                let reservation=state.api_catalog.reserve(&node_id).ok_or_else(||failed("API busy, key missing or models not discovered"))?;
+                state.generation_jobs.start_cloud(Scope{project_id,chat_id,job_id},node_id,submission,reservation,admission,after_sequence).map_err(failed)
+            }else{
+                let handle=generation_handle(state,&project_id,&chat_id,&node_id)?;
+                state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor).map_err(failed)
+            }
         }
         GenerationAction::DraftCreate{project_id,chat_id,job_id,node_id,submission}=>{
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
@@ -1258,6 +1277,15 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
             state.generation_jobs.draft_discard(&Scope{project_id,chat_id,job_id},revision).map_err(failed)
         }
         GenerationAction::Capabilities{project_id,chat_id,node_id}=>{
+            if task_queue::api_node(&node_id){
+                pipeline_chat(state,&project_id,&chat_id)?;
+                state.projects.api_access(&project_id,&node_id).map_err(failed)?;
+                let apis=state.api_catalog.view();
+                let row=apis.as_array().into_iter().flatten().find(|r|r["id"]==node_id).ok_or_else(||failed("Unknown API connection"))?;
+                let models:Vec<String>=serde_json::from_value(row["models"].clone()).unwrap_or_default();
+                let catalog=super::generation_jobs::cloud_catalog(&models).map_err(failed)?;
+                return Ok(json!({"execution_enabled":row["needs_key"]!=true&&!catalog.tabs.is_empty(),"inventory_status":"external_api","catalog":catalog}));
+            }
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
             match handle.call(Rpc::GenerationCapabilities{project_id},Duration::from_secs(30)).await.map_err(failed)?{
                 Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(failed(e)),
