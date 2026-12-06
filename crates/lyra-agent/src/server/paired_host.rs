@@ -391,6 +391,14 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         };
                         let _=reply.send(super::paired_text::response(result));
                     }
+                    Request::GenerationStartWithReferences{project_id,chat_id,job_id,submission,references}=>{
+                        let result=if !grants.permits(&project_id)||text_stream.is_some(){
+                            Err("Project inference not granted or text stream still active".into())
+                        }else{
+                            generation.start_references(local.clone(),super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},submission,references,&mut calls)
+                        };
+                        let _=reply.send(super::paired_text::response(result));
+                    }
                     Request::GenerationStatus{project_id,chat_id,job_id}=>{
                         let result=generation.status(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id});
                         let _=reply.send(super::paired_text::response(result));

@@ -3,7 +3,7 @@
 //! attempt or switch its pinned connection. No direct writes into projects.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GENERATION_CHUNK_BYTES};
+use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GenerationReference,GENERATION_REFERENCE_MAX_BYTES,GENERATION_REFERENCE_MAX_COUNT,GENERATION_CHUNK_BYTES};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
@@ -264,9 +264,9 @@ impl Store{
         self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None)
     }
     pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>)->io::Result<Value>{
-        self.start_inner(scope,node_id,submission,handle,after_sequence,actor,expected,None)
+        self.start_inner(scope,node_id,submission,handle,after_sequence,actor,expected,None,vec![])
     }
-    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>)->io::Result<Value>{
+    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<GenerationReference>)->io::Result<Value>{
         if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation identity or definition"));}
         let definition=serde_json::to_value(&submission).map_err(invalid)?;
         let mut live=self.lock()?;
@@ -306,7 +306,7 @@ impl Store{
         let (stop,rx)=watch::channel(false);live.active.insert(scope.job_id.clone(),stop);
         let store=self.clone();
         tokio::spawn(async move{
-            let result=run(&store,&scope,submission,&handle,rx).await;
+            let result=run(&store,&scope,submission,&handle,rx,references).await;
             if let Err(error)=result{
                 // Closing this exact connection requests remote cleanup;
                 // it does not assert that the original job was cancelled.
@@ -424,9 +424,9 @@ async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result
     }
     Ok(assets)
 }
-async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&Handle,stop:watch::Receiver<bool>)->io::Result<()>{
+async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&Handle,stop:watch::Receiver<bool>,references:Vec<GenerationReference>)->io::Result<()>{
     if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
-    let request=Request::GenerationStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission};
+    let request=if references.is_empty(){Request::GenerationStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission}}else{Request::GenerationStartWithReferences{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission,references}};
     let mut status=match handle.call(request,RPC_TIMEOUT).await?{
         Outcome::Ok(v)=>v,
         Outcome::Error(e)=>return store.finish(scope,State::Failed,"rejected",Some(e),vec![]),
@@ -643,7 +643,7 @@ impl PipelineRecord{
         // agent/edit/asset stages, or silently enabling proposed auto modes.
         for step in &self.plan.steps{
             match &step.action{
-                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}))=>{},
+                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>{},
                 gp::Action::Select{..}|gp::Action::Review{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review and read-only Agent only")),
@@ -655,7 +655,7 @@ impl PipelineRecord{
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
-            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}))=>Ok(()),
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only registered generation and read-only Agent actions can be revised")),
         }
@@ -955,6 +955,30 @@ impl Store{
         if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
         record.ready_source(step)
     }
+    fn pipeline_references(&self,record:&PipelineRecord,step:&str,values:&serde_json::Map<String,Value>)->io::Result<Vec<GenerationReference>>{
+        let replay=record.replay()?;
+        let gp::Action::Generate{inputs,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
+        let live=self.lock()?;
+        let mut result=BTreeMap::new();let mut total=0usize;
+        for (field,binding) in inputs{
+            let gp::Binding::Artifacts{from}=binding else{continue};
+            let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
+            let ids=values.get(field).and_then(Value::as_array).filter(|a|a.len()==1).ok_or_else(||invalid("Select exactly one PNG for each reference field"))?;
+            let id=ids[0].as_str().filter(|id|hex(id,64)&&artifacts.iter().any(|a|a.0==*id)).ok_or_else(||invalid("Invalid reference identity"))?;
+            if result.contains_key(id){continue;}
+            if result.len()>=GENERATION_REFERENCE_MAX_COUNT{return Err(invalid("Too many reference images"));}
+            // Resolve only exact successful child receipts in this run;
+            // hashes from arbitrary project media or another run are not enough.
+            let owned=record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
+                .any(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded&&r.image_assets.iter().any(|a|a.id()==id));
+            if !owned{return Err(invalid("Reference not owned by pipeline"));}
+            let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,id)?;
+            if mime!="image/png"||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Invalid reference PNG or digest"));}
+            total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or_else(||invalid("Reference images exceed 8 MiB total"))?;
+            result.insert(id.to_owned(),GenerationReference{id:id.to_owned(),data:STANDARD.encode(bytes)});
+        }
+        Ok(result.into_values().collect())
+    }
     pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
         let (mut record,source)={
             let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
@@ -968,18 +992,19 @@ impl Store{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
-        if op.output_media_types!=["image/png"]||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{..})){
-            return Err(invalid("Pipeline runner requires a registered PNG operation without asset inputs"));
+        if op.output_media_types!=["image/png"]||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{media_types,max_count} if media_types!=&["image/png"]||*max_count!=1)){
+            return Err(invalid("Pipeline runner requires registered PNG output and single PNG asset fields"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op]}]};
         let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let references=self.pipeline_references(&record,step,&dispatch.inputs)?;
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
         let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         record.append(PipelineEvent::Begin{step:step.into(),source,catalog,job_id:job_id.clone()})?;
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
         let submission=GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs};
         let anchor=record.after_sequence;
-        self.start_inner(child,node.into(),submission,handle,anchor,actor,None,Some((revision,record)))?;
+        self.start_inner(child,node.into(),submission,handle,anchor,actor,None,Some((revision,record)),references)?;
         let live=self.lock()?;
         live.saved.pipelines.get(&scope.job_id).ok_or_else(||invalid("Pipeline disappeared"))?.view(&live.saved.receipts)
     }

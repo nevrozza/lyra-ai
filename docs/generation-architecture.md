@@ -342,6 +342,32 @@ The paused parameter editor permits switching existing text fields
 between literals and earlier Agent results and displays the resolved
 current summary. There is no expression language or templating yet.
 
+## Pipeline image reference transport v1
+
+An owner-approved workflow may bind a required Assets field (exactly
+image/png, max_count 1) to standard LoadImage.image. The stored graph uses
+the placeholder __lyra_reference__; registration verifies the live node
+schema and skips the placeholder choice only for that explicitly bound
+input. At execution every reference must resolve to an exact successful
+pipeline child receipt. The Client sends at most four distinct PNGs,
+8 MiB total, in a separate authenticated start request. Compute validates
+base64, content digest, PNG header/dimensions (up to 4096 per side) and
+exact binding coverage. It substitutes only generated digest filenames.
+A private per-process input directory is passed to the owned ComfyUI
+process; live inventory checks the actual filenames. The directory is
+retained with the process until termination. Crash leftovers may remain
+in OS temp storage. No arbitrary paths, remote URLs, custom client graph
+references or owner project writes. PNG header validation is not full
+image decoding or an OS sandbox; registered graph/custom nodes remain
+owner-trusted. No automatic resizing; select a smaller PNG if over budget.
+
+Generate may now bind `{"kind":"artifacts","from":"selected-step"}` to a
+registered asset field. Existing dependency invalidation and immutable
+child receipts apply. The UI shows the upstream image binding; initial
+creation is via plan JSON or MCP, not a general image upload picker.
+Unregistered graphs and standalone manual generation with references
+are not supported in this slice. No 3D or animation transport yet.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

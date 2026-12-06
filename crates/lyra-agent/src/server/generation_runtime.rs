@@ -1,7 +1,9 @@
 //! First local image execution path. Only trusted, already approved workflow
 //! graphs may enter here. Do not expose this as a raw graph RPC. The future
 //! chat-bound coordinator owns registration, artifact persistence and job IDs.
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{collections::{BTreeMap,BTreeSet},sync::Arc, time::{Duration, Instant}};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use lyra_protocol::client_link::{GenerationReference,GENERATION_REFERENCE_MAX_BYTES,valid_generation_references};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
@@ -120,7 +122,7 @@ fn execute_images(
 /// Returns both the job outcome and proof of managed-process cleanup. Once
 /// started, this process belongs exclusively to this job; terminating it
 /// on cancellation/error is not a global interrupt of a shared server.
-fn run_reserved(app: &App, graph: Value, restricted: bool, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+fn run_reserved(app: &App, graph: Value, restricted: bool, references:BTreeMap<String,Vec<u8>>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         app.comfyui_service.check_generation_start()?;
@@ -128,7 +130,14 @@ fn run_reserved(app: &App, graph: Value, restricted: bool, cancel: &watch::Recei
         release_text_models(app)?;
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
-        app.comfyui_service.start_mode(restricted, || !stopped(app, cancel))?;
+        let input=if references.is_empty(){None}else{
+            let dir=tempfile::Builder::new().prefix("lyra-generation-").tempdir().map_err(|e|e.to_string())?;
+            for (id,bytes) in &references{
+                std::fs::write(dir.path().join(format!("{id}.png")),bytes).map_err(|e|e.to_string())?;
+            }
+            Some(dir)
+        };
+        app.comfyui_service.start_with_input(restricted,input, || !stopped(app, cancel))?;
         Ok::<_, String>(true)
     })();
     match prepared {
@@ -146,7 +155,7 @@ fn run_reserved(app: &App, graph: Value, restricted: bool, cancel: &watch::Recei
             std::thread::sleep(Duration::from_millis(400));
         };
         let inventory=client.object_info()?;
-        if !restricted { app.generation_workflows.observe_inventory(&inventory)?; }
+        if !restricted&&references.is_empty() { app.generation_workflows.observe_inventory(&inventory)?; }
         let graph=if restricted {
             super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
         } else {
@@ -175,13 +184,15 @@ fn run_reserved(app: &App, graph: Value, restricted: bool, cancel: &watch::Recei
 /// No production submit route is wired until registered workflow and
 /// chat ownership checks are implemented.
 enum Submission {
-    Registered { operation:String, revision:String, values:Map<String,Value> },
+    Registered { operation:String, revision:String, values:Map<String,Value>,references:BTreeMap<String,Vec<u8>> },
     Client { graph:Value, revision:String },
 }
 impl Submission {
     fn prepare(&self,app:&App)->Result<Value,String>{
         match self {
-            Self::Registered{operation,revision,values}=>app.generation_workflows.prepare(operation,revision,values),
+            Self::Registered{operation,revision,values,references}=>{
+                if references.is_empty(){app.generation_workflows.prepare(operation,revision,values)}else{app.generation_workflows.prepare_references(operation,revision,values,&references.keys().cloned().collect::<BTreeSet<_>>())}
+            },
             Self::Client{graph,revision}=>{
                 let checked=app.generation_workflows.validate_client(graph)?;
                 if checked.revision()?!=*revision {return Err("Client workflow changed after validation".into());}
@@ -195,7 +206,29 @@ pub(super) fn spawn_registered_images(
     app: Arc<App>, operation: String, revision: String, values: Map<String, Value>,
     cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
 ) -> Result<tokio::task::JoinHandle<Result<Outcome, String>>, String> {
-    spawn_images(app,Submission::Registered{operation,revision,values},cancel,progress)
+    spawn_images(app,Submission::Registered{operation,revision,values,references:BTreeMap::new()},cancel,progress)
+}
+
+fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,Vec<u8>>,String>{
+    if !valid_generation_references(&items){return Err("Invalid reference manifest".into());}
+    let mut total=0usize;let mut result=BTreeMap::new();
+    for item in items{
+        let bytes=STANDARD.decode(item.data).map_err(|_|"Invalid reference encoding")?;
+        total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or("Reference byte budget exceeded")?;
+        if bytes.len()<33||!bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"){return Err("Reference must be PNG".into());}
+        let width=u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height=u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        if width==0||height==0||width>4096||height>4096||width as u64*height as u64>16*1024*1024{return Err("Reference PNG dimensions exceed limit".into());}
+        let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        if hash!=item.id{return Err("Reference digest mismatch".into());}
+        result.insert(item.id,bytes);
+    }
+    Ok(result)
+}
+pub(super) fn spawn_registered_references(app:Arc<App>,operation:String,revision:String,values:Map<String,Value>,items:Vec<GenerationReference>,
+    cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
+    let references=decode_references(items)?;
+    spawn_images(app,Submission::Registered{operation,revision,values,references},cancel,progress)
 }
 
 /// Internal execution entry point only; chat-bound authenticated job routing
@@ -223,12 +256,13 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         if !app.comfyui_service.paired_generation_enabled()? {return Err("Paired generation permission was revoked".into());}
         let graph = submission.prepare(&app)?;
         let restricted=matches!(submission,Submission::Client{..});
+        let references=match submission{Submission::Registered{references,..}=>references,_=>BTreeMap::new()};
         if !app.task.send_if_modified(|state| state.begin_generation()) {
             return Err("Compute is busy".into());
         }
         drop(admission);
         let store = app.clone();
-        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, restricted, &cancel, &progress)).await;
+        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, restricted, references, &cancel, &progress)).await;
         // A panic/failed worker does not prove process cleanup. Keep the
         // physical reservation fail-closed until local owner recovery.
         let (outcome, clean) = match result {
