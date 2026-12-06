@@ -130,7 +130,7 @@ impl Runtime {
             return Err(invalid("Terminal requires a mandatory project-scoped sandbox"));
         }
         let mut prepared = sandbox::prepare(&self.data, &self.workspace, script, policy)?;
-        let launch = self.launch(&mut prepared.command, allow_stdin)?;
+        let launch = self.launch(&mut prepared.command, allow_stdin || prepared.start_gate)?;
         self.register(launch, Some(prepared), deadline, allow_stdin)
     }
 
@@ -336,8 +336,13 @@ async fn capture(
     }
 }
 
-async fn feed(mut stdin: Option<ChildStdin>, mut rx: mpsc::Receiver<Option<Vec<u8>>>) -> io::Result<()> {
-    let Some(mut stdin) = stdin.take() else { return Ok(()); };
+async fn feed(mut stdin: Option<ChildStdin>, mut rx: mpsc::Receiver<Option<Vec<u8>>>, start_gate: bool) -> io::Result<()> {
+    let Some(mut stdin) = stdin.take() else {
+        return if start_gate { Err(invalid("Missing native launcher startup pipe")) } else { Ok(()) };
+    };
+    if start_gate {
+        process_tree::release_native_gate(&mut stdin).await?;
+    }
     while let Some(Some(bytes)) = rx.recv().await {
         stdin.write_all(&bytes).await?;
         stdin.flush().await?;
@@ -359,7 +364,7 @@ async fn supervise(
             capture(err, stderr, state.clone(), Stream::Stderr),
         ).map(|_| ())
     };
-    let feed = feed(stdin, input);
+    let feed = feed(stdin, input, prepared.as_ref().is_some_and(|p| p.start_gate));
     tokio::pin!(drain, feed);
     let mut drained = false;
     let mut fed = false;
@@ -1066,8 +1071,10 @@ mod tests {
         let data=tempfile::tempdir().unwrap();
         let project=tempfile::tempdir().unwrap();
         let mut runtime=Runtime::new(data.path(),project.path()).unwrap();
-        // Windows has no supported project-scoped native terminal backend
-        // yet. A harmless command must fail before creating any session.
+        // Normal Windows builds have no opted-in MXC installation.
+        // On a dedicated developer host, test absence separately from
+        // explicitly enabled native execution.
+        if sandbox::backend().is_ok() { return; }
         assert!(runtime.start_native("echo sentinel",&sandbox::Policy::default(),Duration::from_secs(1),false).is_err());
         assert!(runtime.list().unwrap().is_empty());
     }
