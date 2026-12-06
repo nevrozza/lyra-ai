@@ -5,10 +5,10 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mxc_sdk::v1::{
-    self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
-    NetworkIngressPolicy, NetworkPolicy, UiPolicy,
+    self, ContainerRequest, Containment, FilesystemPolicy, UiPolicy,
     configs::{ProcessContainerConfig, ProcessContainerUi, ProcessContainerUiIsolation},
 };
+mod network;
 use serde::{Deserialize, Serialize};
 use std::{error::Error, path::{Path, PathBuf}};
 
@@ -27,6 +27,8 @@ pub struct LaunchSpec {
     pub script: String,
     pub writable: bool,
     pub timeout_ms: u32,
+    #[serde(default)]
+    pub internet: bool,
 }
 
 pub fn path_string(path: &Path) -> Result<String> {
@@ -76,7 +78,7 @@ pub fn require_native(request: &ContainerRequest) -> Result<()> {
 }
 
 pub fn build_request(system: &Path, roots: &[PathBuf], scratch: &Path, command: String,
-                     writable: bool, timeout_ms: u32) -> Result<ContainerRequest> {
+                     writable: bool, timeout_ms: u32, internet: bool) -> Result<ContainerRequest> {
     if roots.is_empty() || roots.len() > 8 || timeout_ms == 0 || timeout_ms > 3_600_000 {
         return Err("Invalid root count or timeout".into());
     }
@@ -116,15 +118,21 @@ pub fn build_request(system: &Path, roots: &[PathBuf], scratch: &Path, command: 
             readonly_paths: read, readwrite_paths: write, clear_policy_on_exit: Some(true),
             ..Default::default()
         }),
-        network: Some(NetworkPolicy {
-            egress: Some(NetworkEgressPolicy { default: Some(NetworkAction::Deny), ..Default::default() }),
-            ingress: Some(NetworkIngressPolicy { default: Some(NetworkAction::Deny), host_loopback: Some(NetworkAction::Deny) }),
-            ..Default::default()
-        }),
+        network: Some(network::build(internet)?),
         ui: Some(UiPolicy { disable: false, ..Default::default() }),
         timeout_ms: Some(timeout_ms),
         ..ContainerRequest::new(command)
     })
+}
+
+pub fn internet_available() -> Result<bool> {
+    if !native_available()? { return Ok(false); }
+    // Probe the actual requested WFP rule shape without starting any process.
+    let mut request = ContainerRequest::new("cmd.exe /d /c exit 0");
+    request.containment = Containment::ProcessContainer(ProcessContainerConfig::default());
+    request.network = Some(network::build(true)?);
+    let probe = v1::probe(Some(&request))?;
+    Ok(probe.probes.base_container_api_present && probe.error.is_none())
 }
 
 pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
@@ -141,5 +149,5 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
         spec.script
     );
     build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
-        spec.writable, spec.timeout_ms)
+        spec.writable, spec.timeout_ms, spec.internet)
 }
