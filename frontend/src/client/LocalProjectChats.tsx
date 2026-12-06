@@ -142,7 +142,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const execution=turns.find(t=>t.status==='running'||t.status==='stopping')??turns.find(blocked)??reporting;
  const stoppingComposer=!!execution&&!execution.summary_pending&&(execution.status==='stopping'||(stoppingRequest===execution.request_id&&['queued','running'].includes(execution.status)));
  const executionNode=status?.execution_nodes?.find(n=>n.id===execution?.node_id);
- const executingTools=execution?(execution.progress?.ui_tools??execution.ui_tools??[]).filter(tool=>tool.phase==='executing'):[];
+ const executingTools=execution?(execution.progress?.ui_tools??execution.ui_tools??[]).filter((tool):tool is ToolPreview=>'name' in tool&&tool.phase==='executing'):[];
  const executionThinking=execution?thinkingModeLabel(execution.node_id,execution.thinking_mode):undefined;
  const writable=!archiveView&&!chat?.archived&&!group?.archived&&!!chat&&!!project?.enabled&&!project.issue&&!!status?.workspace_access&&!!node&&!!model&&!busy&&!groupBusy&&!pending&&!query.isError;
  const viewport=useRef<HTMLDivElement>(null),messageList=useRef<HTMLDivElement>(null),follow=useRef(true);
