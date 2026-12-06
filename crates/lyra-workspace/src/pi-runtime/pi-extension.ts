@@ -465,7 +465,18 @@ export default async function (pi) {
             return { messages: conversationContext(messages, promptTimestamp, textOnly, !!chatImageQuality) };
         });
     }
-    pi.on("agent_end", (_event, ctx) => {
+    pi.on("agent_end", (event, ctx) => {
+        // The native RPC agent_end can contain the entire turn, including
+        // large tool images. Send a compact trusted lifecycle receipt before
+        // requesting shutdown. The Client still requires a matching final
+        // assistant message, settled tools and clean process exit.
+        if (remote) {
+            const last = event.messages?.at(-1);
+            const reason = last?.role === "assistant" ? last.stopReason : undefined;
+            const terminal = reason === "stop" || reason === "length" ? reason
+                : reason === "error" || reason === "aborted" ? reason : "unfinished";
+            ctx.ui.notify("lyra:agent-end:" + terminal);
+        }
         // Finish the original agent run. No completion-check message or extra generation.
         ctx.shutdown();
     });
