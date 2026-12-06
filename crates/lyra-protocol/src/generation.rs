@@ -87,6 +87,16 @@ mod glb_tests{
         assert!(!artifact_media_type("image/PNG"));assert!(!artifact_media_type("image/*"));
         assert!(!valid_artifact_bytes("image/png",b"custom"));
     }
+    #[test]fn glb_reader_validates_binary_chunk_without_loading_it(){
+        let mut bytes=make(r#"{"asset":{"version":"2.0"}}"#);
+        bytes.extend(4u32.to_le_bytes());bytes.extend(b"BIN\0");bytes.extend([1,2,3,4]);
+        let len=bytes.len() as u32;bytes[8..12].copy_from_slice(&len.to_le_bytes());
+        let mut reader=std::io::Cursor::new(&bytes);
+        assert!(valid_glb_reader(&mut reader,u64::from(len)));
+        assert_eq!(reader.position(),u64::from(len)-4);
+        assert!(valid_glb(&bytes));
+        assert!(!valid_glb(&bytes[..bytes.len()-1]));
+    }
     #[test]fn validates_container_and_rejects_external_resources(){
         let good=make(r#"{"asset":{"version":"2.0"},"animations":[]}"#);
         assert!(valid_glb(&good));assert!(!valid_glb(&good[..good.len()-1]));
