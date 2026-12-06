@@ -231,10 +231,31 @@ gates and pause/resume remain owner-only; pause stops new dispatch, not an
 already running child. Cancel that child in its normal generation card.
 An inline pipeline card shows step states, selection previews and review.
 A JSON import accepts {plan, sources}; sources maps plan aliases to exact
-node IDs; see [example run descriptor](../crates/lyra-client/fixtures/native-pipeline-run.json), replacing the illustrative revision and node ID with actual values. No automatic scheduler, automatic decisions, retries/revisions,
+node IDs; see [example run descriptor](../crates/lyra-client/fixtures/native-pipeline-run.json), replacing the illustrative revision and node ID with actual values. Automatic decisions,
 Agent/Edit dispatch, asset inputs, external editor integration or permanent
 template library yet. Archive history deletion removes both run records and
 child receipts. Local build/browser/GPU tests remain outstanding.
+
+## Owner-armed auto advance and plan revisions
+
+A Client supervisor advances one ready generation per tick, using the
+same catalog/admission checks and atomic child receipt transition. The
+owner explicitly enables automatic progression per run; existing runs
+default off. It stops at ready manual gates, pauses, failures, cancellations,
+or source/admission errors. A rejected review turns auto off. On Client
+restart auto authorization is cleared; uncertain jobs are never resubmitted.
+No UI polling is required to drive execution.
+
+On pause, the owner can explicitly retry a completed/failed/cancelled or
+rejected step or revise a generation action. The journal replays the
+kernel's retry/revise transitions, which invalidate only the affected
+descendants, preserve previous result versions and keep every child
+receipt/image in chat history. Source aliases remain pinned; only
+registered generation with literal inputs is accepted. Revision checks
+prevent stale writes; executing affected steps must finish or be cancelled
+first. The first editing UI modifies existing literal fields, not DAG
+topology. Automatic worker decisions, asset bindings and editor dispatch
+remain pending.
 
 ## Inline chat widgets
 

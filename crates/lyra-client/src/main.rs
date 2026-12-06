@@ -497,6 +497,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
         None
     };
     let queue_runner = http::run_queue(state.clone());
+    let pipeline_runner = http::run_generation_pipelines(state.clone());
     let server = async { axum::serve(listener, http::routes(state).into_make_service()).await };
     let result = tokio::select! {
         result = supervisors.join_next(), if !supervisors.is_empty() => {
@@ -507,6 +508,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
             }
         },
         result = queue_runner => result,
+        result = pipeline_runner => result,
         result = server => result,
         result = tokio::signal::ctrl_c() => result,
         _ = async {
