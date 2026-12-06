@@ -14,7 +14,10 @@ fn overlap(a: &Path,b: &Path)->bool{
 
 fn existing(path: &Path)->Option<PathBuf>{
     if !path.is_absolute(){return None}
-    path.canonicalize().ok().filter(|p|p.is_dir()&&p.parent().is_some())
+    let p=path.canonicalize().ok().filter(|p|p.is_dir()&&p.parent().is_some())?;
+    #[cfg(windows)]
+    if native_text(&p)?.as_bytes().get(1)!=Some(&b':'){return None}
+    Some(p)
 }
 
 fn host_dir(name:&str)->Option<PathBuf>{
@@ -72,7 +75,8 @@ pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
     let home=host_dir(if cfg!(windows){"USERPROFILE"}else{"HOME"});
     let mut protected=projects.iter().map(|p|p.to_path_buf()).collect::<Vec<_>>();
     protected.push(data.to_path_buf());
-    protected.push(crate::data_paths::agent_data_directory());
+    let compute=crate::data_paths::agent_data_directory();
+    protected.push(compute.canonicalize().unwrap_or(compute));
     if let Ok(exe)=std::env::current_exe().and_then(|p|p.canonicalize()){
         if let Some(parent)=exe.parent(){protected.push(parent.to_path_buf());}
     }
@@ -80,10 +84,17 @@ pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
     broad.extend(["APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME"]
         .into_iter().filter_map(host_dir));
     if let Some(home)=&home{
-        for name in [".ssh",".gnupg",".aws",".azure",".kube",".docker",".codex",".agents",".config",".lyra",".local/share/lyra-client",".local/share/lyra-ai"]{
+        for name in [".cargo",".gradle",".npm",".m2",".cache",".local",".local/share","Desktop","Documents","Downloads","AppData","Library","Library/Application Support","Library/Caches"]{
+            let p=home.join(name);
+            broad.push(p.canonicalize().unwrap_or(p));
+        }
+        for name in [".ssh",".gnupg",".aws",".azure",".kube",".docker",".codex",".agents",".config",".lyra",".local/share/keyrings","AppData/Roaming/Microsoft/Credentials","AppData/Local/Microsoft/Credentials","Library/Keychains",".local/share/lyra-client",".local/share/lyra-ai"]{
             let p=home.join(name);
             protected.push(p.canonicalize().unwrap_or(p));
         }
+    }
+    for name in ["CARGO_HOME","GRADLE_USER_HOME"]{
+        if let Some(p)=host_dir(name){broad.push(p);}
     }
     // Real PATH order; avoid relative entries and broad/private roots.
     // Platform roots are already available, or are added below.
