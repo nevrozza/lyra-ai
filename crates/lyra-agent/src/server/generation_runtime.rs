@@ -11,7 +11,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const JOB_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all="snake_case")]
 pub(super) enum Progress {
     Waiting,
     ReleasingTextModels,
@@ -207,6 +208,7 @@ pub(super) fn spawn_client_images(
 
 fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)
     ->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
+    if !app.comfyui_service.paired_generation_enabled()? {return Err("Paired generation is disabled in Compute settings".into());}
     submission.prepare(&app)?;
     Ok(tokio::spawn(async move {
         progress.send_replace(Progress::Waiting);
@@ -218,6 +220,7 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
         // Resolve again under admission: an owner may have replaced/removed
         // the workflow while this job was waiting.
+        if !app.comfyui_service.paired_generation_enabled()? {return Err("Paired generation permission was revoked".into());}
         let graph = submission.prepare(&app)?;
         let restricted=matches!(submission,Submission::Client{..});
         if !app.task.send_if_modified(|state| state.begin_generation()) {

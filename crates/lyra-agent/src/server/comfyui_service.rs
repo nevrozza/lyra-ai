@@ -17,6 +17,7 @@ type HttpError = (StatusCode, String);
 struct Settings {
     python: Option<PathBuf>,
     directory: Option<PathBuf>,
+    allow_paired_generation: bool,
 }
 
 impl Settings {
@@ -154,6 +155,10 @@ impl Service {
 
     /// Check before evicting any text model. The first generation runtime
     /// uses a fresh dedicated process, never an externally used instance.
+    pub(super) fn paired_generation_enabled(&self) -> Result<bool,String> {
+        Ok(Settings::load(&self.settings).map_err(|e|e.to_string())?.allow_paired_generation)
+    }
+
     pub(super) fn check_generation_start(&self) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
@@ -284,7 +289,7 @@ mod tests {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
         fs::write(&python, "").unwrap();
         fs::write(dir.join("main.py"), "").unwrap();
-        Settings { python: Some(python), directory: Some(dir.to_path_buf()) }
+        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false }
     }
 
     #[test]
@@ -315,7 +320,7 @@ mod tests {
         assert_eq!(service.view().unwrap().status, "stopped");
         let settings = setup(dir.path());
         service.save(settings.clone()).unwrap();
-        assert!(service.save(Settings { python: Some("relative".into()), directory: None }).is_err());
+        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false }).is_err());
         assert_eq!(service.view().unwrap().settings, settings);
         assert!(service.start(|| false).is_err());
         service.stop().unwrap();

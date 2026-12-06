@@ -265,7 +265,7 @@ impl Grants{
         let next=offered.into_iter().collect::<BTreeSet<_>>();
         if !self.active.is_subset(&next){return Err(io::Error::other("Grant removal requires a fresh connection"))}
         self.active=next;
-        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,"generation_inspection":true,"project_ids":self.active}))
+        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,"generation_inspection":true,"generation_jobs":true,"project_ids":self.active}))
     }
     fn permits(&self,project:&str)->bool{self.active.contains(project)}
 }
@@ -318,6 +318,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     background.spawn(super::paired_metrics::publish(local.clone(),handle.clone(),host.clone(),device.clone()));
     let mut calls=JoinSet::new();
     let mut text_stream:Option<super::paired_text::Stream>=None;
+    let mut generation=super::paired_generation::Jobs::default();
     // Keep at most one waiting poll per connection epoch. A short deadline
     // bounds cancellation latency for existing clients which poll synchronously.
     let mut pending_poll:Option<(Reply,tokio::time::Instant)>=None;
@@ -357,7 +358,11 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         }else{
                             let app=local.clone();
                             calls.spawn(async move{
-                                let result=tokio::task::spawn_blocking(move||app.generation_workflows.capabilities())
+                                let result=tokio::task::spawn_blocking(move||{
+                                    let mut value=app.generation_workflows.capabilities()?;
+                                    value["execution_enabled"]=json!(app.comfyui_service.paired_generation_enabled()?);
+                                    Ok::<_,String>(value)
+                                })
                                     .await.map_err(|e|e.to_string()).and_then(|v|v);
                                 let _=reply.send(super::paired_text::response(result));
                             });
@@ -377,6 +382,30 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                                 let _=reply.send(super::paired_text::response(result));
                             });
                         }
+                    }
+                    Request::GenerationStart{project_id,chat_id,job_id,submission}=>{
+                        let result=if !grants.permits(&project_id)||text_stream.is_some(){
+                            Err("Project inference not granted or text stream still active".into())
+                        }else{
+                            generation.start(local.clone(),super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},submission,&mut calls)
+                        };
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationStatus{project_id,chat_id,job_id}=>{
+                        let result=generation.status(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id});
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationCancel{project_id,chat_id,job_id}=>{
+                        let result=generation.cancel(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id});
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationRead{project_id,chat_id,job_id,artifact,offset}=>{
+                        let result=generation.read(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},artifact,offset);
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationRelease{project_id,chat_id,job_id}=>{
+                        let result=generation.release(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id});
+                        let _=reply.send(super::paired_text::response(result));
                     }
                     Request::ThinkingOptions{project_id,model}=>{
                         if !grants.permits(&project_id){
@@ -454,6 +483,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     handle.close();
     pending_poll.take();
     text_stream.take();
+    drop(generation);
     background.abort_all();
     while background.join_next().await.is_some(){}
     while calls.join_next().await.is_some(){}

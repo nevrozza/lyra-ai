@@ -53,8 +53,35 @@ pub enum Request {
         #[serde(default,skip_serializing_if="Option::is_none")] thinking:Option<String> },
     GenerationCapabilities { project_id:String },
     GenerationValidate { project_id:String, graph:Value },
+    GenerationStart { project_id:String, chat_id:String, job_id:String, submission:GenerationSubmission },
+    GenerationStatus { project_id:String, chat_id:String, job_id:String },
+    GenerationCancel { project_id:String, chat_id:String, job_id:String },
+    GenerationRead { project_id:String, chat_id:String, job_id:String, artifact:u32, offset:u64 },
+    GenerationRelease { project_id:String, chat_id:String, job_id:String },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
+}
+
+/// Chunk size is in raw bytes, before base64 encoding on the JSON link.
+pub const GENERATION_CHUNK_BYTES:usize=256*1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum GenerationSubmission {
+    Registered { operation_id:String, revision:String, values:serde_json::Map<String,Value> },
+    Client { graph:Value, revision:String },
+}
+impl GenerationSubmission {
+    fn valid(&self)->bool {
+        fn digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+        match self {
+            Self::Registered{operation_id,revision,values} => !operation_id.is_empty()&&operation_id.len()<=128
+                &&operation_id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))
+                &&digest(revision)&&serde_json::to_vec(values).is_ok_and(|v|v.len()<=crate::generation::MAX_INPUT_BYTES),
+            Self::Client{graph,revision}=>digest(revision)&&graph.is_object()
+                &&serde_json::to_vec(graph).is_ok_and(|v|v.len()<=256*1024),
+        }
+    }
 }
 
 fn text_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -164,6 +191,14 @@ impl Request {
             (Role::Client, Self::GenerationCapabilities{project_id})=>text_id(project_id),
             (Role::Client, Self::GenerationValidate{project_id,graph})=>text_id(project_id)&&graph.is_object()
                 &&serde_json::to_vec(graph).is_ok_and(|bytes|bytes.len()<=256*1024),
+            (Role::Client, Self::GenerationStart{project_id,chat_id,job_id,submission})=>
+                text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid(),
+            (Role::Client, Self::GenerationStatus{project_id,chat_id,job_id}
+                |Self::GenerationCancel{project_id,chat_id,job_id}
+                |Self::GenerationRelease{project_id,chat_id,job_id})=>text_id(project_id)&&text_id(chat_id)&&text_id(job_id),
+            (Role::Client, Self::GenerationRead{project_id,chat_id,job_id,artifact,offset})=>
+                text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&*artifact<64
+                    &&*offset<32*1024*1024&&*offset%(GENERATION_CHUNK_BYTES as u64)==0,
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
             _ => false,
         }
@@ -651,4 +686,25 @@ mod text_stream_tests{
         assert!(serde_json::from_value::<Request>(serde_json::json!({"operation":"inference_grants","project_ids":[],"root":"/private"})).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod generation_request_tests {
+    use super::*;
+    #[test]
+    fn generation_requests_are_bounded_and_client_only(){
+        let id="a".repeat(32);
+        let request=Request::GenerationStart{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),
+            submission:GenerationSubmission::Registered{operation_id:"image.checkpoint".into(),
+                revision:"b".repeat(64),values:serde_json::Map::new()}};
+        assert!(request.allowed_from(Role::Client));
+        assert!(!request.allowed_from(Role::Compute));
+        let bad=Request::GenerationStart{project_id:id.clone(),chat_id:"../other".into(),job_id:id.clone(),
+            submission:GenerationSubmission::Client{graph:serde_json::json!({}),revision:"b".repeat(64)}};
+        assert!(!bad.allowed_from(Role::Client));
+        let chunk=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),artifact:0,offset:GENERATION_CHUNK_BYTES as u64};
+        assert!(chunk.allowed_from(Role::Client));
+        let bad=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id,artifact:0,offset:1};
+        assert!(!bad.allowed_from(Role::Client));
+    }
 }
