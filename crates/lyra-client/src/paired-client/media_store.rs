@@ -29,6 +29,27 @@ impl ImageAsset{
         hex_identity(&self.id,64)&&matches!(self.mime_type.as_str(),"image/png"|"image/jpeg"|"image/webp"|"image/gif")&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)
     }
 }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ModelAsset(ImageAsset);
+impl ModelAsset{
+    pub(crate) fn id(&self)->&str{self.0.id()}
+    pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.0.mime_type==lyra_protocol::generation::GLB_MEDIA_TYPE&&(1..=MAX_IMAGE_BYTES).contains(&self.0.byte_size)}
+}
+pub(crate) fn save_generated_model(base:&Path,project:&str,bytes:&[u8])->io::Result<ModelAsset>{
+    if !lyra_protocol::generation::valid_glb(bytes){return Err(invalid("Invalid GLB"));}
+    store_generated_bytes(base,project,lyra_protocol::generation::GLB_MEDIA_TYPE,bytes).map(ModelAsset)
+}
+pub(crate) fn read_model(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
+    let (kind,bytes)=read_asset_at(base,project,id)?;
+    if kind!=lyra_protocol::generation::GLB_MEDIA_TYPE{return Err(invalid("Not a GLB asset"));}
+    Ok(bytes)
+}
+pub(crate) fn mark_models(refs:&mut MediaReferences,project:&str,models:&[ModelAsset])->io::Result<()>{
+    if !hex_identity(project,32)||models.iter().any(|a|!a.valid()){return Err(invalid("Invalid saved model references"));}
+    refs.entry(project.to_owned()).or_default().extend(models.iter().map(|a|a.id().to_owned()));
+    Ok(())
+}
 pub(crate) fn validate_delegated_images(assets:&[ImageAsset])->io::Result<()>{
     let mut ids=std::collections::BTreeSet::new();
     if assets.len()>MAX_ATTACHMENTS||assets.iter().any(|a|!a.valid()||!ids.insert(a.id()))||
@@ -151,6 +172,10 @@ fn store_bytes(base:&Path,project:&str,declared:&str,bytes:&[u8])->io::Result<Im
     if !hex_identity(project,32)||bytes.len()>MAX_IMAGE_BYTES||mime(bytes)!=Some(declared){
         return Err(invalid("Invalid image signature or size"));
     }
+    store_generated_bytes(base,project,declared,bytes)
+}
+fn store_generated_bytes(base:&Path,project:&str,declared:&str,bytes:&[u8])->io::Result<ImageAsset>{
+    if !hex_identity(project,32)||bytes.len()>MAX_IMAGE_BYTES{return Err(invalid("Invalid generated asset scope or size"));}
     // Signatures are not a full decoder. The owner UI receives inert binary
     // data after integrity checks and lets the browser decode it as an image.
     let id=format!("{:x}",Sha256::digest(bytes));
@@ -248,7 +273,7 @@ fn checked_directory(path:&Path)->io::Result<()>{
     Ok(())
 }
 pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
-    match read_asset_at(base,project,id){
+    let result=match read_asset_at(base,project,id){
         Err(e) if e.kind()==io::ErrorKind::NotFound=>{
             // Old Chat versions saved originals under projects/media.
             let legacy=base.join("projects");
@@ -256,7 +281,9 @@ pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static 
             read_asset_at(&legacy,project,id)
         },
         result=>result,
-    }
+    }?;
+    if result.0==lyra_protocol::generation::GLB_MEDIA_TYPE{return Err(invalid("3D assets are not images"));}
+    Ok(result)
 }
 fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
     use std::io::Read;
@@ -274,7 +301,7 @@ fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<
     if bytes.len() as u64!=meta.len()||format!("{:x}",Sha256::digest(&bytes))!=id{
         return Err(invalid("Image asset integrity check failed"))
     }
-    let media=mime(&bytes).ok_or_else(||invalid("Invalid image signature"))?;
+    let media=mime(&bytes).or_else(||lyra_protocol::generation::valid_glb(&bytes).then_some(lyra_protocol::generation::GLB_MEDIA_TYPE)).ok_or_else(||invalid("Invalid asset signature"))?;
     Ok((media,bytes))
 }
 

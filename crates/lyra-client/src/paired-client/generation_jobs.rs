@@ -8,7 +8,7 @@ use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
 use tokio::sync::watch;
-use crate::pi_runner::media_store::{self,ImageAsset,MediaReferences};
+use crate::pi_runner::media_store::{self,ImageAsset,ModelAsset,MediaReferences};
 
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
@@ -83,7 +83,7 @@ fn cloud_call(profile:&super::api_catalog::Profile,body:Value)->io::Result<Vec<u
 fn invalid(s:impl ToString)->io::Error{io::Error::other(s.to_string())}
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 pub(super) fn valid_export_path(path:&str)->bool{
-    !path.is_empty()&&path.len()<=512&&path.ends_with(".png")&&path.split('/').all(|part|{
+    !path.is_empty()&&path.len()<=512&&(path.ends_with(".png")||path.ends_with(".glb"))&&path.split('/').all(|part|{
         !part.is_empty()&&part.len()<=128&&!part.starts_with('.')&&!part.ends_with(['.',' '])
             &&part.chars().all(|c|!c.is_control()&&!matches!(c,'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*'))
             &&!matches!(part.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),"CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9"|"CONIN$"|"CONOUT$")
@@ -131,6 +131,8 @@ struct Receipt{
     cancel_requested:bool,
     error:Option<String>,
     image_assets:Vec<ImageAsset>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    model_assets:Vec<ModelAsset>,
 }
 impl Receipt{
     fn agent_view(&self)->Value{
@@ -140,13 +142,14 @@ impl Receipt{
             "kind":self.submission["kind"],"created_ms":self.created_ms,"updated_ms":self.updated_ms,
             "state":self.state,"draft_revision":self.draft_revision,"phase":self.phase,"cancel_requested":self.cancel_requested,
             "error":self.error.as_ref().map(|_|"See Client generation card for diagnostic details"),
-            "image_assets":self.image_assets})
+            "image_assets":self.image_assets,"model_assets":self.model_assets})
     }
     fn valid(&self)->bool{
         self.scope.valid()&&!self.node_id.is_empty()&&self.node_id.len()<=256
-            &&self.phase.len()<=128&&self.image_assets.len()<=64
+            &&self.phase.len()<=128&&self.image_assets.len()+self.model_assets.len()<=64
+            &&self.model_assets.iter().all(ModelAsset::valid)&&(self.image_assets.is_empty()||self.model_assets.is_empty())
             &&self.image_assets.iter().all(ImageAsset::valid)
-            &&self.image_assets.iter().map(|a|serde_json::to_value(a).ok().and_then(|v|v["byte_size"].as_u64()).unwrap_or(u64::MAX)).try_fold(0u64,u64::checked_add).is_some_and(|n|n<=MAX_BATCH as u64)
+            &&self.image_assets.iter().map(|a|serde_json::to_value(a).ok()).chain(self.model_assets.iter().map(|a|serde_json::to_value(a).ok())).map(|a|a.and_then(|v|v["byte_size"].as_u64()).unwrap_or(u64::MAX)).try_fold(0u64,u64::checked_add).is_some_and(|n|n<=MAX_BATCH as u64)
             &&serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok_and(|s|s.valid())
             &&(self.state!=State::Draft||self.draft_revision>0)
     }
@@ -303,7 +306,7 @@ impl Store{
             return Err(invalid("Generation identity already used; inspect the original receipt"));
         }
         let receipt=Receipt{scope:scope.clone(),node_id,actor,draft_revision:1,submission:definition,after_sequence,
-            created_ms:now(),updated_ms:now(),state:State::Draft,phase:"draft".into(),cancel_requested:false,error:None,image_assets:vec![]};
+            created_ms:now(),updated_ms:now(),state:State::Draft,phase:"draft".into(),cancel_requested:false,error:None,image_assets:vec![],model_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid generation draft"));}
         let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
         self.update(&mut live,next)?;
@@ -410,7 +413,7 @@ impl Store{
         }
         let receipt=Receipt{scope:scope.clone(),node_id,actor,draft_revision:expected.unwrap_or(0),submission:definition,after_sequence,
             created_ms:draft.as_ref().map_or_else(now,|r|r.created_ms),updated_ms:now(),
-            state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![]};
+            state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![],model_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid generation receipt"));}
         let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
         if let Some((_,record))=pipeline{next.pipelines.insert(record.scope.job_id.clone(),record);}
@@ -468,11 +471,14 @@ impl Store{
         self.update(&mut live,next)
     }
     fn finish(&self,scope:&Scope,state:State,phase:&str,error:Option<String>,assets:Vec<ImageAsset>)->io::Result<()>{
+        self.finish_assets(scope,state,phase,error,assets,vec![])
+    }
+    fn finish_assets(&self,scope:&Scope,state:State,phase:&str,error:Option<String>,assets:Vec<ImageAsset>,models:Vec<ModelAsset>)->io::Result<()>{
         let mut live=self.lock()?;
         let old=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation receipt"))?;
         if old.state!=State::Active{return Ok(());}
         let mut next=live.saved.clone();let r=next.receipts.get_mut(&scope.job_id).unwrap();
-        r.state=state;r.phase=phase.into();r.error=error;r.image_assets=assets;r.updated_ms=now();
+        r.state=state;r.phase=phase.into();r.error=error;r.image_assets=assets;r.model_assets=models;r.updated_ms=now();
         if !r.valid(){return Err(invalid("Invalid generation result"));}
         self.update(&mut live,next)
     }
@@ -489,6 +495,12 @@ impl Store{
         self.image_asset(scope,id)?;
         media_store::read_asset(&self.base,&scope.project_id,id)
     }
+    pub(super) fn read_model(&self,scope:&Scope,id:&str)->io::Result<Vec<u8>>{
+        let live=self.lock()?;
+        let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded).ok_or_else(||invalid("Unknown completed generation"))?;
+        if !r.model_assets.iter().any(|a|a.id()==id&&a.valid()){return Err(invalid("Model not owned by this generation"));}
+        media_store::read_model(&self.base,&scope.project_id,id)
+    }
     pub(super) fn shutdown(&self){
         if let Ok(mut live)=self.lock(){live.closing=true;for stop in live.active.values(){stop.send_replace(true);}}
     }
@@ -503,6 +515,7 @@ impl Store{
 pub(super) fn mark_media_references(base:&Path,refs:&mut MediaReferences)->io::Result<()>{
     for r in load(&base.join("generation/receipts.json"))?.receipts.values(){
         media_store::mark_assets(refs,&r.scope.project_id,&r.image_assets)?;
+        media_store::mark_models(refs,&r.scope.project_id,&r.model_assets)?;
     }
     Ok(())
 }
@@ -515,13 +528,13 @@ fn manifest(v:&Value)->io::Result<Vec<Artifact>>{
     if artifacts.is_empty()||artifacts.len()>64{return Err(invalid("Invalid generated image count"));}
     let mut total=0usize;
     for (index,a) in artifacts.iter().enumerate(){
-        if a.artifact as usize!=index||a.media_type!="image/png"||!(1..=MAX_IMAGE).contains(&a.byte_size)
+        if a.artifact as usize!=index||!matches!(a.media_type.as_str(),"image/png"|lyra_protocol::generation::GLB_MEDIA_TYPE)||!(1..=MAX_IMAGE).contains(&a.byte_size)
             ||!hex(&a.sha256,64)||a.filename.len()>255||a.filename.chars().any(char::is_control){
             return Err(invalid("Invalid generated image manifest"));
         }
         total=total.checked_add(a.byte_size).ok_or_else(||invalid("Image batch too large"))?;
     }
-    if total>MAX_BATCH{return Err(invalid("Image batch too large"));}
+    if total>MAX_BATCH||artifacts.iter().any(|a|a.media_type!=artifacts[0].media_type){return Err(invalid("Asset batch too large or mixed media"));}
     Ok(artifacts)
 }
 fn chunk(v:&Value,a:&Artifact,offset:usize)->io::Result<Vec<u8>>{
@@ -538,9 +551,9 @@ fn chunk(v:&Value,a:&Artifact,offset:usize)->io::Result<Vec<u8>>{
 async fn call(handle:&Handle,request:Request)->io::Result<Value>{
     match handle.call(request,RPC_TIMEOUT).await?{Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(invalid(e))}
 }
-async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result<Vec<ImageAsset>>{
+async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result<(Vec<ImageAsset>,Vec<ModelAsset>)>{
     let artifacts=manifest(v)?;
-    let mut assets=Vec::new();
+    let mut assets=Vec::new();let mut models=Vec::new();
     for a in artifacts{
         let mut bytes=Vec::with_capacity(a.byte_size);
         while bytes.len()<a.byte_size{
@@ -549,11 +562,17 @@ async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result
         }
         if format!("{:x}",Sha256::digest(&bytes))!=a.sha256{return Err(invalid("Generated image hash mismatch"));}
         let base=store.base.clone();let project=scope.project_id.clone();
-        let asset=tokio::task::spawn_blocking(move||media_store::save_generated_image(&base,&project,&bytes)).await.map_err(invalid)??;
-        if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}
-        assets.push(asset);
+        if a.media_type==lyra_protocol::generation::GLB_MEDIA_TYPE{
+            let asset=tokio::task::spawn_blocking(move||media_store::save_generated_model(&base,&project,&bytes)).await.map_err(invalid)??;
+            if asset.id()!=a.sha256{return Err(invalid("Stored model hash mismatch"));}
+            models.push(asset);
+        }else{
+            let asset=tokio::task::spawn_blocking(move||media_store::save_generated_image(&base,&project,&bytes)).await.map_err(invalid)??;
+            if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}
+            assets.push(asset);
+        }
     }
-    Ok(assets)
+    Ok((assets,models))
 }
 async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&Handle,stop:watch::Receiver<bool>,references:Vec<GenerationReference>)->io::Result<()>{
     if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
@@ -581,9 +600,9 @@ async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&H
             }
             Some("succeeded")=>{
                 store.phase(scope,"receiving")?;
-                let assets=download(store,scope,handle,&status).await?;
+                let (assets,models)=download(store,scope,handle,&status).await?;
                 // Persist all references before releasing Compute's only copy.
-                store.finish(scope,State::Succeeded,"completed",None,assets)?;
+                store.finish_assets(scope,State::Succeeded,"completed",None,assets,models)?;
                 break;
             }
             Some("cancelled")=>{store.finish(scope,State::Cancelled,"cancelled",None,vec![])?;break;}
@@ -667,7 +686,7 @@ mod tests{
     fn restart_marks_active_receipts_unknown_and_bad_chunks_are_rejected(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
         let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,submission:serde_json::to_value(submission()).unwrap(),
-            after_sequence:0,created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
+            after_sequence:0,created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![],model_assets:vec![]};
         let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)]),..Saved::default()};persist(&store.path,&saved).unwrap();
         let scoped=Store::open(dir.path()).unwrap();
         assert!(scoped.agent_cancel(&s).is_err());
@@ -976,8 +995,8 @@ impl PipelineRecord{
                 Some(r) if r.state==State::Active=>continue,
                 Some(r) if r.state==State::Succeeded=>{
                     let mut seen=BTreeSet::new();
-                    let images=r.image_assets.iter().map(|a|a.id().to_owned()).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
-                    if images.is_empty(){PipelineEvent::Fail{step,attempt,error:"Generation returned no images".into()}}
+                    let images=r.image_assets.iter().map(|a|a.id().to_owned()).chain(r.model_assets.iter().map(|a|a.id().to_owned())).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
+                    if images.is_empty(){PipelineEvent::Fail{step,attempt,error:"Generation returned no supported artifacts".into()}}
                     else{PipelineEvent::Complete{step,attempt,images}}
                 }
                 Some(r) if r.state==State::Cancelled=>PipelineEvent::Cancelled{step,attempt},
@@ -1009,6 +1028,9 @@ impl PipelineRecord{
             let job=if state=="pending"{None}else{replay.jobs.get(&s.id).map(|(id,_)|id)};
             if let Some(r)=job.and_then(|id|receipts.get(id)).filter(|r|r.scope.project_id==self.scope.project_id&&r.scope.chat_id==self.scope.chat_id&&r.state==State::Succeeded){
                 for a in &r.image_assets{
+                    outputs.entry(a.id().to_owned()).or_insert_with(||json!({"job_id":r.scope.job_id,"asset":a}));
+                }
+                for a in &r.model_assets{
                     outputs.entry(a.id().to_owned()).or_insert_with(||json!({"job_id":r.scope.job_id,"asset":a}));
                 }
             }
@@ -1272,7 +1294,7 @@ impl Store{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
-        if op.output_media_types!=["image/png"]||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{media_types,max_count} if media_types!=&["image/png"]||*max_count!=1)){
+        if (op.output_media_types!=["image/png"]&&op.output_media_types!=[lyra_protocol::generation::GLB_MEDIA_TYPE])||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{media_types,max_count} if media_types!=&["image/png"]||*max_count!=1)){
             return Err(invalid("Pipeline runner requires registered PNG output and single PNG asset fields"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op]}]};
@@ -1314,6 +1336,7 @@ impl Store{
         let view=record.view(&live.saved.receipts)?;
         let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing decision gate"))?;
         let candidates=row["candidates"].as_array().ok_or_else(||invalid("Missing decision images"))?;
+        if candidates.iter().any(|c|c["asset"]["mime_type"]==lyra_protocol::generation::GLB_MEDIA_TYPE){return Err(invalid("3D assets require manual review or explicit project export; cannot be sent as Vision images"));}
         if candidates.len()!=ticket.artifacts.len()||ticket.artifacts.iter().any(|a|!candidates.iter().any(|c|c["asset"]["id"]==a.0)){
             return Err(invalid("Decision input images unavailable; inspect the original generation"));
         }
@@ -1343,11 +1366,15 @@ impl Store{
         let c=&candidates[0];
         let id=artifact.0;
         if c["asset"]["id"]!=id||!hex(&id,64){return Err(invalid("Export artifact mismatch"));}
-        c["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
-            .filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==scope.chat_id&&r.state==State::Succeeded&&r.image_assets.iter().any(|a|a.id()==id))
+        let receipt=c["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
+            .filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==scope.chat_id&&r.state==State::Succeeded)
             .ok_or_else(||invalid("Original export receipt unavailable"))?;
-        let (mime,bytes)=media_store::read_asset(&self.base,&scope.project_id,&id)?;
-        if mime!="image/png"||bytes.len()>MAX_EXPORT||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Export original PNG invalid"));}
+        let bytes=if receipt.model_assets.iter().any(|a|a.id()==id){media_store::read_model(&self.base,&scope.project_id,&id)?}else{
+            if !receipt.image_assets.iter().any(|a|a.id()==id){return Err(invalid("Export artifact not owned by receipt"));}
+            let (mime,bytes)=media_store::read_asset(&self.base,&scope.project_id,&id)?;
+            if mime!="image/png"{return Err(invalid("Export image is not PNG"));}bytes
+        };
+        if bytes.len()>MAX_EXPORT||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Export original artifact invalid"));}
         Ok((id,bytes))
     }
     pub(super) fn pipeline_export_begin(&self,scope:&Scope,revision:usize,step:String,root_id:String,path:String,root_identity:String,image_id:String)->io::Result<u32>{
@@ -1382,6 +1409,7 @@ impl Store{
         let view=p.view(&live.saved.receipts)?;
         let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing Work step"))?;
         let candidates=row["candidates"].as_array().ok_or_else(||invalid("Missing Work input manifest"))?;
+        if candidates.iter().any(|c|c["asset"]["mime_type"]==lyra_protocol::generation::GLB_MEDIA_TYPE){return Err(invalid("3D assets require manual review or explicit project export; cannot be sent as Vision images"));}
         let required=d.inputs.values().flatten().map(|a|&a.0).collect::<BTreeSet<_>>();
         if candidates.len()!=required.len()||required.iter().any(|id|!candidates.iter().any(|c|c["asset"]["id"]==id.as_str())){return Err(invalid("Work input artifacts unavailable"));}
         let def=before.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Missing Work definition"))?;
@@ -1475,6 +1503,7 @@ impl Store{
         let view=p.view(&live.saved.receipts)?;
         let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing agent step"))?;
         let candidates=row["candidates"].as_array().ok_or_else(||invalid("Missing agent input manifest"))?;
+        if candidates.iter().any(|c|c["asset"]["mime_type"]==lyra_protocol::generation::GLB_MEDIA_TYPE){return Err(invalid("3D assets require manual review or explicit project export; cannot be sent as Vision images"));}
         let required=dispatch.inputs.values().flatten().map(|a|&a.0).collect::<BTreeSet<_>>();
         if candidates.len()!=required.len()||required.iter().any(|id|!candidates.iter().any(|c|c["asset"]["id"]==id.as_str())){
             return Err(invalid("Agent input artifacts unavailable"));
@@ -1594,7 +1623,7 @@ impl Store{
             .ok_or_else(||invalid("Original generation receipt unavailable"))?;
         let ids=result.artifacts.iter().map(|a|a.0.clone()).collect::<Vec<_>>();
         let mut seen=BTreeSet::new();
-        let actual=receipt.image_assets.iter().map(|a|a.id().to_owned()).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
+        let actual=receipt.image_assets.iter().map(|a|a.id().to_owned()).chain(receipt.model_assets.iter().map(|a|a.id().to_owned())).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
         if ids.is_empty()||ids!=actual{return Err(invalid("Historical image manifest mismatch"));}
         Ok((receipt,ids))
     }
@@ -1602,7 +1631,7 @@ impl Store{
         let live=self.lock()?;
         let record=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope).ok_or_else(||invalid("Unknown pipeline"))?;
         let (receipt,ids)=Self::historical_generation(&live,record,step,version)?;
-        Ok(json!({"job_id":receipt.scope.job_id,"submission":receipt.submission,"external_edit":receipt.phase=="external_edit","assets":receipt.image_assets.iter().filter(|a|ids.iter().any(|id|id==a.id())).collect::<Vec<_>>() }))
+        Ok(json!({"job_id":receipt.scope.job_id,"submission":receipt.submission,"external_edit":receipt.phase=="external_edit","assets":receipt.image_assets.iter().filter(|a|ids.iter().any(|id|id==a.id())).collect::<Vec<_>>(),"models":receipt.model_assets }))
     }
     /// Only the authenticated owner route calls this. The browser sends bytes,
     /// never a filesystem path or a command to launch an editor.
@@ -1618,6 +1647,7 @@ impl Store{
             return Err(invalid("Pause and select the current result version"));
         }
         let (original,mut images)=Self::historical_generation(&live,&record,step,version)?;
+        if !original.model_assets.is_empty(){return Err(invalid("External GLB replacement is not supported yet"));}
         if replay.run.state(step)!=Some(&gp::State::Succeeded(images.iter().cloned().map(gp::Artifact).collect())){
             return Err(invalid("Original result is no longer active"));
         }
@@ -1654,12 +1684,15 @@ impl Store{
     fn verify_restore(&self,live:&Live,record:&PipelineRecord,step:&str,version:usize)->io::Result<()>{
         // Fail before reading bytes if the state or version is invalid.
         record.replay()?.run.restore_generation(step,version).map_err(invalid)?;
-        let (_,ids)=Self::historical_generation(live,record,step,version)?;
+        let (receipt,ids)=Self::historical_generation(live,record,step,version)?;
         let mut total=0usize;
         for id in ids{
-            let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,&id)?;
+            let bytes=if receipt.model_assets.iter().any(|a|a.id()==id){media_store::read_model(&self.base,&record.scope.project_id,&id)?}else{
+                let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,&id)?;
+                if mime!="image/png"{return Err(invalid("Historical image is not PNG"));}bytes
+            };
             total=total.checked_add(bytes.len()).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Historical image budget exceeded"))?;
-            if mime!="image/png"||bytes.len()>MAX_IMAGE||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Historical original image is invalid"));}
+            if bytes.len()>MAX_IMAGE||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Historical original artifact is invalid"));}
         }
         Ok(())
     }
@@ -1906,7 +1939,7 @@ mod pipeline_tests{
         let values=json!({"reference":[id]});
         assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap()).is_err());
         let mut receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:"f".repeat(32),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
-            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset]};
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],model_assets:vec![]};
         {let mut live=store.lock().unwrap();live.saved.receipts.insert(job.clone(),receipt.clone());}
         assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap()).is_err());
         receipt.scope.chat_id=scope.chat_id.clone();
@@ -1975,7 +2008,7 @@ mod pipeline_tests{
         record.append(PipelineEvent::Fail{step:"concepts".into(),attempt:2,error:"Failed".into()}).unwrap();
         record.append(PipelineEvent::Pause).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:first.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
-            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{"prompt":"Old prompt"}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset]};
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{"prompt":"Old prompt"}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],model_assets:vec![]};
         {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(first.clone(),receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
         let preview=store.pipeline_generation_version(&scope,"concepts",0).unwrap();
         assert_eq!(preview["job_id"],first);assert_eq!(preview["submission"]["values"]["prompt"],"Old prompt");
@@ -2039,7 +2072,7 @@ mod pipeline_tests{
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
-            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset]};
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],model_assets:vec![]};
         {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
         assert!(store.pipeline_auto_next().unwrap().is_none());
         let (actual,original)=store.pipeline_export_prepare(&scope,3,"save").unwrap();

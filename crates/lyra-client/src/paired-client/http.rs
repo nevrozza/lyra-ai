@@ -97,6 +97,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/generation-pipeline/library",post(pipeline_library))
         .route("/local/generation-pipeline/edit-image",post(pipeline_external_edit).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/generation-image",post(generation_image))
+        .route("/local/generation-model",post(generation_model))
         .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/orchestrator-send-images",post(orchestrator::owner_images).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/orchestrator-image",post(orchestrator::owner_image))
@@ -1097,7 +1098,7 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let scope=Scope{project_id,chat_id,job_id:run_id};
             pipeline_chat(state,&scope.project_id,&scope.chat_id)?;
-            if !super::generation_jobs::valid_export_path(&path){return Err(failed("Choose a relative PNG path in an existing folder"));}
+            if !super::generation_jobs::valid_export_path(&path){return Err(failed("Choose a relative PNG or GLB path in an existing folder"));}
             let _lease=super::workspace_locks::project_lease(&scope.project_id,false).map_err(failed)?;
             let (admission,root)=state.projects.export_access(&scope.project_id,&root_id).map_err(failed)?;
             if root.identity().map_err(failed)?!=root_identity{return Err(failed("Project root changed; refresh the destination before confirming"));}
@@ -1110,6 +1111,7 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
                 Err(e)=>return Err(failed(e)),
             }
             let (image_id,bytes)=state.generation_jobs.pipeline_export_prepare(&scope,revision,&step).map_err(failed)?;
+            if path.ends_with(".glb")!=lyra_protocol::generation::valid_glb(&bytes){return Err(failed("Export extension must match the original PNG or GLB"));}
             let attempt=state.generation_jobs.pipeline_export_begin(&scope,revision,step.clone(),root_id,path.clone(),root_identity,image_id).map_err(failed)?;
             let check=||{
                 admission.check()?;
@@ -1323,6 +1325,14 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerationImage{project_id:String,chat_id:String,job_id:String,image_id:String}
+async fn generation_model(State(state):State<Shared>,Json(input):Json<GenerationImage>)->Result<Response,ApiError>{
+    conversation_view(&state,&input.project_id,Some(&input.chat_id)).map_err(failed)?;
+    let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.job_id};
+    let bytes=tokio::task::spawn_blocking(move||state.generation_jobs.read_model(&scope,&input.image_id))
+        .await.map_err(failed)?.map_err(|_|(StatusCode::NOT_FOUND,"Generated model unavailable".into()))?;
+    Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
+        (axum::http::header::CONTENT_DISPOSITION,"attachment")],bytes).into_response())
+}
 async fn generation_image(State(state):State<Shared>,Json(input):Json<GenerationImage>)->Result<Response,ApiError>{
     conversation_view(&state,&input.project_id,Some(&input.chat_id)).map_err(failed)?;
     let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.job_id};
