@@ -33,7 +33,6 @@ pub struct Policy {
     additional_projects: Option<(PathBuf,Vec<(String,PathBuf,String)>)>,
     isolated_network:bool,
     internet:bool,
-    shared_caches:bool,
     lan:Option<std::net::SocketAddrV4>,
     publication:Option<Publication>,
     #[cfg(windows)]
@@ -163,7 +162,6 @@ impl Policy {
             additional_projects:None,
             isolated_network:false,
             internet:false,
-            shared_caches:false,
             lan:None,
             publication:None,
             #[cfg(windows)]
@@ -235,11 +233,6 @@ impl Policy {
     pub fn publish(mut self,publication:Publication)->io::Result<Self>{
         if self.internet||self.lan.is_some()||!publication_available()||!self.isolated_network||!publication_address_valid(publication.address)||publication.port<1024||self.requires_approval(){return Err(denied("Invalid or unavailable terminal port publication"))}
         self.publication=Some(publication);Ok(self)
-    }
-    /// Owner-only opt-in for writable, existing dependency caches.
-    pub fn with_shared_caches(mut self)->io::Result<Self>{
-        if !self.project_writable()||self.requires_approval(){return Err(denied("Shared caches require writable project permission"))}
-        self.shared_caches=true;Ok(self)
     }
     pub fn project_writable(&self)->bool{self.project.is_some()}
     pub fn writable(&self) -> bool { self.project_writable()||!self.roots.is_empty() }
@@ -422,7 +415,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     policy.check_project(&workspace)?;
     let roots = policy.resolve(&workspace)?;
     let project_paths=std::iter::once(workspace.as_path()).chain(extra.iter().map(|(_,root,_)|root.as_path())).collect::<Vec<_>>();
-    let environment=crate::terminal_environment::capture(data,&project_paths,policy.shared_caches);
+    let environment=crate::terminal_environment::capture(data,&project_paths,policy.project_writable()&&!policy.requires_approval());
     #[cfg(windows)]
     let start_gate = policy.windows.is_none();
     #[cfg(not(windows))]
