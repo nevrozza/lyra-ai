@@ -8,33 +8,95 @@ import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
 import { AgentToolRequests } from '../components/AgentToolRequests';
 interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template:boolean;package_files?:number;package_bytes?:number}
+type SkillGroups=Record<string,string[]>;
 interface Entry{path:string;file:File}
 function fileData(file:File):Promise<string>{
   return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',',2)[1]??'');reader.onerror=()=>reject(new Error('Не удалось прочитать '+file.name));reader.readAsDataURL(file);});
 }
 export function Skills(){
   const query=useTool<Skill[]>('skills','/skills');
+  const groupQuery=useTool<SkillGroups>('skills-groups','/skills/groups');
   const action=useToolMutation('skills');
-  // Client owns packages; no Compute connection is required.
   const [importing,setImporting]=useState(false);
-  const disabled=!toolWritable()||action.pending||query.isError;
+  const [groupEditor,setGroupEditor]=useState<{name?:string}>();
+  const disabled=!toolWritable()||action.pending||query.isError||groupQuery.isError;
   const skills=query.data?.data??[];
-  const groups=[{id:'custom',name:'Кастомные скиллы',items:skills.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:skills.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:skills.filter(s=>s.role_template)}];
-  function rows(items:Skill[],name:string){return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}><div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div><div className="settings-actions"><Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>{!skill.builtin&&<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}</div></li>)}</ul>;}
-  return <CollapsiblePanel name="skills-title" title="Скиллы" className="tool-panel" bodyClass="skills-body" actions={<button className="unload settings-add" disabled={disabled} onClick={()=>setImporting(true)}>＋ Добавить</button>}>
+  const customGroups=Object.entries(groupQuery.data?.data??{});
+  const memberships=new Map(customGroups.flatMap(([name,members])=>members.map(skill=>[skill,name] as const)));
+  const ungrouped=skills.filter(skill=>!memberships.has(skill.name));
+  const groups=[{id:'custom',name:'Без группы',items:ungrouped.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:ungrouped.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:ungrouped.filter(s=>s.role_template)}];
+  function rows(items:Skill[],name:string){
+    return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}>
+      <div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div>
+      <div className="settings-actions skill-member-actions">
+        {customGroups.length>0&&<select className="skill-group-picker" aria-label={'Группа скилла '+skill.name} value={memberships.get(skill.name)??''} disabled={disabled||groupQuery.isPending} onChange={e=>void action.perform('/skills/groups',{action:'move',skill:skill.name,group:e.target.value||null})}>
+          <option value="">Без группы</option>{customGroups.map(([group])=><option key={group} value={group}>{group}</option>)}
+        </select>}
+        <Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>
+        {!skill.builtin&&<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}
+      </div></li>)}</ul>;
+  }
+  return <CollapsiblePanel name="skills-title" title="Скиллы" className="tool-panel" bodyClass="skills-body" actions={<div className="skill-panel-actions"><button className="unload settings-add" disabled={disabled||groupQuery.isPending} onClick={()=>setGroupEditor({})}>＋ Группа</button><button className="unload settings-add" disabled={disabled} onClick={()=>setImporting(true)}>＋ Скилл</button></div>}>
     <AgentToolRequests kind="skill"/>
     <QueryState data={query.data} pending={query.isPending} error={query.error}>
-      {groups.filter(group=>group.id!=='role'||group.items.length).map(group=>{
-        const heading=<><h3>{group.name}</h3><span className="secondary">{group.items.filter(s=>s.enabled).length}/{group.items.length}</span></>;
-        return group.id==='custom'?<section className="skill-group" key={group.id}><div className="skill-group-heading">{heading}</div>{rows(group.items,group.name)}
-        {!group.items.length&&<div className="empty-state empty-state-compact"><span className="empty-state-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4m-8 4v10"/></svg></span><div className="empty-state-copy"><strong>Пока нет кастомных скиллов</strong><p>Добавь папку с инструкциями или файл SKILL.md.</p></div></div>}</section>:
-        <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}{!group.items.length&&<p className="secondary">Нет встроенных скиллов.</p>}{group.id==='role'&&<p className="secondary skill-role-note">При отключении расширенные инструкции не загружаются. Базовая роль сохраняется.</p>}</SkillGroup>;
-      })}
+      <QueryState data={groupQuery.data} pending={groupQuery.isPending} error={groupQuery.error}>
+        {customGroups.map(([name,members])=>{
+          const items=skills.filter(s=>members.includes(s.name));
+          const enabledCount=items.filter(s=>s.enabled).length;
+          return <ManagedSkillGroup key={name} name={name} total={items.length} enabledCount={enabledCount} disabled={disabled} onToggle={enabled=>void action.perform('/skills/groups',{action:'set_enabled',name,enabled})} onRename={()=>setGroupEditor({name})} onDelete={()=>{if(window.confirm('Удалить группу «'+name+'»? Скиллы останутся установленными, их состояние не изменится.'))void action.perform('/skills/groups',{action:'delete',name});}}>
+            {rows(items,name)}{!items.length&&<p className="secondary">Пока пусто. Выбери эту группу у нужного скилла.</p>}
+            {items.some(s=>s.role_template)&&<p className="secondary skill-role-note">При отключении ролевых скиллов базовая роль сохраняется.</p>}
+          </ManagedSkillGroup>;
+        })}
+        {groups.filter(group=>group.id==='custom'||group.items.length).map(group=>{
+          const heading=<><h3>{group.name}</h3><span className="secondary">{group.items.filter(s=>s.enabled).length}/{group.items.length}</span></>;
+          return group.id==='custom'?<section className="skill-group" key={group.id}><div className="skill-group-heading">{heading}</div>{rows(group.items,group.name)}
+            {!group.items.length&&<p className="secondary">Нет пользовательских скиллов без группы.</p>}</section>:
+            <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}{group.id==='role'&&<p className="secondary skill-role-note">При отключении расширенные инструкции не загружаются. Базовая роль сохраняется.</p>}</SkillGroup>;
+        })}
+      </QueryState>
     </QueryState>
-    <p className="secondary">Настройки хранятся на Client. В Work агент получает каталог, выбранную роль и может читать текстовые ресурсы включённых скиллов. Копирование бинарных ресурсов и выполнение скриптов пока недоступны.</p>
+    <p className="secondary">Групповой переключатель включает или отключает все скиллы группы. Отдельные скиллы можно переключать независимо. Настройки хранятся на Client и определяют каталог скиллов для Work.</p>
     {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     <Agents/>{importing&&<SkillImport close={()=>setImporting(false)}/>}
+    {groupEditor&&<SkillGroupEditor current={groupEditor.name} groups={customGroups.map(([name])=>name)} skills={skills} memberships={memberships} close={()=>setGroupEditor(undefined)}/>}
   </CollapsiblePanel>;
+}
+function ManagedSkillGroup({name,total,enabledCount,disabled,onToggle,onRename,onDelete,children}:{name:string;total:number;enabledCount:number;disabled:boolean;onToggle(enabled:boolean):void;onRename():void;onDelete():void;children:ReactNode}){
+  const [open,setOpen]=useState(true);
+  return <section className="skill-group skill-managed-group">
+    <div className="skill-managed-heading">
+      <button type="button" className="unload skill-managed-title" aria-expanded={open} onClick={()=>setOpen(!open)}><span aria-hidden="true">{open?'⌄':'›'}</span><strong>{name}</strong><span className="secondary">{enabledCount}/{total}</span></button>
+      <div className="skill-managed-actions">
+        <Switch label={enabledCount===0?'Выключена':enabledCount===total?'Включена':'Частично'} checked={enabledCount>0} disabled={disabled||!total} onChange={onToggle} help="Включает или выключает все скиллы группы."/>
+        <button type="button" className="unload" disabled={disabled} onClick={onRename}>Переименовать</button>
+        <button type="button" className="unload" disabled={disabled} onClick={onDelete}>Удалить группу</button>
+      </div>
+    </div>
+    {open&&<div className="skill-managed-body">{children}</div>}
+  </section>;
+}
+function SkillGroupEditor({current,groups,skills,memberships,close}:{current?:string;groups:string[];skills:Skill[];memberships:Map<string,string>;close():void}){
+  const action=useToolMutation('skills');
+  const [name,setName]=useState(current??'');
+  const [members,setMembers]=useState<string[]>([]);
+  const trimmed=name.trim();
+  const valid=!!trimmed&&Array.from(trimmed).length<=80&&trimmed!==current&&!groups.includes(trimmed)&&members.length<=512;
+  async function save(){
+    if(!valid||action.pending)return;
+    const payload=current?{action:'rename',name:current,new_name:trimmed}:{action:'create',name:trimmed,members};
+    if((await action.perform('/skills/groups',payload)).ok)close();
+  }
+  return <Dialog title={current?'Переименовать группу':'Новая группа скиллов'} busy={action.pending} onClose={close}>
+    <form className="react-editor-body" onSubmit={e=>{e.preventDefault();void save();}}>
+      <label>Название<input type="text" value={name} autoFocus maxLength={80} placeholder="Например, Godot" disabled={action.pending} onChange={e=>setName(e.target.value)}/></label>
+      {!current&&<><p className="secondary">Выбери скиллы для группы. Уже назначенные скиллы будут перенесены из прежних групп, их состояние не изменится.</p>
+        <div className="skill-group-selection">{skills.map(skill=><label key={skill.name}><input type="checkbox" checked={members.includes(skill.name)} disabled={action.pending} onChange={e=>setMembers(old=>e.target.checked?[...old,skill.name]:old.filter(s=>s!==skill.name))}/><span>{skill.name}{memberships.has(skill.name)&&<small className="secondary"> · {memberships.get(skill.name)}</small>}</span></label>)}</div>
+        <p className="secondary">Выбрано: {members.length}</p></>}
+      {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
+      <footer><button type="button" className="unload" disabled={action.pending} onClick={close}>Отмена</button><button type="submit" disabled={!valid||action.pending}>{current?'Сохранить':'Создать'}</button></footer>
+    </form>
+  </Dialog>;
 }
 function SkillGroup({name,heading,children,initialOpen}:{name:string;heading:ReactNode;children:ReactNode;initialOpen:boolean}){
   const key='lyra.panel.skill-group-'+name;

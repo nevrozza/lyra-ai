@@ -1652,6 +1652,22 @@ dialog::backdrop { background: #090b0da8; }
 @media (max-width: 600px) { .device-notifications { top: 16px; right: 16px; } }
 @media (prefers-reduced-motion: reduce) { .device-toast, .lyra-reconnecting-dot { animation: none; } }
 
+/* Owner-managed skill groups */
+.skill-panel-actions,.skill-managed-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.skill-group.skill-managed-group{border:1px solid var(--line);border-radius:11px;padding:12px;min-width:0;}
+.skill-managed-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}
+.skill-managed-heading>.skill-managed-title{display:flex;align-items:center;gap:9px;min-width:0;max-width:100%;text-align:left;background:transparent;border-color:transparent;}
+.skill-managed-title strong{overflow-wrap:anywhere;}
+.skill-managed-title .secondary{white-space:nowrap;}
+.skill-managed-actions>button{font-size:.76rem;}
+.skill-managed-body{padding-top:10px;min-width:0;}
+.skill-member-actions{flex-wrap:wrap;justify-content:flex-end;}
+.skill-group-picker{max-width:160px;min-width:0;font-size:.78rem;}
+.skill-group-selection{display:grid;gap:5px;max-height:38dvh;overflow:auto;}
+.react-editor .skill-group-selection>label{display:flex;align-items:center;gap:9px;min-width:0;padding:7px;border:1px solid var(--line-subtle);border-radius:6px;overflow-wrap:anywhere;}
+.skill-group-selection input{flex:none;}
+@media(max-width:600px){.skill-managed-actions{width:100%;}.skill-member-actions{justify-content:flex-start;}}
+
 
 /* RustingStrata 1.5.2: model load overrides remain subordinate to context. */
 .rs-model-options { grid-column: 1 / -1; margin: 4px 0; }
