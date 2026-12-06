@@ -71,6 +71,8 @@ pub enum Action {
     Review {
         from: String,
     },
+    /// Explicit owner publication of exactly one original artifact to an approved project root.
+    Export { from: String },
     /// Explicit checkpoint for a user or an authorized agent to edit a result.
     Edit {
         from: String,
@@ -156,7 +158,7 @@ impl Step {
                 }
             }
             Action::Agent { from, .. } => { deps.extend(from.iter().map(String::as_str)); }
-            Action::Select { from, .. } | Action::Review { from } | Action::Edit { from } => { deps.insert(from.as_str()); }
+            Action::Select { from, .. } | Action::Review { from } | Action::Edit { from } | Action::Export { from } => { deps.insert(from.as_str()); }
         }
         deps
     }
@@ -245,6 +247,7 @@ pub enum Ready {
     Select(String),
     Review(String),
     Edit(String),
+    Export(String),
 }
 
 /// Provenance is assigned by the trusted Client, not by an editor or model.
@@ -257,6 +260,7 @@ pub enum Editor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultOrigin {
     Generated,
+    Exported,
     AgentCompleted { target: AgentTarget },
     Selected,
     Approved,
@@ -471,6 +475,7 @@ impl Run {
             Action::Select { .. } => Ready::Select(step.id.clone()),
             Action::Review { .. } => Ready::Review(step.id.clone()),
             Action::Edit { .. } => Ready::Edit(step.id.clone()),
+            Action::Export { .. } => Ready::Export(step.id.clone()),
         }).collect()
     }
 
@@ -549,6 +554,31 @@ impl Run {
     /// routing, permissions and the requested access ceiling before dispatch.
     /// No generator endpoint, terminal permission or filesystem grant is
     /// implied by this transition.
+    /// Publication changes the project, even though the immutable original
+    /// stays in the artifact store. A later invalidation requires owner replay.
+    pub fn begin_export(&mut self,id:&str)->Result<(u32,Artifact),String>{
+        if self.paused{return Err("Pipeline is paused".into());}
+        let step=self.step(id)?;
+        if !self.is_ready(step){return Err("Export is not ready".into());}
+        let Action::Export{from}=&step.action else{return Err("Not an Export step".into());};
+        let items=self.artifacts(from)?;
+        if items.len()!=1{return Err("Select exactly one artifact before export".into());}
+        let artifact=items[0].clone();
+        let attempt=self.next_attempt;
+        self.next_attempt=attempt.checked_add(1).ok_or("Pipeline attempt limit reached")?;
+        self.dispatched_work.insert(id.to_owned());
+        self.states.insert(id.into(),State::Running{attempt});
+        Ok((attempt,artifact))
+    }
+    pub fn complete_export(&mut self,id:&str,attempt:u32,summary:String)->Result<(),String>{
+        self.check_attempt(id,attempt)?;
+        let Action::Export{from}=&self.step(id)?.action else{return Err("Not an Export step".into());};
+        if !bounded_text(&summary,4096){return Err("Invalid export receipt".into());}
+        let items=self.artifacts(from)?.to_vec();
+        if items.len()!=1{return Err("Invalid export artifact".into());}
+        self.publish_result(id,items,ResultOrigin::Exported,Some(summary))
+    }
+
     pub fn begin_agent(&mut self, id: &str) -> Result<AgentDispatch, String> {
         if self.paused { return Err("Pipeline is paused".into()); }
         let step = self.step(id)?;

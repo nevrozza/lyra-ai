@@ -6,8 +6,9 @@ import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 
 type Candidate={job_id:string;asset:WorkImageAsset};
+type ExportRoot={id:string;root:string};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
-type Step={work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;id:string;label:string;kind:'generate'|'select'|'review'|'agent';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Step={export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -19,6 +20,8 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
+ const [exportForm,setExportForm]=useState<Record<string,{root:string;path:string}>>({});
+ const roots=useQuery({queryKey:['pipeline-export-roots',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<ExportRoot[]>('/local/generation-pipeline',{action:'export_roots',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.kind==='export'),retry:false});
  const [workTarget,setWorkTarget]=useState<Record<string,string>>({});
  const targets=useQuery({queryKey:['pipeline-work-targets',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<WorkTarget[]>('/local/generation-pipeline',{action:'work_targets',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.action.access==='work'),refetchInterval:5000,retry:false});
  async function act(payload:Record<string,unknown>){
@@ -65,7 +68,19 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
 
     </>}
    </>}
-      {!readOnly&&step.state==='replay_required'&&run.paused&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Предыдущие изменения файлов не отменены. Ты проверил проект и разрешаешь повтор этого Work-этапа?'))void act({action:'decide',decision:{kind:'work_replay',step:step.id}});}}>Разрешить повтор Work</button>}
+      {!readOnly&&step.state==='replay_required'&&run.paused&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Предыдущие изменения файлов не отменены. Ты проверил проект и разрешаешь повтор этого этапа?'))void act({action:'decide',decision:{kind:'work_replay',step:step.id}});}}>Разрешить повтор изменения проекта</button>}
+   {step.kind==='export'&&<>
+    <p className="secondary">Сохранение оригинала PNG в проект (без перезаписи).</p>
+    {step.export_target&&<p className="secondary">{step.export_target.root_id} · {step.export_target.path}</p>}
+    {step.ready&&!run.paused&&!readOnly&&<div className="generation-fields">
+      {step.candidates.length!==1?<p className="secondary">На предыдущем этапе нужно выбрать ровно одно изображение.</p>:<>
+        <label className="generation-field">Папка проекта<select value={exportForm[step.id]?.root??'primary'} onChange={e=>{const root=e.target.value;setExportForm(old=>({...old,[step.id]:{root,path:old[step.id]?.path??''}}));}}>{(roots.data??[]).map(r=><option key={r.id} value={r.id}>{r.root}</option>)}</select></label>
+        <label className="generation-field">Относительный путь<input placeholder="assets/character.png" value={exportForm[step.id]?.path??''} onChange={e=>{const path=e.target.value;setExportForm(old=>({...old,[step.id]:{root:old[step.id]?.root??'primary',path}}));}}/></label>
+        {roots.isError&&<p className="secondary">{err(roots.error)}</p>}
+        <button type="button" disabled={pending||run.running||!roots.data?.some(r=>r.id===(exportForm[step.id]?.root??'primary'))||!exportForm[step.id]?.path} onClick={()=>{const f=exportForm[step.id];if(f&&window.confirm('Сохранить оригинал в '+f.path+'? Существующий файл не будет перезаписан.'))void act({action:'export_start',step:step.id,root_id:f.root,path:f.path});}}>Сохранить в проект</button>
+      </>}
+    </div>}
+   </>}
    {step.decision_worker&&<small className="secondary">Vision · {step.decision_worker.model} · {step.decision_worker.node_id}</small>}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='summary').map(([field,b])=>{const source=run.steps.find(s=>s.id===b.from);return <details className="generation-details" key={field}><summary>{field} ← {source?.label??b.from}</summary>{source?.state==='succeeded'&&source.agent_summary?<p style={{whiteSpace:'pre-wrap'}}>{source.agent_summary}</p>:<p className="secondary">Ожидает актуального результата агента.</p>}</details>;})}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='artifacts').map(([field,b])=><p key={field} className="secondary">{field} ← изображение этапа {run.steps.find(s=>s.id===b.from)?.label??b.from} · PNG</p>)}

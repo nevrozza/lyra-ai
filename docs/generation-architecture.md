@@ -392,6 +392,29 @@ and another explicit dispatch. Project edits are not rolled back.
 No new-artifact output, copying original generated assets into project
 paths, automatic Work dispatch or external orchestrator Work target yet.
 
+## Owner-confirmed original PNG export
+
+An Export action (`{"kind":"export","from":"chosen-step"}`) consumes
+exactly one successful image artifact and passes through the same
+immutable original. Local owner selects an existing approved primary or
+additional project root and a relative PNG path. Requires current
+file-mutation policy and an exclusive guarded project lease. The Client
+validates exact receipt ownership, SHA256 and original PNG bytes, then
+journals the destination and attempt before no-clobber publication.
+Unix reuses anchored descriptor-based guarded creation. Windows pins
+the root/directory chain without delete sharing and uses same-directory
+temporary file publication with persist_noclobber; this is not a general
+sandbox or a defense against every adversarial local filesystem race.
+No existing file is replaced, no implicit root grants, no directory
+creation requested. One original up to 32 MiB per stage.
+
+Successful export records root ID, relative path and digest as a summary
+for direct dependent agents and retains the original artifact identity.
+On failure/restart the run blocks; inspect any destination left behind.
+Retry/revision of an upstream result never deletes project files and
+requires explicit owner replay authorization before another export.
+No automatic export, arbitrary binary formats, or batch publication.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An
