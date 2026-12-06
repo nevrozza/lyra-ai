@@ -103,6 +103,21 @@ impl Process {
         Ok(())
     }
 
+    /// Call only after protected termination is confirmed. Never expose raw
+    /// stderr: SDK errors may include request bodies, image data or secrets.
+    pub async fn protected_exit_summary(&mut self) -> String {
+        if !self.protected { return "exit diagnostic unavailable".into(); }
+        let status = self.child.as_mut().and_then(|child| child.try_wait().ok().flatten());
+        let category = match self.diagnostics.take() {
+            Some(diagnostics) => match tokio::time::timeout(Duration::from_secs(2), diagnostics.join()).await {
+                Ok(Ok(tail)) => pi_diagnostic_category(&tail),
+                _ => "stderr unavailable",
+            },
+            None => "stderr unavailable",
+        };
+        format!("exit={}, stderr={category}", status.map(|value|value.to_string()).unwrap_or_else(||"unavailable".into()))
+    }
+
     // EOF is not proof of process exit. Bound protected teardown, not generation.
     // The caller may import protected history only after this succeeds.
     pub async fn wait(&mut self) -> Result<ExitStatus, String> {
@@ -214,3 +229,28 @@ async fn collect_diagnostics(mut stderr: tokio::process::ChildStderr) -> String 
     text[text.ceil_char_boundary(text.len().saturating_sub(1200))..].trim().to_owned()
 }
 
+
+ // Only fixed categories leave the protected process boundary.
+ fn pi_diagnostic_category(tail: &str) -> &'static str {
+     if tail.trim().is_empty() { return "empty"; }
+     let lower = tail.to_ascii_lowercase();
+     if lower.contains("choice received after terminal marker") { "provider stream after terminal marker" }
+     else if lower.contains("heap out of memory") || lower.contains("allocation failed") { "memory allocation failure" }
+     else if lower.contains("image") && (lower.contains("unsupported") || lower.contains("invalid") || lower.contains("not support")) { "image rejected" }
+     else if lower.contains("context length") || lower.contains("context window") || lower.contains("context overflow") { "context limit" }
+     else if lower.contains("econnreset") || lower.contains("broken pipe") || lower.contains("epipe") { "transport closed" }
+     else if lower.contains("uncaught") || lower.contains("unhandledrejection") { "runtime exception" }
+     else { "nonempty (private)" }
+ }
+
+ #[cfg(test)]
+ mod diagnostic_tests {
+     use super::pi_diagnostic_category;
+     #[test]
+     fn protected_diagnostics_never_include_request_content() {
+         assert_eq!(pi_diagnostic_category(""), "empty");
+         assert_eq!(pi_diagnostic_category("secret=abcd Choice received after terminal marker"), "provider stream after terminal marker");
+         assert_eq!(pi_diagnostic_category("Invalid image data: secret"), "image rejected");
+         assert_eq!(pi_diagnostic_category("secret request contents"), "nonempty (private)");
+     }
+ }
