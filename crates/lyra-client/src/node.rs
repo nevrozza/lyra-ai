@@ -163,7 +163,8 @@ impl<'a> Workspace<'a> {
             if self.mode == Some(true) && stdin { return Err(invalid("Review cannot grant interactive stdin")); }
             let isolated_network=match request.get("isolated_network"){None=>false,Some(v)=>v.as_bool().ok_or_else(||invalid("Invalid isolated_network"))?};
             if isolated_network&&!self.terminal_network_available(){return Err(invalid("Isolated networking is not authorized"))}
-            let internet=match request.get("internet"){None=>false,Some(v)=>v.as_bool().ok_or_else(||invalid("Invalid internet flag"))?};
+            // Network is an owner-selected project permission, not a model-selected escalation.
+            let internet=self.terminal_internet_available();
             if internet&&!self.terminal_internet_available(){return Err(invalid("Terminal internet is not authorized"))}
             let lan=match request.get("lan"){None=>None,Some(v)=>match v.as_bool(){Some(false)=>None,Some(true)=>Some(self.terminal_lan().ok_or_else(||invalid("LAN endpoint not authorized"))?),None=>return Err(invalid("Invalid LAN flag"))}};
             if (internet||lan.is_some())&&request.get("publish_port").is_some(){return Err(invalid("Internet and port publication cannot be combined yet"))}
