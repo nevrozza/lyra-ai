@@ -4,6 +4,7 @@ import {LiveToolPreview} from './ToolDetails';
 import {Markdown} from './Markdown';
 import {ThinkingDisclosure} from './MessageMeta';
 import {modelLabel} from '../state/model-label';
+import {actionSummary} from '../state/tool-preview';
 import {visibleInactivity,type WatchdogTiming} from '../state/watchdog-timing';
 export type {WatchdogTiming} from '../state/watchdog-timing';
 const phases: Record<string, string> = {
@@ -30,12 +31,14 @@ export function LiveChatView({activeId,active,onUpdate,labels,metadataOnly=false
   callback.current = onUpdate;
   useEffect(() => {if(part!=='status')callback.current();}, [active?.thinking, active?.live_text, active?.live_tools, active?.phase,part]);
   if (!active || (part==='content'&&!active.thinking?.trim()&&!active.live_text&&!active.live_tools?.length)) return null;
+  const executing=active.live_tools?.filter(tool=>tool.phase==='executing')??[];
+  const phaseLabel=active.phase==='executing_tool'&&executing.length?'Выполняется: '+actionSummary(executing):phases[active.phase]??'Выполняем задачу…';
   return <section className="react-live-chat" aria-label="Выполнение задачи">
-    {part!=='content'&&<><p className="secondary compute-live-status" role="status">{active.phase!=='queued'&&<span className="project-spinner" aria-hidden="true"/>}{phases[active.phase] ?? 'Выполняем задачу…'} · {modelLabel(active.model,labels)}{active.thinkingModeLabel&&<span> · {active.thinkingModeLabel}</span>}{timing&&elapsed!==null&&<span className="lyra-elapsed" title="Время с последнего прогресса модели до остановки по таймауту"> · Без прогресса: {elapsed}/{timing.budget_seconds} с</span>}</p>
+    {part!=='content'&&<><p className="secondary compute-live-status" role="status">{active.phase!=='queued'&&<span className="project-spinner" aria-hidden="true"/>}{phaseLabel} · {modelLabel(active.model,labels)}{active.thinkingModeLabel&&<span> · {active.thinkingModeLabel}</span>}{timing&&elapsed!==null&&<span className="lyra-elapsed" title="Время с последнего прогресса модели до остановки по таймауту"> · Без прогресса: {elapsed}/{timing.budget_seconds} с</span>}</p>
     </>}
     {part!=='status'&&<>{active.thinking?.trim()&&<LiveThinking key={activeId} model={modelLabel(active.model,labels)} text={active.thinking}/>}
     {active.live_text&&<section className="react-message compute-history-message" data-role="assistant"><strong className="compute-message-author">{modelLabel(active.model,labels)}</strong><Markdown source={active.live_text}/></section>}
-    {!!active.live_tools?.length&&<details className="lyra-live-tools" open={active.live_tools.length===1}><summary>Вызовы инструментов · {active.live_tools.length}</summary><div className="project-live-tools" aria-label="Текущие вызовы инструментов">{active.live_tools.map(tool => <LiveToolPreview key={activeId+':'+tool.id} tool={tool} metadataOnly={metadataOnly}/>)}</div></details>}</>}
+    {!!active.live_tools?.length&&<details className="lyra-live-tools" open={active.live_tools.length===1}><summary>{actionSummary(active.live_tools)||'Вызовы инструментов'} · {active.live_tools.length}</summary><div className="project-live-tools" aria-label="Текущие вызовы инструментов">{active.live_tools.map(tool => <LiveToolPreview key={activeId+':'+tool.id} tool={tool} metadataOnly={metadataOnly}/>)}</div></details>}</>}
   </section>;
 }
 const LiveThinking=memo(function LiveThinking({model,text}:{model:string;text:string}){
