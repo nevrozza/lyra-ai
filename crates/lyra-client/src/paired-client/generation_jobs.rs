@@ -1661,10 +1661,10 @@ impl Store{
     }
     /// Only the authenticated owner route calls this. The browser sends bytes,
     /// never a filesystem path or a command to launch an editor.
-    pub(super) fn pipeline_external_edit(&self,scope:&Scope,revision:usize,step:&str,version:usize,image_id:&str,data:&str)->io::Result<Value>{
-        if data.len()>MAX_IMAGE.div_ceil(3)*4{return Err(invalid("Edited PNG exceeds 32 MiB"));}
+    pub(super) fn pipeline_external_edit(&self,scope:&Scope,revision:usize,step:&str,version:usize,image_id:&str,data:&str,extension:Option<&str>)->io::Result<Value>{
+        if data.len()>MAX_IMAGE.div_ceil(3)*4{return Err(invalid("Edited artifact exceeds 32 MiB"));}
         let bytes=STANDARD.decode(data).map_err(invalid)?;
-        if bytes.len()>MAX_IMAGE||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){return Err(invalid("Import a PNG image (up to 32 MiB)"));}
+        if bytes.is_empty()||bytes.len()>MAX_IMAGE{return Err(invalid("Import a nonempty artifact (up to 32 MiB)"));}
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
@@ -1673,25 +1673,41 @@ impl Store{
             return Err(invalid("Pause and select the current result version"));
         }
         let (original,mut images)=Self::historical_generation(&live,&record,step,version)?;
-        if !original.file_assets.is_empty(){return Err(invalid("External opaque file replacement is not supported yet"));}
         if replay.run.state(step)!=Some(&gp::State::Succeeded(images.iter().cloned().map(gp::Artifact).collect())){
             return Err(invalid("Original result is no longer active"));
         }
-        let index=images.iter().position(|id|id==image_id).ok_or_else(||invalid("Image is not in this version"))?;
+        let index=images.iter().position(|id|id==image_id).ok_or_else(||invalid("Artifact is not in this version"))?;
+        let original_file=original.file_assets.iter().find(|a|a.id()==image_id);
+        let (media,expected_extension)=if let Some(asset)=original_file{(asset.media_type(),asset.extension())}else{
+            if !original.image_assets.iter().any(|a|a.id()==image_id){return Err(invalid("Missing original artifact manifest"));}
+            ("image/png","png")
+        };
+        // The legacy image route omitted the extension. It must not be used
+        // to import arbitrary opaque formats. New callers must match the
+        // immutable original's extension, never choose a new media type.
+        if (extension.is_none()&&original_file.is_some())||extension.unwrap_or("png")!=expected_extension||!lyra_protocol::generation::valid_artifact_bytes(media,&bytes){
+            return Err(invalid("Replacement must match the original artifact format"));
+        }
         let original_job=original.scope.job_id.clone();
         let mut receipt=original.clone();
         let new_id=format!("{:x}",Sha256::digest(&bytes));
-        if images.iter().any(|id|id==&new_id){return Err(invalid("Edited image is unchanged or duplicates another result"));}
+        if images.iter().any(|id|id==&new_id){return Err(invalid("Edited artifact is unchanged or duplicates another result"));}
         images[index]=new_id;
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
         let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         if live.saved.receipts.contains_key(&job_id)||live.saved.pipelines.contains_key(&job_id){return Err(invalid("Edit identity collision"));}
         record.append(PipelineEvent::ExternalEdit{step:step.into(),original_job,job_id:job_id.clone(),images:images.clone()})?;
-        // Verify retained originals before publishing the replacement manifest.
-        let mut assets=Vec::with_capacity(images.len());
+        // Verify retained originals before publishing. Preserve the receipt's
+        // canonical image-then-file ordering (including mixed results).
+        let mut assets=Vec::new();let mut files=Vec::new();
         for (i,id) in images.iter().enumerate(){
             if i==index{
-                assets.push(media_store::save_generated_image(&self.base,&scope.project_id,&bytes)?);
+                if original_file.is_some(){
+                    files.push(media_store::save_generated_file(&self.base,&scope.project_id,media,expected_extension,&bytes)?);
+                }else{assets.push(media_store::save_generated_image(&self.base,&scope.project_id,&bytes)?);}
+            }else if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
+                media_store::read_generated_file(&self.base,&scope.project_id,asset)?;
+                files.push(asset.clone());
             }else{
                 let (mime,original_bytes)=media_store::read_asset(&self.base,&scope.project_id,id)?;
                 if mime!="image/png"||format!("{:x}",Sha256::digest(&original_bytes))!=*id{return Err(invalid("Retained original PNG is invalid"));}
@@ -1700,7 +1716,7 @@ impl Store{
         }
         receipt.scope.job_id=job_id.clone();receipt.node_id="local:external-editor".into();receipt.actor=Actor::Manual;
         receipt.created_ms=now();receipt.updated_ms=receipt.created_ms;receipt.phase="external_edit".into();receipt.draft_revision=0;
-        receipt.image_assets=assets;receipt.cancel_requested=false;receipt.error=None;
+        receipt.image_assets=assets;receipt.file_assets=files;receipt.cancel_requested=false;receipt.error=None;
         // The copied submission is original generation provenance, not a new inference.
         if !receipt.valid(){return Err(invalid("Edited result exceeds receipt limits"));}
         let mut next=live.saved.clone();next.receipts.insert(job_id,receipt);next.pipelines.insert(scope.job_id.clone(),record.clone());
@@ -1978,6 +1994,41 @@ mod pipeline_tests{
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
     }
     #[test]
+    fn external_edit_replaces_one_opaque_artifact_in_mixed_receipt(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (plan,sources)=plan();
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let image=media_store::save_generated_image(dir.path(),&scope.project_id,b"\x89PNG\r\n\x1a\npreview").unwrap();
+        let file=media_store::save_generated_file(dir.path(),&scope.project_id,"application/x-motion","motion",b"old motion").unwrap();
+        let image_id=image.id().to_owned();let file_id=file.id().to_owned();let job="1".repeat(32);
+        let mut cat=catalog();cat.tabs[0].operations[0].output_media_types=vec!["image/png".into(),"application/x-motion".into()];
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![image_id.clone(),file_id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![file_id.clone()]}).unwrap();
+        record.append(PipelineEvent::Pause).unwrap();
+        let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()};
+        let receipt=Receipt{scope:child.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![image],file_assets:vec![file]};
+        {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
+        let changed=b"new motion";let encoded=STANDARD.encode(changed);
+        assert!(store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,None).is_err());
+        assert!(store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,Some("png")).is_err());
+        let row=store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,Some("motion")).unwrap();
+        let changed_id=format!("{:x}",Sha256::digest(changed));
+        assert_eq!(row["steps"][0]["images"],json!([image_id,changed_id]));
+        assert_eq!(row["steps"][1]["state"],"pending");
+        let preview=store.pipeline_generation_version(&scope,"concepts",1).unwrap();
+        assert_eq!(preview["assets"][0]["id"],image_id);assert_eq!(preview["files"][0]["id"],changed_id);
+        assert_eq!(preview["files"][0]["mime_type"],"application/x-motion");
+        assert_eq!(preview["files"][0]["extension"],"motion");
+        assert_eq!(store.read_file(&child,&file_id).unwrap(),b"old motion");
+        let new_scope=Scope{job_id:preview["job_id"].as_str().unwrap().into(),..child};
+        assert_eq!(store.read_file(&new_scope,&changed_id).unwrap(),changed);
+        drop(store);let store=Store::open(dir.path()).unwrap();
+        let restored=store.pipeline_decide(&scope,5,PipelineDecision::Restore{step:"concepts".into(),version:0}).unwrap();
+        assert_eq!(restored["steps"][0]["images"],json!([image_id,file_id]));
+    }
+    #[test]
     fn mixed_manifest_accepts_distinct_formats_and_rejects_conflicting_digest(){
         let mut v=json!({"artifacts":[{"artifact":0,"filename":"out.png","media_type":"image/png","byte_size":12,"sha256":"a".repeat(64)},
             {"artifact":1,"filename":"walk.motion","media_type":"application/x-motion","byte_size":12,"sha256":"b".repeat(64)}]});
@@ -2102,11 +2153,11 @@ mod pipeline_tests{
         let revision=row["revision"].as_u64().unwrap() as usize;
         let changed=b"\x89PNG\r\n\x1a\nedited";
         let encoded=STANDARD.encode(changed);
-        assert!(store.pipeline_external_edit(&scope,revision-1,"concepts",1,&id,&encoded).is_err());
-        assert!(store.pipeline_external_edit(&scope,revision,"concepts",0,&id,&encoded).is_err());
-        assert!(store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&STANDARD.encode(original)).is_err());
-        assert!(store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&STANDARD.encode(b"not png")).is_err());
-        let edited=store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&encoded).unwrap();
+        assert!(store.pipeline_external_edit(&scope,revision-1,"concepts",1,&id,&encoded,None).is_err());
+        assert!(store.pipeline_external_edit(&scope,revision,"concepts",0,&id,&encoded,None).is_err());
+        assert!(store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&STANDARD.encode(original),None).is_err());
+        assert!(store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&STANDARD.encode(b"not png"),None).is_err());
+        let edited=store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&encoded,None).unwrap();
         let changed_id=format!("{:x}",Sha256::digest(changed));
         assert_eq!(edited["steps"][0]["images"],json!([changed_id]));
         assert_eq!(edited["steps"][0]["generation_versions"][2]["external_edit"],true);
