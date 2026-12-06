@@ -8,6 +8,7 @@ import {defaultPort,endpoint,privateIPv4,validHost,validPort} from '../state/end
 import {useUi} from '../state/ui';
 import {Switch} from '../components/Switch';
 import {QueryState} from '../components/QueryState';
+import {ApiGraphImport} from './ApiGraphImport';
 type Offer={code:string;expires_seconds:number;attempts:number};
 type Launcher={settings:{network_addresses?:{name:string;address:string;priority:number}[];addresses?:string[];recommended_address?:string};pending:boolean;result?:{id:string}};
 type Network={available:boolean;enabled:boolean;connected:boolean};
@@ -231,7 +232,7 @@ function GenerationWorkflows({running}:{running:boolean}){
       if(!window.confirm('Расширенные привязки workflow:\n'+(outputSummary?outputSummary+'\n':'')+summary+'\n\nCustom nodes исполняются на Compute. Убедись, что каждый изменяемый параметр безопасен для любых разрешённых значений и не позволяет выполнять команды, обращаться к произвольным файлам или сети. Подтвердить именно эти привязки?'))return;
     }
     const result=await action.perform('/local/generation-workflows',{action:'register',workflow,expected_revision:existing?.revision??null,confirm_owner_review:needsReview});
-    if(result.ok){setDraft('');await query.refetch();}
+    if(result.ok){setDraft('');await Promise.all([query.refetch(),inventory.refetch()]);}
   }
   async function remove(op:GenerationOperation){
     if(!window.confirm('Удалить workflow «'+op.label+'» из каталога?'))return;
@@ -246,9 +247,10 @@ function GenerationWorkflows({running}:{running:boolean}){
       </QueryState>
       <div className="strata-engine-controls"><strong>Инвентарь моделей</strong><button type="button" className="unload" disabled={disabled||!running} onClick={async()=>{if((await action.perform('/local/generation-workflows',{action:'refresh_inventory'})).ok)await inventory.refetch();}}>Обновить</button></div>
       <QueryState data={inventory.data} pending={inventory.isPending} error={inventory.error}>
-        {inventory.data?.inventory?<><p className="secondary">Последняя проверка · {inventory.data.inventory.nodes.length} разрешённых нод</p>
-        <details><summary>Модели и компоненты ({inventory.data.inventory.models.length})</summary>{inventory.data.inventory.models.map(m=><div key={m.loader+':'+m.input+':'+m.name} className="secondary">{m.name} · {m.loader}{m.client_workflow_supported?' · Client':''}</div>)}</details></>:<p className="secondary">Запусти ComfyUI и обнови инвентарь.</p>}
+        {inventory.data?.inventory?<><p className="secondary">Последняя проверка · {inventory.data.inventory.nodes.length} нод для автоматической проверки Client-графов</p>
+        <details><summary>Модели и компоненты ({inventory.data.inventory.models.length})</summary>{inventory.data.inventory.models.map(m=><div key={m.loader+':'+m.input+':'+m.name} className="secondary">{m.name} · {m.loader}{m.client_workflow_supported?' · Client':' · Через доверенный workflow'}</div>)}</details></>:<p className="secondary">Запусти ComfyUI и обнови инвентарь.</p>}
       </QueryState>
+      <ApiGraphImport disabled={disabled} onBuild={json=>{setDraft(json);setError('');}}/>
       <label htmlFor="generation-workflow-json">Описание workflow (JSON)</label>
       <textarea id="generation-workflow-json" rows={6} value={draft} maxLength={1024*1024} spellCheck={false} onChange={e=>setDraft(e.target.value)} placeholder="JSON: tab_id, tab_label, operation, graph, bindings, output или outputs (опционально)"/>
       <p className="secondary">Для нескольких выходов укажи outputs: список node, history_key, extension (без точки), media_type. Старое поле output также поддерживается. Для проверенных входов — owner_reviewed: true в bindings; asset_list_json: true передаёт список имён файлов строкой JSON.</p>
