@@ -376,6 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn one_execution_retrieves_multiple_declared_output_lists(){
+        use super::super::generation_workflows::OutputSpec;
+        let entry=bytes(json!({(ID):{"status":{"status_str":"success","completed":true},"outputs":{"1":{"images":[{"filename":"out.png","subfolder":"","type":"output"}],"motions":[{"filename":"walk.motion","subfolder":"","type":"output"}]}}}}));
+        let png=b"\x89PNG\r\n\x1a\nmock".to_vec();let motion=b"opaque motion".to_vec();
+        let (client,thread)=mock(vec![
+            ("POST /prompt ",bytes(json!({"prompt_id":ID}))),
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[]}))),
+            ("GET /history/",entry.clone()),
+            ("GET /history/",entry.clone()),("GET /view?",png.clone()),
+            ("GET /history/",entry),("GET /view?",motion.clone())
+        ]);
+        let specs=vec![OutputSpec{media_type:"image/png".into(),node:Some("1".into()),history_key:"images".into(),registered:None,extension:"png".into()},
+            OutputSpec{media_type:"application/x-motion".into(),node:Some("1".into()),history_key:"motions".into(),registered:None,extension:"motion".into()}];
+        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
+        assert_eq!(files.len(),2);assert_eq!(files[0].bytes,png);assert_eq!(files[1].bytes,motion);assert_eq!(files[1].media_type,"application/x-motion");
+        thread.join().unwrap();
+    }
+    #[test]
     fn cancellation_after_submission_never_resubmits_or_claims_provider_stopped() {
         let (client, thread) = mock(vec![("POST /prompt ", bytes(json!({"prompt_id":ID})))]);
         let mut checks = 0;
