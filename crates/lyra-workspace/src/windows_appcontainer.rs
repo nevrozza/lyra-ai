@@ -2103,6 +2103,12 @@ impl CombinedFixtureJobSession{
         let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
         Ok(Self{child,lease})
     }
+    fn start_file_id_witness_fixture(profile:&Profile,exe:&Path,line:&OsStr,cwd:&Path,env:&[u16],stdio:ChildStdio,
+        roots:&[std::path::PathBuf],journal:&Path)->io::Result<Self>{
+        let lease=crate::windows_acl_recovery::CombinedTreeFixtureLease::acquire_file_id_witness_fixture(roots,journal,&profile.sid_string()?)?;
+        let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
+        Ok(Self{child,lease})
+    }
     fn restore_automatic_after_empty(&self)->io::Result<()>{
         if self.child.active_processes()?!=0{
             return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot discover changes while job is active"))
@@ -2641,7 +2647,7 @@ fn windows_combined_directory_mutation_child(){
     assert!(fs::read(&outside).is_err());
     assert!(fs::write(&outside,b"unexpected").is_err());
     assert!(fs::read(&journal).is_err());
-    if mode=="granted"{
+    if mode=="granted"||mode=="granted-file-id"{
         let mut gate=String::new();
         io::stdin().read_line(&mut gate).unwrap();
         assert_eq!(gate.trim(),"run");
@@ -2649,6 +2655,11 @@ fn windows_combined_directory_mutation_child(){
         assert!(fs::rename(&source,roots[0].parent().unwrap().join("outside-directory")).is_err());
         fs::rename(&source,&destination).expect("relocate nonempty original directory");
         fs::write(destination.join("nested/value.txt"),b"modified directory file").unwrap();
+        if mode=="granted-file-id"{
+            let deleted=destination.join("nested/delete.txt");
+            assert_eq!(fs::read(&deleted).unwrap(),b"delete after directory move");
+            fs::remove_file(&deleted).expect("unlink original file after ancestor rename with ID-opened witness");
+        }
         assert!(fs::read_dir(&empty).unwrap().next().is_none());
         fs::remove_dir(&empty).expect("delete original empty directory with a host witness");
         for root in &roots{
@@ -2672,6 +2683,13 @@ fn windows_combined_directory_mutation_child(){
 }
 #[test]
 fn windows_appcontainer_foundation_automatic_directory_mutations(){
+    combined_directory_mutation_fixture(false);
+}
+#[test]
+fn windows_appcontainer_foundation_file_id_directory_mutations(){
+    combined_directory_mutation_fixture(true);
+}
+fn combined_directory_mutation_fixture(file_id_witnesses:bool){
     use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
     use crate::windows_acl_recovery as recovery;
     let temp=tempfile::Builder::new().prefix("lyra-ac-directory-").tempdir().unwrap();
@@ -2691,11 +2709,14 @@ fn windows_appcontainer_foundation_automatic_directory_mutations(){
     fs::create_dir(&empty).unwrap();
     let value=nested.join("value.txt");
     fs::write(&value,b"original directory file").unwrap();
+    let deleted=nested.join("delete.txt");
+    if file_id_witnesses{fs::write(&deleted,b"delete after directory move").unwrap();}
     let who=Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
     assert!(who.status.success());
     let csv=String::from_utf8_lossy(&who.stdout);
     let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
     recovery::fixture_prepare_combined_object(&empty,user).unwrap();
+    if file_id_witnesses{recovery::fixture_prepare_combined_object(&deleted,user).unwrap();}
     let original_objects=[value.clone(),nested.clone(),source.clone(),first.clone(),second.clone()];
     for p in &original_objects{recovery::fixture_prepare_combined_object(p,user).unwrap();}
     let baseline:Vec<_>=original_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
@@ -2715,7 +2736,11 @@ fn windows_appcontainer_foundation_automatic_directory_mutations(){
     ]).unwrap();
     let (host,stdio)=pipes().unwrap();
     let HostStdio{mut input,mut output,mut error}=host;
-    let mut session=CombinedFixtureJobSession::start_directory_mutation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap();
+    let mut session=if file_id_witnesses{
+        CombinedFixtureJobSession::start_file_id_witness_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted-file-id"),stdio,&roots,&journal).unwrap()
+    }else{
+        CombinedFixtureJobSession::start_directory_mutation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap()
+    };
     let record=fs::read(&journal).unwrap();
     let err=session.restore_automatic_after_empty().unwrap_err();
     assert!(err.to_string().contains("while job is active"));
@@ -2732,6 +2757,9 @@ fn windows_appcontainer_foundation_automatic_directory_mutations(){
     let final_objects=[destination.join("nested/value.txt"),destination.join("nested"),destination.clone(),first.clone(),second.clone()];
     assert!(!source.exists());
     assert!(!empty.exists());
+    if file_id_witnesses{
+        assert_eq!(fs::symlink_metadata(destination.join("nested/delete.txt")).unwrap_err().kind(),io::ErrorKind::NotFound);
+    }
     assert_eq!(fs::read(&final_objects[0]).unwrap(),b"modified directory file");
     let granted:Vec<_>=final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
     // A surviving directory moved outside the roots is not a deletion,
@@ -2751,6 +2779,7 @@ fn windows_appcontainer_foundation_automatic_directory_mutations(){
     assert_eq!(fs::read(&final_objects[0]).unwrap(),b"modified directory file");
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     assert!(!source.exists()&&!empty.exists());
+    if file_id_witnesses{assert!(!destination.join("nested/delete.txt").exists());}
     assert!(!temp.path().join("outside-directory").exists());
     for root in [&first,&second]{assert!(!root.with_extension("moved-root").exists());}
 }
