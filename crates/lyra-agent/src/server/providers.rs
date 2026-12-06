@@ -155,6 +155,15 @@ static PROVIDER_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .build()
 });
 
+// RS 1.5.2 exposes vram_margin as a string (it can also represent a
+// per-device list). The model-level API takes a single integer.
+fn strata_load_option_matches(actual: &Value, key: &str, expected: &Value) -> bool {
+    if key == "vram_margin" {
+        return actual.as_u64().or_else(|| actual.as_str().and_then(|s| s.parse().ok())) == expected.as_u64();
+    }
+    actual == expected
+}
+
 impl PiProvider {
     pub(super) fn request(&self, method: &str, url: &str, timeout: Duration) -> ureq::Request {
         let key = std::env::var(self.api_key).unwrap_or_else(|_| self.api_key.into());
@@ -203,7 +212,8 @@ impl PiProvider {
     // Must be invoked only with an exclusive Lyra delegation, model action or benchmark
     // reservation. /api/load rejects unknown IDs instead of silently falling
     // back to the previously loaded model as chat/completions can do.
-    pub(super) fn prepare_model(&self, model: &str, tokens: u32) -> Result<bool, String> {
+    pub(super) fn prepare_model(&self, model: &str, tokens: u32,
+        options: &std::collections::BTreeMap<String, Value>) -> Result<bool, String> {
         if self.id != "rustingstrata" { return Ok(false); }
         let model = ModelRef::parse(model)?;
         if model.provider != Provider::RustingStrata {
@@ -224,13 +234,16 @@ impl PiProvider {
         let admin_id = entry["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
         let matches = |value: &Value| -> bool {
             value["options"]["ctx"].as_u64() == Some(u64::from(tokens))
+                && options.iter().all(|(key, expected)| strata_load_option_matches(&value["options"][key.as_str()], key, expected))
                 && strata_inventory_entry(value, model.id).is_ok_and(|entry|
                     entry["id"].as_str() == Some(admin_id) && entry["loaded"].as_bool() == Some(true))
         };
         let reused = matches(&before) && stats.resident() == Some(model.id) && stats.ctx == tokens;
         if !reused {
+            let mut requested = options.clone();
+            requested.insert("ctx".into(), json!(tokens));
             self.request("POST", &format!("{root}/api/load"), Duration::from_secs(600))
-                .send_json(json!({"model": admin_id, "options": {"ctx": tokens}}))
+                .send_json(json!({"model": admin_id, "options": requested}))
                 .map_err(|error| format!("Could not load RustingStrata model/context: {error}"))?;
         }
         // A warm runner already passed the live inventory check above and
@@ -242,7 +255,7 @@ impl PiProvider {
             .into_json().map_err(|error| format!("Invalid RustingStrata properties: {error}"))?;
         if !matches(&after) || props["model_alias"].as_str() != Some(model.id)
             || props["default_generation_settings"]["n_ctx"].as_u64() != Some(u64::from(tokens)) {
-            return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens", model.id));
+            return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens with the requested load settings", model.id));
         }
         let stats = self.strata_stats()?;
         if stats.resident() != Some(model.id) || stats.ctx != tokens || stats.busy != 0 {
@@ -368,7 +381,7 @@ impl Provider {
     pub(super) fn prepare_worker(self, app: &App, model: &str, tokens: u32) -> Result<PiProvider, String> {
         let worker = self.pi(Some(app))?;
         if self == Self::RustingStrata {
-            app.strata_models.prepare(&worker, model, tokens)?;
+            app.strata_models.prepare(app, &worker, model, tokens)?;
         }
         Ok(worker)
     }
@@ -383,7 +396,7 @@ impl Provider {
                 self.verify_context(worker, backend, tokens)
             }
             Self::RustingStrata => {
-                if app.strata_models.prepare(worker, model, tokens)? {
+                if app.strata_models.prepare(app, worker, model, tokens)? {
                     return Err("RustingStrata unexpectedly reused a runner before benchmark load".into());
                 }
                 Ok(())
@@ -589,4 +602,13 @@ mod tests {
         assert!(Provider::select_context(Some(255), None).is_err());
         assert!(Provider::select_context(Some((1 << 20) + 1), None).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn strata_load_options_match_live_types() {
+    assert!(strata_load_option_matches(&json!("512"), "vram_margin", &json!(512)));
+    assert!(!strata_load_option_matches(&json!("512,256"), "vram_margin", &json!(512)));
+    assert!(strata_load_option_matches(&json!("q8"), "kv", &json!("q8")));
+    assert!(!strata_load_option_matches(&json!(1), "parallel", &json!(2)));
 }
