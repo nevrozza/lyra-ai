@@ -3,13 +3,14 @@
 //! attempt or switch its pinned connection. Project export is a separate owner action.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GenerationReference,ReferenceFormat,GENERATION_REFERENCE_MAX_BYTES,GENERATION_REFERENCE_MAX_COUNT,GENERATION_CHUNK_BYTES};
+use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GenerationReference,ReferenceFormat,GENERATION_REFERENCE_MAX_BYTES,GENERATION_REFERENCE_MAX_COUNT,GENERATION_CHUNK_BYTES,ReferenceManifest,GENERATION_UPLOAD_MAX_COUNT,GENERATION_UPLOAD_MAX_BYTES,GENERATION_UPLOAD_MAX_FILE};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
 use tokio::sync::watch;
 use crate::pi_runner::media_store::{self,ImageAsset,FileAsset,MediaReferences};
 
+struct InputReference{id:String,format:ReferenceFormat,bytes:Vec<u8>}
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
 const MAX_IMAGE:usize=32*1024*1024;
@@ -374,7 +375,7 @@ impl Store{
     pub(super) fn start_cloud(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission,anchor:u64)->io::Result<Value>{
         self.start_inner(scope,node_id,submission,Transport::Cloud(reservation,admission),anchor,Actor::Manual,None,None,vec![])
     }
-    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,transport:Transport,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<GenerationReference>)->io::Result<Value>{
+    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,transport:Transport,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<InputReference>)->io::Result<Value>{
         if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation identity or definition"));}
         let cloud_body=match &transport{
             Transport::Cloud(reservation,admission)=>{
@@ -581,9 +582,59 @@ async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result
     }
     Ok((assets,models))
 }
-async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&Handle,stop:watch::Receiver<bool>,references:Vec<GenerationReference>)->io::Result<()>{
+async fn upload_reference_chunks(handle:&Handle,scope:&Scope,references:&[InputReference],stop:&watch::Receiver<bool>)->io::Result<()>{
+    for (index,reference) in references.iter().enumerate(){
+        for (i,chunk) in reference.bytes.chunks(GENERATION_CHUNK_BYTES).enumerate(){
+            if *stop.borrow(){return Err(invalid("Reference upload cancelled"));}
+            let offset=i*GENERATION_CHUNK_BYTES;
+            let response=call(handle,Request::GenerationUploadChunk{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),
+                index:index as u32,offset:offset as u64,data:STANDARD.encode(chunk)}).await?;
+            if response["index"].as_u64()!=Some(index as u64)||response["next_offset"].as_u64()!=Some((offset+chunk.len()) as u64){
+                return Err(invalid("Invalid reference upload chunk acknowledgement"));
+            }
+        }
+    }
+    Ok(())
+}
+async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&Handle,stop:watch::Receiver<bool>,references:Vec<InputReference>)->io::Result<()>{
     if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
-    let request=if references.is_empty(){Request::GenerationStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission}}else{Request::GenerationStartWithReferences{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission,references}};
+    let request=if references.is_empty(){Request::GenerationStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission}}else{
+        let caps=call(handle,Request::GenerationCapabilities{project_id:scope.project_id.clone()}).await?;
+        if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
+        let total=references.iter().map(|r|r.bytes.len()).sum::<usize>();
+        if caps["reference_upload"]["version"]==1{
+            let limits=&caps["reference_upload"];
+            if limits["chunk_bytes"].as_u64()!=Some(GENERATION_CHUNK_BYTES as u64)
+                ||limits["max_count"].as_u64().is_none_or(|n|references.len() as u64>n)
+                ||limits["max_total_bytes"].as_u64().is_none_or(|n|total as u64>n)
+                ||limits["max_file_bytes"].as_u64().is_none_or(|n|references.iter().any(|r|r.bytes.len() as u64>n)){
+                return store.finish(scope,State::Failed,"rejected",Some("Compute reference upload limits exceeded or incompatible protocol".into()),vec![]);
+            }
+            store.phase(scope,"uploading")?;
+            let manifest=references.iter().map(|r|ReferenceManifest{id:r.id.clone(),format:r.format.clone(),byte_size:r.bytes.len()}).collect();
+            let begin=Request::GenerationUploadBegin{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission,references:manifest};
+            match handle.call(begin,RPC_TIMEOUT).await?{
+                Outcome::Error(e)=>return store.finish(scope,State::Failed,"rejected",Some(e),vec![]),
+                Outcome::Ok(v) if v["accepted"]==true=>{},
+                _=>return Err(invalid("Invalid upload admission acknowledgement")),
+            }
+            let uploaded=upload_reference_chunks(handle,scope,&references,&stop).await;
+            if uploaded.is_err()||*stop.borrow(){
+                let aborted=call(handle,Request::GenerationUploadAbort{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone()}).await?;
+                if aborted["aborted"]!=true{return Err(invalid("Reference upload abort not acknowledged"));}
+                if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
+                return store.finish(scope,State::Failed,"rejected",Some(uploaded.unwrap_err().to_string()),vec![]);
+            }
+            Request::GenerationUploadCommit{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone()}
+        }else{
+            // Older Compute still supports the bounded legacy inline path.
+            if caps["generation_references"]!=true||references.len()>GENERATION_REFERENCE_MAX_COUNT||total>GENERATION_REFERENCE_MAX_BYTES{
+                return store.finish(scope,State::Failed,"rejected",Some("Update Compute to support larger or more numerous artifact references".into()),vec![]);
+            }
+            let references=references.into_iter().map(|r|GenerationReference{id:r.id,data:STANDARD.encode(r.bytes),format:if r.format==ReferenceFormat::png(){None}else{Some(r.format)}}).collect();
+            Request::GenerationStartWithReferences{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission,references}
+        }
+    };
     let mut status=match handle.call(request,RPC_TIMEOUT).await?{
         Outcome::Ok(v)=>v,
         Outcome::Error(e)=>return store.finish(scope,State::Failed,"rejected",Some(e),vec![]),
@@ -1257,11 +1308,11 @@ impl Store{
         if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
         record.ready_source(step)
     }
-    fn pipeline_references(&self,record:&PipelineRecord,step:&str,values:&serde_json::Map<String,Value>,op:&lyra_protocol::generation::Operation)->io::Result<Vec<GenerationReference>>{
+    fn pipeline_references(&self,record:&PipelineRecord,step:&str,values:&serde_json::Map<String,Value>,op:&lyra_protocol::generation::Operation)->io::Result<Vec<InputReference>>{
         let replay=record.replay()?;
         let gp::Action::Generate{inputs,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
         let live=self.lock()?;
-        let mut result:BTreeMap<String,GenerationReference>=BTreeMap::new();let mut total=0usize;
+        let mut result:BTreeMap<String,InputReference>=BTreeMap::new();let mut total=0usize;
         for (field,binding) in inputs{
             let gp::Binding::Artifacts{from}=binding else{continue};
             let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
@@ -1270,10 +1321,10 @@ impl Store{
             for item in ids{
             let id=item.as_str().filter(|id|hex(id,64)&&artifacts.iter().any(|a|a.0==*id)).ok_or_else(||invalid("Invalid reference identity"))?;
             if let Some(previous)=result.get(id){
-                if !media_types.contains(&previous.effective_format().media_type){return Err(invalid("Reference media type not accepted by destination"));}
+                if !media_types.contains(&previous.format.media_type){return Err(invalid("Reference media type not accepted by destination"));}
                 continue;
             }
-            if result.len()>=GENERATION_REFERENCE_MAX_COUNT{return Err(invalid("Too many artifact references"));}
+            if result.len()>=GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many artifact references"));}
             // Resolve only exact successful child receipts in this run;
             // hashes from arbitrary project media or another run are not enough.
             let mut found:Option<(ReferenceFormat,Vec<u8>)>=None;
@@ -1294,8 +1345,9 @@ impl Store{
             }
             let (format,bytes)=found.ok_or_else(||invalid("Reference not owned by pipeline"))?;
             if !media_types.contains(&format.media_type)||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Incompatible reference media type or digest"));}
-            total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed 8 MiB total"))?;
-            result.insert(id.to_owned(),GenerationReference{id:id.to_owned(),data:STANDARD.encode(bytes),format:if format==ReferenceFormat::png(){None}else{Some(format)}});
+            if bytes.len()>GENERATION_UPLOAD_MAX_FILE{return Err(invalid("Reference file exceeds transfer limit"));}
+            total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed transfer budget"))?;
+            result.insert(id.to_owned(),InputReference{id:id.to_owned(),format,bytes});
             }
         }
         Ok(result.into_values().collect())
@@ -1320,7 +1372,7 @@ impl Store{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
-        if op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{max_count,..} if *max_count as usize>GENERATION_REFERENCE_MAX_COUNT)){
+        if op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{max_count,..} if *max_count as usize>GENERATION_UPLOAD_MAX_COUNT)){
             return Err(invalid("Declared reference count exceeds transport limit"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]};
@@ -1989,7 +2041,7 @@ mod pipeline_tests{
         receipt.scope.chat_id=scope.chat_id.clone();
         {let mut live=store.lock().unwrap();live.saved.receipts.insert(job,receipt);}
         let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
-        assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
+        assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(refs[0].bytes,bytes);
         let wrong=json!({"reference":["f".repeat(64)]});
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
     }
@@ -2060,8 +2112,8 @@ mod pipeline_tests{
         assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).is_err());
         target.fields.last_mut().unwrap().control=lyra_protocol::generation::Control::Assets{media_types:vec![mime.into()],max_count:1};
         let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
-        assert_eq!(refs[0].effective_format(),ReferenceFormat{media_type:mime.into(),extension:"motion".into()});
-        assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
+        assert_eq!(refs[0].format,ReferenceFormat{media_type:mime.into(),extension:"motion".into()});
+        assert_eq!(refs[0].bytes,bytes);
         let (actual,original,extension)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
         assert_eq!(actual,id);assert_eq!(original,bytes);assert_eq!(extension,"motion");
         assert!(valid_export_path("assets/walk.motion"));assert!(!valid_export_path("../walk.motion"));
