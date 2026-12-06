@@ -10,6 +10,7 @@ const MAX_PLAN: usize = 512 * 1024;
 const MAX_STEPS: usize = 64;
 const MAX_ARTIFACTS: usize = 64;
 const MAX_RESULT_VERSIONS: usize = 1024;
+const MAX_PLAN_REVISIONS: usize = 32;
 
 fn token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !matches!(s, "." | "..")
@@ -221,6 +222,7 @@ pub enum State {
     Running { attempt: u32 },
     Succeeded(Vec<Artifact>),
     Failed(String),
+    Cancelled,
     ChangesRequested(String),
     /// A previously dispatched work agent may have changed the project.
     ReplayRequired,
@@ -260,6 +262,8 @@ pub struct ResultVersion {
     pub artifacts: Vec<Artifact>,
     pub origin: ResultOrigin,
     pub summary: Option<String>,
+    /// Revision in which this step definition last changed.
+    pub definition_revision: String,
 }
 
 /// A lease on one result and its dependent branch. The runner must stage
@@ -301,6 +305,10 @@ pub struct Run {
     dispatched_work: BTreeSet<String>,
     decision_modes: BTreeMap<String, DecisionMode>,
     decisions: BTreeMap<String, DecisionTicket>,
+    paused: bool,
+    cancellation_requests: BTreeMap<String, u32>,
+    previous_plans: Vec<Plan>,
+    definition_revisions: BTreeMap<String, String>,
 }
 
 fn valid_artifacts(artifacts: &[Artifact]) -> bool {
@@ -313,10 +321,106 @@ impl Run {
     pub fn new(plan: Plan) -> Result<Self, String> {
         plan.validate()?;
         let states = plan.steps.iter().map(|s| (s.id.clone(), State::Pending)).collect();
-        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None, dispatched_work: BTreeSet::new(), decision_modes: BTreeMap::new(), decisions: BTreeMap::new() })
+        let definition_revisions = plan.steps.iter().map(|s| (s.id.clone(), plan.revision.clone())).collect();
+        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None, dispatched_work: BTreeSet::new(), decision_modes: BTreeMap::new(), decisions: BTreeMap::new(), paused: false, cancellation_requests: BTreeMap::new(), previous_plans: Vec::new(), definition_revisions })
     }
 
     pub fn state(&self, id: &str) -> Option<&State> { self.states.get(id) }
+
+    pub fn plan(&self) -> &Plan { &self.plan }
+
+    pub fn previous_plans(&self) -> &[Plan] { &self.previous_plans }
+
+    pub fn paused(&self) -> bool { self.paused }
+
+    /// Stop new dispatch and revoke pending creative decisions. In-flight
+    /// generation/agent jobs and external edit leases are not killed.
+    pub fn pause(&mut self) {
+        self.paused = true;
+        self.decisions.clear();
+    }
+
+    pub fn resume(&mut self) -> Result<(), String> {
+        if !self.cancellation_requests.is_empty() {
+            return Err("Wait for pending cancellation outcomes before resuming".into());
+        }
+        self.paused = false;
+        Ok(())
+    }
+
+    pub fn cancellation_requested(&self, id: &str) -> Option<u32> {
+        self.cancellation_requests.get(id).copied()
+    }
+
+    /// The caller must send a cancellation request to the actual executor.
+    /// Keep the step Running until a terminal outcome is verified.
+    pub fn request_cancel(&mut self, id: &str, attempt: u32) -> Result<(), String> {
+        self.check_attempt(id, attempt)?;
+        self.pause();
+        self.cancellation_requests.insert(id.into(), attempt);
+        Ok(())
+    }
+
+    /// Call only after the actual executor confirms the attempt has stopped.
+    /// An HTTP acknowledgement or an unknown provider state is insufficient.
+    pub fn confirm_cancelled(&mut self, id: &str, attempt: u32) -> Result<(), String> {
+        self.check_attempt(id, attempt)?;
+        if self.cancellation_requested(id) != Some(attempt) {
+            return Err("Pipeline cancellation was not requested".into());
+        }
+        self.cancellation_requests.remove(id);
+        self.states.insert(id.into(), State::Cancelled);
+        Ok(())
+    }
+
+    /// A definitive refusal to cancel clears the request, not the running job.
+    /// Unknown outcomes remain pending for reconciliation.
+    pub fn cancellation_refused(&mut self, id: &str, attempt: u32) -> Result<(), String> {
+        self.check_attempt(id, attempt)?;
+        if self.cancellation_requested(id) != Some(attempt) {
+            return Err("Pipeline cancellation was not requested".into());
+        }
+        self.cancellation_requests.remove(id);
+        Ok(())
+    }
+
+    /// Revise one generation or agent step while paused. The caller must
+    /// authenticate the editor and authorize the proposed action under normal
+    /// project policy. Revision compare-and-set prevents stale UI/agent patches.
+    /// This deliberately does not support graph insert/delete or changing
+    /// the kind of a step. Old definitions and successful results are retained.
+    pub fn revise_action(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action) -> Result<(), String> {
+        if !self.paused { return Err("Pause the pipeline before revising a step".into()); }
+        if self.plan.revision != expected_revision { return Err("Stale pipeline plan revision".into()); }
+        if !token(revision) || revision == expected_revision
+            || self.previous_plans.iter().any(|plan| plan.revision == revision)
+            || self.previous_plans.len() + 1 >= MAX_PLAN_REVISIONS {
+            return Err("Invalid or exhausted pipeline revision".into());
+        }
+        let step = self.step(id)?;
+        if !matches!((&step.action, &action),
+            (Action::Generate { .. }, Action::Generate { .. }) | (Action::Agent { .. }, Action::Agent { .. })) {
+            return Err("Only generation and agent action revisions are supported".into());
+        }
+        let affected = self.affected(id);
+        if self.intervention.as_ref().is_some_and(|edit| !affected.is_disjoint(&self.affected(&edit.step))) {
+            return Err("Finish the affected pipeline intervention before revising".into());
+        }
+        if affected.iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
+            return Err("Wait for affected pipeline jobs before revising".into());
+        }
+        let mut next = self.plan.clone();
+        let revised = next.steps.iter_mut().find(|step| step.id == id).ok_or("Unknown pipeline step")?;
+        revised.action = action;
+        next.revision = revision.to_owned();
+        next.validate()?;
+        // Validation occurs before changing any state. Changing the action can
+        // change its upstream bindings but not the identity of its descendants.
+        self.previous_plans.push(std::mem::replace(&mut self.plan, next));
+        self.definition_revisions.insert(id.into(), revision.into());
+        for step in affected { self.invalidate(step); }
+        Ok(())
+    }
 
     fn step(&self, id: &str) -> Result<&Step, String> {
         self.plan.steps.iter().find(|step| step.id == id).ok_or_else(|| "Unknown pipeline step".into())
@@ -350,6 +454,7 @@ impl Run {
     }
 
     pub fn ready(&self) -> Vec<Ready> {
+        if self.paused { return Vec::new(); }
         self.plan.steps.iter().filter(|step| self.is_ready(step) && !self.decisions.contains_key(&step.id)).map(|step| match &step.action {
             Action::Generate { .. } => Ready::Generate(step.id.clone()),
             Action::Agent { .. } => Ready::Agent(step.id.clone()),
@@ -369,6 +474,7 @@ impl Run {
     /// The caller resolves the exact source's catalog and verifies all artifact
     /// ownership before dispatch. No fallback to a different source/revision.
     pub fn begin(&mut self, id: &str, source: &str, catalog: &crate::generation::Catalog) -> Result<Dispatch, String> {
+        if self.paused { return Err("Pipeline is paused".into()); }
         let step = self.step(id)?;
         if !self.is_ready(step) { return Err("Pipeline step is not ready".into()); }
         let Action::Generate { source: expected, operation, revision, inputs } = &step.action else {
@@ -421,6 +527,7 @@ impl Run {
     /// No generator endpoint, terminal permission or filesystem grant is
     /// implied by this transition.
     pub fn begin_agent(&mut self, id: &str) -> Result<AgentDispatch, String> {
+        if self.paused { return Err("Pipeline is paused".into()); }
         let step = self.step(id)?;
         if !self.is_ready(step) { return Err("Pipeline step is not ready".into()); }
         let Action::Agent { target, access, instruction, from, output } = &step.action else {
@@ -480,6 +587,7 @@ impl Run {
         if !matches!(&self.step(id)?.action, Action::Agent { .. }) || !bounded_text(&feedback, 8192) {
             return Err("Invalid pipeline agent feedback".into());
         }
+        self.cancellation_requests.remove(id);
         self.states.insert(id.into(), State::ChangesRequested(feedback));
         Ok(())
     }
@@ -492,7 +600,9 @@ impl Run {
         if self.versions.values().map(Vec::len).sum::<usize>() >= MAX_RESULT_VERSIONS {
             return Err("Pipeline result history limit reached".into());
         }
-        self.versions.entry(id.into()).or_default().push(ResultVersion { artifacts: artifacts.clone(), origin, summary });
+        let definition_revision = self.definition_revisions.get(id).ok_or("Unknown pipeline step revision")?.clone();
+        self.versions.entry(id.into()).or_default().push(ResultVersion { artifacts: artifacts.clone(), origin, summary, definition_revision });
+        self.cancellation_requests.remove(id);
         self.states.insert(id.into(), State::Succeeded(artifacts));
         Ok(())
     }
@@ -500,6 +610,7 @@ impl Run {
     pub fn fail(&mut self, id: &str, attempt: u32, error: String) -> Result<(), String> {
         self.check_attempt(id, attempt)?;
         if !bounded_text(&error, 4096) { return Err("Invalid pipeline error".into()); }
+        self.cancellation_requests.remove(id);
         self.states.insert(id.into(), State::Failed(error));
         Ok(())
     }
@@ -538,6 +649,7 @@ impl Run {
     /// delegates to an existing authorized worker; it is not a random choice.
     /// No manual approval of permissions can be delegated via these modes.
     pub fn begin_decision(&mut self, id: &str, actor: DecisionMode) -> Result<DecisionTicket, String> {
+        if self.paused { return Err("Pipeline is paused".into()); }
         let step = self.step(id)?;
         if !self.is_ready(step) || self.decisions.contains_key(id) || self.decision_mode(id) != Some(actor) {
             return Err("Pipeline decision is not available to this actor".into());
@@ -563,7 +675,7 @@ impl Run {
     }
 
     fn check_decision(&self, id: &str, attempt: u32, actor: DecisionMode) -> Result<(), String> {
-        if self.decision_mode(id) != Some(actor) || !self.is_ready(self.step(id)?)
+        if self.paused || self.decision_mode(id) != Some(actor) || !self.is_ready(self.step(id)?)
             || !self.decisions.get(id).is_some_and(|ticket| ticket.attempt == attempt && ticket.mode == actor) {
             return Err("Stale or unauthorized pipeline decision".into());
         }
@@ -608,7 +720,7 @@ impl Run {
     // Compatibility helpers for synchronous trusted owner actions. The chat
     // runner should use tickets for asynchronous UI and agent callbacks.
     fn manual_decision(&mut self, id: &str, decision: Decision) -> Result<(), String> {
-        if self.decision_mode(id) != Some(DecisionMode::Manual) || self.decisions.contains_key(id) {
+        if self.paused || self.decision_mode(id) != Some(DecisionMode::Manual) || self.decisions.contains_key(id) {
             return Err("Manual decision is not available".into());
         }
         self.apply_decision(id, DecisionMode::Manual, decision)
@@ -719,7 +831,7 @@ impl Run {
     /// Changed prompts/parameters require a separately validated plan revision.
     pub fn retry(&mut self, id: &str) -> Result<(), String> {
         self.step(id)?;
-        if !matches!(self.state(id), Some(State::Succeeded(_) | State::Failed(_) | State::ChangesRequested(_))) {
+        if !matches!(self.state(id), Some(State::Succeeded(_) | State::Failed(_) | State::ChangesRequested(_) | State::Cancelled)) {
             return Err("Pipeline step cannot be retried".into());
         }
         let affected = self.affected(id);
@@ -737,6 +849,7 @@ impl Run {
 
     fn invalidate(&mut self, id: String) {
         self.decisions.remove(&id);
+        self.cancellation_requests.remove(&id);
         let state = if self.dispatched_work.contains(&id) { State::ReplayRequired } else { State::Pending };
         self.states.insert(id, state);
     }
@@ -1024,6 +1137,110 @@ mod tests {
         let mut p = plan();
         p.decision_modes.insert("mesh".into(), DecisionMode::Lyra);
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn paused_revision_preserves_completed_ancestors_and_old_results() {
+        let mut p = plan();
+        let mut other = p.steps[0].clone();
+        other.id = "independent".into();
+        p.steps.push(other);
+        let mut run = Run::new(p).unwrap();
+        let catalog = catalog();
+        let concepts = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", concepts.attempt, items(&["a"])).unwrap();
+        run.select("choose", items(&["a"])).unwrap();
+        let old = run.begin("views", "images", &catalog).unwrap();
+        let independent = run.begin("independent", "images", &catalog).unwrap();
+        let mut action = run.step("views").unwrap().action.clone();
+        if let Action::Generate { inputs, .. } = &mut action {
+            inputs.insert("prompt".into(), Binding::Literal { value: json!("Corrected prompt") });
+        }
+        assert!(run.revise_action("views", "1", "2", action.clone()).is_err());
+        run.pause();
+        assert!(run.ready().is_empty());
+        assert!(run.revise_action("views", "1", "2", action.clone()).is_err());
+        run.complete("views", old.attempt, items(&["old-view"])).unwrap();
+        assert!(run.approve("review").is_err());
+        assert!(run.revise_action("views", "stale", "2", action.clone()).is_err());
+        let mut invalid = action.clone();
+        if let Action::Generate { inputs, .. } = &mut invalid {
+            inputs.insert("references".into(), Binding::Artifacts { from: "mesh".into() });
+        }
+        assert!(run.revise_action("views", "1", "2", invalid).is_err());
+        assert_eq!(run.plan().revision, "1");
+        run.revise_action("views", "1", "2", action).unwrap();
+        assert_eq!(run.previous_plans()[0].revision, "1");
+        assert_eq!(run.state("choose"), Some(&State::Succeeded(items(&["a"]))));
+        assert_eq!(run.versions("views")[0].artifacts, items(&["old-view"]));
+        assert_eq!(run.state("review"), Some(&State::Pending));
+        assert!(run.begin("views", "images", &catalog).is_err());
+        run.complete("independent", independent.attempt, items(&["other"])).unwrap();
+        assert_eq!(run.versions("independent")[0].definition_revision, "1");
+        run.resume().unwrap();
+        let next = run.begin("views", "images", &catalog).unwrap();
+        assert_eq!(next.inputs["prompt"], json!("Corrected prompt"));
+        assert!(run.complete("views", old.attempt, items(&["stale"])).is_err());
+        run.complete("views", next.attempt, items(&["new-view"])).unwrap();
+        assert_eq!(run.versions("views")[1].definition_revision, "2");
+        assert_eq!(run.ready(), vec![Ready::Review("review".into())]);
+    }
+
+    #[test]
+    fn cancellation_requires_terminal_confirmation_and_completion_can_win_race() {
+        let mut run = Run::new(plan()).unwrap();
+        let catalog = catalog();
+        let job = run.begin("concepts", "images", &catalog).unwrap();
+        assert!(run.confirm_cancelled("concepts", job.attempt).is_err());
+        run.request_cancel("concepts", job.attempt).unwrap();
+        assert!(run.paused());
+        assert_eq!(run.state("concepts"), Some(&State::Running { attempt: job.attempt }));
+        assert!(run.resume().is_err());
+        assert!(run.retry("concepts").is_err());
+        run.cancellation_refused("concepts", job.attempt).unwrap();
+        run.resume().unwrap();
+        run.request_cancel("concepts", job.attempt).unwrap();
+        run.complete("concepts", job.attempt, items(&["finished"])).unwrap();
+        assert!(run.confirm_cancelled("concepts", job.attempt).is_err());
+        run.retry("concepts").unwrap();
+        run.resume().unwrap();
+        let next = run.begin("concepts", "images", &catalog).unwrap();
+        run.request_cancel("concepts", next.attempt).unwrap();
+        assert!(run.confirm_cancelled("concepts", job.attempt).is_err());
+        run.confirm_cancelled("concepts", next.attempt).unwrap();
+        assert_eq!(run.state("concepts"), Some(&State::Cancelled));
+        assert!(run.complete("concepts", next.attempt, items(&["late"])).is_err());
+        run.retry("concepts").unwrap();
+        run.resume().unwrap();
+        assert!(run.begin("concepts", "images", &catalog).is_ok());
+    }
+
+    #[test]
+    fn pause_revokes_decisions_and_revising_work_requires_replay() {
+        let mut p = plan();
+        p.steps.push(Step {
+            id: "work".into(), label: "Work".into(), after: vec![],
+            action: Action::Agent { target: AgentTarget::Worker, access: AgentAccess::Work,
+                instruction: "Import".into(), from: vec![], output: AgentOutput::Completion },
+        });
+        let mut run = Run::new(p).unwrap();
+        let catalog = catalog();
+        let job = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", job.attempt, items(&["a"])).unwrap();
+        run.set_decision_mode("choose", DecisionMode::Orchestrator).unwrap();
+        let ticket = run.begin_decision("choose", DecisionMode::Orchestrator).unwrap();
+        let work = run.begin_agent("work").unwrap();
+        run.request_cancel("work", work.attempt).unwrap();
+        run.confirm_cancelled("work", work.attempt).unwrap();
+        let mut action = run.step("work").unwrap().action.clone();
+        if let Action::Agent { instruction, .. } = &mut action { *instruction = "Reconcile and import".into(); }
+        run.revise_action("work", "1", "2", action).unwrap();
+        assert_eq!(run.state("work"), Some(&State::ReplayRequired));
+        run.resume().unwrap();
+        assert!(run.decide("choose", ticket.attempt, DecisionMode::Orchestrator, Decision::Select(items(&["a"]))).is_err());
+        assert!(run.begin_agent("work").is_err());
+        run.authorize_replay("work").unwrap();
+        assert_eq!(run.begin_agent("work").unwrap().instruction, "Reconcile and import");
     }
 
     #[test]

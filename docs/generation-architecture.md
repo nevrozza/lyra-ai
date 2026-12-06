@@ -81,6 +81,36 @@ structured chat actions, not executable model text. Manual prompts and
 orchestrator proposals use the same validated plan. A separate node editor is
 optional; JSON definitions can be imported and reused without a graphical editor.
 
+### Live editing of a run
+
+The run retains its own immutable template snapshot and a bounded history of
+plan revisions. Pause stops dispatch and revokes pending decision tickets;
+running jobs may still finish and external edit leases may be completed.
+A requested cancellation keeps the attempt Running until the executor
+confirms termination or produces another terminal result. A refusal clears
+the request, not the job. Unknown outcomes require reconciliation. A
+cancelled attempt is retryable; previous work-agent side effects still
+require an explicit replay release. Do not equate transport acknowledgements
+with actual termination.
+
+While paused, a trusted caller can replace a generation or agent action using
+a compare-and-set plan revision. This covers prompts, parameters, source,
+operation revision, agent instructions and input bindings. Validate the whole
+candidate plan before mutating state. Block edits if the target or any
+descendant is running, or if an edit lease overlaps. Retain the old definition
+and results; invalidate only the edited step and its transitive dependents.
+Unrelated running attempts may finish under their original step definition
+revision. Each result records the revision of its step definition; the future
+runner also needs immutable attempt inputs, authorization and artifact lineage.
+
+The user or an authorized agent may propose changes, but the Client must
+enforce the existing permission and source policy. Resuming does not approve
+a new source or replay of work-agent effects. Promote a modified run to a
+saved template only via a separate trusted save action. The transition engine
+implements pause, cancellation bookkeeping and action revisions, not durable
+storage, real provider cancellation or the widget. Graph insertion, removal,
+reordering and branching are deliberately deferred.
+
 ### Widget decision control
 
 Use three owner-selectable creative decision modes: Orchestrator (the chat
@@ -133,7 +163,7 @@ existing saved pipeline. If none matches, the agent can propose a temporary
 validated JSON plan bound to the current chat/project. A trusted save action
 can promote that plan into a reusable project or global template. Saved plans
 are data, versioned separately from run state, with no inherited execution
-grants. A running plan uses an immutable snapshot. All generation within
+grants. A running plan uses its own versioned snapshot, not the mutable saved template. All generation within
 agent steps also routes through the same visible submission coordinator.
 The current protocol engine models the agent state transitions; dispatch,
 chat widgets, template storage and enforcement of access are runner work.
