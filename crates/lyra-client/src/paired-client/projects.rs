@@ -189,6 +189,52 @@ fn overlap(a: &Path, b: &Path) -> bool {
     lyra_workspace::paths_overlap(&lyra_workspace::path_key(a), &lyra_workspace::path_key(b))
 }
 
+// Resolve every requested directory against the original registry before
+// changing roles. A previously approved path cannot acquire a new identity.
+// Additional root IDs are path-bound: never recycle one for the old primary.
+fn settings_root(entry:&Entry,path:&Path)->io::Result<(PathBuf,String,Option<AdditionalRoot>)>{
+    let root=node::validate_root(path)?;
+    let guard=remote_fs::Root::capture(&root)?;
+    let identity=guard.identity()?;
+    if overlap(&entry.root,&root){
+        if entry.root!=root||entry.identity!=identity{return Err(invalid("Existing primary root changed or overlaps"))}
+    }else if let Some(old)=entry.additional_roots.iter().find(|old|overlap(&old.root,&root)){
+        if old.root!=root||old.identity!=identity{return Err(invalid("Existing additional root changed or overlaps"))}
+        return Ok((root,identity,Some(old.clone())))
+    }
+    Ok((root,identity,None))
+}
+
+fn settings_roots(entry:&Entry,primary_root:Option<PathBuf>,additional_roots:Option<Vec<PathBuf>>)->io::Result<(PathBuf,String,Vec<AdditionalRoot>)>{
+    if primary_root.is_some()&&additional_roots.is_none(){
+        return Err(invalid("Changing primary root requires the complete additional root list"))
+    }
+    let (root,identity)=match primary_root{
+        Some(path)=>{let (root,identity,_)=settings_root(entry,&path)?;(root,identity)},
+        None=>(entry.root.clone(),entry.identity.clone()),
+    };
+    let roots=match additional_roots{
+        None=>entry.additional_roots.clone(),
+        Some(paths)=>{
+            if paths.len()>MAX_ADDITIONAL_ROOTS{return Err(invalid("At most eight project roots"))}
+            let mut roots=Vec::new();
+            for path in paths{
+                let (extra,identity,old)=settings_root(entry,&path)?;
+                if overlap(&root,&extra)||roots.iter().any(|old:&AdditionalRoot|overlap(&old.root,&extra)){
+                    return Err(invalid("Invalid or overlapping project roots"))
+                }
+                if let Some(old)=old{roots.push(old);}
+                else{
+                    let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
+                    roots.push(AdditionalRoot{id:random.iter().map(|b|format!("{b:02x}")).collect(),root:extra,identity});
+                }
+            }
+            roots
+        }
+    };
+    Ok((root,identity,roots))
+}
+
 fn path(data: &Path) -> PathBuf { data.join("projects/client-projects.json") }
 
 impl Registry {
@@ -703,7 +749,7 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_mutation:Option<bool>,confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_network:Option<bool>,additional_roots:Option<Vec<PathBuf>>)->io::Result<()>{
+    pub(super) fn set_settings(&self,id:&str,name:&str,native_checks:bool,terminal_mode:Option<TerminalMode>,file_mutation:Option<bool>,confirm_terminal_root:bool,terminal_long_commands:Option<bool>,terminal_network:Option<bool>,additional_roots:Option<Vec<PathBuf>>,primary_root:Option<PathBuf>)->io::Result<()>{
         let name=name.trim();
         if name.is_empty()||name.chars().count()>120||name.chars().any(char::is_control){return Err(invalid("Invalid project name"))}
         let mut local=self.local.lock().expect("local projects");
@@ -719,40 +765,23 @@ impl Live {
         if internet&&!entry.terminal_network&&!lyra_workspace::sandbox::host_network_available(){
             return Err(invalid("Full native network access unavailable on this device"))
         }
-        // Never recapture an existing path under a new identity. Only
-        // explicitly owner-added paths get new stable opaque root IDs.
-        let roots=match additional_roots{
-            None=>entry.additional_roots.clone(),
-            Some(paths)=>{
-                if paths.len()>MAX_ADDITIONAL_ROOTS{return Err(invalid("At most eight project roots"))}
-                let mut roots=Vec::new();
-                for path in paths{
-                    let root=node::validate_root(&path)?;
-                    let guard=remote_fs::Root::capture(&root)?;
-                    let identity=guard.identity()?;
-                    if let Some(old)=entry.additional_roots.iter().find(|old|overlap(&old.root,&root)){
-                        if old.root!=root||old.identity!=identity{return Err(invalid("Existing additional root changed or overlaps"))}
-                        roots.push(old.clone());
-                    }else{
-                        let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|e|invalid(e.to_string()))?;
-                        roots.push(AdditionalRoot{id:random.iter().map(|b|format!("{b:02x}")).collect(),root,identity});
-                    }
-                }
-                roots
-            }
-        };
-        if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_mutation:write,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_network:internet}){return Ok(())}
+        let (root,identity,roots)=settings_roots(entry,primary_root,additional_roots)?;
+        if entry.name==name&&root==entry.root&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_mutation:write,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_network:internet}){return Ok(())}
         self.check_approved(id)?;
+        entry.root=root;entry.identity=identity;
         entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_network=internet;entry.additional_roots=roots;entry.set_mutation(write);
         let project=Registry::approve(entry)?;
         next.validate()?;
-        // Compare with the original pinned root, not merely a path.
+        // Compare retained directories by path against their original pins,
+        // including both directions of a primary/additional role change.
         let current=self.updates.borrow();
         let old=current.iter().find(|p|p.project.id==id).ok_or_else(||invalid("Project not approved"))?;
-        old.guard.check()?;
-        if old.guard.identity()?!=project.guard.identity()?{return Err(invalid("Approved root changed"))}
-        for extra in old.additional_roots.iter(){
-            if let Some(new)=project.additional_roots.iter().find(|r|r.id==extra.id){extra.guard.check()?;if extra.guard.identity()?!=new.guard.identity()?{return Err(invalid("Approved additional root changed"))}}
+        for (path,guard) in std::iter::once((&old.profile.root,&old.guard)).chain(old.additional_roots.iter().map(|r|(&r.root,&r.guard))){
+            guard.check()?;
+            let retained=if *path==project.profile.root{Some(&project.guard)}else{project.additional_roots.iter().find(|r|r.root==*path).map(|r|&r.guard)};
+            if let Some(new)=retained{
+                if guard.identity()?!=new.identity()?{return Err(invalid("Approved root changed"))}
+            }
         }
         drop(current);
         let mut approved=self.surviving(id)?;
@@ -1183,6 +1212,31 @@ mod hub_policy_tests {
             item[key]=Value::Null;
             assert!(serde_json::from_value::<Registry>(json!({"entries":[item]})).is_err());
         }
+    }
+    #[test]
+    fn changing_primary_keeps_identity_and_never_reuses_an_additional_root_id(){
+        let d=tempfile::tempdir().unwrap();
+        let base=d.path().canonicalize().unwrap();
+        let primary=base.join("primary");let extra=base.join("extra");let other=base.join("other");
+        for path in [&primary,&extra,&other]{fs::create_dir(path).unwrap();}
+        let mut registry=Registry::default();
+        registry.prepare_add(&primary,Some("Project".into()),false).unwrap();
+        let entry=&mut registry.entries[0];
+        let (_,_,roots)=settings_roots(entry,None,Some(vec![extra.clone(),other.clone()])).unwrap();
+        entry.additional_roots=roots;
+        let old_id=entry.id.clone();let extra_id=entry.additional_roots[0].id.clone();
+        let old_identity=entry.identity.clone();let other_id=entry.additional_roots[1].id.clone();
+        let promoted_identity=entry.additional_roots[0].identity.clone();
+        assert!(settings_roots(entry,Some(extra.clone()),None).is_err());
+        assert!(settings_roots(entry,Some(extra.clone()),Some(vec![extra.clone()])).is_err());
+        let (root,identity,roots)=settings_roots(entry,Some(extra.clone()),Some(vec![primary.clone(),other.clone()])).unwrap();
+        assert_eq!(root,extra);assert_eq!(identity,promoted_identity);
+        assert_eq!(roots[0].identity,old_identity);assert_ne!(roots[0].id,extra_id);
+        assert_eq!(roots[1].id,other_id);
+        entry.root=root;entry.identity=identity;entry.additional_roots=roots;
+        assert_eq!(entry.id,old_id);
+        Registry::approve(entry).unwrap();
+        registry.validate().unwrap();
     }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();
