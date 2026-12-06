@@ -76,6 +76,7 @@ struct LaunchSpec<'a> {
     internet: bool,
     environment: &'a [(String,String)],
     read_roots: &'a [PathBuf],
+    write_roots: &'a [PathBuf],
     private_roots: Vec<PathBuf>,
 }
 
@@ -103,7 +104,7 @@ pub(crate) fn configure(command: &mut tokio::process::Command, data: &Path, work
     }
     let private_roots = vec![data.canonicalize()?,install.to_path_buf()];
     let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000, internet,
-        environment:&environment.vars,read_roots:&environment.read,private_roots })
+        environment:&environment.vars,read_roots:&environment.read,write_roots:&environment.write,private_roots })
         .map_err(io::Error::other)?;
     if encoded.encode_utf16().count() > 30_000 { return Err(denied("MXC request exceeds Windows environment limit")); }
     command.current_dir(install).env_clear()
