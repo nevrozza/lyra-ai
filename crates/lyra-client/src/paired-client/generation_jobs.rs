@@ -15,7 +15,7 @@ const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
 const MAX_IMAGE:usize=32*1024*1024;
 const MAX_BATCH:usize=64*1024*1024;
-const MAX_EXPORT:usize=32*1024*1024;
+pub(super) const MAX_EXPORT:usize=32*1024*1024;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
 
@@ -1516,7 +1516,7 @@ impl Store{
     /// Resolve exactly one immutable original from the current successful
     /// dependency, not a caller-provided digest or arbitrary path. Persist
     /// the owner-approved destination before any filesystem mutation.
-    pub(super) fn pipeline_export_prepare(&self,scope:&Scope,revision:usize,step:&str)->io::Result<(String,Vec<u8>,String)>{
+    pub(super) fn pipeline_export_prepare(&self,scope:&Scope,revision:usize,step:&str)->io::Result<(String,fs::File,String,usize)>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let p=Self::pipeline_record(&live,scope,revision)?;
@@ -1524,20 +1524,22 @@ impl Store{
         let (_,artifact)=p.replay()?.run.begin_export(step).map_err(invalid)?;
         let view=p.view(&live.saved.receipts)?;
         let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing export step"))?;
-        let candidates=row["candidates"].as_array().filter(|a|a.len()==1).ok_or_else(||invalid("Select one export PNG"))?;
+        let candidates=row["candidates"].as_array().filter(|a|a.len()==1).ok_or_else(||invalid("Select one export artifact"))?;
         let c=&candidates[0];
         let id=artifact.0;
         if c["asset"]["id"]!=id||!hex(&id,64){return Err(invalid("Export artifact mismatch"));}
         let receipt=c["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
             .filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==scope.chat_id&&r.state==State::Succeeded)
             .ok_or_else(||invalid("Original export receipt unavailable"))?;
-        let (bytes,extension)=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){(media_store::read_generated_file(&self.base,&scope.project_id,asset)?,asset.extension().to_owned())}else{
-            if !receipt.image_assets.iter().any(|a|a.id()==id){return Err(invalid("Export artifact not owned by receipt"));}
-            let (mime,bytes)=media_store::read_asset(&self.base,&scope.project_id,&id)?;
-            if mime!="image/png"{return Err(invalid("Export image is not PNG"));}(bytes,"png".to_owned())
+        let (format,size)=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id&&a.valid()){
+            (ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size())
+        }else{
+            let asset=receipt.image_assets.iter().find(|a|a.id()==id&&a.valid()&&a.media_type()=="image/png").ok_or_else(||invalid("Export artifact not owned by receipt"))?;
+            (ReferenceFormat::png(),asset.byte_size())
         };
-        if bytes.len()>MAX_EXPORT||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Export original artifact invalid"));}
-        Ok((id,bytes,extension))
+        if size>MAX_EXPORT{return Err(invalid("Export original artifact exceeds limit"));}
+        let file=media_store::open_generation_blob(&self.base,&scope.project_id,&id,&format.media_type,&format.extension,size)?;
+        Ok((id,file,format.extension,size))
     }
     pub(super) fn pipeline_export_begin(&self,scope:&Scope,revision:usize,step:String,root_id:String,path:String,root_identity:String,image_id:String)->io::Result<u32>{
         let mut live=self.lock()?;
@@ -2200,7 +2202,8 @@ mod pipeline_tests{
         let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
         assert_eq!(refs[0].format,ReferenceFormat{media_type:mime.into(),extension:"motion".into()});
         assert_eq!(refs[0].byte_size,bytes.len());let mut actual=Vec::new();(&refs[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
-        let (actual,original,extension)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        let (actual,mut source,extension,size)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        let mut original=Vec::new();source.read_to_end(&mut original).unwrap();assert_eq!(size,bytes.len());
         assert_eq!(actual,id);assert_eq!(original,bytes);assert_eq!(extension,"motion");
         assert!(valid_export_path("assets/walk.motion"));assert!(!valid_export_path("../walk.motion"));
     }
@@ -2338,7 +2341,8 @@ mod pipeline_tests{
         assert_eq!(store.read_file(&child,&id).unwrap(),bytes);
         assert!(store.read_file(&scope,&id).is_err());
         store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
-        let (actual,original,extension)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        let (actual,mut source,extension,size)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        let mut original=Vec::new();source.read_to_end(&mut original).unwrap();assert_eq!(size,bytes.len());
         assert_eq!(actual,id);assert_eq!(original,bytes);assert_eq!(extension,"glb");
         assert!(valid_export_path("assets/model.glb"));assert!(!valid_export_path("../model.glb"));
         drop(store);let store=Store::open(dir.path()).unwrap();
@@ -2365,7 +2369,8 @@ mod pipeline_tests{
             submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],file_assets:vec![]};
         {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
         assert!(store.pipeline_auto_next().unwrap().is_none());
-        let (actual,original,extension)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        let (actual,mut source,extension,size)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        let mut original=Vec::new();source.read_to_end(&mut original).unwrap();assert_eq!(size,bytes.len());
         assert_eq!(actual,id);assert_eq!(original,bytes);assert_eq!(extension,"png");
         for bad in ["../escape.png","C:/file.png","/absolute.png",".git/file.png","a//b.png","a/CON.png","a/b"]{assert!(!valid_export_path(bad));}
         assert!(valid_export_path("assets/frame.png"));

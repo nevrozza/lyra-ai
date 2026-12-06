@@ -106,14 +106,19 @@ impl Root {
     pub(crate) fn replace(&self, relative: &Path, content: &[u8], expected: Option<&[u8]>,
         limit: u64, check_access: impl Fn() -> io::Result<()>) -> io::Result<()> {
         if content.len() as u64 > limit { return Err(denied("Remote file exceeds guarded write limit")); }
+        self.replace_with(relative,expected,limit,false,check_access,|file|file.write_all(content))
+    }
+
+    pub(super) fn replace_with(&self,relative:&Path,expected:Option<&[u8]>,limit:u64,existing_parent:bool,
+        check_access:impl Fn()->io::Result<()>,write:impl FnOnce(&mut fs::File)->io::Result<()>)->io::Result<()>{
         let target = self.resolve(relative, false)?;
         let parent_path = target.parent().ok_or_else(|| denied("Missing remote parent"))?;
         let filename = name(target.file_name().ok_or_else(|| denied("Missing remote filename"))?)?;
         check_access()?;
-        let parent = self.ensure_directory(parent_path, &check_access)?;
+        let parent = if existing_parent{self.open_relative(parent_path,true)?}else{self.ensure_directory(parent_path, &check_access)?};
         let before = self.checked_current(&parent, &filename, expected, limit)?;
         let mut temp = Temporary::new(self, &parent)?;
-        temp.file.write_all(content)?;
+        write(&mut temp.file)?;
         if let Some(old) = &before {
             // Preserve ordinary permission bits, never propagate setuid/setgid.
             temp.file.set_permissions(fs::Permissions::from_mode(old.metadata()?.mode() & 0o777))?;
