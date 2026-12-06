@@ -1381,7 +1381,7 @@ $c.Connect('127.0.0.1',{})
 $b=[Text.Encoding]::ASCII.GetBytes('outbound')
 $c.GetStream().Write($b,0,$b.Length)
 $c.Dispose()
-$s=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,0)
+$s=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $s.Start()
 try {{
     [Console]::WriteLine('LISTEN:'+ $s.LocalEndpoint.Port)
@@ -1406,6 +1406,7 @@ exit 0
             }
         }).await.expect("no native listener");
         let (mut client,_)=host.accept().expect("sandbox did not reach the original host listener");
+        client.set_nonblocking(false).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut outbound=[0u8;8];
         client.read_exact(&mut outbound).unwrap();
