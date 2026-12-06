@@ -16,7 +16,7 @@ type Submission={kind:'registered';operation_id:string;revision:string;values:Re
 type Validated={graph:unknown;revision:string;policy:string};
 type Scope={project_id:string;chat_id:string;job_id:string};
 export type GenerationReceipt={scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;draft_revision?:number;after_sequence?:number;created_ms:number;updated_ms:number;state:'draft'|'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[];file_assets?:GenerationFileAsset[]};
-const phases:Record<string,string>={submitting:'Отправка задания',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение изображений',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
+const phases:Record<string,string>={submitting:'Отправка задания',uploading:'Передача входных файлов',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение результатов',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
 const states={draft:'Черновик',active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
 const queryKey=(project:string,chat:string)=>['client-owner','generation',project,chat];
