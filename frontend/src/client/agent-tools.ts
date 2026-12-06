@@ -8,7 +8,7 @@ export function toolRequest<T>(path:string,options:{body?:unknown;etag?:string;s
  return clientOwnerRequest<T>('/local'+path,options);
 }
 export function useTool<T>(name:string,path:string,enabled=true){
- return useQuery({queryKey:toolKey(name),enabled:enabled&&toolWritable(),queryFn:({signal})=>toolRequest<T>(path,{signal}),gcTime:0});
+ return useQuery({queryKey:toolKey(name),enabled:enabled&&toolWritable(),queryFn:({signal})=>toolRequest<T>(path,{signal}),gcTime:0,refetchInterval:name==='skills'?5000:false});
 }
 export function useToolMutation(name:string){
  const key=['client-owner','agent-mutation',name];
