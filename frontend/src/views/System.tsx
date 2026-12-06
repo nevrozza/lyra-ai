@@ -9,7 +9,7 @@ import { RamDetails } from './RamDetails';
 import { CollapsiblePanel } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
 import { EngineStartup, ResourceSettings } from './SystemSettings';
-import { HostConnection, LauncherSettings } from './OwnerSettings';
+import { HostConnection, LauncherSettings, ComfyUiSettings } from './OwnerSettings';
 
 const gib = (value: number) => (value / 2 ** 30).toFixed(1);
 function Usage({ name, percent, text }: { name: string; percent: number | null; text?: string }) {
@@ -52,4 +52,4 @@ export function SystemHardware() {
       <EngineStartup/><ResourceSettings data={data}/>
   </CollapsiblePanel>;
 }
-export function System(){return <ResizableColumns name="system" className="compute-system-layout" label="Ширина системных панелей" left={<SystemHardware/>} right={<><HostConnection/><LauncherSettings/></>}/>;}
+export function System(){return <ResizableColumns name="system" className="compute-system-layout" label="Ширина системных панелей" left={<SystemHardware/>} right={<><HostConnection/><ComfyUiSettings/><LauncherSettings/></>}/>;}

@@ -126,6 +126,10 @@ impl ComfyUi {
     /// Only an owner-configured loopback IP and port. Never follow redirects
     /// or use proxy settings for the local backend.
     pub fn new(endpoint: SocketAddr) -> Result<Self, String> {
+        Self::with_timeout(endpoint, Duration::from_secs(30))
+    }
+
+    pub(crate) fn with_timeout(endpoint: SocketAddr, timeout: Duration) -> Result<Self, String> {
         if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
             return Err("ComfyUI requires a loopback address and nonzero port".into());
         }
@@ -134,7 +138,7 @@ impl ComfyUi {
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
                 .try_proxy_from_env(false)
-                .timeout(Duration::from_secs(30))
+                .timeout(timeout)
                 .build(),
         })
     }

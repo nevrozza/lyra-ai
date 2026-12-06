@@ -1,4 +1,5 @@
 mod inference_admission;
+mod comfyui_service;
 mod executable_picker;
 mod ai_settings;
 mod assets;
@@ -65,6 +66,7 @@ struct Shared {
     project_models: ai_settings::ProjectModelStore,
     strata_models: Arc<rustingstrata::Models>,
     ollama_service: Arc<ollama_service::Service>,
+    comfyui_service: comfyui_service::Service,
 }
 
 impl std::ops::Deref for App {
@@ -160,6 +162,7 @@ pub(super) async fn serve(mut options: Options) -> std::io::Result<()> {
         if let Err(error) = supervisor.ready("dashboard", port, None) {
             app.strata_models.shutdown();
             app.ollama_service.shutdown();
+            app.comfyui_service.shutdown();
             return Err(error);
         }
     }
@@ -191,6 +194,7 @@ fn dashboard_api_routes() -> axum::Router<Arc<App>> {
         .merge(delegation_quality::routes())
         .merge(models::routes())
         .merge(ollama_service::routes())
+        .merge(comfyui_service::routes())
         .merge(engine_startup::routes())
         .merge(rustingstrata::routes())
         .merge(ai_settings::routes())
@@ -212,12 +216,14 @@ impl Shared {
             project_models: ai_settings::ProjectModelStore::load(data.join("models/project-models.json"))?,
             strata_models: Arc::new(rustingstrata::Models::new(data.to_path_buf())),
             ollama_service: Arc::new(ollama_service::Service::new(data.to_path_buf())),
+            comfyui_service: comfyui_service::Service::new(data),
         }))
     }
 
     fn shutdown(&self) {
         self.strata_models.shutdown();
         self.ollama_service.shutdown();
+        self.comfyui_service.shutdown();
     }
 }
 

@@ -133,6 +133,14 @@ Generated artifacts are staged until an authorized project write is requested.
 The catalog and local ComfyUI transport are now implemented as library building
 blocks. The transport supports local health, node inventory, approved graph
 submission, queue/history state, pending cancellation and saved image retrieval.
-It intentionally does not expose a route, manage a process, interrupt running
-jobs or perform automatic submissions until resource admission and ownership
-are integrated. The inline chat widget is a design requirement, not yet UI.
+Compute now has an owner-only managed process service and System panel. The
+owner selects an installed Python executable and ComfyUI directory (main.py).
+The process starts on an OS-selected loopback port, without a browser, logs
+to the Compute logs directory, and is stopped only through its owned child
+handle. Starting/stopping/configuring uses the existing idle inference admission
+guard; API health is distinguished from process startup. This is not memory
+arbitration: no generation submission route, automatic switching, installation,
+autostart, running interruption or workflow execution is wired yet. External
+ComfyUI instances are not adopted or killed. Custom nodes are owner-trusted
+Python code; the managed process is not a security sandbox.
+The inline chat widget is still a design requirement, not yet UI.
