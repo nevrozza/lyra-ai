@@ -1,7 +1,7 @@
 //! One generation job per authenticated connection epoch. Physical
 //! admission stays in generation_runtime. No project paths or editor actions
 //! cross the Compute link. The Client owns durable chat/asset persistence.
-use std::{collections::{BTreeSet,BTreeMap},sync::Arc,time::{Duration,Instant}};
+use std::{collections::{BTreeSet,BTreeMap},fs::File,io::Write,sync::Arc,time::{Duration,Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::{GenerationSubmission,GenerationReference,ReferenceManifest,valid_reference_upload,valid_reference_chunk,GENERATION_CHUNK_BYTES};
 use serde_json::{Value,json};
@@ -90,26 +90,33 @@ impl Drop for Job{
 }
 
 const UPLOAD_IDLE:Duration=Duration::from_secs(120);
-struct UploadFile{manifest:ReferenceManifest,bytes:Vec<u8>}
+struct UploadFile{manifest:ReferenceManifest,file:File,written:usize}
 impl UploadFile{
-    fn append(&mut self,offset:u64,data:&str)->Result<usize,String>{
-        if !valid_reference_chunk(data)||offset!=self.bytes.len() as u64||self.bytes.len()>=self.manifest.byte_size||self.bytes.len()%GENERATION_CHUNK_BYTES!=0{return Err("Invalid or out-of-order reference chunk".into());}
-        let chunk=STANDARD.decode(data).map_err(|_|"Invalid reference chunk encoding")?;
-        let expected=(self.manifest.byte_size-self.bytes.len()).min(GENERATION_CHUNK_BYTES);
-        if chunk.len()!=expected{return Err("Reference chunk length does not match manifest".into());}
-        if self.bytes.is_empty(){self.bytes.try_reserve_exact(self.manifest.byte_size).map_err(|_|"Cannot reserve reference upload memory")?;}
-        self.bytes.extend(chunk);
-        Ok(self.bytes.len())
+    fn new(directory:&std::path::Path,manifest:ReferenceManifest)->Result<Self,String>{
+        let file=generation_runtime::reference_file(directory,&manifest.id,&manifest.format)?;
+        Ok(Self{manifest,file,written:0})
     }
-    fn finish(self)->Result<generation_runtime::StagedReference,String>{
-        if self.bytes.len()!=self.manifest.byte_size{return Err("Incomplete reference upload".into());}
-        generation_runtime::verified_reference(&self.manifest.id,self.manifest.format,self.bytes)
+    fn append(&mut self,offset:u64,data:&str)->Result<usize,String>{
+        if !valid_reference_chunk(data)||offset!=self.written as u64||self.written>=self.manifest.byte_size||self.written%GENERATION_CHUNK_BYTES!=0{return Err("Invalid or out-of-order reference chunk".into());}
+        let chunk=STANDARD.decode(data).map_err(|_|"Invalid reference chunk encoding")?;
+        let expected=(self.manifest.byte_size-self.written).min(GENERATION_CHUNK_BYTES);
+        if chunk.len()!=expected{return Err("Reference chunk length does not match manifest".into());}
+        self.file.write_all(&chunk).map_err(|e|e.to_string())?;
+        self.written+=chunk.len();
+        Ok(self.written)
+    }
+    fn finish(mut self)->Result<(String,lyra_protocol::client_link::ReferenceFormat),String>{
+        if self.written!=self.manifest.byte_size{return Err("Incomplete reference upload".into());}
+        self.file.flush().map_err(|e|e.to_string())?;
+        generation_runtime::verified_reference_file(&self.manifest.id,&self.manifest.format,self.written,&mut self.file)?;
+        Ok((self.manifest.id,self.manifest.format))
     }
 }
 struct Upload{
     identity:Identity,
     submission:GenerationSubmission,
     files:Vec<UploadFile>,
+    directory:tempfile::TempDir,
     last_activity:Instant,
     permit:Arc<OwnedSemaphorePermit>,
 }
@@ -130,7 +137,7 @@ impl Jobs{
             return self.get(&identity).map(Job::view);
         }
         let permit=self.reserve(&app,&identity)?;
-        let references=if references.is_empty(){BTreeMap::new()}else{generation_runtime::decode_references(references)?};
+        let references=if references.is_empty(){generation_runtime::StagedReferences::default()}else{generation_runtime::decode_references(references)?};
         self.launch(app,identity,submission,references,permit,workers)
     }
     fn reserve(&mut self,app:&App,identity:&Identity)->Result<Arc<OwnedSemaphorePermit>,String>{
@@ -151,15 +158,22 @@ impl Jobs{
         let formats=references.iter().map(|r|(r.id.clone(),r.format.clone())).collect::<BTreeMap<_,_>>();
         // Reject incompatible or unregistered destinations before accepting bytes.
         app.generation_workflows.prepare_references(operation_id,revision,values,&formats)?;
+        let directory=generation_runtime::reference_directory()?;
+        let files=references.into_iter().map(|manifest|UploadFile::new(directory.path(),manifest)).collect::<Result<Vec<_>,_>>()?;
         self.seen.insert(identity.job.clone());
-        self.upload=Some(Upload{identity,submission,files:references.into_iter().map(|manifest|UploadFile{manifest,bytes:Vec::new()}).collect(),last_activity:Instant::now(),permit});
+        self.upload=Some(Upload{identity,submission,files,directory,last_activity:Instant::now(),permit});
         Ok(json!({"accepted":true}))
     }
     pub(super) fn upload_chunk(&mut self,identity:&Identity,index:u32,offset:u64,data:&str)->Result<Value,String>{
         self.expire_upload();
         let upload=self.upload.as_mut().filter(|u|&u.identity==identity).ok_or("Reference upload unavailable")?;
         let file=upload.files.get_mut(index as usize).ok_or("Unknown reference index")?;
-        let next=file.append(offset,data)?;
+        let next=match file.append(offset,data){
+            Ok(next)=>next,
+            // A partial write cannot safely be retried. Discard the whole
+            // upload instead of leaving a corrupt offset or temporary file.
+            Err(error)=>{self.upload.take();return Err(error);}
+        };
         upload.last_activity=Instant::now();
         Ok(json!({"index":index,"next_offset":next}))
     }
@@ -175,14 +189,15 @@ impl Jobs{
         // Consume once, including on failure. No partially uploaded job starts.
         let upload=self.upload.take().ok_or("Reference upload unavailable")?;
         if !app.comfyui_service.paired_generation_enabled()?{return Err("Paired generation disabled".into());}
-        let mut references=BTreeMap::new();
+        let mut formats=BTreeMap::new();
         for file in upload.files{
-            let id=file.manifest.id.clone();
-            references.insert(id,file.finish()?);
+            let (id,format)=file.finish()?;
+            formats.insert(id,format);
         }
+        let references=generation_runtime::StagedReferences{formats,directory:Some(upload.directory)};
         self.launch(app,identity,upload.submission,references,upload.permit,workers)
     }
-    fn launch(&mut self,app:Arc<App>,identity:Identity,submission:GenerationSubmission,references:BTreeMap<String,generation_runtime::StagedReference>,permit:Arc<OwnedSemaphorePermit>,workers:&mut JoinSet<()>)->Result<Value,String>{
+    fn launch(&mut self,app:Arc<App>,identity:Identity,submission:GenerationSubmission,references:generation_runtime::StagedReferences,permit:Arc<OwnedSemaphorePermit>,workers:&mut JoinSet<()>)->Result<Value,String>{
         let (cancel,rx)=watch::channel(false);
         let (progress_tx,progress)=watch::channel(Progress::Waiting);
         let worker=match submission{
@@ -250,7 +265,8 @@ mod tests{
         let bytes=vec![42;9*1024*1024+7];
         let id=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         let manifest=ReferenceManifest{id,format:ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()},byte_size:bytes.len()};
-        let mut file=UploadFile{manifest:manifest.clone(),bytes:Vec::new()};
+        let dir=tempfile::tempdir().unwrap();
+        let mut file=UploadFile::new(dir.path(),manifest.clone()).unwrap();
         assert!(file.append(1,&STANDARD.encode(&bytes[..GENERATION_CHUNK_BYTES])).is_err());
         assert!(file.append(0,&STANDARD.encode(b"short")).is_err());
         for (i,chunk) in bytes.chunks(GENERATION_CHUNK_BYTES).enumerate(){
@@ -259,10 +275,16 @@ mod tests{
             assert!(file.append(offset as u64,&STANDARD.encode(chunk)).is_err());
         }
         assert!(file.finish().is_ok());
-        let incomplete=UploadFile{manifest:manifest.clone(),bytes:vec![]};
+        let incomplete_dir=tempfile::tempdir().unwrap();
+        let incomplete=UploadFile::new(incomplete_dir.path(),manifest.clone()).unwrap();
         assert!(incomplete.finish().is_err());
         let mut changed=bytes;changed[0]=0;
-        assert!(UploadFile{manifest,bytes:changed}.finish().is_err());
+        let corrupt_dir=tempfile::tempdir().unwrap();
+        let mut corrupt=UploadFile::new(corrupt_dir.path(),manifest).unwrap();
+        for (i,chunk) in changed.chunks(GENERATION_CHUNK_BYTES).enumerate(){
+            corrupt.append((i*GENERATION_CHUNK_BYTES) as u64,&STANDARD.encode(chunk)).unwrap();
+        }
+        assert!(corrupt.finish().is_err());
     }
     #[tokio::test]
     async fn expired_or_aborted_upload_releases_slot_without_reusing_identity(){
@@ -270,9 +292,9 @@ mod tests{
         let identity=Identity{project:"a".repeat(32),chat:"b".repeat(32),job:"c".repeat(32)};
         let mut jobs=Jobs::default();jobs.seen.insert(identity.job.clone());
         let submission=||GenerationSubmission::Registered{operation_id:"test".into(),revision:"d".repeat(64),values:Default::default()};
-        jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],last_activity:Instant::now()-UPLOAD_IDLE,permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
+        jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],directory:tempfile::tempdir().unwrap(),last_activity:Instant::now()-UPLOAD_IDLE,permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
         jobs.expire_upload();assert!(jobs.upload.is_none());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));
-        jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],last_activity:Instant::now(),permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
+        jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],directory:tempfile::tempdir().unwrap(),last_activity:Instant::now(),permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
         let other=Identity{chat:"e".repeat(32),..identity.clone()};
         assert!(jobs.upload_abort(&other).is_err());assert_eq!(sem.available_permits(),0);
         assert!(jobs.upload_abort(&identity).is_ok());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));

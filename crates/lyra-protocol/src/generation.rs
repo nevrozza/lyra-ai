@@ -38,14 +38,24 @@ pub fn valid_artifact_bytes(media:&str,bytes:&[u8])->bool{
 /// Bounded GLB 2.0 container validation, not a full geometry decoder.
 /// Only self-contained assets; no external resources are fetched by Lyra.
 pub fn valid_glb(bytes:&[u8])->bool{
-    if bytes.len()<20||bytes.len()>32*1024*1024||bytes.get(..4)!=Some(b"glTF") {return false;}
-    let read=|offset:usize|bytes.get(offset..offset+4).and_then(|b|b.try_into().ok()).map(u32::from_le_bytes);
-    if read(4)!=Some(2)||read(8)!=Some(bytes.len() as u32){return false;}
-    let Some(json_len)=read(12).map(|n|n as usize) else{return false;};
-    if json_len==0||json_len>4*1024*1024||json_len%4!=0||bytes.get(16..20)!=Some(b"JSON"){return false;}
-    let end=20+json_len;
-    let Some(json)=bytes.get(20..end) else{return false;};
-    let Ok(value)=serde_json::from_slice::<Value>(json) else{return false;};
+    valid_glb_reader(std::io::Cursor::new(bytes),bytes.len() as u64)
+}
+/// Read only bounded metadata, not the potentially large binary mesh chunk.
+pub fn valid_glb_reader(mut reader:impl std::io::Read+std::io::Seek,len:u64)->bool{
+    use std::io::SeekFrom;
+    if !(20..=32*1024*1024).contains(&len){return false;}
+    if reader.seek(SeekFrom::Start(0)).is_err(){return false;}
+    let mut header=[0u8;20];
+    if reader.read_exact(&mut header).is_err(){return false;}
+    let read=|offset:usize|u32::from_le_bytes(header[offset..offset+4].try_into().unwrap());
+    if &header[..4]!=b"glTF"||read(4)!=2||u64::from(read(8))!=len{return false;}
+    let json_len=read(12) as usize;
+    if json_len==0||json_len>4*1024*1024||json_len%4!=0||&header[16..20]!=b"JSON"{return false;}
+    let end=20+json_len as u64;
+    if end>len{return false;}
+    let mut json=vec![0;json_len];
+    if reader.read_exact(&mut json).is_err(){return false;}
+    let Ok(value)=serde_json::from_slice::<Value>(&json) else{return false;};
     if value["asset"]["version"]!="2.0"{return false;}
     fn no_external(v:&Value)->bool{
         match v{
@@ -55,9 +65,11 @@ pub fn valid_glb(bytes:&[u8])->bool{
         }
     }
     if !no_external(&value){return false;}
-    if end==bytes.len(){return true;}
-    let Some(bin_len)=read(end).map(|n|n as usize) else{return false;};
-    bin_len%4==0&&bytes.get(end+4..end+8)==Some(b"BIN\0")&&end.checked_add(8+bin_len)==Some(bytes.len())
+    if end==len{return true;}
+    let mut bin=[0;8];
+    if reader.read_exact(&mut bin).is_err(){return false;}
+    let bin_len=u64::from(u32::from_le_bytes(bin[..4].try_into().unwrap()));
+    bin_len%4==0&&&bin[4..]==b"BIN\0"&&end.checked_add(8+bin_len)==Some(len)
 }
 #[cfg(test)]
 mod glb_tests{
