@@ -207,12 +207,15 @@ function GenerationWorkflows({running}:{running:boolean}){
     if(typeof id!=='string'){setError('Укажи operation.id в описании workflow.');return;}
     const existing=operations.find(op=>op.id===id);
     if(!window.confirm((existing?'Заменить зарегистрированный workflow? ':'Зарегистрировать workflow? ')+'Граф и его custom nodes должны быть проверены владельцем.'))return;
-    const definition=workflow as {output?:{node?:unknown;history_key?:unknown;extension?:unknown};bindings?:Record<string,{node?:unknown;input?:unknown;owner_reviewed?:boolean}>};
+    type Output={node?:unknown;history_key?:unknown;extension?:unknown;media_type?:unknown};
+    const definition=workflow as {output?:Output;outputs?:Output[];bindings?:Record<string,{node?:unknown;input?:unknown;owner_reviewed?:boolean;asset_list_json?:boolean}>};
     const reviewed=Object.entries(definition.bindings??{}).filter(([,b])=>b?.owner_reviewed===true);
-    const needsReview=definition.output!=null||reviewed.length>0;
+    const outputs=Array.isArray(definition.outputs)?definition.outputs:definition.output?[definition.output]:[];
+    const needsReview=outputs.length>0||reviewed.length>0;
     if(needsReview){
-      const summary=reviewed.map(([id,b])=>id+' → '+String(b.node)+'.'+String(b.input)).join('\n');
-      if(!window.confirm('Расширенные привязки workflow:\n'+(definition.output?'Выход: '+String(definition.output.node)+' / '+String(definition.output.history_key)+' · '+String(definition.output.extension??'legacy')+'\n':'')+summary+'\n\nCustom nodes исполняются на Compute. Убедись, что каждый изменяемый параметр безопасен для любых разрешённых значений и не позволяет выполнять команды, обращаться к произвольным файлам или сети. Подтвердить именно эти привязки?'))return;
+      const summary=reviewed.map(([id,b])=>id+' → '+String(b.node)+'.'+String(b.input)+(b.asset_list_json?' · JSON-массив файлов':'')).join('\n');
+      const outputSummary=outputs.map(o=>'Выход: '+String(o?.node)+' / '+String(o?.history_key)+' · '+String(o?.extension??'legacy')+' · '+String(o?.media_type??'catalog')).join('\n');
+      if(!window.confirm('Расширенные привязки workflow:\n'+(outputSummary?outputSummary+'\n':'')+summary+'\n\nCustom nodes исполняются на Compute. Убедись, что каждый изменяемый параметр безопасен для любых разрешённых значений и не позволяет выполнять команды, обращаться к произвольным файлам или сети. Подтвердить именно эти привязки?'))return;
     }
     const result=await action.perform('/local/generation-workflows',{action:'register',workflow,expected_revision:existing?.revision??null,confirm_owner_review:needsReview});
     if(result.ok){setDraft('');await query.refetch();}
@@ -234,8 +237,8 @@ function GenerationWorkflows({running}:{running:boolean}){
         <details><summary>Модели и компоненты ({inventory.data.inventory.models.length})</summary>{inventory.data.inventory.models.map(m=><div key={m.loader+':'+m.input+':'+m.name} className="secondary">{m.name} · {m.loader}{m.client_workflow_supported?' · Client':''}</div>)}</details></>:<p className="secondary">Запусти ComfyUI и обнови инвентарь.</p>}
       </QueryState>
       <label htmlFor="generation-workflow-json">Описание workflow (JSON)</label>
-      <textarea id="generation-workflow-json" rows={6} value={draft} maxLength={1024*1024} spellCheck={false} onChange={e=>setDraft(e.target.value)} placeholder="JSON: tab_id, tab_label, operation, graph, bindings, output (опционально)"/>
-      <p className="secondary">Для нестандартного workflow укажи output.node, output.history_key и output.extension (без точки). Для явно проверенных изменяемых входов — owner_reviewed: true в bindings. Формат результата берётся из operation.output_media_types.</p>
+      <textarea id="generation-workflow-json" rows={6} value={draft} maxLength={1024*1024} spellCheck={false} onChange={e=>setDraft(e.target.value)} placeholder="JSON: tab_id, tab_label, operation, graph, bindings, output или outputs (опционально)"/>
+      <p className="secondary">Для нескольких выходов укажи outputs: список node, history_key, extension (без точки), media_type. Старое поле output также поддерживается. Для проверенных входов — owner_reviewed: true в bindings; asset_list_json: true передаёт список имён файлов строкой JSON.</p>
       <p className="secondary">{running?'Доступные ноды и параметры будут проверены по API ComfyUI.':'Запусти ComfyUI для проверки нод и моделей перед регистрацией.'}</p>
       <button type="button" className="unload" disabled={disabled||!running||!draft.trim()} onClick={()=>void register()}>Зарегистрировать</button>
       {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
