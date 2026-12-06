@@ -17,7 +17,7 @@ function templateSources(plan:TemplatePlan|undefined){
  return [...new Set((plan?.steps??[]).filter(s=>s.action.kind==='generate'&&typeof s.action.source==='string').map(s=>s.action.source!))];
 }
 function downloadTemplate(template:TemplateFile){
- const url=URL.createObjectURL(new Blob([JSON.stringify(template,null,2)],{type:'application/json'}));
+ const url=URL.createObjectURL(new Blob([JSON.stringify(template)],{type:'application/json'}));
  const link=document.createElement('a');link.href=url;link.download='lyra-pipeline.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
@@ -191,7 +191,11 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
  const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
  const nodes=nodeOptions(status,project);
  let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
- try{const value=JSON.parse(raw);if(Array.isArray(value?.plan?.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&value.plan.steps.every((s:unknown)=>typeof s==='object'&&s!==null&&'action' in s&&typeof s.action==='object'&&s.action!==null))parsed=value;}catch{/* raw draft remains editable */}
+ try{const value=JSON.parse(raw);if(typeof value?.plan?.label==='string'&&Array.isArray(value.plan.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&Object.values(value.sources).every(v=>typeof v==='string')&&value.plan.steps.every((s:unknown)=>{
+  if(typeof s!=='object'||s===null)return false;
+  const row=s as {label?:unknown;action?:{kind?:unknown;source?:unknown;operation?:unknown}};
+  return typeof row.label==='string'&&typeof row.action?.kind==='string'&&(row.action.source===undefined||typeof row.action.source==='string')&&(row.action.operation===undefined||typeof row.action.operation==='string');
+ }))parsed={...value,sources:Object.assign(Object.create(null),value.sources)};}catch{/* raw draft remains editable */}
  const sources=templateSources(parsed?.plan);
  const frozen=pending||libraryBusy||!!id;
  const missing=!!parsed&&sources.some(source=>!parsed!.sources[source]);
@@ -223,8 +227,9 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
  async function create(){
   if(pending||libraryBusy)return;setPending(true);setError('');
   try{
-   if(new TextEncoder().encode(raw).length>600*1024)throw new Error('План слишком большой.');
+   if(raw.length>2*1024*1024)throw new Error('План слишком большой.');
    const definition=JSON.parse(raw);
+   if(new TextEncoder().encode(JSON.stringify(definition)).length>600*1024)throw new Error('План слишком большой.');
    const runId=id??newId();setId(runId);
    const run=await clientRequest<Run>('/local/generation-pipeline',{action:'create',project_id:project,chat_id:chat,run_id:runId,plan:definition.plan,sources:definition.sources});
    clientQueries.setQueryData<Run[]>(key(project,chat),old=>[...(old??[]).filter(r=>r.scope.job_id!==run.scope.job_id),run]);onClose();
@@ -245,6 +250,6 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
   <label className="generation-field">План и источники (JSON)<textarea rows={8} spellCheck={false} value={raw} disabled={frozen} onChange={e=>setRaw(e.target.value)} placeholder={'{"plan": {...}, "sources": {"images": "pc:..."}}'}/></label>
   <p className="secondary">Шаблон не переносит разрешения, результаты или активное автопродвижение. Проверяй инструкции Agent и параметры перед запуском. Work и Export требуют подтверждения.</p>
   {error&&<p className="settings-feedback" data-error="true">{error}</p>}
-  <div className="generation-actions"><button type="button" disabled={pending||libraryBusy||!raw.trim()||missing} onClick={()=>void create()}>{id?'Повторить отправку':'Создать пайплайн'}</button>{id&&!pending&&<button type="button" className="unload" onClick={()=>{setId(undefined);setError('');}}>Редактировать новый черновик</button>}</div>
+  <div className="generation-actions"><button type="button" disabled={pending||libraryBusy||!parsed||missing} onClick={()=>void create()}>{id?'Повторить отправку':'Создать пайплайн'}</button>{id&&!pending&&<button type="button" className="unload" onClick={()=>{setId(undefined);setError('');}}>Редактировать новый черновик</button>}</div>
  </div></section>;
 }
