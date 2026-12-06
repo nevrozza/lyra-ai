@@ -37,7 +37,8 @@ type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{creation_order?:number;archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={creation_order?:number;id:string;name:string;parallel:boolean;archived?:boolean};
 type ApprovalReceipt={id:string;actor:'owner'|'orchestrator';decision:'allow'|'deny'|'escalate';server:string;tool:string;recorded_at:number};
-type Turn={sequence?:number;approval_receipts?:ApprovalReceipt[];image_attachments?:WorkImageAsset[];image_quality?:ChatImageQuality;mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type DependencyBlocker={task_id:string;name:string;status:'failed'|'cancelled'|'blocked';chat_id?:string|null;direct:boolean};
+type Turn={dependency_blockers?:DependencyBlocker[];sequence?:number;approval_receipts?:ApprovalReceipt[];image_attachments?:WorkImageAsset[];image_quality?:ChatImageQuality;mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;images?:DraftImage[];imageQuality?:ChatImageQuality;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -391,7 +392,23 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
         {((!live&&t.status!=='completed'&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id))||t.result_omitted )&&<div className="react-message compute-history-message" data-role="assistant">
          {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="secondary">{modelLabel(t.model,labelsForModel)} · {labels[t.status]??t.status}</p>}
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
-         {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="settings-feedback" data-error="true">{t.error}</p>}
+         {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="settings-feedback" data-error="true">{t.status==='blocked'?'Задача не запускалась: не завершена предыдущая задача.':t.error}</p>}
+          {t.status==='blocked'&&<>
+           {!!t.dependency_blockers?.length&&<div className="react-editor-body">
+            {t.dependency_blockers.map(dependency=>{
+             const target=data?.chats.find(c=>c.id===dependency.chat_id);
+             const targetGroup=groups.find(g=>g.id===target?.group_id);
+             const targetArchived=!!target?.archived||!!targetGroup?.archived||!project?.enabled;
+             const canOpen=!!target&&target.id!==chatId&&targetArchived===archiveView;
+             return <div key={dependency.task_id} className="client-item">
+              <strong>{dependency.name}</strong>
+              <span className="secondary">{labels[dependency.status]}{!dependency.direct?' · причина по цепочке зависимостей':''}</span>
+              {canOpen&&target&&<button type="button" className="unload" disabled={pending} onClick={()=>selectChat(id,target)}>Открыть чат</button>}
+             </div>;
+            })}
+           </div>}
+           <p className="secondary">Проверь и заверши задачи, от которых зависит эта проверка. Затем попроси оркестратора создать новое назначение. Заблокированная задача не будет повторена автоматически.</p>
+          </>}
         </div>}
         {pipelineCards(turnIndex)}
         {generationAt(turnIndex).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
