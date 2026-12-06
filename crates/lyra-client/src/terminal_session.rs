@@ -172,7 +172,7 @@ async fn serve(
                             let policy=policy.with_additional_projects(&root,additional)?;
                             let policy=if isolated_network{policy.isolated_network()?}else{policy};
                             let policy=if let Some(publication)=publication{policy.publish(publication)?}else{policy};
-                            let policy=if internet{policy.internet()?}else{policy};
+                            let policy=if internet{policy.host_network()?}else{policy};
                             let policy=if let Some(endpoint)=lan{policy.lan(endpoint)?}else{policy};
                             if cancelled(){return Err(invalid("Terminal approval revoked or stopped"))}
                             let snapshot = runtime.start_native(&command, &policy,
