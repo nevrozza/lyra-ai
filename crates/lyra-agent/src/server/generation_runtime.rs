@@ -119,7 +119,7 @@ fn execute_images(
 /// Returns both the job outcome and proof of managed-process cleanup. Once
 /// started, this process belongs exclusively to this job; terminating it
 /// on cancellation/error is not a global interrupt of a shared server.
-fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+fn run_reserved(app: &App, graph: Value, restricted: bool, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         app.comfyui_service.check_generation_start()?;
@@ -127,7 +127,7 @@ fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progres
         release_text_models(app)?;
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
-        app.comfyui_service.start(|| !stopped(app, cancel))?;
+        app.comfyui_service.start_mode(restricted, || !stopped(app, cancel))?;
         Ok::<_, String>(true)
     })();
     match prepared {
@@ -144,7 +144,14 @@ fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progres
             if client.health().is_ok() { break client; }
             std::thread::sleep(Duration::from_millis(400));
         };
-        super::generation_workflows::validate_inventory(&graph, &client.object_info()?)?;
+        let inventory=client.object_info()?;
+        if !restricted { app.generation_workflows.observe_inventory(&inventory)?; }
+        let graph=if restricted {
+            super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
+        } else {
+            super::generation_workflows::validate_inventory(&graph,&inventory)?;
+            graph
+        };
         execute_images(&client, graph, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
@@ -166,11 +173,41 @@ fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progres
 /// The caller must retain the cancellation sender for the life of the job.
 /// No production submit route is wired until registered workflow and
 /// chat ownership checks are implemented.
+enum Submission {
+    Registered { operation:String, revision:String, values:Map<String,Value> },
+    Client { graph:Value, revision:String },
+}
+impl Submission {
+    fn prepare(&self,app:&App)->Result<Value,String>{
+        match self {
+            Self::Registered{operation,revision,values}=>app.generation_workflows.prepare(operation,revision,values),
+            Self::Client{graph,revision}=>{
+                let checked=app.generation_workflows.validate_client(graph)?;
+                if checked.revision()?!=*revision {return Err("Client workflow changed after validation".into());}
+                Ok(checked.into_graph())
+            }
+        }
+    }
+}
+
 pub(super) fn spawn_registered_images(
     app: Arc<App>, operation: String, revision: String, values: Map<String, Value>,
-    mut cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
+    cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
 ) -> Result<tokio::task::JoinHandle<Result<Outcome, String>>, String> {
-    app.generation_workflows.prepare(&operation, &revision, &values)?;
+    spawn_images(app,Submission::Registered{operation,revision,values},cancel,progress)
+}
+
+/// Internal execution entry point only; chat-bound authenticated job routing
+/// must call this after project/user policy checks. No registration required.
+pub(super) fn spawn_client_images(
+    app:Arc<App>,graph:Value,revision:String,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>,
+)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
+    spawn_images(app,Submission::Client{graph,revision},cancel,progress)
+}
+
+fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)
+    ->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
+    submission.prepare(&app)?;
     Ok(tokio::spawn(async move {
         progress.send_replace(Progress::Waiting);
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
@@ -181,13 +218,14 @@ pub(super) fn spawn_registered_images(
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
         // Resolve again under admission: an owner may have replaced/removed
         // the workflow while this job was waiting.
-        let graph = app.generation_workflows.prepare(&operation, &revision, &values)?;
+        let graph = submission.prepare(&app)?;
+        let restricted=matches!(submission,Submission::Client{..});
         if !app.task.send_if_modified(|state| state.begin_generation()) {
             return Err("Compute is busy".into());
         }
         drop(admission);
         let store = app.clone();
-        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, &cancel, &progress)).await;
+        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, restricted, &cancel, &progress)).await;
         // A panic/failed worker does not prove process cleanup. Keep the
         // physical reservation fail-closed until local owner recovery.
         let (outcome, clean) = match result {

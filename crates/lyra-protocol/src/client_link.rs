@@ -51,6 +51,8 @@ pub enum Request {
         #[serde(default,skip_serializing_if="Option::is_none")] thinking:Option<String> },
     InferenceStart { stream_id:String, project_id:String, model:String, context_tokens:u32, work:bool, body:Value,
         #[serde(default,skip_serializing_if="Option::is_none")] thinking:Option<String> },
+    GenerationCapabilities { project_id:String },
+    GenerationValidate { project_id:String, graph:Value },
     TextPoll { stream_id:String },
     TextStop { stream_id:String },
 }
@@ -159,6 +161,9 @@ impl Request {
             (Role::Client, Self::ThinkingOptions{project_id,model})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control),
             (Role::Client, Self::InferencePlan{project_id,model,thinking,..})=>text_id(project_id)&&!model.trim().is_empty()&&model.len()<=512&&!model.chars().any(char::is_control)&&thinking.as_deref().is_none_or(valid_thinking_mode),
             (Role::Client, Self::InferenceStart{stream_id,project_id,model,context_tokens,body,thinking,..})=>(256..=1<<20).contains(context_tokens)&&valid_inference_request(stream_id,project_id,model,body)&&thinking.as_deref().is_none_or(valid_thinking_mode),
+            (Role::Client, Self::GenerationCapabilities{project_id})=>text_id(project_id),
+            (Role::Client, Self::GenerationValidate{project_id,graph})=>text_id(project_id)&&graph.is_object()
+                &&serde_json::to_vec(graph).is_ok_and(|bytes|bytes.len()<=256*1024),
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
             _ => false,
         }

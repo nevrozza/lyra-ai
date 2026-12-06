@@ -52,6 +52,35 @@ raw graphs. It resolves the registry again after admission and rejects a
 removed or replaced revision. The local System panel imports or removes
 descriptors; no paired submission/catalog RPC or chat widget is wired yet.
 
+## Client-supplied workflow policy v1
+
+The authenticated paired link now supports generation capability inspection
+and validation requests, scoped to the existing epoch project grants.
+Capabilities contain the registered operation catalog and last-observed
+sanitized node/model metadata (not raw object_info or executable owner
+graphs). The owner can refresh while the local engine is running; metadata
+is in memory, cleared on configuration change, and not a live availability
+guarantee. Known loader choices expose relative SafeTensors model IDs; not
+all installed formats or custom-node loaders are covered.
+
+Client graphs are not registered automatically. The first policy accepts a
+single bounded standard checkpoint text-to-PNG DAG, checks exact node/input
+allowlists, typed links, cycles, reachability, model/option membership,
+dimensions, batch and step budgets; it strips metadata and owns output
+names. Validation returns a normalized graph and content digest, not a
+permission token. The internal execution entry point checks the digest and
+inventory again under admission, starts a separate ComfyUI process with
+custom and API nodes disabled, and revalidates against that process's live
+inventory before submit. Unsupported graphs fail closed, not silently
+converted or installed. The owner-registered path remains separate.
+
+This is defense in depth, NOT a filesystem/network sandbox. Local Python,
+ComfyUI and model files must be trusted; arbitrary external code or model
+downloads are not accepted. The CLI flags disable node loading, not all OS
+network access. No remote execution RPC or Client UI is added yet: the
+chat-bound job coordinator will wire the registered and client graph paths
+together. No real GPU compatibility test is claimed.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

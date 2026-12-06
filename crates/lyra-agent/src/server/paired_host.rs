@@ -265,7 +265,7 @@ impl Grants{
         let next=offered.into_iter().collect::<BTreeSet<_>>();
         if !self.active.is_subset(&next){return Err(io::Error::other("Grant removal requires a fresh connection"))}
         self.active=next;
-        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,"project_ids":self.active}))
+        Ok(json!({"device_name_supported":true,"client_pi":true,"inference_only":true,"generation_inspection":true,"project_ids":self.active}))
     }
     fn permits(&self,project:&str)->bool{self.active.contains(project)}
 }
@@ -351,6 +351,33 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                 let Some(incoming)=incoming else{break};
                 let (request,reply)=incoming.into_parts();
                 match request {
+                    Request::GenerationCapabilities{project_id}=>{
+                        if !grants.permits(&project_id){
+                            let _=reply.send(Outcome::Error("Project inference not granted".into()));
+                        }else{
+                            let app=local.clone();
+                            calls.spawn(async move{
+                                let result=tokio::task::spawn_blocking(move||app.generation_workflows.capabilities())
+                                    .await.map_err(|e|e.to_string()).and_then(|v|v);
+                                let _=reply.send(super::paired_text::response(result));
+                            });
+                        }
+                    }
+                    Request::GenerationValidate{project_id,graph}=>{
+                        if !grants.permits(&project_id){
+                            let _=reply.send(Outcome::Error("Project inference not granted".into()));
+                        }else{
+                            let app=local.clone();
+                            calls.spawn(async move{
+                                let result=tokio::task::spawn_blocking(move||{
+                                    let checked=app.generation_workflows.validate_client(&graph)?;
+                                    Ok(json!({"revision":checked.revision()?,"policy":"checkpoint_png_v1","graph":checked.graph(),
+                                        "inventory_status":"last_observed"}))
+                                }).await.map_err(|e|e.to_string()).and_then(|v|v);
+                                let _=reply.send(super::paired_text::response(result));
+                            });
+                        }
+                    }
                     Request::ThinkingOptions{project_id,model}=>{
                         if !grants.permits(&project_id){
                             let _=reply.send(Outcome::Error("Project inference not granted".into()));
