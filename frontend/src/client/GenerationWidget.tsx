@@ -1,6 +1,6 @@
 import {useRef,useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
-import {clientRequest} from './api';
+import {clientRequest,downloadGenerationModel} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
@@ -15,7 +15,7 @@ type Capabilities={catalog:{schema_version:number;tabs:{id:string;label:string;o
 type Submission={kind:'registered';operation_id:string;revision:string;values:Record<string,Scalar>}|{kind:'client';graph:unknown;revision:string};
 type Validated={graph:unknown;revision:string;policy:string};
 type Scope={project_id:string;chat_id:string;job_id:string};
-export type GenerationReceipt={scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;draft_revision?:number;after_sequence?:number;created_ms:number;updated_ms:number;state:'draft'|'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[]};
+export type GenerationReceipt={scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;draft_revision?:number;after_sequence?:number;created_ms:number;updated_ms:number;state:'draft'|'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[];model_assets?:WorkImageAsset[]};
 const phases:Record<string,string>={submitting:'Отправка задания',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение изображений',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
 const states={draft:'Черновик',active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -181,6 +181,7 @@ export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationRece
    {active&&<><div className="generation-progress" role="progressbar" aria-label={phases[receipt.phase]??'Выполняется'}><span/></div><p className="secondary">{receipt.cancel_requested?(cloud?'Отмена запрошена; API может завершить генерацию':'Останавливаем…'):cloud?'Запрос во внешний API':phases[receipt.phase]??receipt.phase}</p></>}
    <details className="generation-details"><summary>{receipt.phase==='external_edit'?'Параметры исходной генерации':'Параметры задания'}</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>
    {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets}/>}
+   {receipt.model_assets?.map(asset=><div key={asset.id} className="generation-fields"><strong>3D-модель · GLB</strong><small className="secondary">{(asset.byte_size/1048576).toFixed(2)} МиБ · меш, возможные материалы, скелет и анимации</small><button type="button" className="unload" disabled={pending} onClick={async()=>{setPending(true);setError('');try{await downloadGenerationModel(receipt.scope,asset);}catch(e){setError(errorText(e));}finally{setPending(false);}}}>Скачать GLB</button></div>)}
    {(receipt.error||error)&&<p className="settings-feedback" data-error="true" role="alert">{error||receipt.error}</p>}
    {receipt.state==='unknown'&&<p className="secondary">{cloud?'Проверь расход средств и историю провайдера перед повтором.':'Проверь Compute перед новой генерацией.'} Задание автоматически не повторяется.</p>}
    {draft&&!readOnly&&<>
