@@ -110,7 +110,7 @@ async fn refresh_preview(runtime:&Runtime,id:u64,pending:&Pending,preview:&mut P
     if !force&&s.status==Status::Running&&preview.last_at.is_some_and(|t|t.elapsed()<Duration::from_millis(250)){return}
     let mut stamp=match serde_json::to_value(&s){Ok(v)=>v,Err(_)=>return};
     stamp["stopping"]=json!(pending.stopped());
-    stamp["timeout_secs"]=json!(preview.timeout_secs);stamp["internet"]=json!(preview.internet);stamp["network_access"]=json!(preview.internet);
+    stamp["timeout_secs"]=json!(preview.timeout_secs);stamp["network_access"]=json!(preview.internet);
     stamp["started_at_ms"]=json!(preview.started_at_ms);
     if s.status!=Status::Running&&preview.archive.is_none(){
         preview.archive=Some((observer.archive)(runtime,id,pending.id()).map_err(|e|e.to_string()));
