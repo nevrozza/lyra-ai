@@ -289,7 +289,7 @@ impl Registry {
             "id": entry.id, "name": entry.name, "root": entry.root,
             "imported_preferences":entry.imported_preferences,
             "additional_roots":entry.additional_roots.iter().map(|r|json!({"id":r.id,"root":r.root})).collect::<Vec<_>>(),
-            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":false,"terminal_publish_address":null,"terminal_internet":false,"terminal_network":entry.terminal_network,"terminal_lan":null,"file_mutation":entry.permissions().file_mutation,"file_write":entry.permissions().file_mutation,"file_delete":entry.permissions().file_mutation, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_network":entry.terminal_network,"file_mutation":entry.permissions().file_mutation,"file_write":entry.permissions().file_mutation,"file_delete":entry.permissions().file_mutation, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -369,9 +369,8 @@ impl PortablePreferences {
         // Source records can contain old node IDs (including removed nodes).
         // Keep a finite bound while allowing disjoint grants and duties.
         let mut ids=BTreeSet::new();
-        if self.nodes.len()>MAX_DUTY_NODES*2||self.file_delete&&!self.file_write||
-            self.terminal_publish_address.is_some_and(|a|!lyra_workspace::sandbox::publication_address_valid(a))||
-            self.terminal_lan.is_some_and(|a|!lyra_workspace::sandbox::lan_endpoint_valid(a)){
+        // Former network addresses are inert import metadata, never grants.
+        if self.nodes.len()>MAX_DUTY_NODES*2||self.file_delete&&!self.file_write{
             return Err(invalid("Invalid portable project preferences"))
         }
         for node in &self.nodes{
