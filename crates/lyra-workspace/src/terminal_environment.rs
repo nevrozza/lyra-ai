@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::{Path, PathBuf}};
 pub(crate) struct Environment {
     pub vars: Vec<(String, String)>,
     pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
 }
 
 fn overlap(a: &Path,b: &Path)->bool{
@@ -66,7 +67,21 @@ fn add(read:&mut Vec<PathBuf>,path:&Path,protected:&[PathBuf],broad:&[PathBuf]){
     read.push(path);
 }
 
-pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
+// Promote only a known, existing cache directory that was already eligible
+// for a read grant. Reject redirected roots and reuse the native root safety
+// preflight, rather than introducing a second filesystem isolation mechanism.
+fn promote_cache(read:&mut Vec<PathBuf>,write:&mut Vec<PathBuf>,candidate:&Path){
+    let Some(path)=existing(candidate)else{return};
+    // A symlink/junction to a different directory must not broaden writes.
+    let Some(parent)=candidate.parent().and_then(existing)else{return};
+    let Some(name)=candidate.file_name()else{return};
+    if crate::path_key(&parent.join(name))!=crate::path_key(&path){return}
+    let Some(index)=read.iter().position(|p|crate::path_key(p)==crate::path_key(&path))else{return};
+    if !crate::remote_fs::Root::capture(&path).is_ok_and(|r|r.check_native_tree(&||false).is_ok()){return}
+    write.push(read.remove(index));
+}
+
+pub(crate) fn capture(data:&Path,projects:&[&Path],shared_caches:bool)->Environment{
     let mut vars=std::env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?)))
         .filter_map(|(k,v)|{
             let k=k.to_ascii_uppercase();
@@ -99,6 +114,7 @@ pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
     // Real PATH order; avoid relative entries and broad/private roots.
     // Platform roots are already available, or are added below.
     let mut read=Vec::new();
+    let mut write=Vec::new();
     let mut path=Vec::new();
     if let Some(value)=std::env::var_os("PATH"){
         for raw in std::env::split_paths(&value).take(256){
@@ -129,9 +145,20 @@ pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
         let rustup=host_dir("RUSTUP_HOME").unwrap_or_else(||home.join(".rustup"));
         let gradle=host_dir("GRADLE_USER_HOME").unwrap_or_else(||home.join(".gradle"));
         let npm=if cfg!(windows){host_dir("LOCALAPPDATA").unwrap_or_else(||home.clone()).join("npm-cache")}else{home.join(".npm")};
-        for p in [cargo.join("bin"),cargo.join("registry"),cargo.join("git"),rustup,
-            gradle.join("caches"),gradle.join("wrapper/dists"),npm.join("_cacache"),home.join(".m2/repository")]{
-            add(&mut read,&p,&protected,&broad);
+        let caches=[cargo.join("registry"),cargo.join("git"),gradle.join("caches"),
+            gradle.join("wrapper/dists"),npm.join("_cacache"),home.join(".m2/repository")];
+        for p in [cargo.join("bin"),rustup].iter().chain(caches.iter()){
+            add(&mut read,p,&protected,&broad);
+        }
+        if shared_caches{
+            // The switch is for existing dependency stores, not SDKs, config,
+            // arbitrary environment-variable destinations or credential files.
+            for p in caches{
+                let Some(canonical)=existing(&p)else{continue};
+                if crate::path_key(&canonical).starts_with(crate::path_key(home)){
+                    promote_cache(&mut read,&mut write,&p);
+                }
+            }
         }
         // GUI-launched Clients may not have the shell's cargo bin in PATH.
         if let Some(p)=existing(&cargo.join("bin")){
@@ -161,7 +188,7 @@ pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
     }
     #[cfg(windows)]
     vars.entry("PATHEXT".into()).or_insert_with(||".COM;.EXE;.BAT;.CMD".into());
-    Environment{vars:vars.into_iter().collect(),read}
+    Environment{vars:vars.into_iter().collect(),read,write}
 }
 
 #[cfg(test)]
