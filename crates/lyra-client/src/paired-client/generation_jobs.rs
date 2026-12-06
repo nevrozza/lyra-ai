@@ -13,7 +13,7 @@ use crate::pi_runner::media_store::{self,ImageAsset,FileAsset,MediaReferences};
 struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
-const MAX_IMAGE:usize=32*1024*1024;
+pub(super) const MAX_IMAGE:usize=32*1024*1024;
 const MAX_BATCH:usize=64*1024*1024;
 pub(super) const MAX_EXPORT:usize=32*1024*1024;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
@@ -496,6 +496,20 @@ impl Store{
         self.image_asset(scope,id)?;
         media_store::read_asset(&self.base,&scope.project_id,id)
     }
+    pub(super) fn open_download(&self,scope:&Scope,id:&str,image:bool)->io::Result<(fs::File,usize)>{
+        let live=self.lock()?;
+        let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded).ok_or_else(||invalid("Unknown completed generation"))?;
+        let (format,size)=if image{
+            let asset=r.image_assets.iter().find(|a|a.id()==id&&a.valid()&&a.media_type()=="image/png").ok_or_else(||invalid("Image not owned by this generation"))?;
+            (ReferenceFormat::png(),asset.byte_size())
+        }else{
+            let asset=r.file_assets.iter().find(|a|a.id()==id&&a.valid()).ok_or_else(||invalid("File not owned by this generation"))?;
+            (ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size())
+        };
+        let file=media_store::open_generation_blob(&self.base,&scope.project_id,id,&format.media_type,&format.extension,size)?;
+        Ok((file,size))
+    }
+    #[cfg(test)]
     pub(super) fn read_file(&self,scope:&Scope,id:&str)->io::Result<Vec<u8>>{
         let live=self.lock()?;
         let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded).ok_or_else(||invalid("Unknown completed generation"))?;
@@ -1803,6 +1817,14 @@ impl Store{
         if data.len()>MAX_IMAGE.div_ceil(3)*4{return Err(invalid("Edited artifact exceeds 32 MiB"));}
         let bytes=STANDARD.decode(data).map_err(invalid)?;
         if bytes.is_empty()||bytes.len()>MAX_IMAGE{return Err(invalid("Import a nonempty artifact (up to 32 MiB)"));}
+        use std::io::Write;
+        let mut file=tempfile::tempfile()?;
+        file.write_all(&bytes)?;
+        let id=format!("{:x}",Sha256::digest(&bytes));
+        self.pipeline_external_edit_staged(scope,revision,step,version,image_id,file,bytes.len(),id,extension)
+    }
+    pub(super) fn pipeline_external_edit_staged(&self,scope:&Scope,revision:usize,step:&str,version:usize,image_id:&str,mut source:fs::File,size:usize,new_id:String,extension:Option<&str>)->io::Result<Value>{
+        if !(1..=MAX_IMAGE).contains(&size)||!hex(&new_id,64){return Err(invalid("Invalid edited artifact size or digest"));}
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
@@ -1823,14 +1845,13 @@ impl Store{
         // The legacy image route omitted the extension. It must not be used
         // to import arbitrary opaque formats. New callers must match the
         // immutable original's extension, never choose a new media type.
-        if (extension.is_none()&&original_file.is_some())||extension.unwrap_or("png")!=expected_extension||!lyra_protocol::generation::valid_artifact_bytes(media,&bytes){
+        if (extension.is_none()&&original_file.is_some())||extension.unwrap_or("png")!=expected_extension{
             return Err(invalid("Replacement must match the original artifact format"));
         }
         let original_job=original.scope.job_id.clone();
         let mut receipt=original.clone();
-        let new_id=format!("{:x}",Sha256::digest(&bytes));
         if images.iter().any(|id|id==&new_id){return Err(invalid("Edited artifact is unchanged or duplicates another result"));}
-        images[index]=new_id;
+        images[index]=new_id.clone();
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
         let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         if live.saved.receipts.contains_key(&job_id)||live.saved.pipelines.contains_key(&job_id){return Err(invalid("Edit identity collision"));}
@@ -1840,16 +1861,17 @@ impl Store{
         let mut assets=Vec::new();let mut files=Vec::new();
         for (i,id) in images.iter().enumerate(){
             if i==index{
-                if original_file.is_some(){
-                    files.push(media_store::save_generated_file(&self.base,&scope.project_id,media,expected_extension,&bytes)?);
-                }else{assets.push(media_store::save_generated_image(&self.base,&scope.project_id,&bytes)?);}
+                match media_store::save_staged_generation(&self.base,&scope.project_id,&new_id,media,expected_extension,size,&mut source)?{
+                    media_store::GeneratedAsset::Image(asset)=>assets.push(asset),
+                    media_store::GeneratedAsset::File(asset)=>files.push(asset),
+                }
             }else if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
-                media_store::read_generated_file(&self.base,&scope.project_id,asset)?;
+                media_store::open_generation_blob(&self.base,&scope.project_id,id,asset.media_type(),asset.extension(),asset.byte_size())?;
                 files.push(asset.clone());
             }else{
-                let (mime,original_bytes)=media_store::read_asset(&self.base,&scope.project_id,id)?;
-                if mime!="image/png"||format!("{:x}",Sha256::digest(&original_bytes))!=*id{return Err(invalid("Retained original PNG is invalid"));}
-                assets.push(receipt.image_assets.iter().find(|a|a.id()==id).ok_or_else(||invalid("Missing retained image"))?.clone());
+                let asset=receipt.image_assets.iter().find(|a|a.id()==id&&a.media_type()=="image/png").ok_or_else(||invalid("Missing retained image"))?;
+                media_store::open_generation_blob(&self.base,&scope.project_id,id,"image/png","png",asset.byte_size())?;
+                assets.push(asset.clone());
             }
         }
         receipt.scope.job_id=job_id.clone();receipt.node_id="local:external-editor".into();receipt.actor=Actor::Manual;

@@ -301,6 +301,22 @@ pub(crate) fn begin_generation_download(base:&Path,project:&str,id:&str,media:&s
     Ok(GenerationDownload::Pending(PendingGeneration{pending,target,id:id.into(),media:media.into(),extension:extension.into(),byte_size}))
 }
 
+/// Store an owner edit from a bounded temporary file through the same
+/// verified, quota-accounted, no-clobber publication as remote results.
+pub(crate) fn save_staged_generation(base:&Path,project:&str,id:&str,media:&str,extension:&str,size:usize,source:&mut fs::File)->io::Result<GeneratedAsset>{
+    verify_generation_file(source,id,media,size)?;
+    match begin_generation_download(base,project,id,media,extension,size)?{
+        GenerationDownload::Existing(asset)=>Ok(asset),
+        GenerationDownload::Pending(pending)=>{
+            let mut writer=pending.file()?;
+            let copied=io::copy(&mut source.take(size as u64+1),&mut writer)?;
+            if copied!=size as u64{return Err(invalid("Edited artifact size changed"));}
+            writer.flush()?;drop(writer);
+            pending.commit()
+        }
+    }
+}
+
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PortableImage{asset:ImageAsset,data:String}
