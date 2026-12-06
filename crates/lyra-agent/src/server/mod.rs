@@ -1,6 +1,7 @@
 mod inference_admission;
 mod comfyui_service;
 mod generation_runtime;
+mod paired_generation;
 mod generation_workflows;
 mod client_workflows;
 mod executable_picker;
@@ -71,6 +72,7 @@ struct Shared {
     ollama_service: Arc<ollama_service::Service>,
     comfyui_service: comfyui_service::Service,
     generation_workflows: generation_workflows::Store,
+    generation_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::ops::Deref for App {
@@ -223,6 +225,7 @@ impl Shared {
             ollama_service: Arc::new(ollama_service::Service::new(data.to_path_buf())),
             comfyui_service: comfyui_service::Service::new(data),
             generation_workflows: generation_workflows::Store::new(data.join("settings/generation-workflows.json")),
+            generation_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }))
     }
 

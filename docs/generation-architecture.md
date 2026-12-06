@@ -77,9 +77,35 @@ converted or installed. The owner-registered path remains separate.
 This is defense in depth, NOT a filesystem/network sandbox. Local Python,
 ComfyUI and model files must be trusted; arbitrary external code or model
 downloads are not accepted. The CLI flags disable node loading, not all OS
-network access. No remote execution RPC or Client UI is added yet: the
-chat-bound job coordinator will wire the registered and client graph paths
-together. No real GPU compatibility test is claimed.
+network access. Paired execution RPC now wires the two paths together; Client-side chat coordination and UI are still pending. No real GPU compatibility test is claimed.
+
+## Paired generation jobs
+
+The paired link advertises generation_jobs support and reports whether the
+local owner enabled paired generation in ComfyUI settings (off by default).
+Start is gated by this opt-in and the existing epoch project grant; the
+owner's setting is rechecked after waiting for physical admission.
+The Client must create the chat widget/run receipt before issuing Start.
+Compute validates project/chat/job identities as opaque tokens; it does not
+own or verify the actual Client chat database.
+
+Start takes a registered operation/revision/values or the validated client
+graph/revision. Status, Cancel, Read and Release require the exact matching
+project/chat/job in the same authenticated epoch. Duplicate accepted job
+IDs cannot dispatch again in that epoch. Cancel is a request until the real
+runtime terminal outcome; disconnect requests cancellation and drains the
+worker before the epoch ends. Completed output is retained only until
+release or disconnect. At most one job per epoch and two globally retained
+jobs (64 MiB image bytes each) bound memory; release is required before
+starting another job in that epoch. No durable host result recovery yet.
+
+Read returns base64 chunks of up to 256 KiB raw bytes by artifact index and
+aligned offset, with a manifest containing byte size and SHA-256. The Client
+must reconstruct, verify and atomically stage immutable files before
+releasing the host job; no arbitrary filesystem path is accepted. A lost
+connection means the original receipt is uncertain, not permission to
+resubmit. The next layer is the Client coordinator, durable artifact store,
+and chat UI. This is a host RPC implementation, not a usable chat widget.
 
 ## Inline chat widgets
 
