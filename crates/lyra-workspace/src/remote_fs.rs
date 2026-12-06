@@ -439,6 +439,54 @@ mod exclusive_creation_tests {
     use super::*;
 
     #[test]
+    fn streamed_export_checks_digest_exact_length_and_revocation_before_publication(){
+        use std::cell::Cell;
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().canonicalize().unwrap();
+        let root=Root::capture(&directory).unwrap();
+        let bytes=vec![42u8;256*1024+17];
+        let size=bytes.len() as u64;
+        let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let path=Path::new("out.motion");
+        assert!(root.create_binary_stream(path,&bytes[..bytes.len()-1],size,&hash,size,||Ok(())).is_err());
+        assert!(root.create_binary_stream(path,bytes.as_slice(),size-1,&hash,size,||Ok(())).is_err());
+        assert!(root.create_binary_stream(path,bytes.as_slice(),size,&"0".repeat(64),size,||Ok(())).is_err());
+        assert!(!directory.join(path).exists());
+        struct RevokingReader<'a>{inner:std::io::Cursor<&'a [u8]>,revoked:&'a Cell<bool>}
+        impl Read for RevokingReader<'_>{
+            fn read(&mut self,buf:&mut [u8])->io::Result<usize>{let n=self.inner.read(buf)?;self.revoked.set(true);Ok(n)}
+        }
+        let revoked=Cell::new(false);
+        let source=RevokingReader{inner:std::io::Cursor::new(bytes.as_slice()),revoked:&revoked};
+        assert!(root.create_binary_stream(path,source,size,&hash,size,||if revoked.get(){Err(denied("revoked"))}else{Ok(())}).is_err());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),0);
+        root.create_binary_stream(path,bytes.as_slice(),size,&hash,size,||Ok(())).unwrap();
+        assert_eq!(fs::read(directory.join(path)).unwrap(),bytes);
+        assert!(root.create_binary_stream(path,bytes.as_slice(),size,&hash,size,||Ok(())).is_err());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),1);
+    }
+    #[test]
+    fn streamed_export_does_not_replace_a_destination_created_mid_copy(){
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().canonicalize().unwrap();
+        let root=Root::capture(&directory).unwrap();
+        let bytes=b"source bytes";
+        let hash=ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        struct RacingReader<'a>{inner:std::io::Cursor<&'a [u8]>,target:PathBuf,created:bool}
+        impl Read for RacingReader<'_>{
+            fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+                if !self.created{fs::write(&self.target,b"other writer")?;self.created=true;}
+                self.inner.read(buf)
+            }
+        }
+        let path=Path::new("out.motion");
+        let target=directory.join(path);
+        let source=RacingReader{inner:std::io::Cursor::new(bytes.as_slice()),target:target.clone(),created:false};
+        assert!(root.create_binary_stream(path,source,bytes.len() as u64,&hash,1024,||Ok(())).is_err());
+        assert_eq!(fs::read(target).unwrap(),b"other writer");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),1);
+    }
+    #[test]
     fn binary_export_keeps_original_bytes_and_never_clobbers(){
         let temp=tempfile::tempdir().unwrap();
         let directory=temp.path().canonicalize().unwrap();
