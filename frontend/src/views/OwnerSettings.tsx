@@ -144,3 +144,44 @@ export function LauncherSettings(){
     {(data.pending||accepted)&&<p className="secondary">Подтверди действие в локальном окне Windows.</p>}{notice&&<p className="secondary">{notice}</p>}{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
   </CollapsiblePanel>;
 }
+
+type ComfySettings={python:string|null;directory:string|null};
+type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable';error:string|null;log:string};
+export function ComfyUiSettings(){
+  const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
+  const action=useOwnerMutation('comfyui');
+  const [draft,setDraft]=useState<Partial<ComfySettings>>({});
+  if(!ownerPage())return null;
+  const view=query.data;
+  const current=view&&{...view.settings,...draft};
+  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory));
+  const active=!!view&&view.status!=='stopped';
+  const disabled=!ownerReady()||query.isError||action.pending;
+  const status=view?({stopped:'Остановлен',starting:'Запускается…',running:'API доступен',unavailable:'API недоступен'}[view.status]):'—';
+  async function send(command:unknown){const result=await action.perform('/local/comfyui',command);if(result.ok)await query.refetch();return result.ok;}
+  return <CollapsiblePanel name="comfyui-engine" title="Генерация · ComfyUI" bodyClass="strata-management-body" actions={<span className="secondary" role="status">{status}</span>}>
+    <QueryState data={view} pending={query.isPending} error={query.error}>
+      {view&&current&&<>
+        <div className="strata-engine-controls"><div className="strata-service-identity"><strong>Локальный движок</strong><span className="secondary">{status}</span></div>
+          <button type="button" className="unload" disabled={disabled||(!active&&(dirty||!view.settings.python||!view.settings.directory||!!view.settings_error))} onClick={()=>void send({action:active?'stop':'start'})}>{active?'Остановить':'Запустить'}</button>
+          <button type="button" className="unload" disabled={query.isFetching} onClick={()=>void query.refetch()}>Обновить</button>
+        </div>
+        <details className="strata-disclosure"><summary><span>Конфигурация</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+          <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(await send({action:'save',settings:current}))setDraft({});}}>
+            <label htmlFor="comfyui-python">Python</label>
+            <input id="comfyui-python" value={current.python??''} spellCheck={false} placeholder="Абсолютный путь к python.exe / python" disabled={disabled||active} onChange={e=>setDraft(old=>({...old,python:e.target.value||null}))}/>
+            <label htmlFor="comfyui-directory">Папка ComfyUI</label>
+            <input id="comfyui-directory" value={current.directory??''} spellCheck={false} placeholder="Папка с main.py" disabled={disabled||active} onChange={e=>setDraft(old=>({...old,directory:e.target.value||null}))}/>
+            <p className="secondary">Используется установленный ComfyUI с его зависимостями. Lyra запускает его только локально, без открытия браузера. Установленные custom nodes выполняются с правами владельца.</p>
+            <div className="model-actions"><button type="button" className="unload" disabled={disabled||active||!dirty} onClick={()=>setDraft({})}>Отмена</button><button type="submit" className="unload" disabled={disabled||active||(!dirty&&!view.settings_error)}>Сохранить</button></div>
+          </form>
+        </details>
+        {view.settings_error&&<p className="settings-feedback" data-error="true">{view.settings_error}</p>}
+        {view.error&&<p className="settings-feedback" data-error="true">{view.error}</p>}
+        <p className="secondary">Журнал: {view.log}</p>
+        <p className="secondary">Пока доступно управление процессом. Отправка заданий из Lyra ещё не подключена.</p>
+      </>}
+      {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+    </QueryState>
+  </CollapsiblePanel>;
+}

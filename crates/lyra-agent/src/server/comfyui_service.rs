@@ -1,0 +1,284 @@
+//! Owner-managed local ComfyUI process. No remote execution/configuration.
+//! Starting a server is not permission to submit generation jobs.
+use std::{fs, io, net::{Ipv4Addr, SocketAddr, TcpListener}, path::{Path, PathBuf}, process::Stdio,
+    sync::{Arc, Mutex}, time::{Duration, Instant}};
+use axum::{Json, Router, extract::State as ExtractState, http::StatusCode, routing::get};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use lyra_workspace::process_tree::ManagedChild;
+use crate::comfyui::ComfyUi;
+use super::App;
+
+const STARTUP_GRACE: Duration = Duration::from_secs(120);
+type HttpError = (StatusCode, String);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    python: Option<PathBuf>,
+    directory: Option<PathBuf>,
+}
+
+impl Settings {
+    fn load(path: &Path) -> io::Result<Self> {
+        match fs::File::open(path) {
+            Ok(file) => serde_json::from_reader(file).map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if let Some(python) = &self.python {
+            if !python.is_absolute() || !python.is_file() {
+                return Err("Укажи абсолютный путь к установленному Python.".into());
+            }
+            #[cfg(windows)]
+            if !python.extension().and_then(|v| v.to_str()).is_some_and(|v| v.eq_ignore_ascii_case("exe")) {
+                return Err("Выбери python.exe, а не BAT или CMD.".into());
+            }
+        }
+        if let Some(directory) = &self.directory {
+            if !directory.is_absolute() || !directory.is_dir() || !directory.join("main.py").is_file() {
+                return Err("Укажи папку ComfyUI, содержащую main.py.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn command(&self, port: u16) -> Result<Command, String> {
+        self.validate()?;
+        let python = self.python.as_ref().ok_or("Укажи Python для ComfyUI.")?;
+        let directory = self.directory.as_ref().ok_or("Укажи папку ComfyUI.")?;
+        let mut command = Command::new(python);
+        command.current_dir(directory).arg("-u").arg(directory.join("main.py"))
+            .args(["--listen", "127.0.0.1", "--port"])
+            .arg(port.to_string()).arg("--disable-auto-launch").stdin(Stdio::null());
+        Ok(command)
+    }
+}
+
+struct Running {
+    child: ManagedChild,
+    address: SocketAddr,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    running: Option<Running>,
+    error: Option<String>,
+}
+
+impl State {
+    fn reap(&mut self) -> Result<(), String> {
+        if let Some(run) = &mut self.running {
+            if let Some(exit) = run.child.try_wait().map_err(|e| e.to_string())? {
+                self.running = None;
+                self.error = Some(format!("ComfyUI завершился ({exit})."));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct View {
+    settings: Settings,
+    settings_error: Option<String>,
+    status: &'static str,
+    error: Option<String>,
+    log: PathBuf,
+}
+
+pub(super) struct Service {
+    settings: PathBuf,
+    log: PathBuf,
+    state: Mutex<State>,
+}
+
+impl Service {
+    pub(super) fn new(data: &Path) -> Self {
+        Self {
+            settings: data.join("settings/comfyui.json"),
+            log: data.join("logs/comfyui.log"),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        if let Ok(mut state) = self.state.lock() { state.running = None; }
+    }
+
+    fn view(&self) -> Result<View, String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.reap()?;
+        let (settings, settings_error) = match Settings::load(&self.settings) {
+            Ok(settings) => {
+                let error = settings.validate().err();
+                (settings, error)
+            }
+            Err(error) => (Settings::default(), Some(format!("Не удалось прочитать настройки: {error}"))),
+        };
+        let mut status = "stopped";
+        let mut error = state.error.clone();
+        if let Some(run) = &state.running {
+            let ready = ComfyUi::with_timeout(run.address, Duration::from_secs(2))?.health().is_ok();
+            if ready {
+                status = "running";
+            } else if run.started.elapsed() < STARTUP_GRACE {
+                status = "starting";
+            } else {
+                status = "unavailable";
+                error = Some("API ComfyUI не отвечает. Проверь журнал; процесс можно остановить.".into());
+            }
+            // Do not report a healthy endpoint for an exited managed process.
+            state.reap()?;
+            if state.running.is_none() {
+                status = "stopped";
+                error = state.error.clone();
+            }
+        }
+        Ok(View { settings, settings_error, status, error, log: self.log.clone() })
+    }
+
+    fn save(&self, settings: Settings) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.reap()?;
+        if state.running.is_some() { return Err("Останови ComfyUI перед изменением настроек.".into()); }
+        settings.validate()?;
+        lyra_workspace::storage::write_json(&self.settings, &settings).map_err(|e| e.to_string())?;
+        state.error = None;
+        Ok(())
+    }
+
+    fn start(&self, allowed: impl Fn() -> bool) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.reap()?;
+        if !allowed() { return Err("Compute завершает работу.".into()); }
+        if state.running.is_some() { return Ok(()); }
+        let settings = Settings::load(&self.settings).map_err(|e| e.to_string())?;
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+        let address = socket.local_addr().map_err(|e| e.to_string())?;
+        let mut command = settings.command(address.port())?;
+        let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
+        let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
+        command.stdout(stdout).stderr(stderr);
+        if !allowed() { return Err("Compute завершает работу.".into()); }
+        // Like the existing RS lifecycle, the OS chooses a free loopback port.
+        // The socket has to be released before Python binds it.
+        drop(socket);
+        let child = ManagedChild::spawn(&mut command).map_err(|e| format!("Не удалось запустить ComfyUI: {e}"))?;
+        state.running = Some(Running { child, address, started: Instant::now() });
+        state.error = None;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.reap()?;
+        if let Some(run) = &mut state.running {
+            run.child.terminate_and_wait().map_err(|e| e.to_string())?;
+        }
+        state.running = None;
+        state.error = None;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+    Save { settings: Settings },
+    Start,
+    Stop,
+}
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new().route("/local/comfyui", get(read).post(change))
+}
+
+fn internal(error: impl std::fmt::Display) -> HttpError {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+async fn read(ExtractState(app): ExtractState<Arc<App>>) -> Result<Json<View>, HttpError> {
+    tokio::task::spawn_blocking(move || app.comfyui_service.view())
+        .await.map_err(internal)?.map(Json).map_err(internal)
+}
+
+async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Change>) -> Result<StatusCode, HttpError> {
+    // The local_only middleware checks loopback peer, Host and POST Origin.
+    // Keep the shared admission guard in an independent task so an HTTP
+    // disconnect cannot release it while a blocking lifecycle action runs.
+    tokio::spawn(async move {
+        let _admission = app.context_admission.try_lock()
+            .map_err(|_| (StatusCode::CONFLICT, "Дождись завершения текущей операции Lyra.".into()))?;
+        {
+            let task = app.task.borrow();
+            if task.closed() { return Err((StatusCode::SERVICE_UNAVAILABLE, "Compute завершает работу.".into())); }
+            if app.other_scope_busy() || task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some() {
+                return Err((StatusCode::CONFLICT, "Дождись завершения активных задач и бенчмарков.".into()));
+            }
+        }
+        let store = app.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if store.task.borrow().closed() { return Err("Compute завершает работу.".into()); }
+            match change {
+                Change::Save { settings } => store.comfyui_service.save(settings),
+                Change::Start => store.comfyui_service.start(|| !store.task.borrow().closed()),
+                Change::Stop => store.comfyui_service.stop(),
+            }
+        }).await.map_err(internal)?;
+        app.metrics.lock().await.invalidate();
+        result.map_err(|error| (StatusCode::CONFLICT, error))?;
+        Ok(StatusCode::NO_CONTENT)
+    }).await.map_err(internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(dir: &Path) -> Settings {
+        let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
+        fs::write(&python, "").unwrap();
+        fs::write(dir.join("main.py"), "").unwrap();
+        Settings { python: Some(python), directory: Some(dir.to_path_buf()) }
+    }
+
+    #[test]
+    fn configuration_is_opt_in_and_launch_uses_fixed_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = Settings::default();
+        assert!(defaults.command(8188).is_err());
+        let settings = setup(dir.path());
+        let command = settings.command(12345).unwrap();
+        let args: Vec<_> = command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "-u");
+        assert_eq!(args[1], dir.path().join("main.py").to_string_lossy());
+        assert_eq!(&args[2..], ["--listen", "127.0.0.1", "--port", "12345", "--disable-auto-launch"]);
+        assert_eq!(command.as_std().get_current_dir(), Some(dir.path()));
+        let mut bad = settings.clone();
+        bad.python = Some("python".into());
+        assert!(bad.validate().is_err());
+        bad = settings;
+        bad.directory = Some(dir.path().join("missing"));
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_config_does_not_replace_saved_settings_and_stop_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("settings")).unwrap();
+        let service = Service::new(dir.path());
+        assert_eq!(service.view().unwrap().status, "stopped");
+        let settings = setup(dir.path());
+        service.save(settings.clone()).unwrap();
+        assert!(service.save(Settings { python: Some("relative".into()), directory: None }).is_err());
+        assert_eq!(service.view().unwrap().settings, settings);
+        assert!(service.start(|| false).is_err());
+        service.stop().unwrap();
+        assert_eq!(service.view().unwrap().status, "stopped");
+    }
+}
