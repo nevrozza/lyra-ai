@@ -1349,3 +1349,34 @@ fn combined_multi_root_recovery_fixture(writable_directories:bool){
     assert_eq!(fs::read(&other).unwrap(),b"outside");
     assert_eq!(fixture_object_snapshot(&other).unwrap(),outside_before);
 }
+
+
+// Fixture only: the journal lock remains owned by the supervising job
+// session until the whole job has drained and recovery has been checked.
+// Like TreeLease, Drop deliberately does not attempt recovery.
+pub(super) struct CombinedTreeFixtureLease{
+    lock:JournalLock,roots:Vec<PathBuf>,
+}
+impl CombinedTreeFixtureLease{
+    pub(super) fn acquire(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
+        let lock=JournalLock::acquire(journal)?;
+        grant_combined_tree_fixture(roots,&lock,sid,true,|_|{})?;
+        Ok(Self{lock,roots:roots.to_vec()})
+    }
+    // The test supervisor must establish that its job is empty first.
+    pub(super) fn restore_after_job_empty(&self)->io::Result<()>{
+        recover_combined_tree_fixture(&self.roots,&self.lock,|_|{})
+    }
+}
+pub(super) fn fixture_prepare_combined_object(path:&Path,user:&str)->io::Result<()>{
+    fixture_protect(path,user)?;
+    let path=path.canonicalize()?;
+    let file=open_combined_object_fixture(&path,fs::metadata(&path)?.is_dir())?;
+    write_label_fixture(&file,&label_fixture_sddl("S:(ML;;NW;;;ME)")?)
+}
+pub(super) fn fixture_combined_object_snapshot(path:&Path)->io::Result<(u16,Vec<u8>,Vec<u8>)>{
+    let path=path.canonicalize()?;
+    let file=open_combined_object_fixture(&path,fs::metadata(&path)?.is_dir())?;
+    let (acl,flags)=Acl::read_state(&file,false)?;
+    Ok((flags,acl.0,read_label_fixture(&file)?.0))
+}
