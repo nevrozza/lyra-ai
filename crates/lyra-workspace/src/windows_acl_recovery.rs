@@ -1429,7 +1429,8 @@ fn combined_multi_root_recovery_fixture(writable_directories:bool){
 // Like TreeLease, Drop deliberately does not attempt recovery.
 pub(super) struct CombinedTreeFixtureLease{
     lock:JournalLock,roots:Vec<PathBuf>,
-    // Only the automatic disposable fixture captures every original file.
+    // Automatic file mode captures all regular files; directory mutation
+    // mode captures only supported empty direct-child directories.
     witnesses:Option<Vec<FixtureDeletionWitness>>,
 }
 impl CombinedTreeFixtureLease{
@@ -1471,7 +1472,20 @@ impl CombinedTreeFixtureLease{
         let mut witnesses=Vec::new();
         for entry in &r.entries{
             if let CombinedTreeFixtureEntry::Granted{path,directory,grant}=entry{
-                if *directory&&(!directory_mutations||roots.contains(path)){continue}
+                if directory_mutations{
+                    // NTFS can refuse a directory rename while any handle
+                    // below it remains open, even with FILE_SHARE_DELETE.
+                    // This fixture tests directory relocation separately
+                    // from file deletion. Retain witnesses only for empty
+                    // direct children of roots; never pin a descendant of
+                    // a potentially relocated nonempty directory.
+                    if !*directory||!path.parent().is_some_and(|parent|roots.iter().any(|root|root.as_path()==parent)){
+                        continue
+                    }
+                    if fs::read_dir(path)?.next().is_some(){continue}
+                }else if *directory{
+                    continue
+                }
                 let witness=FixtureDeletionWitness::capture_object(path,*directory)?;
                 if witness.identity!=grant.identity{return Err(denied("Original witness identity changed"))}
                 witnesses.push(witness);
