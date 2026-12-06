@@ -320,6 +320,31 @@ mod tests{
         assert_eq!(artifact.manifest(0)["sha256"].as_str().unwrap().len(),64);
         assert!(artifact.read(0,1).is_err());
         assert!(artifact.read(0,(2*GENERATION_CHUNK_BYTES) as u64).is_err());
+        assert_eq!(artifact.read(0,0).unwrap(),first);
+        artifact.image.file.set_len(1).unwrap();
+        assert!(artifact.read(0,0).is_err());
+    }
+    #[tokio::test]
+    async fn staged_outputs_remain_available_until_scoped_release(){
+        let identity=Identity{project:"p".into(),chat:"c".into(),job:"j".into()};
+        let (cancel,_rx)=watch::channel(false);
+        let (_progress_tx,progress)=watch::channel(Progress::Waiting);
+        let (tx,result)=oneshot::channel();
+        let sem=Arc::new(tokio::sync::Semaphore::new(1));
+        let permit=Arc::new(sem.clone().try_acquire_owned().unwrap());
+        let mut jobs=Jobs::default();jobs.seen.insert(identity.job.clone());
+        jobs.job=Some(Job{identity:identity.clone(),cancel,progress,result,terminal:None,_permit:permit});
+        let mut file=tempfile::tempfile().unwrap();file.write_all(b"motion").unwrap();
+        let sha256=ring::digest::digest(&ring::digest::SHA256,b"motion").as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        tx.send(Terminal::Completed(vec![Artifact::new(GeneratedImage{filename:"x.motion".into(),media_type:"application/x-motion".into(),file,byte_size:6,sha256})])).ok().unwrap();
+        let mut other=identity.clone();other.project="other".into();
+        assert!(jobs.read(&other,0,0).is_err());
+        assert_eq!(jobs.status(&identity).unwrap()["state"],"succeeded");
+        let chunk=jobs.read(&identity,0,0).unwrap();
+        assert_eq!(STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap(),b"motion");
+        assert_eq!(sem.available_permits(),0);
+        assert!(jobs.release(&identity).is_ok());
+        assert!(jobs.read(&identity,0,0).is_err());assert_eq!(sem.available_permits(),1);
     }
     #[tokio::test]
     async fn job_identity_and_release_require_terminal_result(){
