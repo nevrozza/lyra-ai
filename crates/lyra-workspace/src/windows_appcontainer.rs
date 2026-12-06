@@ -2085,6 +2085,12 @@ impl CombinedFixtureJobSession{
         }
         self.lease.restore_deleted_fixture_after_job_empty(witness)
     }
+    fn restore_mixed_after_empty(&self,paths:&[std::path::PathBuf],deleted:&[&crate::windows_acl_recovery::FixtureDeletionWitness])->io::Result<()>{
+        if self.child.active_processes()?!=0{
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot restore mixed changes while job is active"))
+        }
+        self.lease.restore_mixed_fixture_after_job_empty(paths,deleted)
+    }
 }
 #[test]
 #[ignore="fixed live combined-permission AppContainer child"]
@@ -2323,7 +2329,7 @@ fn windows_combined_relocation_child(){
     assert!(fs::remove_file(&outside).is_err());
     let renamed=roots[0].join("nested/renamed.txt");
     let moved=roots[1].join("nested/moved.txt");
-    if mode=="granted"||mode=="granted-delete"{
+    if mode=="granted"||mode=="granted-delete"||mode=="granted-mixed"{
         let mut gate=String::new();
         io::stdin().read_line(&mut gate).unwrap();
         assert_eq!(gate.trim(),"run");
@@ -2336,16 +2342,33 @@ fn windows_combined_relocation_child(){
         fs::rename(&source_b,&moved).expect("move between original roots");
         fs::write(&renamed,b"modified a").unwrap();
         fs::write(&moved,b"modified b").unwrap();
-        if mode=="granted-delete"{
+        if mode=="granted-delete"||mode=="granted-mixed"{
             let deleted=roots[1].join("nested/delete.txt");
             assert_eq!(fs::read(&deleted).unwrap(),b"delete me");
             fs::remove_file(&deleted).expect("delete original regular file with live host witness");
+        }
+        if mode=="granted-mixed"{
+            let output=roots[0].join("nested/build");
+            fs::create_dir(&output).unwrap();
+            fs::create_dir(output.join("nested")).unwrap();
+            fs::write(output.join("nested/result.txt"),b"mixed build output").unwrap();
+            fs::write(roots[1].join("nested/generated.txt"),b"mixed second output").unwrap();
         }
         for root in &roots{
             assert!(fs::rename(root,root.with_extension("moved-root")).is_err());
         }
     }else{
-        assert_eq!(mode,"revoked");
+        assert!(mode=="revoked"||mode=="revoked-mixed");
+        if mode=="revoked-mixed"{
+            let dir=roots[0].join("nested/build");
+            assert!(fs::read_dir(&dir).is_err());
+            assert!(fs::read_dir(dir.join("nested")).is_err());
+            for p in [dir.join("nested/result.txt"),roots[1].join("nested/generated.txt")]{
+                assert_eq!(fs::read(&p).unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+                assert_eq!(fs::write(&p,b"unexpected").unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+                assert!(fs::remove_file(p).is_err());
+            }
+        }
         for p in [&renamed,&moved]{
             assert_eq!(fs::read(p).unwrap_err().kind(),io::ErrorKind::PermissionDenied);
             assert_eq!(fs::write(p,b"unexpected").unwrap_err().kind(),io::ErrorKind::PermissionDenied);
@@ -2360,13 +2383,17 @@ fn windows_combined_relocation_child(){
 }
 #[test]
 fn windows_appcontainer_foundation_combined_relocated_files(){
-    combined_relocation_fixture(false);
+    combined_relocation_fixture(false,false);
 }
 #[test]
 fn windows_appcontainer_foundation_combined_confirmed_deletion(){
-    combined_relocation_fixture(true);
+    combined_relocation_fixture(true,false);
 }
-fn combined_relocation_fixture(delete_file:bool){
+#[test]
+fn windows_appcontainer_foundation_combined_mixed_mutations(){
+    combined_relocation_fixture(true,true);
+}
+fn combined_relocation_fixture(delete_file:bool,mixed:bool){
     use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
     use crate::windows_acl_recovery as recovery;
     let temp=tempfile::Builder::new().prefix("lyra-ac-relocation-").tempdir().unwrap();
@@ -2416,7 +2443,7 @@ fn combined_relocation_fixture(delete_file:bool){
     ]).unwrap();
     let (host,stdio)=pipes().unwrap();
     let HostStdio{mut input,mut output,mut error}=host;
-    let mut session=CombinedFixtureJobSession::start_relocation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env(if delete_file{"granted-delete"}else{"granted"}),stdio,&roots,&journal).unwrap();
+    let mut session=CombinedFixtureJobSession::start_relocation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env(if mixed{"granted-mixed"}else if delete_file{"granted-delete"}else{"granted"}),stdio,&roots,&journal).unwrap();
     assert!(session.child.active_processes().unwrap()>0);
     let record=fs::read(&journal).unwrap();
     let err=session.restore_relocated_after_empty().unwrap_err();
@@ -2426,6 +2453,10 @@ fn combined_relocation_fixture(delete_file:bool){
         let err=session.restore_deleted_after_empty(witness).unwrap_err();
         assert!(err.to_string().contains("while job is active"));
         assert_eq!(fs::read(&journal).unwrap(),record);
+        if mixed{
+            let err=session.restore_mixed_after_empty(&[],&[witness]).unwrap_err();
+            assert!(err.to_string().contains("while job is active"));
+        }
     }
     input.write_all(b"run\n").unwrap();
     drop(input);
@@ -2460,7 +2491,33 @@ fn combined_relocation_fixture(delete_file:bool){
         assert_eq!(fs::read(&deleted).unwrap(),b"replacement");
         assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
         fs::remove_file(&deleted).unwrap(); // disposable conflict fixture only
-        session.restore_deleted_after_empty(deleted_witness.as_ref().unwrap()).unwrap();
+        if mixed{
+            let dir=first.join("nested/build").canonicalize().unwrap();
+            let generated=second.join("nested/generated.txt").canonicalize().unwrap();
+            let output_paths=[dir.clone(),generated.clone()];
+            let witness=deleted_witness.as_ref().unwrap();
+            assert!(session.restore_deleted_after_empty(witness).is_err());
+            assert!(session.restore_mixed_after_empty(&output_paths,&[moved_witness.as_ref().unwrap()]).is_err());
+            // Omitting one new output must fail before modifying any ACL.
+            assert!(session.restore_mixed_after_empty(&output_paths[..1],&[witness]).is_err());
+            assert_eq!(fs::read(&journal).unwrap(),record);
+            assert!(!state.join("new-outputs.json").exists());
+            assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+            session.restore_mixed_after_empty(&output_paths,&[witness]).unwrap();
+            assert!(!state.join("new-outputs.json").exists());
+            let expected=recovery::fixture_combined_object_snapshot(&first.join("nested")).unwrap();
+            for p in [&dir,&dir.join("nested"),&dir.join("nested/result.txt")]{
+                let actual=recovery::fixture_combined_object_snapshot(p).unwrap();
+                assert_eq!(actual.1,expected.1);
+                assert_eq!(actual.2,expected.2);
+            }
+            let expected=recovery::fixture_combined_object_snapshot(&second.join("nested")).unwrap();
+            let actual=recovery::fixture_combined_object_snapshot(&generated).unwrap();
+            assert_eq!(actual.1,expected.1);
+            assert_eq!(actual.2,expected.2);
+        }else{
+            session.restore_deleted_after_empty(deleted_witness.as_ref().unwrap()).unwrap();
+        }
         assert!(!journal.exists());
         drop(deleted_witness);
         drop(moved_witness);
@@ -2482,12 +2539,17 @@ fn combined_relocation_fixture(delete_file:bool){
     }
     assert!(!journal.exists());
     assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),baseline);
-    let mut fresh=launch(&profile,&exe,OsStr::new(&line),&runner,&env("revoked")).unwrap();
+    let mut fresh=launch(&profile,&exe,OsStr::new(&line),&runner,&env(if mixed{"revoked-mixed"}else{"revoked"})).unwrap();
     assert_eq!(fresh.wait(30000).unwrap(),42);
     assert_eq!(fresh.stop_and_wait(Duration::from_secs(5)).unwrap(),42);
     assert_eq!(fs::read(&renamed).unwrap(),b"modified a");
     assert_eq!(fs::read(&moved).unwrap(),b"modified b");
     assert_eq!(fs::read(&unchanged).unwrap(),b"unchanged");
+    if mixed{
+        assert_eq!(fs::read(first.join("nested/build/nested/result.txt")).unwrap(),b"mixed build output");
+        assert_eq!(fs::read(second.join("nested/generated.txt")).unwrap(),b"mixed second output");
+        assert!(!deleted.exists());
+    }
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     assert!(!a.exists()&&!b.exists());
 }
