@@ -1457,12 +1457,18 @@ impl CombinedTreeFixtureLease{
     // Capture all original regular-file identities before launching the job.
     // No model-supplied output paths or deletion claims are trusted.
     pub(super) fn acquire_automatic_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
-        Self::acquire_automatic_fixture_mode(roots,journal,sid,false)
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,false,false)
     }
     pub(super) fn acquire_directory_mutation_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
-        Self::acquire_automatic_fixture_mode(roots,journal,sid,true)
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,false)
     }
-    fn acquire_automatic_fixture_mode(roots:&[PathBuf],journal:&Path,sid:&str,directory_mutations:bool)->io::Result<Self>{
+    // Experimental: use ID-opened, non-inheritable metadata witnesses for
+    // regular files. Do not retain path-opened handles beneath movable
+    // directories. The existing proven modes are unchanged.
+    pub(super) fn acquire_file_id_witness_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,true)
+    }
+    fn acquire_automatic_fixture_mode(roots:&[PathBuf],journal:&Path,sid:&str,directory_mutations:bool,id_witnesses:bool)->io::Result<Self>{
         let lock=JournalLock::acquire(journal)?;
         grant_combined_tree_fixture_with_directory_rename(roots,&lock,sid,true,true,directory_mutations,|_|{})?;
         let mut lease=Self{lock,roots:roots.to_vec(),witnesses:None};
@@ -1472,6 +1478,13 @@ impl CombinedTreeFixtureLease{
         let mut witnesses=Vec::new();
         for entry in &r.entries{
             if let CombinedTreeFixtureEntry::Granted{path,directory,grant}=entry{
+                if id_witnesses&&!*directory{
+                    let root=roots.iter().find(|root|path.starts_with(root))
+                        .ok_or_else(||denied("Missing original witness root"))?;
+                    let witness=FixtureDeletionWitness::capture_by_id(path,root,&grant.identity)?;
+                    witnesses.push(witness);
+                    continue
+                }
                 if directory_mutations{
                     // NTFS can refuse a directory rename while any handle
                     // below it remains open, even with FILE_SHARE_DELETE.
@@ -1731,6 +1744,31 @@ impl FixtureDeletionWitness{
         let identity=object_identity(&file,directory)?;
         let witness=Self{path,identity,file,directory};
         if witness.link_count()?!=1{return Err(denied("Expected exactly one original file link"))}
+        Ok(witness)
+    }
+    // Open by the captured file ID while the manifest is pinned and
+    // compare the entire original identity before releasing any pins.
+    // No volume-wide enumeration, elevation, or inherited host handles.
+    fn capture_by_id(path:&Path,root:&Path,expected:&Identity)->io::Result<Self>{
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{OpenFileById,FILE_ID_DESCRIPTOR,FileIdType}};
+        if path.canonicalize()?!=path{return Err(denied("Noncanonical ID witness path"))}
+        let hint=OpenOptions::new().access_mode(0x80).share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(root)?;
+        if object_identity(&hint,true)?.volume!=expected.volume{return Err(denied("ID witness volume mismatch"))}
+        let mut descriptor=FILE_ID_DESCRIPTOR::default();
+        descriptor.dwSize=std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
+        descriptor.Type=FileIdType;
+        descriptor.Anonymous.FileId=(((expected.high as u64)<<32)|expected.low as u64) as i64;
+        let handle=unsafe{OpenFileById(hint.as_raw_handle(),&descriptor,0x80,7,ptr::null(),
+            FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS)};
+        if handle==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error())}
+        let file=unsafe{File::from_raw_handle(handle)};
+        let identity=object_identity(&file,false)?;
+        if &identity!=expected{return Err(denied("ID-open witness did not match original file"))}
+        let witness=Self{path:path.to_path_buf(),identity,file,directory:false};
+        if witness.link_count()?!=1{return Err(denied("Expected one link for ID-opened witness"))}
         Ok(witness)
     }
     fn link_count(&self)->io::Result<u32>{
