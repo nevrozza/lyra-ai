@@ -11,10 +11,6 @@ pub mod pi_runtime;
 pub mod pi_process;
 pub mod remote_fs;
 pub mod sandbox;
-#[cfg(all(windows,test))]
-mod windows_appcontainer;
-#[cfg(all(windows,test))]
-mod windows_acl_recovery;
 #[cfg(target_os="macos")]
 mod macos_proxy;
 #[cfg(any(target_os="linux",target_os="macos"))]
