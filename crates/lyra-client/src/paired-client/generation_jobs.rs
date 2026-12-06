@@ -681,6 +681,32 @@ mod tests{
     fn submission()->GenerationSubmission{GenerationSubmission::Registered{operation_id:"image.checkpoint".into(),revision:"d".repeat(64),values:Default::default()}}
     fn status(s:&Scope,state:&str)->Value{json!({"project_id":s.project_id,"chat_id":s.chat_id,"job_id":s.job_id,"state":state})}
     #[tokio::test]
+    async fn reference_chunks_are_sent_in_order_and_acknowledged(){
+        let (client,host)=tokio::io::duplex(1024*1024);
+        let mut host=Link::start(Role::Compute,host);
+        let client=Link::start(Role::Client,client);
+        let handle=client.handle();
+        let scope=scope();let host_scope=scope.clone();
+        let bytes=vec![42;GENERATION_CHUNK_BYTES+7];
+        let expected=bytes.clone();
+        let worker=tokio::spawn(async move{
+            let mut assembled=Vec::new();
+            for index in 0..2{
+                let (req,reply)=host.recv().await.unwrap().into_parts();
+                let Request::GenerationUploadChunk{project_id,chat_id,job_id,index:artifact,offset,data}=req else{panic!("expected upload chunk")};
+                assert_eq!(project_id,host_scope.project_id);assert_eq!(chat_id,host_scope.chat_id);assert_eq!(job_id,host_scope.job_id);
+                assert_eq!(artifact,0);assert_eq!(offset,index*GENERATION_CHUNK_BYTES as u64);
+                assembled.extend(STANDARD.decode(data).unwrap());
+                let _=reply.send(Outcome::Ok(json!({"index":artifact,"next_offset":assembled.len()})));
+            }
+            assert_eq!(assembled,expected);
+        });
+        let (_tx,stop)=watch::channel(false);
+        let references=vec![InputReference{id:"a".repeat(64),format:ReferenceFormat::png(),bytes}];
+        upload_reference_chunks(&handle,&scope,&references,&stop).await.unwrap();
+        worker.await.unwrap();
+    }
+    #[tokio::test]
     async fn job_is_persisted_and_verified_before_remote_release(){
         let dir=tempfile::tempdir().unwrap();
         let store=Arc::new(Store::open(dir.path()).unwrap());let s=scope();let host_scope=s.clone();let host_store=store.clone();
