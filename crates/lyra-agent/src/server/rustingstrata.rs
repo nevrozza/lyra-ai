@@ -295,9 +295,9 @@ impl Models {
         let provider = Provider::RustingStrata.pi(Some(app))?;
         let stats = provider.strata_stats()?;
         provider.ensure_strata_idle(&stats)?;
-        if stats.unloaded {
-            return Err("RustingStrata needs an empty restart before benchmarking".into());
-        }
+        // An idle, unloaded runner has freed its model memory even though RS
+        // remembers its identity. RS cold profiles still use empty_for_profile
+        // to reset server options and discard that identity.
         Ok(stats.resident().map(|name| format!("rustingstrata::{name}")))
     }
 
@@ -332,10 +332,9 @@ impl Models {
             if stats.resident() != Some(target.id) {
                 return Err("The selected RustingStrata model is no longer resident".into());
             }
-            let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
             {
                 let mut state = self.state.lock().map_err(|error| error.to_string())?;
-                // Recheck the live engine and selected runner before terminating.
+                // Recheck the live engine and selected runner before unloading.
                 // Lyra reservations prevent concurrent Lyra work; direct external clients
                 // are not coordinated with this reservation.
                 let endpoint = state.endpoint().ok_or("RustingStrata is not running")?;
@@ -347,6 +346,26 @@ impl Models {
                     return Err("The selected RustingStrata model is no longer resident".into());
                 }
                 provider.ensure_strata_idle(&current)?;
+                if app.task.borrow().closed() { return Err("Lyra is shutting down".into()); }
+                if provider.strata_unload()? {
+                    let actual = provider.strata_stats()?;
+                    if actual.loading || actual.busy != 0 || actual.resident().is_some() {
+                        return Err("RustingStrata did not confirm an unloaded runner".into());
+                    }
+                    provider.ensure_strata_idle(&actual)?;
+                    state.pinned = None;
+                    // Keep the process, its endpoint and tracked load overrides.
+                    return Ok(true);
+                }
+                // Only an explicitly unsupported route permits the legacy
+                // restart. Recheck after the request before terminating.
+                let current = provider.strata_stats()?;
+                if current.resident() != Some(target.id) {
+                    return Err("The selected RustingStrata model is no longer resident".into());
+                }
+                provider.ensure_strata_idle(&current)?;
+                if app.task.borrow().closed() { return Err("Lyra is shutting down".into()); }
+                let settings = engine::Settings::load(&self.data).map_err(|error| error.to_string())?;
                 state.restart_empty(&settings, &self.data, || app.task.borrow().closed())?;
             }
             let replacement = Provider::RustingStrata.pi(Some(app))?;
