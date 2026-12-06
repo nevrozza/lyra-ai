@@ -982,9 +982,6 @@ async fn pipeline_external_edit(State(state):State<Shared>,Json(input):Json<Pipe
 struct PipelineStreamEdit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,version:usize,image_id:String,extension:String,byte_size:usize}
 static EDIT_STREAM_SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
 async fn pipeline_external_edit_stream(State(state):State<Shared>,Query(input):Query<PipelineStreamEdit>,headers:HeaderMap,body:axum::body::Body)->Result<Json<Value>,ApiError>{
-    use futures_util::StreamExt;
-    use sha2::{Digest,Sha256};
-    use tokio::io::AsyncWriteExt;
     if headers.get(axum::http::header::CONTENT_TYPE).and_then(|v|v.to_str().ok())!=Some("application/octet-stream"){
         return Err(failed("Expected binary artifact upload"));
     }
@@ -998,21 +995,8 @@ async fn pipeline_external_edit_stream(State(state):State<Shared>,Query(input):Q
     let permit=EDIT_STREAM_SLOTS.try_acquire().map_err(|_|(StatusCode::TOO_MANY_REQUESTS,"Too many artifact edits".into()))?;
     let file=tokio::task::spawn_blocking(tempfile::tempfile).await.map_err(failed)?.map_err(failed)?;
     let mut file=tokio::fs::File::from_std(file);
-    let mut stream=body.into_data_stream();
-    let mut digest=Sha256::new();
-    let mut size=0usize;
-    tokio::time::timeout(Duration::from_secs(120),async{
-        while let Some(chunk)=stream.next().await{
-            let chunk=chunk.map_err(failed)?;
-            size=size.checked_add(chunk.len()).filter(|n|*n<=input.byte_size).ok_or_else(||failed("Edited artifact exceeds declared size"))?;
-            file.write_all(&chunk).await.map_err(failed)?;
-            digest.update(&chunk);
-        }
-        if size!=input.byte_size{return Err(failed("Incomplete artifact upload"));}
-        file.flush().await.map_err(failed)
-    }).await.map_err(|_|failed("Artifact upload timed out"))??;
+    let (size,digest)=receive_edit_body(body,&mut file,input.byte_size).await?;
     let file=file.into_std().await;
-    let digest=format!("{:x}",digest.finalize());
     tokio::task::spawn_blocking(move||{
         let _permit=permit;
         let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
@@ -1020,6 +1004,40 @@ async fn pipeline_external_edit_stream(State(state):State<Shared>,Query(input):Q
         let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.run_id};
         state.generation_jobs.pipeline_external_edit_staged(&scope,input.revision,&input.step,input.version,&input.image_id,file,size,digest,Some(&input.extension)).map(Json).map_err(failed)
     }).await.map_err(failed)?
+}
+async fn receive_edit_body(body:axum::body::Body,file:&mut tokio::fs::File,expected:usize)->Result<(usize,String),ApiError>{
+    use futures_util::StreamExt;
+    use sha2::{Digest,Sha256};
+    use tokio::io::AsyncWriteExt;
+    if !(1..=super::generation_jobs::MAX_IMAGE).contains(&expected){return Err(failed("Invalid edited artifact size"));}
+    let mut stream=body.into_data_stream();
+    let mut digest=Sha256::new();
+    let mut size=0usize;
+    tokio::time::timeout(Duration::from_secs(120),async{
+        while let Some(chunk)=stream.next().await{
+            let chunk=chunk.map_err(failed)?;
+            size=size.checked_add(chunk.len()).filter(|n|*n<=expected).ok_or_else(||failed("Edited artifact exceeds declared size"))?;
+            file.write_all(&chunk).await.map_err(failed)?;
+            digest.update(&chunk);
+        }
+        if size!=expected{return Err(failed("Incomplete artifact upload"));}
+        file.flush().await.map_err(failed)
+    }).await.map_err(|_|failed("Artifact upload timed out"))??;
+    Ok((size,format!("{:x}",digest.finalize())))
+}
+#[cfg(test)]
+#[tokio::test]
+async fn binary_edit_body_is_bounded_and_hashes_exact_bytes(){
+    use sha2::{Digest,Sha256};
+    let mut file=tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    let bytes=b"opaque artifact";
+    let parts=vec![Ok::<_,std::io::Error>(axum::body::Bytes::from_static(&bytes[..6])),Ok(axum::body::Bytes::from_static(&bytes[6..]))];
+    let body=axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    let (size,digest)=receive_edit_body(body,&mut file,bytes.len()).await.unwrap();
+    assert_eq!(size,bytes.len());assert_eq!(digest,format!("{:x}",Sha256::digest(bytes)));
+    assert!(receive_edit_body(axum::body::Body::from("too many"),&mut file,1).await.is_err());
+    assert!(receive_edit_body(axum::body::Body::from("short"),&mut file,10).await.is_err());
+    assert!(receive_edit_body(axum::body::Body::empty(),&mut file,0).await.is_err());
 }
 #[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
