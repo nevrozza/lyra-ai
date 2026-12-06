@@ -306,7 +306,7 @@ pub(super) async fn run(
         store.ollama_service.require_benchmark_empty()?;
         let worker = store.strata_models.empty_for_profile(&store)?;
         let gpus = benchmark::gpu_snapshot();
-        let identity = store.strata_models.profile_identity(&worker, &key, &gpus);
+        let identity = store.strata_models.profile_identity(&store, &worker, &key, &gpus);
         if let Ok((identity, weights)) = identity {
             let mut profile = ProviderProfile { identity, protocol: Some("hybrid_v1".into()), points: Vec::new(), stopped_reason: None };
             let mut search = benchmark::ProfileSearch::new(4096);
@@ -328,7 +328,7 @@ pub(super) async fn run(
                 if weights>gpu.saturating_add(if limits.hybrid{ram}else{0}) {profile.stopped_reason=Some("Model weights exceed combined resource budget".into());break;}
                 let sampler = GpuSampler::start();
                 let started = Instant::now();
-                let point = store.strata_models.prepare(&worker, &key, tokens)
+                let point = store.strata_models.prepare(&store, &worker, &key, tokens)
                     .and_then(|reused| measure_performance(&worker, model_id(&key).map_err(|(_,error)| error)?,
                         tokens, sampler, started.elapsed().as_millis() as u64, reused, (!reused).then_some(weights)));
                 match point {
@@ -343,7 +343,7 @@ pub(super) async fn run(
                             search.set_remaining_ceiling(maximum, tokens);
                         }
                         let mut point = point;
-                        let same_identity = store.strata_models.profile_identity(&worker, &key, &benchmark::gpu_snapshot())
+                        let same_identity = store.strata_models.profile_identity(&store, &worker, &key, &benchmark::gpu_snapshot())
                             .is_ok_and(|(identity, _)| identity == profile.identity);
                         let ceiling_ok = props["n_ctx_train"].as_u64().is_some_and(|ceiling| u64::from(tokens) <= ceiling);
                         if !same_identity || !ceiling_ok {
@@ -410,7 +410,7 @@ pub(super) async fn run(
         };
         let sampler = GpuSampler::start();
         let started = Instant::now();
-        let reused = store.strata_models.prepare(&worker, &key, tokens)?;
+        let reused = store.strata_models.prepare(&store, &worker, &key, tokens)?;
         let sample = measure_performance(&worker, model_id(&key).map_err(|(_, error)| error)?,
             tokens, sampler, started.elapsed().as_millis() as u64, reused, None)?.sample;
         store.strata_benchmarks.save_provider_performance(key, sample).map_err(|error| error.to_string())?;
