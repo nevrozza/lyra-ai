@@ -334,6 +334,25 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reference_limits_are_backward_compatible_and_enforced(){
+        let old:Settings=serde_json::from_str(r#"{"allow_paired_generation":true}"#).unwrap();
+        assert_eq!(old.reference_limits,ReferenceLimits::default());
+        let limits=ReferenceLimits{max_count:2,max_file_mib:3,max_total_mib:4};
+        assert!(limits.check([MIB,3*MIB]).is_ok());
+        assert!(limits.check([MIB,MIB,MIB]).is_err());
+        assert!(limits.check([4*MIB]).is_err());
+        assert!(limits.check([3*MIB,2*MIB]).is_err());
+        assert!(ReferenceLimits{max_count:0,..limits.clone()}.validate().is_err());
+        assert!(ReferenceLimits{max_file_mib:5,..limits.clone()}.validate().is_err());
+        let dir=tempfile::tempdir().unwrap();
+        let service=Service::new(dir.path());
+        let mut settings=Settings::default();settings.reference_limits=limits;
+        service.save(settings).unwrap();
+        let cap=service.reference_upload_capability().unwrap();
+        assert_eq!(cap["max_count"],2);assert_eq!(cap["max_file_bytes"],3*MIB);assert_eq!(cap["max_total_bytes"],4*MIB);
+        assert!(service.check_reference_sizes([3*MIB,2*MIB]).is_err());
+    }
 
     fn setup(dir: &Path) -> Settings {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
