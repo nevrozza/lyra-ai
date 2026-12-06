@@ -176,3 +176,5 @@ Generic generation files: registered Compute output declarations can specify an 
 Artifact bindings can now pass a typed file between registered stages (one per input field, up to four files / 8 MiB total). Match the destination's declared media_types exactly. No paths or extensions from user prompts are admitted; the immutable artifact manifest determines the staged name.
 
 Multiple generated outputs: inspect the advertised output_media_types. A registered Compute workflow may declare multiple required output slots; choose only compatible artifacts using Select before passing them to a destination. Owner-reviewed input bindings can explicitly accept a JSON-encoded list of staged filenames (up to 4 files within 8 MiB); do not invent paths or assume a custom loader accepts lists.
+
+External edit is owner-only and format-preserving for every generated artifact, not only PNG. Pause the pipeline and use the active result's download/replace controls. An edit creates a new immutable result, invalidates downstream steps and never overwrites exported project files.
