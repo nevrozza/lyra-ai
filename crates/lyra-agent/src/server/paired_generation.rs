@@ -1,9 +1,9 @@
 //! One generation job per authenticated connection epoch. Physical
 //! admission stays in generation_runtime. No project paths or editor actions
 //! cross the Compute link. The Client owns durable chat/asset persistence.
-use std::{collections::BTreeSet,sync::Arc};
+use std::{collections::{BTreeSet,BTreeMap},sync::Arc,time::{Duration,Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{GenerationSubmission,GenerationReference,GENERATION_CHUNK_BYTES};
+use lyra_protocol::client_link::{GenerationSubmission,GenerationReference,ReferenceManifest,valid_reference_upload,valid_reference_chunk,GENERATION_CHUNK_BYTES};
 use serde_json::{Value,json};
 use tokio::{sync::{OwnedSemaphorePermit,oneshot,watch},task::JoinSet};
 use super::{App,generation_runtime::{self,GeneratedImage,Outcome,Progress}};
@@ -89,9 +89,33 @@ impl Drop for Job{
     fn drop(&mut self){self.cancel.send_replace(true);}
 }
 
+const UPLOAD_IDLE:Duration=Duration::from_secs(120);
+struct UploadFile{manifest:ReferenceManifest,bytes:Vec<u8>}
+impl UploadFile{
+    fn append(&mut self,offset:u64,data:&str)->Result<usize,String>{
+        if !valid_reference_chunk(data)||offset!=self.bytes.len() as u64||self.bytes.len()>=self.manifest.byte_size||self.bytes.len()%GENERATION_CHUNK_BYTES!=0{return Err("Invalid or out-of-order reference chunk".into());}
+        let chunk=STANDARD.decode(data).map_err(|_|"Invalid reference chunk encoding")?;
+        let expected=(self.manifest.byte_size-self.bytes.len()).min(GENERATION_CHUNK_BYTES);
+        if chunk.len()!=expected{return Err("Reference chunk length does not match manifest".into());}
+        self.bytes.extend(chunk);
+        Ok(self.bytes.len())
+    }
+    fn finish(self)->Result<generation_runtime::StagedReference,String>{
+        if self.bytes.len()!=self.manifest.byte_size{return Err("Incomplete reference upload".into());}
+        generation_runtime::verified_reference(&self.manifest.id,self.manifest.format,self.bytes)
+    }
+}
+struct Upload{
+    identity:Identity,
+    submission:GenerationSubmission,
+    files:Vec<UploadFile>,
+    last_activity:Instant,
+    permit:Arc<OwnedSemaphorePermit>,
+}
 #[derive(Default)]
 pub(super) struct Jobs{
     job:Option<Job>,
+    upload:Option<Upload>,
     seen:BTreeSet<String>,
 }
 impl Jobs{
@@ -104,16 +128,65 @@ impl Jobs{
             // execution. After release it is rejected, not resurrected.
             return self.get(&identity).map(Job::view);
         }
-        if self.job.is_some(){return Err("Release the previous generation job first".into());}
-        if self.seen.len()>=MAX_EPOCH_JOBS{return Err("Generation epoch job limit reached; reconnect".into());}
+        let permit=self.reserve(&app,&identity)?;
+        let references=if references.is_empty(){BTreeMap::new()}else{generation_runtime::decode_references(references)?};
+        self.launch(app,identity,submission,references,permit,workers)
+    }
+    fn reserve(&mut self,app:&App,identity:&Identity)->Result<Arc<OwnedSemaphorePermit>,String>{
+        self.expire_upload();
+        if self.job.is_some()||self.upload.is_some(){return Err("Release the previous generation or upload first".into());}
+        if self.seen.contains(&identity.job)||self.seen.len()>=MAX_EPOCH_JOBS{return Err("Generation identity already used or epoch limit reached".into());}
         if !app.comfyui_service.paired_generation_enabled()?{return Err("Paired generation is disabled in Compute settings".into());}
-        let permit=Arc::new(app.generation_slots.clone().try_acquire_owned()
-            .map_err(|_|"Compute generation transfer capacity is full; release completed jobs".to_owned())?);
+        Ok(Arc::new(app.generation_slots.clone().try_acquire_owned()
+            .map_err(|_|"Compute generation transfer capacity is full; release completed jobs".to_owned())?))
+    }
+    pub(super) fn expire_upload(&mut self){
+        if self.upload.as_ref().is_some_and(|u|u.last_activity.elapsed()>=UPLOAD_IDLE){self.upload.take();}
+    }
+    pub(super) fn upload_begin(&mut self,app:&App,identity:Identity,submission:GenerationSubmission,references:Vec<ReferenceManifest>)->Result<Value,String>{
+        if !valid_reference_upload(&references){return Err("Invalid reference upload manifest".into());}
+        let GenerationSubmission::Registered{operation_id,revision,values}=&submission else{return Err("Only registered workflows accept uploads".into());};
+        let permit=self.reserve(app,&identity)?;
+        let formats=references.iter().map(|r|(r.id.clone(),r.format.clone())).collect::<BTreeMap<_,_>>();
+        // Reject incompatible or unregistered destinations before accepting bytes.
+        app.generation_workflows.prepare_references(operation_id,revision,values,&formats)?;
+        self.seen.insert(identity.job.clone());
+        self.upload=Some(Upload{identity,submission,files:references.into_iter().map(|manifest|UploadFile{manifest,bytes:Vec::new()}).collect(),last_activity:Instant::now(),permit});
+        Ok(json!({"accepted":true}))
+    }
+    pub(super) fn upload_chunk(&mut self,identity:&Identity,index:u32,offset:u64,data:&str)->Result<Value,String>{
+        self.expire_upload();
+        let upload=self.upload.as_mut().filter(|u|&u.identity==identity).ok_or("Reference upload unavailable")?;
+        let file=upload.files.get_mut(index as usize).ok_or("Unknown reference index")?;
+        let next=file.append(offset,data)?;
+        upload.last_activity=Instant::now();
+        Ok(json!({"index":index,"next_offset":next}))
+    }
+    pub(super) fn upload_abort(&mut self,identity:&Identity)->Result<Value,String>{
+        if self.upload.as_ref().is_none_or(|u|&u.identity!=identity){return Err("Reference upload unavailable".into());}
+        self.upload.take();
+        Ok(json!({"aborted":true}))
+    }
+    pub(super) fn upload_commit(&mut self,app:Arc<App>,identity:Identity,workers:&mut JoinSet<()>)->Result<Value,String>{
+        self.expire_upload();
+        if self.job.as_ref().is_some_and(|j|j.identity==identity){return self.get(&identity).map(Job::view);}
+        if self.upload.as_ref().is_none_or(|u|u.identity!=identity){return Err("Reference upload unavailable".into());}
+        // Consume once, including on failure. No partially uploaded job starts.
+        let upload=self.upload.take().ok_or("Reference upload unavailable")?;
+        if !app.comfyui_service.paired_generation_enabled()?{return Err("Paired generation disabled".into());}
+        let mut references=BTreeMap::new();
+        for file in upload.files{
+            let id=file.manifest.id.clone();
+            references.insert(id,file.finish()?);
+        }
+        self.launch(app,identity,upload.submission,references,upload.permit,workers)
+    }
+    fn launch(&mut self,app:Arc<App>,identity:Identity,submission:GenerationSubmission,references:BTreeMap<String,generation_runtime::StagedReference>,permit:Arc<OwnedSemaphorePermit>,workers:&mut JoinSet<()>)->Result<Value,String>{
         let (cancel,rx)=watch::channel(false);
         let (progress_tx,progress)=watch::channel(Progress::Waiting);
         let worker=match submission{
             GenerationSubmission::Registered{operation_id,revision,values} if !references.is_empty()=>
-                generation_runtime::spawn_registered_references(app.clone(),operation_id,revision,values,references,rx,progress_tx)?,
+                generation_runtime::spawn_staged_references(app.clone(),operation_id,revision,values,references,rx,progress_tx)?,
             GenerationSubmission::Registered{operation_id,revision,values}=>
                 generation_runtime::spawn_registered_images(app.clone(),operation_id,revision,values,rx,progress_tx)?,
             GenerationSubmission::Client{graph,revision} if references.is_empty()=>

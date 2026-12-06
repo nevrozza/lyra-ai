@@ -131,7 +131,7 @@ fn execute_outputs(
 /// Returns both the job outcome and proof of managed-process cleanup. Once
 /// started, this process belongs exclusively to this job; terminating it
 /// on cancellation/error is not a global interrupt of a shared server.
-struct StagedReference{format:ReferenceFormat,bytes:Vec<u8>}
+pub(super) struct StagedReference{format:ReferenceFormat,bytes:Vec<u8>}
 fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, references:BTreeMap<String,StagedReference>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
@@ -222,13 +222,20 @@ pub(super) fn spawn_registered_images(
     spawn_images(app,Submission::Registered{operation,revision,values,references:BTreeMap::new()},cancel,progress)
 }
 
-fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,StagedReference>,String>{
+pub(super) fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,StagedReference>,String>{
     if !valid_generation_references(&items){return Err("Invalid reference manifest".into());}
     let mut total=0usize;let mut result=BTreeMap::new();
     for item in items{
         let format=item.effective_format();
         let bytes=STANDARD.decode(item.data).map_err(|_|"Invalid reference encoding")?;
         total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or("Reference byte budget exceeded")?;
+        let reference=verified_reference(&item.id,format,bytes)?;
+        result.insert(item.id,reference);
+    }
+    Ok(result)
+}
+pub(super) fn verified_reference(id:&str,format:ReferenceFormat,bytes:Vec<u8>)->Result<StagedReference,String>{
+    if !format.valid(){return Err("Invalid reference format".into());}
         if !lyra_protocol::generation::valid_artifact_bytes(&format.media_type,&bytes){return Err("Invalid reference bytes".into());}
         if format.media_type=="image/png"{
             if bytes.len()<33||!bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"){return Err("Reference must be PNG".into());}
@@ -237,14 +244,12 @@ fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,Sta
             if width==0||height==0||width>4096||height>4096||width as u64*height as u64>16*1024*1024{return Err("Reference PNG dimensions exceed limit".into());}
         }
         let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        if hash!=item.id{return Err("Reference digest mismatch".into());}
-        result.insert(item.id,StagedReference{format,bytes});
-    }
-    Ok(result)
+        if hash!=id{return Err("Reference digest mismatch".into());}
+
+    Ok(StagedReference{format,bytes})
 }
-pub(super) fn spawn_registered_references(app:Arc<App>,operation:String,revision:String,values:Map<String,Value>,items:Vec<GenerationReference>,
+pub(super) fn spawn_staged_references(app:Arc<App>,operation:String,revision:String,values:Map<String,Value>,references:BTreeMap<String,StagedReference>,
     cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
-    let references=decode_references(items)?;
     spawn_images(app,Submission::Registered{operation,revision,values,references},cancel,progress)
 }
 

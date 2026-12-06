@@ -160,7 +160,7 @@ impl Workflow {
                     Control::Integer{..}=>value.is_i64()||value.is_u64(),
                     Control::Number{..}=>value.is_number(),
                     Control::Boolean=>value.is_boolean(),
-                    Control::Assets{media_types,max_count}=>(*max_count==1||binding.asset_list_json)&&*max_count<=lyra_protocol::client_link::GENERATION_REFERENCE_MAX_COUNT as u32&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
+                    Control::Assets{media_types,max_count}=>(*max_count==1||binding.asset_list_json)&&*max_count<=lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT as u32&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
                 }
             }else{match (class, binding.input.as_str(), &field.control) {
                 ("CLIPTextEncode", "text", Control::Text { .. }) => value.is_string(),
@@ -334,7 +334,7 @@ impl Store {
         let catalog=self.catalog()?;
         let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         Ok(serde_json::json!({"catalog":catalog,"inventory_status":if inventory.is_some(){"last_observed"}else{"unknown"},
-            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1","generation_references":true}))
+            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1","generation_references":true,"reference_upload":{"version":1,"chunk_bytes":lyra_protocol::client_link::GENERATION_CHUNK_BYTES,"max_count":lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT,"max_file_bytes":lyra_protocol::client_link::GENERATION_UPLOAD_MAX_FILE,"max_total_bytes":lyra_protocol::client_link::GENERATION_UPLOAD_MAX_BYTES}}))
     }
 
     pub(super) fn validate_client(&self, graph:&Value)->Result<super::client_workflows::Checked,String>{
