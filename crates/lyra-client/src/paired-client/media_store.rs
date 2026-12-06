@@ -30,24 +30,35 @@ impl ImageAsset{
     }
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
-#[serde(transparent)]
-pub(crate) struct ModelAsset(ImageAsset);
-impl ModelAsset{
-    pub(crate) fn id(&self)->&str{self.0.id()}
-    pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.0.mime_type==lyra_protocol::generation::GLB_MEDIA_TYPE&&(1..=MAX_IMAGE_BYTES).contains(&self.0.byte_size)}
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileAsset{
+    id:String,
+    mime_type:String,
+    byte_size:usize,
+    // Legacy GLB manifests had no extension.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    extension:Option<String>,
 }
-pub(crate) fn save_generated_model(base:&Path,project:&str,bytes:&[u8])->io::Result<ModelAsset>{
-    if !lyra_protocol::generation::valid_glb(bytes){return Err(invalid("Invalid GLB"));}
-    store_generated_bytes(base,project,lyra_protocol::generation::GLB_MEDIA_TYPE,bytes).map(ModelAsset)
+impl FileAsset{
+    pub(crate) fn id(&self)->&str{&self.id}
+    pub(crate) fn media_type(&self)->&str{&self.mime_type}
+    pub(crate) fn extension(&self)->&str{self.extension.as_deref().or_else(||lyra_protocol::generation::legacy_artifact_extension(&self.mime_type)).unwrap_or("")}
+    pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.mime_type!="image/png"&&lyra_protocol::generation::artifact_format(&self.mime_type,self.extension())&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)}
 }
-pub(crate) fn read_model(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
-    let (kind,bytes)=read_asset_at(base,project,id)?;
-    if kind!=lyra_protocol::generation::GLB_MEDIA_TYPE{return Err(invalid("Not a GLB asset"));}
+pub(crate) fn save_generated_file(base:&Path,project:&str,media:&str,extension:&str,bytes:&[u8])->io::Result<FileAsset>{
+    if media=="image/png"||!lyra_protocol::generation::artifact_format(media,extension)||!lyra_protocol::generation::valid_artifact_bytes(media,bytes){return Err(invalid("Invalid generated file"));}
+    let stored=store_generated_bytes(base,project,media,bytes)?;
+    Ok(FileAsset{id:stored.id,mime_type:stored.mime_type,byte_size:stored.byte_size,extension:Some(extension.into())})
+}
+pub(crate) fn read_generated_file(base:&Path,project:&str,asset:&FileAsset)->io::Result<Vec<u8>>{
+    if !asset.valid(){return Err(invalid("Invalid saved file manifest"));}
+    let bytes=read_blob_at(base,project,asset.id())?;
+    if bytes.len()!=asset.byte_size||!lyra_protocol::generation::valid_artifact_bytes(asset.media_type(),&bytes){return Err(invalid("Invalid saved artifact bytes"));}
     Ok(bytes)
 }
-pub(crate) fn mark_models(refs:&mut MediaReferences,project:&str,models:&[ModelAsset])->io::Result<()>{
-    if !hex_identity(project,32)||models.iter().any(|a|!a.valid()){return Err(invalid("Invalid saved model references"));}
-    refs.entry(project.to_owned()).or_default().extend(models.iter().map(|a|a.id().to_owned()));
+pub(crate) fn mark_files(refs:&mut MediaReferences,project:&str,files:&[FileAsset])->io::Result<()>{
+    if !hex_identity(project,32)||files.iter().any(|a|!a.valid()){return Err(invalid("Invalid saved file references"));}
+    refs.entry(project.to_owned()).or_default().extend(files.iter().map(|a|a.id().to_owned()));
     Ok(())
 }
 pub(crate) fn validate_delegated_images(assets:&[ImageAsset])->io::Result<()>{
@@ -282,10 +293,14 @@ pub(crate) fn read_asset(base:&Path,project:&str,id:&str)->io::Result<(&'static 
         },
         result=>result,
     }?;
-    if result.0==lyra_protocol::generation::GLB_MEDIA_TYPE{return Err(invalid("3D assets are not images"));}
-    Ok(result)
+     Ok(result)
 }
 fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+    let bytes=read_blob_at(base,project,id)?;
+    let media=mime(&bytes).ok_or_else(||invalid("Invalid image signature"))?;
+    Ok((media,bytes))
+}
+fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
     use std::io::Read;
     if !hex_identity(project,32)||!hex_identity(id,64){return Err(invalid("Invalid image asset identity"))}
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
@@ -301,8 +316,7 @@ fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<
     if bytes.len() as u64!=meta.len()||format!("{:x}",Sha256::digest(&bytes))!=id{
         return Err(invalid("Image asset integrity check failed"))
     }
-    let media=mime(&bytes).or_else(||lyra_protocol::generation::valid_glb(&bytes).then_some(lyra_protocol::generation::GLB_MEDIA_TYPE)).ok_or_else(||invalid("Invalid asset signature"))?;
-    Ok((media,bytes))
+    Ok(bytes)
 }
 
 /// Collect only at startup while Client owns its process-wide lock,

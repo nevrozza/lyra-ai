@@ -63,8 +63,8 @@ impl ImageOutput {
             || (!subfolder.is_empty() && !subfolder.split('/').all(path_component)) {
             return Err("Invalid ComfyUI output path".into());
         }
-        if ![".png", ".jpg", ".jpeg", ".webp", ".glb"].iter().any(|ext| filename.to_ascii_lowercase().ends_with(ext)) {
-            return Err("Unsupported ComfyUI image format".into());
+        if lyra_protocol::generation::filename_extension(filename).is_none(){
+            return Err("Invalid saved output extension".into());
         }
         Ok(Self { filename: filename.to_owned(), subfolder: subfolder.to_owned() })
     }
@@ -74,7 +74,7 @@ impl ImageOutput {
 
 #[derive(Debug)]
 pub struct Image {
-    pub media_type: &'static str,
+    pub media_type: String,
     pub bytes: Vec<u8>,
 }
 
@@ -218,7 +218,7 @@ impl ComfyUi {
         self.state(id)
     }
 
-    pub(crate) fn saved_outputs(&self,id:&PromptId,node:Option<&str>,key:&str,media_type:&str)->Result<Vec<ImageOutput>,String>{
+    pub(crate) fn saved_outputs(&self,id:&PromptId,node:Option<&str>,key:&str,extension:&str)->Result<Vec<ImageOutput>,String>{
         let history = self.history(id)?;
         let entry = history.get(id.as_str()).ok_or("ComfyUI job has no history")?;
         if history_state(entry) != JobState::Succeeded {
@@ -234,12 +234,7 @@ impl ComfyUi {
                     if item["type"] != "output" { continue; }
                     if images.len() >= 64 { return Err("Too many ComfyUI outputs".into()); }
                     let output=ImageOutput::parse(item)?;
-                    let ext=match media_type{
-                        "image/png"=>".png",
-                        lyra_protocol::generation::GLB_MEDIA_TYPE=>".glb",
-                        _=>return Err("Unsupported output media type".into()),
-                    };
-                    if !output.filename.to_ascii_lowercase().ends_with(ext){return Err("Unexpected output extension".into());}
+                    if lyra_protocol::generation::filename_extension(&output.filename)!=Some(extension){return Err("Unexpected output extension".into());}
                     images.push(output);
                 }
             }
@@ -249,7 +244,7 @@ impl ComfyUi {
 
     /// The output handle comes from successful history, not arbitrary paths.
     /// Keep bytes staged; the Client's existing write policy owns project saves.
-    pub fn download_image(&self, output: &ImageOutput) -> Result<Image, String> {
+    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str) -> Result<Image, String> {
         let response = self.agent.get(&format!("{}/view", self.base))
             .query("filename", &output.filename)
             .query("subfolder", &output.subfolder)
@@ -257,14 +252,8 @@ impl ComfyUi {
             .call().map_err(http_error)?;
         if !(200..300).contains(&response.status()) { return Err("Unexpected ComfyUI HTTP response".into()); }
         let bytes = read_bounded(response, MAX_IMAGE)?;
-        let media_type = if output.filename.to_ascii_lowercase().ends_with(".glb"){
-                if !lyra_protocol::generation::valid_glb(&bytes){return Err("Invalid or non-self-contained GLB".into());}
-                lyra_protocol::generation::GLB_MEDIA_TYPE
-            } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
-            else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
-            else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { "image/webp" }
-            else { return Err("Unexpected ComfyUI image bytes".into()); };
-        Ok(Image { media_type, bytes })
+        if !lyra_protocol::generation::valid_artifact_bytes(media_type,&bytes){return Err("Invalid declared artifact bytes".into());}
+        Ok(Image { media_type:media_type.into(), bytes })
     }
 }
 
@@ -336,9 +325,9 @@ mod tests {
         }}}).to_string();
         let (client,worker)=mock(vec![("GET /history/",entry.clone()),("GET /history/",entry)]);
         let id=PromptId::parse(ID).unwrap();
-        let outputs=client.saved_outputs(&id,Some("7"),"custom","image/png").unwrap();
+        let outputs=client.saved_outputs(&id,Some("7"),"custom","png").unwrap();
         assert_eq!(outputs.len(),1);assert_eq!(outputs[0].filename(),"chosen.png");
-        assert!(client.saved_outputs(&id,Some("7"),"custom",lyra_protocol::generation::GLB_MEDIA_TYPE).is_err());
+        assert!(client.saved_outputs(&id,Some("7"),"custom","glb").is_err());
         worker.join().unwrap();
     }
 

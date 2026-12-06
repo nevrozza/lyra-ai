@@ -7,6 +7,34 @@ use serde_json::{Map, Value};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const GLB_MEDIA_TYPE:&str="model/gltf-binary";
+/// Metadata is an opaque declaration, never an executable handler or URL.
+pub fn artifact_media_type(value:&str)->bool{
+    let token=|s:&str|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"!#$&^_.+-".contains(&b));
+    value.len()<=128&&value.split_once('/').is_some_and(|(a,b)|token(a)&&token(b))
+}
+pub fn artifact_extension(value:&str)->bool{
+    !value.is_empty()&&value.len()<=16&&value.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit())
+}
+pub fn filename_extension(filename:&str)->Option<&str>{
+    let (_,ext)=filename.rsplit_once('.')?;
+    artifact_extension(ext).then_some(ext)
+}
+/// Compatibility for descriptors created before explicit extensions.
+pub fn legacy_artifact_extension(media:&str)->Option<&'static str>{
+    match media{"image/png"=>Some("png"),GLB_MEDIA_TYPE=>Some("glb"),_=>None}
+}
+pub fn artifact_format(media:&str,ext:&str)->bool{
+    artifact_media_type(media)&&artifact_extension(ext)&&legacy_artifact_extension(media).is_none_or(|expected|expected==ext)
+}
+/// Unrecognized formats are inert bytes. Never render, execute or fetch
+/// external resources based on a declared media type.
+pub fn valid_artifact_bytes(media:&str,bytes:&[u8])->bool{
+    artifact_media_type(media)&&!bytes.is_empty()&&bytes.len()<=32*1024*1024&&match media{
+        "image/png"=>bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        GLB_MEDIA_TYPE=>valid_glb(bytes),
+        _=>true,
+    }
+}
 /// Bounded GLB 2.0 container validation, not a full geometry decoder.
 /// Only self-contained assets; no external resources are fetched by Lyra.
 pub fn valid_glb(bytes:&[u8])->bool{
@@ -38,6 +66,14 @@ mod glb_tests{
         let mut chunk=json.as_bytes().to_vec();while chunk.len()%4!=0{chunk.push(b' ');}
         let mut bytes=b"glTF".to_vec();bytes.extend(2u32.to_le_bytes());bytes.extend(((20+chunk.len()) as u32).to_le_bytes());
         bytes.extend((chunk.len() as u32).to_le_bytes());bytes.extend(b"JSON");bytes.extend(chunk);bytes
+    }
+    #[test]fn arbitrary_media_and_extensions_are_data_not_handlers(){
+        assert!(artifact_format("application/vnd.example.motion+binary","motion"));
+        assert!(valid_artifact_bytes("application/vnd.example.motion+binary",b"custom"));
+        assert!(!artifact_format("application/vnd.example.motion+binary","../motion"));
+        assert!(!artifact_format("image/png","glb"));
+        assert!(!artifact_media_type("image/PNG"));assert!(!artifact_media_type("image/*"));
+        assert!(!valid_artifact_bytes("image/png",b"custom"));
     }
     #[test]fn validates_container_and_rejects_external_resources(){
         let good=make(r#"{"asset":{"version":"2.0"},"animations":[]}"#);
@@ -124,7 +160,7 @@ fn label(s: &str) -> bool {
 
 fn media_types(values: &[String]) -> bool {
     !values.is_empty() && values.len() <= 32
-        && values.iter().all(|s| s.split_once('/').is_some_and(|(a,b)| id(a) && id(b)))
+        && values.iter().all(|s| artifact_media_type(s))
         && values.iter().collect::<BTreeSet<_>>().len() == values.len()
 }
 

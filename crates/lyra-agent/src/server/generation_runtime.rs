@@ -1,9 +1,9 @@
 //! First local image execution path. Only trusted, already approved workflow
 //! graphs may enter here. Do not expose this as a raw graph RPC. The future
 //! chat-bound coordinator owns registration, artifact persistence and job IDs.
-use std::{collections::{BTreeMap,BTreeSet},sync::Arc, time::{Duration, Instant}};
+use std::{collections::BTreeMap,sync::Arc, time::{Duration, Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{GenerationReference,GENERATION_REFERENCE_MAX_BYTES,valid_generation_references};
+use lyra_protocol::client_link::{GenerationReference,ReferenceFormat,GENERATION_REFERENCE_MAX_BYTES,valid_generation_references};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
@@ -28,7 +28,7 @@ pub(super) enum Progress {
 #[derive(Debug)]
 pub(super) struct GeneratedImage {
     pub filename: String,
-    pub media_type: &'static str,
+    pub media_type: String,
     pub bytes: Vec<u8>,
 }
 
@@ -108,13 +108,13 @@ fn execute_outputs(
         std::thread::sleep(Duration::from_millis(250));
     }
     progress(Progress::Downloading);
-    let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.media_type)?;
+    let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension)?;
     if outputs.is_empty(){return Err("ComfyUI returned no saved outputs of declared type".into());}
     let mut images = Vec::new();
     let mut bytes = 0usize;
     for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
-        let image = client.download_image(&output)?;
+        let image = client.download_artifact(&output,&output_spec.media_type)?;
         if image.media_type != output_spec.media_type { return Err("Registered workflow returned an unexpected media type".into()); }
         bytes = bytes.checked_add(image.bytes.len()).ok_or("Image batch too large")?;
         if bytes > MAX_OUTPUT_BYTES { return Err("Image batch exceeds staging limit".into()); }
@@ -126,7 +126,8 @@ fn execute_outputs(
 /// Returns both the job outcome and proof of managed-process cleanup. Once
 /// started, this process belongs exclusively to this job; terminating it
 /// on cancellation/error is not a global interrupt of a shared server.
-fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows::OutputSpec, restricted: bool, references:BTreeMap<String,Vec<u8>>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+struct StagedReference{format:ReferenceFormat,bytes:Vec<u8>}
+fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows::OutputSpec, restricted: bool, references:BTreeMap<String,StagedReference>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         app.comfyui_service.check_generation_start()?;
@@ -136,8 +137,8 @@ fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows
         progress.send_replace(Progress::Starting);
         let input=if references.is_empty(){None}else{
             let dir=tempfile::Builder::new().prefix("lyra-generation-").tempdir().map_err(|e|e.to_string())?;
-            for (id,bytes) in &references{
-                std::fs::write(dir.path().join(format!("{id}.png")),bytes).map_err(|e|e.to_string())?;
+            for (id,reference) in &references{
+                std::fs::write(dir.path().join(format!("{id}.{}",reference.format.extension)),&reference.bytes).map_err(|e|e.to_string())?;
             }
             Some(dir)
         };
@@ -191,14 +192,14 @@ fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows
 /// No production submit route is wired until registered workflow and
 /// chat ownership checks are implemented.
 enum Submission {
-    Registered { operation:String, revision:String, values:Map<String,Value>,references:BTreeMap<String,Vec<u8>> },
+    Registered { operation:String, revision:String, values:Map<String,Value>,references:BTreeMap<String,StagedReference> },
     Client { graph:Value, revision:String },
 }
 impl Submission {
     fn prepare(&self,app:&App)->Result<Value,String>{
         match self {
             Self::Registered{operation,revision,values,references}=>{
-                if references.is_empty(){app.generation_workflows.prepare(operation,revision,values)}else{app.generation_workflows.prepare_references(operation,revision,values,&references.keys().cloned().collect::<BTreeSet<_>>())}
+                if references.is_empty(){app.generation_workflows.prepare(operation,revision,values)}else{app.generation_workflows.prepare_references(operation,revision,values,&references.iter().map(|(id,r)|(id.clone(),r.format.clone())).collect::<BTreeMap<_,_>>())}
             },
             Self::Client{graph,revision}=>{
                 let checked=app.generation_workflows.validate_client(graph)?;
@@ -216,19 +217,23 @@ pub(super) fn spawn_registered_images(
     spawn_images(app,Submission::Registered{operation,revision,values,references:BTreeMap::new()},cancel,progress)
 }
 
-fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,Vec<u8>>,String>{
+fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,StagedReference>,String>{
     if !valid_generation_references(&items){return Err("Invalid reference manifest".into());}
     let mut total=0usize;let mut result=BTreeMap::new();
     for item in items{
+        let format=item.effective_format();
         let bytes=STANDARD.decode(item.data).map_err(|_|"Invalid reference encoding")?;
         total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or("Reference byte budget exceeded")?;
-        if bytes.len()<33||!bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"){return Err("Reference must be PNG".into());}
-        let width=u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let height=u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-        if width==0||height==0||width>4096||height>4096||width as u64*height as u64>16*1024*1024{return Err("Reference PNG dimensions exceed limit".into());}
+        if !lyra_protocol::generation::valid_artifact_bytes(&format.media_type,&bytes){return Err("Invalid reference bytes".into());}
+        if format.media_type=="image/png"{
+            if bytes.len()<33||!bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"){return Err("Reference must be PNG".into());}
+            let width=u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+            let height=u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+            if width==0||height==0||width>4096||height>4096||width as u64*height as u64>16*1024*1024{return Err("Reference PNG dimensions exceed limit".into());}
+        }
         let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         if hash!=item.id{return Err("Reference digest mismatch".into());}
-        result.insert(item.id,bytes);
+        result.insert(item.id,StagedReference{format,bytes});
     }
     Ok(result)
 }
@@ -328,15 +333,18 @@ mod tests {
     #[test]
     fn reference_transport_verifies_content_identity_and_bounded_dimensions(){
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII=").unwrap();
-        let make=|bytes:&[u8]|GenerationReference{id:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),data:STANDARD.encode(bytes)};
+        let make=|bytes:&[u8]|GenerationReference{id:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),data:STANDARD.encode(bytes),format:None};
         let item=make(&png);
-        assert_eq!(decode_references(vec![item.clone()]).unwrap()[&item.id],png);
+        assert_eq!(decode_references(vec![item.clone()]).unwrap()[&item.id].bytes,png);
         let mut bad=item.clone();bad.id="f".repeat(64);assert!(decode_references(vec![bad]).is_err());
         let mut bad=item.clone();bad.id="../test.png".into();assert!(decode_references(vec![bad]).is_err());
         assert!(decode_references(vec![item.clone(),item]).is_err());
         let mut huge=png.clone();huge[16..20].copy_from_slice(&4097u32.to_be_bytes());
         assert!(decode_references(vec![make(&huge)]).is_err());
         assert!(decode_references(vec![make(b"not png")]).is_err());
+        let mut custom=make(b"opaque custom data");custom.format=Some(ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()});
+        assert_eq!(decode_references(vec![custom.clone()]).unwrap()[&custom.id].bytes,b"opaque custom data");
+        custom.format.as_mut().unwrap().extension="../bad".into();assert!(decode_references(vec![custom]).is_err());
     }
 
     #[test]

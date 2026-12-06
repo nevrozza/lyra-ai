@@ -207,12 +207,12 @@ function GenerationWorkflows({running}:{running:boolean}){
     if(typeof id!=='string'){setError('Укажи operation.id в описании workflow.');return;}
     const existing=operations.find(op=>op.id===id);
     if(!window.confirm((existing?'Заменить зарегистрированный workflow? ':'Зарегистрировать workflow? ')+'Граф и его custom nodes должны быть проверены владельцем.'))return;
-    const definition=workflow as {output?:{node?:unknown;history_key?:unknown};bindings?:Record<string,{node?:unknown;input?:unknown;owner_reviewed?:boolean}>};
+    const definition=workflow as {output?:{node?:unknown;history_key?:unknown;extension?:unknown};bindings?:Record<string,{node?:unknown;input?:unknown;owner_reviewed?:boolean}>};
     const reviewed=Object.entries(definition.bindings??{}).filter(([,b])=>b?.owner_reviewed===true);
     const needsReview=definition.output!=null||reviewed.length>0;
     if(needsReview){
       const summary=reviewed.map(([id,b])=>id+' → '+String(b.node)+'.'+String(b.input)).join('\n');
-      if(!window.confirm('Расширенные привязки workflow:\n'+(definition.output?'Выход: '+String(definition.output.node)+' / '+String(definition.output.history_key)+'\n':'')+summary+'\n\nCustom nodes исполняются на Compute. Убедись, что каждый изменяемый параметр безопасен для любых разрешённых значений и не позволяет выполнять команды, обращаться к произвольным файлам или сети. Подтвердить именно эти привязки?'))return;
+      if(!window.confirm('Расширенные привязки workflow:\n'+(definition.output?'Выход: '+String(definition.output.node)+' / '+String(definition.output.history_key)+' · '+String(definition.output.extension??'legacy')+'\n':'')+summary+'\n\nCustom nodes исполняются на Compute. Убедись, что каждый изменяемый параметр безопасен для любых разрешённых значений и не позволяет выполнять команды, обращаться к произвольным файлам или сети. Подтвердить именно эти привязки?'))return;
     }
     const result=await action.perform('/local/generation-workflows',{action:'register',workflow,expected_revision:existing?.revision??null,confirm_owner_review:needsReview});
     if(result.ok){setDraft('');await query.refetch();}
@@ -235,7 +235,7 @@ function GenerationWorkflows({running}:{running:boolean}){
       </QueryState>
       <label htmlFor="generation-workflow-json">Описание workflow (JSON)</label>
       <textarea id="generation-workflow-json" rows={6} value={draft} maxLength={1024*1024} spellCheck={false} onChange={e=>setDraft(e.target.value)} placeholder="JSON: tab_id, tab_label, operation, graph, bindings, output (опционально)"/>
-      <p className="secondary">Для нестандартного workflow укажи output.node и output.history_key. Для явно проверенных изменяемых входов — owner_reviewed: true в bindings. Формат результата берётся из operation.output_media_types.</p>
+      <p className="secondary">Для нестандартного workflow укажи output.node, output.history_key и output.extension (без точки). Для явно проверенных изменяемых входов — owner_reviewed: true в bindings. Формат результата берётся из operation.output_media_types.</p>
       <p className="secondary">{running?'Доступные ноды и параметры будут проверены по API ComfyUI.':'Запусти ComfyUI для проверки нод и моделей перед регистрацией.'}</p>
       <button type="button" className="unload" disabled={disabled||!running||!draft.trim()} onClick={()=>void register()}>Зарегистрировать</button>
       {(error||action.error)&&<p className="settings-feedback" data-error="true">{error||action.error}</p>}
