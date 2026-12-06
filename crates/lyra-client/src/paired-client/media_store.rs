@@ -658,6 +658,21 @@ mod tests{
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
+    fn staged_edit_checks_source_even_when_destination_blob_already_exists(){
+        let base=tempfile::tempdir().unwrap();
+        let bytes=b"edited animation";
+        let id=format!("{:x}",Sha256::digest(bytes));
+        let mut source=tempfile::tempfile().unwrap();source.write_all(bytes).unwrap();
+        let result=save_staged_generation(base.path(),PROJECT,&id,"application/x-motion","motion",bytes.len(),&mut source).unwrap();
+        let GeneratedAsset::File(asset)=result else{panic!("opaque asset")};
+        assert_eq!(read_generated_file(base.path(),PROJECT,&asset).unwrap(),bytes);
+        source.seek(SeekFrom::Start(0)).unwrap();source.write_all(b"X").unwrap();
+        assert!(save_staged_generation(base.path(),PROJECT,&id,"application/x-motion","motion",bytes.len(),&mut source).is_err());
+        assert_eq!(read_generated_file(base.path(),PROJECT,&asset).unwrap(),bytes);
+        let mut png=tempfile::tempfile().unwrap();png.write_all(bytes).unwrap();
+        assert!(save_staged_generation(base.path(),PROJECT,&id,"image/png","png",bytes.len(),&mut png).is_err());
+    }
+    #[test]
     fn streamed_download_is_private_until_verified_and_reuses_identical_blob(){
         let base=tempfile::tempdir().unwrap();
         let bytes=b"opaque motion bytes";
