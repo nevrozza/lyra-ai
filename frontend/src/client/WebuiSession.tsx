@@ -35,8 +35,9 @@ export function WebuiSession({status,onClose,initialOrigin}:{status?:Status;onCl
    {s.models!==null&&<details className="client-model-list"><summary>Доступные модели</summary><div className="react-editor-body"><p className="secondary">Контекст Pi для Chat и Work. Если сервер не сообщает лимит, используется 8192 токена. Ручные значения сохраняются для каждой модели.</p>{s.models.map(m=><ModelContext key={JSON.stringify([s.node_id,m])} session={s} model={m} disabled={disabled}/>)}</div></details>}
    <button className="unload" disabled={disabled} onClick={()=>void action.perform('/local/webui-session',{action:'probe'})}>{s.models===null?'Получить модели':'Обновить каталог'}</button>
    </div>
-   <ConcurrencySettings key={s.node_id??'webui'} max={s.max_slots??1} active={s.active_slots??Number(!!s.project_active||!!s.chat_active)} free={s.free_slots} cooldown={s.cooldown_seconds} disabled={disabled} onSave={max_slots=>action.perform('/local/webui-session',{action:'set_concurrency',max_slots})}/>
-   <WebuiUsagePanel key={s.node_id??s.origin??'webui'} session={s}/>
+   {/* These siblings must have distinct keys even for the same node. */}
+   <ConcurrencySettings key={'concurrency:'+(s.node_id??s.origin??'webui')} max={s.max_slots??1} active={s.active_slots??Number(!!s.project_active||!!s.chat_active)} free={s.free_slots} cooldown={s.cooldown_seconds} disabled={disabled} onSave={max_slots=>action.perform('/local/webui-session',{action:'set_concurrency',max_slots})}/>
+   <WebuiUsagePanel key={'usage:'+(s.node_id??s.origin??'webui')} session={s}/>
    <details className="client-model-list"><summary>Управление сессией</summary><div className="react-editor-body"><p className="secondary">Токены хранятся локально. При проверке каталога сессия обновляется, если нужно.</p><div className="react-composer-actions">
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Отозвать сессию на сервере и удалить локальные токены?'))void action.perform('/local/webui-session',{action:'revoke'});}}>Выйти</button>
     <button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Удалить токены только локально? Сессию на сервере нужно отдельно отозвать в настройках аккаунта.'))void action.perform('/local/webui-session',{action:'forget'});}}>Забыть локально</button>
