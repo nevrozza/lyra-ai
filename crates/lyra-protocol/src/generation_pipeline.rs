@@ -948,6 +948,20 @@ mod tests {
         assert_eq!(first.inputs["prompt"], "A forest guardian");
         assert_eq!(run.versions("render")[0].artifacts, items(&["first"]));
 
+        // Text summaries are validated by the destination control as-is.
+        let mut strict_catalog = cat.clone();
+        let field = strict_catalog.tabs[0].operations[0].fields.iter_mut().find(|f| f.id == "prompt").unwrap();
+        field.control = crate::generation::Control::Text { max_length: 8, multiline: false };
+        let mut too_long = Run::new(p.clone()).unwrap();
+        let d = too_long.begin_agent("draft").unwrap();
+        too_long.complete_agent("draft", d.attempt, "A forest guardian".into(), vec![]).unwrap();
+        assert!(too_long.begin("render", "images", &strict_catalog).is_err());
+        assert_eq!(too_long.state("render"), Some(&State::Pending));
+        let mut multiline = Run::new(p.clone()).unwrap();
+        let d = multiline.begin_agent("draft").unwrap();
+        multiline.complete_agent("draft", d.attempt, "one\ntwo".into(), vec![]).unwrap();
+        assert!(multiline.begin("render", "images", &strict_catalog).is_err());
+
         // Non-agent sources and forward references are rejected at plan
         // validation; the catalog rejects non-text destinations at dispatch.
         let mut bad = p.clone();
