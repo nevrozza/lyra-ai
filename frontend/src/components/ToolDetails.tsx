@@ -1,6 +1,6 @@
 import {memo,useMemo,useState,useRef,useLayoutEffect} from 'react';
 import type {Delegation,Message,ReadRequestTrace,ToolWireStream,TerminalPreview} from '../api/types';
-import {livePreview,savedPreview,codeLanguage,toolFields,actionLabel,toolExecutionDuration} from '../state/tool-preview';
+import {livePreview,savedPreview,codeLanguage,toolFields,actionLabel,actionIdentity,toolExecutionDuration} from '../state/tool-preview';
 import {clientRequest} from '../client/api';
 import {WorkImages} from './WorkImages';
 import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
@@ -54,7 +54,7 @@ export const SavedTool=memo(function SavedTool({message}:{message:Message}){
   const commandTool=['run_command','start_background_command','bash','run_sandboxed_check','run_sandboxed_build'].includes(tool.name);
   const command=view&&commandTool?typeof view.args?.command==='string'?view.args.command:view.target:undefined;
   return <details className="project-tool" data-status={tool.status} open={open} onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary><span className="project-tool-label"><span className="project-tool-name">{actionLabel(tool.name)+readCount(tool.read_requests)}{tool.image_assets?.length?' · Изображений: '+tool.image_assets.length:''}</span>{tool.target&&!commandTool&&<span className="project-tool-target" title={tool.target}>{tool.target}</span>}</span>{tool.status==='ok'?(toolExecutionDuration(tool.execution_ms)!=null&&<span className="project-tool-duration" title="Время выполнения инструмента">{toolExecutionDuration(tool.execution_ms)}</span>):<span className="project-tool-duration">{status}</span>}<span className="project-tool-indicator" role="img" aria-label={status} title={status}>{mark}</span></summary>
+    <summary><span className="project-tool-label"><span className="project-tool-name">{actionIdentity(tool)+readCount(tool.read_requests)}{tool.image_assets?.length?' · Изображений: '+tool.image_assets.length:''}</span>{tool.target&&!commandTool&&tool.name!=='call_mcp_tool'&&<span className="project-tool-target" title={tool.target}>{tool.target}</span>}</span>{tool.status==='ok'?(toolExecutionDuration(tool.execution_ms)!=null&&<span className="project-tool-duration" title="Время выполнения инструмента">{toolExecutionDuration(tool.execution_ms)}</span>):<span className="project-tool-duration">{status}</span>}<span className="project-tool-indicator" role="img" aria-label={status} title={status}>{mark}</span></summary>
     {open&&tool.image_scope&&(!!tool.image_assets?.length||tool.image_assets_omitted||!!tool.image_model_omitted)&&<WorkImages scope={tool.image_scope} assets={tool.image_assets??[]} omitted={tool.image_assets_omitted} modelOmitted={tool.image_model_omitted}/>}
     {open&&tool.read_requests&&tool.read_requests.length>1?<div className="project-tool-body"><ReadRequests requests={tool.read_requests}/></div>:view&&<div className="project-tool-body">
       {view.target&&['mkdir','copy_skill_resource','ls'].includes(tool.name)&&<p className="tool-path">{view.target}</p>}
@@ -77,7 +77,7 @@ export const LiveToolPreview=memo(function LiveToolPreview({tool,metadataOnly=fa
   const [open,setOpen]=useState(file),[technical,setTechnical]=useState(false);
   const view=useMemo(()=>livePreview(tool),[tool]);
   const elapsed=tool.generation_ms;
-  const title=actionLabel(tool.name)+readCount(tool.read_requests)+(view.target&&file?' · '+view.target:!['run_command','bash','run_sandboxed_check','run_sandboxed_build','start_background_command'].includes(tool.name)&&view.target?' · '+view.target:'');
+  const title=actionIdentity({...tool,target:view.target})+readCount(tool.read_requests)+(tool.name==='call_mcp_tool'?'':view.target&&file?' · '+view.target:!['run_command','bash','run_sandboxed_check','run_sandboxed_build','start_background_command'].includes(tool.name)&&view.target?' · '+view.target:'');
   const edit=tool.name==='edit'&&tool.phase!=='generating'?savedPreview({id:tool.id,name:tool.name,target:view.target,status:'pending',arguments:(tool.preview??'')+(tool.preview_truncated?'\n… (вывод сокращён)':'')}).edit:undefined;
   return <details className="live-tool" open={open} onToggle={e=>setOpen(e.currentTarget.open)} data-phase={tool.phase}>
     <summary><span className="live-tool-icon" aria-hidden="true"/><span className="live-tool-title"><span className="live-tool-name" title={title}>{title}</span><span className="live-tool-state">{tool.phase==='generating'?(file?'Подготовка содержимого'+(tool.argument_bytes>0?' · '+size(tool.argument_bytes):'')+(tool.wire_stream?' · '+tool.wire_stream.fragments+' фрагм.':''):'Подготовка действия'):tool.phase==='queued'?'Ожидает выполнения':tool.phase==='returned'?(toolExecutionDuration(tool.execution_ms)??''):'Выполнение инструмента'}</span></span>{!metadataOnly&&<span className="disclosure-chevron" aria-hidden="true"/>}</summary>
