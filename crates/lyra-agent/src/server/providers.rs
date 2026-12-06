@@ -179,6 +179,26 @@ impl PiProvider {
             .into_json().map_err(|error| format!("Invalid RustingStrata stats: {error}"))
     }
 
+    // Only call under an exclusive model action reservation after checking the
+    // selected resident and idle state. RS does not check the model in the body.
+    // False means the route is absent on older releases, not an unload failure.
+    pub(super) fn strata_unload(&self) -> Result<bool, String> {
+        let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
+        let response = match self.request("POST", &format!("{root}/api/unload"), Duration::from_secs(60))
+            .send_json(json!({})) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(404 | 405, _)) => return Ok(false),
+            Err(error) => return Err(format!("RustingStrata unload failed: {error}")),
+        };
+        let body: Value = response.into_json()
+            .map_err(|error| format!("Invalid RustingStrata unload response: {error}"))?;
+        if body["status"].as_str() != Some("ok") || body["success"].as_bool() != Some(true)
+            || body["unloaded"].as_bool() != Some(true) {
+            return Err("RustingStrata did not confirm unload".into());
+        }
+        Ok(true)
+    }
+
     pub(super) fn ensure_strata_idle(&self, stats: &StrataStats) -> Result<(), String> {
         if stats.loading || stats.busy != 0 { return Err("RustingStrata is loading or generating".into()); }
         if stats.resident().is_some() || stats.unloaded {
@@ -552,6 +572,55 @@ pub(super) fn additional_models(app: &App) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_strata_unload_only_falls_back_for_missing_route() {
+        use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+        for (status, body, expected) in [
+            ("200 OK", r#"{"status":"ok","success":true,"unloaded":true,"model":"qwen"}"#, Some(true)),
+            ("200 OK", r#"{"status":"ok","success":true,"unloaded":true,"model":null}"#, Some(true)),
+            ("404 Not Found", "{}", Some(false)),
+            ("405 Method Not Allowed", "{}", Some(false)),
+            ("401 Unauthorized", "{}", None),
+            ("403 Forbidden", "{}", None),
+            ("500 Internal Server Error", "{}", None),
+            ("200 OK", r#"{"status":"ok","success":false,"unloaded":true}"#, None),
+            ("200 OK", r#"{"status":"ok","success":true,"unloaded":false}"#, None),
+            ("200 OK", "not json", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), "POST /api/unload HTTP/1.1");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).unwrap();
+                assert_eq!(request, b"{}");
+                drop(reader);
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let provider = PiProvider {
+                id: "rustingstrata", base_url: format!("http://{addr}/v1"),
+                api_key: "test-key", token_limit: "", compatibility: None,
+            };
+            let result = provider.strata_unload();
+            server.join().unwrap();
+            assert_eq!(result.ok(), expected, "{status} {body}");
+        }
+    }
 
     #[test]
     fn model_ids_preserve_provider_and_transport_name() {
