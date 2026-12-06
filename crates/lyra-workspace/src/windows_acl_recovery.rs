@@ -403,8 +403,8 @@ fn collect_tree_excluding_fixture_outputs(roots:&[PathBuf],journal:&Path,allow_i
                         return Err(denied("Tree contains reparse point or special object"))
                     }
                     // Only the separate drained-job fixture finalizer can supply
-                    // these exact, already validated new paths. Never exclude
-                    // a reparse point or an arbitrary subtree.
+                    // these exact roots of separately pinned and enumerated
+                    // new output trees. Never exclude a reparse point.
                     let child=entry.path();
                     if outputs.iter().any(|output|*output==child){continue}
                     pending.push((child,meta.is_dir()));
@@ -1175,9 +1175,9 @@ fn grant_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,sid:&str,writa
     Ok(())
 }
 fn recover_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,after_step:impl FnMut(usize))->io::Result<()>{
-    recover_combined_tree_excluding_fixture_outputs(roots,lock,&[],after_step)
+    recover_combined_tree_excluding_fixture_outputs(roots,lock,&[],true,after_step)
 }
-fn recover_combined_tree_excluding_fixture_outputs(roots:&[PathBuf],lock:&JournalLock,outputs:&[PathBuf],mut after_step:impl FnMut(usize))->io::Result<()>{
+fn recover_combined_tree_excluding_fixture_outputs(roots:&[PathBuf],lock:&JournalLock,outputs:&[PathBuf],remove_journal:bool,mut after_step:impl FnMut(usize))->io::Result<()>{
     let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
     let pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(roots,lock,&r,outputs)?;
     // Validate every object before changing any of them. A conflict at
@@ -1213,7 +1213,8 @@ fn recover_combined_tree_excluding_fixture_outputs(roots:&[PathBuf],lock:&Journa
     drop(pins);
     let final_pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(roots,lock,&r,outputs)?;
     final_pins.require(&r,&states)?;
-    fs::remove_file(&lock.path)
+    if remove_journal{fs::remove_file(&lock.path)?;}
+    Ok(())
 }
 #[test]
 #[ignore="fixed grant-only/restore-only multi-root host subprocess"]
@@ -1396,11 +1397,11 @@ pub(super) fn fixture_combined_object_snapshot(path:&Path)->io::Result<(u16,Vec<
 }
 
 
-// Deliberately limited to known newly created direct children of the
-// protected fixture roots: regular files or empty directories. These
-// objects have no original descriptor to restore. The fixture's declared
-// output policy is its original parent's explicit host-only DACL and
-// medium/no-write-up label. Never generalize that policy to real projects.
+// Deliberately limited to known newly created subtrees under an original
+// protected fixture directory. These objects have no original descriptor
+// to restore. The fixture's declared output policy is its nearest original
+// parent's explicit host-only DACL and medium/no-write-up label.
+// Never generalize that policy to real projects.
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewOutputFixtureEntry{
@@ -1421,7 +1422,29 @@ fn read_optional_label_fixture(file:&File)->io::Result<Option<Acl>>{
 fn verify_output_fixture_identity(file:&File,e:&NewOutputFixtureEntry)->io::Result<()>{
     if object_identity(file,e.directory)?!=e.identity{return Err(denied("New output identity changed"))}
     if e.path.canonicalize()?!=e.path{return Err(denied("New output path changed"))}
-    if e.directory&&fs::read_dir(&e.path)?.next().is_some(){return Err(denied("Only empty new fixture directories supported"))}
+    Ok(())
+}
+// Validate the full new subtree, not just the excluded top-level path.
+// No directory may contain an unrecorded child, and all objects remain pinned.
+fn verify_output_fixture_manifest(entries:&[NewOutputFixtureEntry],files:&[File])->io::Result<()>{
+    if entries.len()!=files.len(){return Err(denied("Invalid new output pins"))}
+    for (e,file) in entries.iter().zip(files){
+        verify_output_fixture_identity(file,e)?;
+        if e.directory{
+            let mut expected:Vec<&Path>=entries.iter().filter(|child|child.path.parent()==Some(e.path.as_path()))
+                .map(|child|child.path.as_path()).collect();
+            expected.sort();
+            let mut actual=Vec::new();
+            for child in fs::read_dir(&e.path)?{
+                if actual.len()>=expected.len(){return Err(denied("New output directory gained an unrecorded child"))}
+                actual.push(child?.path());
+            }
+            actual.sort();
+            if !actual.iter().map(|p|p.as_path()).eq(expected.into_iter()){
+                return Err(denied("New output subtree changed"))
+            }
+        }
+    }
     Ok(())
 }
 fn verify_finalized_output_fixture(file:&File,e:&NewOutputFixtureEntry)->io::Result<()>{
@@ -1443,32 +1466,73 @@ impl CombinedTreeFixtureLease{
         let mut entries:Vec<NewOutputFixtureEntry>=Vec::new();
         let mut files=Vec::new();
         let mut excluded=Vec::new();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
         for path in paths{
-            // Exact spelling is required; no aliases, original entries,
-            // nested output trees, or paths outside the registered roots.
-            if path.canonicalize()?!=*path||r.entries.iter().any(|e|crate::path_key(e.path())==crate::path_key(path))||
-                excluded.iter().any(|p:&PathBuf|crate::path_key(p)==crate::path_key(path)){
-                return Err(denied("Invalid or duplicate new output path"))
+            // Exact spelling, original parent, and disjoint output roots
+            // are mandatory. Never accept an arbitrary path or alias.
+            let key=crate::path_key(path);
+            if path.canonicalize()?!=*path||r.entries.iter().any(|e|crate::path_key(e.path())==key)||
+                excluded.iter().any(|p:&PathBuf|crate::paths_overlap(&crate::path_key(p),&key)){
+                return Err(denied("Invalid, duplicate or overlapping new output path"))
             }
             let parent=path.parent().ok_or_else(||denied("Missing output parent"))?;
-            if !self.roots.iter().any(|root|root.as_path()==parent){return Err(denied("Output is not a direct fixture-root child"))}
             let desired=r.entries.iter().find_map(|e|match e{
                 CombinedTreeFixtureEntry::Granted{path,directory:true,grant} if path.as_path()==parent=>Some(grant.dacl_before.clone()),
                 _=>None,
             }).ok_or_else(||denied("Missing original output parent policy"))?;
+            let root=self.roots.iter().find(|root|path.starts_with(root)).ok_or_else(||denied("Output outside fixture roots"))?;
+            let guard=crate::remote_fs::Root::capture(root)?;
             desired.directory_is_noninheriting()?;
-            let meta=fs::symlink_metadata(path)?;
-            let directory=meta.is_dir();
-            let file=open_combined_object_fixture(path,directory)?;
-            let (before,before_flags)=Acl::read_state(&file,true)?;
-            let e=NewOutputFixtureEntry{path:path.clone(),directory,identity:object_identity(&file,directory)?,
-                before,before_flags,before_label:read_optional_label_fixture(&file)?,
-                desired,desired_label:label_fixture_sddl("S:(ML;;NW;;;ME)")?};
-            verify_output_fixture_identity(&file,&e)?;
+            let mut pending=vec![path.clone()];
+            // Collect the entire new subtree before allowing its root to be
+            // omitted from the original-object scan. Bound the total count.
+            while let Some(p)=pending.pop(){
+                if entries.len()+r.entries.len()>=MAX_TREE_OBJECTS||std::time::Instant::now()>=deadline{
+                    return Err(denied("New output inspection budget exceeded"))
+                }
+                let meta=fs::symlink_metadata(&p)?;
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes()&0x400!=0||(!meta.is_dir()&&!meta.is_file()){
+                    return Err(denied("New output contains a reparse point or special object"))
+                }
+                let directory=meta.is_dir();
+                let relative=p.strip_prefix(root).map_err(|_|denied("Output outside fixture root"))?;
+                guard.check()?;
+                guard.resolve(relative,directory)?;
+                let file=open_combined_object_fixture(&p,directory)?;
+                let identity=object_identity(&file,directory)?;
+                if entries.iter().any(|e|e.identity==identity)||r.entries.iter().any(|e|match e{
+                    CombinedTreeFixtureEntry::Directory{identity:original,..}=>*original==identity,
+                    CombinedTreeFixtureEntry::Granted{grant,..}=>grant.identity==identity,
+                }){
+                    return Err(denied("New output aliases an original or already recorded object"))
+                }
+                let (before,before_flags)=Acl::read_state(&file,true)?;
+                let e=NewOutputFixtureEntry{path:p.clone(),directory,identity,
+                    before,before_flags,before_label:read_optional_label_fixture(&file)?,
+                    desired:desired.clone(),desired_label:label_fixture_sddl("S:(ML;;NW;;;ME)")?};
+                verify_output_fixture_identity(&file,&e)?;
+                entries.push(e);
+                files.push(file);
+                if directory{
+                    for child in fs::read_dir(&p)?{
+                        if entries.len()+r.entries.len()+pending.len()>=MAX_TREE_OBJECTS{
+                            return Err(denied("New output inspection budget exceeded"))
+                        }
+                        pending.push(child?.path());
+                    }
+                }
+            }
+            guard.check()?;
             excluded.push(path.clone());
-            entries.push(e);
-            files.push(file);
         }
+        // Children must be protected before changing their parent's
+        // descriptor; otherwise Windows could propagate inherited ACEs.
+        let mut ordered:Vec<_>=entries.into_iter().zip(files).collect();
+        ordered.sort_by(|(a,_),(b,_)|b.path.components().count().cmp(&a.path.components().count())
+            .then_with(||a.path.cmp(&b.path)));
+        let (entries,files):(Vec<_>,Vec<_>)=ordered.into_iter().unzip();
+        verify_output_fixture_manifest(&entries,&files)?;
         // Confirm ALL original objects and all remaining paths before
         // making any security changes to the new outputs.
         let pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(&self.roots,&self.lock,&r,&excluded)?;
@@ -1480,7 +1544,7 @@ impl CombinedTreeFixtureLease{
         if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized new output journal"))}
         output_lock.publish(&encoded)?;
         for (file,e) in files.iter().zip(&entries){
-            verify_output_fixture_identity(file,e)?;
+            verify_output_fixture_manifest(&entries,&files)?;
             if Acl::read_state(file,true)?!=(e.before.clone(),e.before_flags)||
                 read_optional_label_fixture(file)?!=e.before_label{
                 return Err(denied("New output descriptor changed before finalization"))
@@ -1496,10 +1560,14 @@ impl CombinedTreeFixtureLease{
             verify_finalized_output_fixture(file,e)?;
         }
         pins.require(&r,&states)?;
+        verify_output_fixture_manifest(&entries,&files)?;
         drop(pins);
-        // Keep new output handles pinned while original grants are revoked.
-        recover_combined_tree_excluding_fixture_outputs(&self.roots,&self.lock,&excluded,|_|{})?;
+        // Keep both journals until the original and new objects have
+        // been checked. Keep new output handles pinned throughout.
+        recover_combined_tree_excluding_fixture_outputs(&self.roots,&self.lock,&excluded,false,|_|{})?;
+        verify_output_fixture_manifest(&entries,&files)?;
         for (file,e) in files.iter().zip(&entries){verify_finalized_output_fixture(file,e)?;}
+        fs::remove_file(&self.lock.path)?;
         fs::remove_file(&output_lock.path)
     }
 }
