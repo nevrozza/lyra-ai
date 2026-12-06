@@ -558,26 +558,37 @@ async fn call(handle:&Handle,request:Request)->io::Result<Value>{
     match handle.call(request,RPC_TIMEOUT).await?{Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(invalid(e))}
 }
 async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result<(Vec<ImageAsset>,Vec<FileAsset>)>{
+    use tokio::io::AsyncWriteExt;
+    use media_store::{GeneratedAsset,GenerationDownload};
     let artifacts=manifest(v)?;
     let mut assets=Vec::new();let mut models=Vec::new();
     for a in artifacts{
-        let mut bytes=Vec::with_capacity(a.byte_size);
-        while bytes.len()<a.byte_size{
-            let value=call(handle,scope.read(a.artifact,bytes.len() as u64)).await?;
-            bytes.extend(chunk(&value,&a,bytes.len())?);
-        }
-        if format!("{:x}",Sha256::digest(&bytes))!=a.sha256{return Err(invalid("Generated image hash mismatch"));}
         let base=store.base.clone();let project=scope.project_id.clone();
-        if a.media_type!="image/png"{
-            let extension=lyra_protocol::generation::filename_extension(&a.filename).ok_or_else(||invalid("Missing file extension"))?.to_owned();
-            let media=a.media_type.clone();
-            let asset=tokio::task::spawn_blocking(move||media_store::save_generated_file(&base,&project,&media,&extension,&bytes)).await.map_err(invalid)??;
-            if asset.id()!=a.sha256{return Err(invalid("Stored model hash mismatch"));}
-            models.push(asset);
-        }else{
-            let asset=tokio::task::spawn_blocking(move||media_store::save_generated_image(&base,&project,&bytes)).await.map_err(invalid)??;
-            if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}
-            assets.push(asset);
+        let extension=lyra_protocol::generation::filename_extension(&a.filename).ok_or_else(||invalid("Missing file extension"))?.to_owned();
+        let id=a.sha256.clone();let media=a.media_type.clone();let size=a.byte_size;
+        let download=tokio::task::spawn_blocking(move||media_store::begin_generation_download(&base,&project,&id,&media,&extension,size)).await.map_err(invalid)??;
+        let asset=match download{
+            GenerationDownload::Existing(asset)=>asset,
+            GenerationDownload::Pending(pending)=>{
+                let mut file=tokio::fs::File::from_std(pending.file()?);
+                let mut offset=0usize;
+                let mut digest=Sha256::new();
+                while offset<a.byte_size{
+                    let value=call(handle,scope.read(a.artifact,offset as u64)).await?;
+                    let bytes=chunk(&value,&a,offset)?;
+                    file.write_all(&bytes).await?;
+                    digest.update(&bytes);offset+=bytes.len();
+                }
+                file.flush().await?;
+                // Drop the duplicated writer before Windows publication.
+                drop(file.into_std().await);
+                if format!("{:x}",digest.finalize())!=a.sha256{return Err(invalid("Generated artifact hash mismatch"));}
+                tokio::task::spawn_blocking(move||pending.commit()).await.map_err(invalid)??
+            }
+        };
+        match asset{
+            GeneratedAsset::Image(asset)=>{if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}assets.push(asset);}
+            GeneratedAsset::File(asset)=>{if asset.id()!=a.sha256{return Err(invalid("Stored file hash mismatch"));}models.push(asset);}
         }
     }
     Ok((assets,models))
