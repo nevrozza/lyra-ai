@@ -1,11 +1,11 @@
 import {confirmAction} from '../components/confirm';
 import {Switch} from '../components/Switch';
-import {CollapsiblePanel} from '../components/PanelCollapse';
+import {CollapsiblePanel,PersistentDetails} from '../components/PanelCollapse';
 import {memo,useEffect,useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {CopyAction,formatExecutionDuration} from '../components/MessageMeta';
 import {clientRequest} from './api';
-import {useClientAction} from './state';
+import {useClientAction,useStatus} from './state';
 import type {Status,Provider} from './types';
 import type {Memory} from '../api/types';
 import {modelLabel} from '../state/model-label';
@@ -34,32 +34,69 @@ export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;com
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
 }
-function ClientVisionModels({status}:{status?:Status}){
+export function ClientVisionModels({status}:{status?:Status}){
  const action=useClientAction('agent-vision-model');
- const [nodeId,setNode]=useState(''),[modelId,setModel]=useState('');
- const nodes=(status?.execution_nodes??[]).filter(n=>!!n.models?.length);
- const node=nodes.find(n=>n.id===nodeId)??nodes[0];
- const models=node?.models??[];
- const model=models.includes(modelId)?modelId:models[0];
- const enabled=!!node&&!!model&&status?.vision_models?.some(([id,tag])=>id===node.id&&tag===model)===true;
- return <details className="client-model-list"><summary>Поддержка изображений у моделей</summary>
-  <div className="react-editor-body">
-   <p className="secondary">Включай только для моделей, реально поддерживающих входные изображения. Настройка действует для выбранной ноды и модели, начиная со следующего запуска Work.</p>
-   {node&&model?<><label>Нода<select value={node.id} onChange={e=>{setNode(e.target.value);setModel('');}}>{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
-   <label>Модель<select value={model} onChange={e=>setModel(e.target.value)}>{models.map(tag=><option key={tag} value={tag}>{modelLabel(tag,node.inference_model_labels)}</option>)}</select></label>
-   <Switch label="Входные изображения (Vision)" checked={enabled} disabled={action.pending||status?.vision_models===undefined} onChange={value=>void action.perform('/local/agents/vision-model',{node_id:node.id,model,enabled:value})}/></>:<p className="secondary">Нет доступных моделей в каталоге нод.</p>}
-   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
-  </div>
- </details>;
+ const query=useStatus();
+ const [refreshing,setRefreshing]=useState(false),[refreshError,setRefreshError]=useState('');
+ const nodes=status?.execution_nodes??[];
+ const enabledByNode=new Map<string,Set<string>>();
+ for(const [id,model] of status?.vision_models??[]){
+  let models=enabledByNode.get(id);
+  if(!models){models=new Set<string>();enabledByNode.set(id,models);}
+  models.add(model);
+ }
+ async function refresh(){
+  if(refreshing||action.pending)return;
+  setRefreshing(true);setRefreshError('');
+  const errors:string[]=[];
+  try{
+   const fresh=await query.refetch();
+   if(fresh.isError)throw fresh.error;
+   const snapshot=fresh.data;
+   const jobs:{name:string;run:()=>Promise<unknown>}[]=[];
+   for(const api of snapshot?.api_connections??[]){
+    if(api.needs_key||api.probing||api.assignment_active||api.chat_active)continue;
+    jobs.push({name:api.name,run:()=>clientRequest('/local/api-connections/probe',{id:api.id})});
+   }
+   const webui=snapshot?.webui_session;
+   if(webui?.signed_in&&!webui.busy&&!webui.project_active&&!webui.chat_active){
+    jobs.push({name:'Open WebUI',run:()=>clientRequest('/local/webui-session',{action:'probe'})});
+   }
+   await Promise.all(jobs.map(async job=>{
+    try{await job.run();}catch(e){errors.push(job.name+': '+(e instanceof Error?e.message:String(e)));}
+   }));
+   if(jobs.length){
+    const updated=await query.refetch();
+    if(updated.isError)throw updated.error;
+   }
+  }catch(e){errors.push(e instanceof Error?e.message:String(e));}
+  finally{setRefreshError(errors.join(' · '));setRefreshing(false);}
+ }
+ return <CollapsiblePanel name="client-vision-models" title="Поддержка изображений у моделей" className="client-vision-panel" bodyClass="react-editor-body" actions={<button type="button" className="unload" disabled={refreshing||action.pending} onClick={()=>void refresh()}>{refreshing?'Обновление…':'Обновить'}</button>}>
+  {!status?<p className="secondary">Каталог нод недоступен.</p>:!nodes.length?<p className="secondary">Нет подключённых нод.</p>:<>
+   <p className="secondary">Включай Vision только у моделей с поддержкой входных изображений. Изменения действуют со следующего запуска Work.</p>
+   {nodes.map(node=>{
+    const models=[...new Set(node.models??[])];
+    const enabled=enabledByNode.get(node.id);
+    return <PersistentDetails key={node.id} name={'client-vision-node:'+node.id} className="client-model-list client-vision-node">
+     <summary><span className="client-vision-node-name">{node.name}</span><span className="secondary">{models.filter(model=>enabled?.has(model)).length} / {models.length}</span></summary>
+     {models.length?<div className="client-vision-models">
+      <div className="client-vision-column-label secondary">Vision</div>
+      {models.map(model=><Switch key={model} label={modelLabel(model,node.inference_model_labels)} checked={enabled?.has(model)===true} disabled={refreshing||action.pending||status.vision_models===undefined} onChange={value=>void action.perform('/local/agents/vision-model',{node_id:node.id,model,enabled:value})}/>)}
+     </div>:<p className="secondary">Нет доступных моделей Work.</p>}
+    </PersistentDetails>;
+   })}
+  </>}
+  {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
+  {refreshError&&<p className="settings-feedback" data-error="true">{refreshError}</p>}
+ </CollapsiblePanel>;
 }
 export function ClientCodeMode({status}:{status?:Status}){
  const action=useClientAction('agent-code-mode');
- return <section className="panel"><header className="panel-header"><h2>Инструменты агентов</h2></header><div className="panel-body react-editor-body">
-  <Switch label="Code Mode" checked={status?.code_mode_enabled===true} disabled={action.pending||status?.code_mode_enabled===undefined} onChange={enabled=>void action.perform('/local/agents/code-mode',{enabled})} help="Глобально для всех моделей в Work: Compute, API и Open WebUI. Модель сама решает, когда использовать инструмент."/>
-  <p className="secondary">Пакетное чтение и фильтрация файлов в изолированном JavaScript. Обычные инструменты остаются доступны. Chat и Review не изменяются. Настройка применяется к новым запускам Work.</p>
-  <ClientVisionModels status={status}/>
+ return <div className="panel panel-body react-editor-body">
+  <Switch label="Code Mode" checked={status?.code_mode_enabled===true} disabled={action.pending||status?.code_mode_enabled===undefined} onChange={enabled=>void action.perform('/local/agents/code-mode',{enabled})} help="Пакетное чтение и фильтрация файлов в изолированном JavaScript. Глобально для всех моделей в новых запусках Work. Обычные инструменты остаются доступны. Chat и Review не изменяются."/>
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
- </div></section>;
+ </div>;
 }
 const piPhases:Record<string,string>={validating:'Подготовка',checking_node:'Проверка Node.js LTS',downloading_node:'Загрузка Node.js LTS',resolving:'Разрешение зависимостей',installing:'Установка пакетов',verifying:'Проверка файлов',checking:'Проверка Pi в песочнице',publishing:'Активация версии',completed:'Установка завершена',failed:'Ошибка установки'};
 export function ClientPiRuntime({status}:{status?:Status}){
