@@ -12,7 +12,8 @@ import {nodeSummary} from './node-summary';
 import {projectQueueAttention} from './project-queue';
 import {Skills} from '../views/Skills';
 import {McpServers} from '../views/McpServers';
-import {useAgentToolRequests} from '../components/AgentToolRequests';
+import {AgentToolRequests,useAgentToolRequests} from '../components/AgentToolRequests';
+import {Dialog} from '../components/Dialog';
 
 const views=['projects','orchestrator','connection','agents','system'] as const;
 type View=typeof views[number]|'sidebar';
@@ -27,8 +28,9 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
  const [selected,setSelected]=useState(initial);
  const view=selected??(status?.projects.length?'projects':'connection');
  const [agentView,setAgentView]=useState<'skills'|'mcp'>('skills');
+ const [approvalCenter,setApprovalCenter]=useState(false);
  const extensionRequests=useAgentToolRequests();
- const pendingExtensions=extensionRequests.data?.data??[];
+ const pendingExtensions=extensionRequests.isError?[]:extensionRequests.data?.data??[];
  const skillRequests=pendingExtensions.filter(r=>!r.tool.includes('mcp_server')).length;
  const mcpRequests=pendingExtensions.length-skillRequests;
  const attention=projectQueueAttention(status?.client_queue??[]);
@@ -46,14 +48,18 @@ export function ClientApp({openViewer}:{openViewer(nodeId:string):void}){
  return <main className="shell client-shell react-dashboard client-redesign" data-client-view={view}>
   <header className="topbar client-header"><Identity client/>
    <span className="runtime-state client-connection-status" role="status" data-state={nodes.online>0?'ready':status?'waiting':'error'}>{status?nodes.online+' / '+nodes.total+' нод онлайн':query.isPending?'Подключение…':'Недоступно'}</span>
+   <button type="button" className="unload client-approval-center-button" aria-label={'Подтверждения · '+(approvals+pendingExtensions.length)} title="Центр подтверждений" onClick={()=>setApprovalCenter(true)}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>{approvals+pendingExtensions.length>0&&<span className="client-approval-count">{approvals+pendingExtensions.length}</span>}</button>
   </header>
+  {approvalCenter&&<Dialog title="Подтверждения" busy={false} onClose={()=>setApprovalCenter(false)} className="client-approval-center-dialog">
+   <AgentToolRequests kind="all"/>
+   <ClientApprovals status={status} visible={!!(approvals||status?.approvals.length||status?.approval_error)} compact/>
+   {(!status||query.isError)&&<p className="settings-feedback" data-error="true">Client недоступен. Подтверждения не могут быть отправлены.</p>}
+  </Dialog>}
   <div className="client-app-grid">
    {!compact&&<nav className="client-main-nav" aria-label="Разделы Lyra Client">
     {views.map(item=><button type="button" key={item} aria-current={view===item?'page':undefined} onClick={()=>navigate(item)}><NavIcon view={icons[item]}/><span>{titles[item]}</span>{!!counts[item]&&<small>{counts[item]}</small>}</button>)}
    </nav>}
    <div className="react-content client-view-content">
-    {!compact&&view!=='agents'&&pendingExtensions.length>0&&<div className="settings-row" role="status"><div className="settings-info"><strong>Запросы оркестратора · {pendingExtensions.length}</strong><span className="secondary">Требуется подтверждение владельца Client</span></div><div className="settings-actions">{!!skillRequests&&<button type="button" onClick={()=>{setAgentView('skills');navigate('agents');}}>Скиллы · {skillRequests}</button>}{!!mcpRequests&&<button type="button" onClick={()=>{setAgentView('mcp');navigate('agents');}}>MCP · {mcpRequests}</button>}</div></div>}
-    {!compact&&view!=='agents'&&extensionRequests.isError&&<Feedback error message={'Не удалось загрузить запросы оркестратора: '+extensionRequests.error.message}/>}
     {(query.error||status?.access_error)&&<Feedback error message={query.error?.message||status?.access_error||'Нет связи'}/>}
     {query.isPending&&!status&&<Skeleton label="Подключаемся к Lyra Client…"/>}
     {!compact&&view!=='projects'&&view!=='orchestrator'&&<header className="client-view-heading"><div><h2>{titles[view]}</h2><p className="secondary">{view==='connection'?'Вычислительные устройства и провайдеры':view==='agents'?'Глобальные инструкции, инструменты, скиллы, роли и MCP':'Параметры Client и интеграции'}</p></div></header>}
