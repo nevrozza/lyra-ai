@@ -1,6 +1,6 @@
 import {useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
-import {clientRequest,clientWorkImage,downloadGenerationFile,artifactExtension,type GenerationFileAsset} from './api';
+import {clientRequest,downloadGenerationFile,uploadGenerationEdit,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
@@ -56,22 +56,19 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  async function downloadOriginal(job:string,asset:GenerationFileAsset){
   if(pending||readOnly)return;setPending(true);setError('');
   try{
-   if(asset.mime_type!=='image/png'){await downloadGenerationFile({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset);return;}
-   const blob=await clientWorkImage({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset,new AbortController().signal);
-   const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=asset.id+'.png';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+   await downloadGenerationFile({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset);
   }catch(e){setError(err(e));}finally{setPending(false);}
  }
  async function act(payload:Record<string,unknown>,file?:File,asset?:GenerationFileAsset){
   if(pending||readOnly)return;setPending(true);setError('');
   try{
-   let data:string|undefined;
    if(file){
     const extension=artifactExtension(asset);
     if(!extension||file.size<1||file.size>32*1024*1024)throw new Error('Выбери файл исходного формата размером до 32 МиБ.');
     if(!file.name.toLowerCase().endsWith('.'+extension))throw new Error('Расширение должно совпадать с исходным: .'+extension);
-    data=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(new Error('Не удалось прочитать файл.'));reader.onabort=()=>reject(new Error('Чтение отменено.'));reader.onload=()=>resolve(String(reader.result).split(',')[1]??'');reader.readAsDataURL(file);});
    }
-   const next=await clientRequest<Run>(file?'/local/generation-pipeline/edit-artifact':'/local/generation-pipeline',{...scope,revision:run.revision,...payload,...(file?{data,extension:artifactExtension(asset)}:{})});
+   const metadata={...scope,revision:run.revision,...payload};
+   const next=file?await uploadGenerationEdit<Run>({...metadata,extension:artifactExtension(asset)},file):await clientRequest<Run>('/local/generation-pipeline',metadata);
    clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setEdit(null);setSelection({});
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}

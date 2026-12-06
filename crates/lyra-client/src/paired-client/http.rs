@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, hash::{DefaultHasher, Hash, Hasher}, net::Socke
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -97,6 +97,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/generation-pipeline/library",post(pipeline_library))
         .route("/local/generation-pipeline/edit-image",post(pipeline_external_edit).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/generation-pipeline/edit-artifact",post(pipeline_external_edit).layer(DefaultBodyLimit::max(45*1024*1024)))
+        .route("/local/generation-pipeline/edit-stream",post(pipeline_external_edit_stream))
+        .route("/local/generation-download",post(generation_download))
         .route("/local/generation-image",post(generation_image))
         .route("/local/generation-model",post(generation_file))
         .route("/local/generation-file",post(generation_file))
@@ -976,6 +978,68 @@ async fn pipeline_external_edit(State(state):State<Shared>,Json(input):Json<Pipe
     state.generation_jobs.pipeline_external_edit(&scope,input.revision,&input.step,input.version,&input.image_id,&input.data,input.extension.as_deref()).map(Json).map_err(failed)
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineStreamEdit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,version:usize,image_id:String,extension:String,byte_size:usize}
+static EDIT_STREAM_SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
+async fn pipeline_external_edit_stream(State(state):State<Shared>,Query(input):Query<PipelineStreamEdit>,headers:HeaderMap,body:axum::body::Body)->Result<Json<Value>,ApiError>{
+    if headers.get(axum::http::header::CONTENT_TYPE).and_then(|v|v.to_str().ok())!=Some("application/octet-stream"){
+        return Err(failed("Expected binary artifact upload"));
+    }
+    if !(1..=super::generation_jobs::MAX_IMAGE).contains(&input.byte_size)||!lyra_protocol::generation::artifact_extension(&input.extension){
+        return Err(failed("Invalid edited artifact size or extension"));
+    }
+    if headers.get(axum::http::header::CONTENT_LENGTH).is_some_and(|v|v.to_str().ok().and_then(|s|s.parse::<usize>().ok())!=Some(input.byte_size)){
+        return Err(failed("Upload length does not match declaration"));
+    }
+    pipeline_chat(&state,&input.project_id,&input.chat_id)?;
+    let permit=EDIT_STREAM_SLOTS.try_acquire().map_err(|_|(StatusCode::TOO_MANY_REQUESTS,"Too many artifact edits".into()))?;
+    let file=tokio::task::spawn_blocking(tempfile::tempfile).await.map_err(failed)?.map_err(failed)?;
+    let mut file=tokio::fs::File::from_std(file);
+    let (size,digest)=receive_edit_body(body,&mut file,input.byte_size).await?;
+    let file=file.into_std().await;
+    tokio::task::spawn_blocking(move||{
+        let _permit=permit;
+        let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+        pipeline_chat(&state,&input.project_id,&input.chat_id)?;
+        let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.run_id};
+        state.generation_jobs.pipeline_external_edit_staged(&scope,input.revision,&input.step,input.version,&input.image_id,file,size,digest,Some(&input.extension)).map(Json).map_err(failed)
+    }).await.map_err(failed)?
+}
+async fn receive_edit_body(body:axum::body::Body,file:&mut tokio::fs::File,expected:usize)->Result<(usize,String),ApiError>{
+    use futures_util::StreamExt;
+    use sha2::{Digest,Sha256};
+    use tokio::io::AsyncWriteExt;
+    if !(1..=super::generation_jobs::MAX_IMAGE).contains(&expected){return Err(failed("Invalid edited artifact size"));}
+    let mut stream=body.into_data_stream();
+    let mut digest=Sha256::new();
+    let mut size=0usize;
+    tokio::time::timeout(Duration::from_secs(120),async{
+        while let Some(chunk)=stream.next().await{
+            let chunk=chunk.map_err(failed)?;
+            size=size.checked_add(chunk.len()).filter(|n|*n<=expected).ok_or_else(||failed("Edited artifact exceeds declared size"))?;
+            file.write_all(&chunk).await.map_err(failed)?;
+            digest.update(&chunk);
+        }
+        if size!=expected{return Err(failed("Incomplete artifact upload"));}
+        file.flush().await.map_err(failed)
+    }).await.map_err(|_|failed("Artifact upload timed out"))??;
+    Ok((size,format!("{:x}",digest.finalize())))
+}
+#[cfg(test)]
+#[tokio::test]
+async fn binary_edit_body_is_bounded_and_hashes_exact_bytes(){
+    use sha2::{Digest,Sha256};
+    let mut file=tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    let bytes=b"opaque artifact";
+    let parts=vec![Ok::<_,std::io::Error>(axum::body::Bytes::from_static(&bytes[..6])),Ok(axum::body::Bytes::from_static(&bytes[6..]))];
+    let body=axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    let (size,digest)=receive_edit_body(body,&mut file,bytes.len()).await.unwrap();
+    assert_eq!(size,bytes.len());assert_eq!(digest,format!("{:x}",Sha256::digest(bytes)));
+    assert!(receive_edit_body(axum::body::Body::from("too many"),&mut file,1).await.is_err());
+    assert!(receive_edit_body(axum::body::Body::from("short"),&mut file,10).await.is_err());
+    assert!(receive_edit_body(axum::body::Body::empty(),&mut file,0).await.is_err());
+}
+#[derive(Deserialize)]
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum PipelineLibraryAction{
     List,
@@ -1331,13 +1395,30 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerationImage{project_id:String,chat_id:String,job_id:String,image_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerationDownload{project_id:String,chat_id:String,job_id:String,image_id:String,image:bool}
 async fn generation_file(State(state):State<Shared>,Json(input):Json<GenerationImage>)->Result<Response,ApiError>{
+    generation_download(State(state),Json(GenerationDownload{project_id:input.project_id,chat_id:input.chat_id,job_id:input.job_id,image_id:input.image_id,image:false})).await
+}
+async fn generation_download(State(state):State<Shared>,Json(input):Json<GenerationDownload>)->Result<Response,ApiError>{
+    use tokio::io::AsyncReadExt;
     conversation_view(&state,&input.project_id,Some(&input.chat_id)).map_err(failed)?;
     let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.job_id};
-    let bytes=tokio::task::spawn_blocking(move||state.generation_jobs.read_file(&scope,&input.image_id))
-        .await.map_err(failed)?.map_err(|_|(StatusCode::NOT_FOUND,"Generated model unavailable".into()))?;
-    Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
-        (axum::http::header::CONTENT_DISPOSITION,"attachment")],bytes).into_response())
+    let (file,size)=tokio::task::spawn_blocking(move||state.generation_jobs.open_download(&scope,&input.image_id,input.image))
+        .await.map_err(failed)?.map_err(|_|(StatusCode::NOT_FOUND,"Generated artifact unavailable".into()))?;
+    let stream=futures_util::stream::try_unfold((tokio::fs::File::from_std(file),size),|(mut file,remaining)|async move{
+        if remaining==0{return Ok::<_,std::io::Error>(None);}
+        let mut buffer=vec![0u8;remaining.min(lyra_protocol::client_link::GENERATION_CHUNK_BYTES)];
+        file.read_exact(&mut buffer).await?;
+        let remaining=remaining-buffer.len();
+        Ok(Some((axum::body::Bytes::from(buffer),(file,remaining))))
+    });
+    let mut response=axum::body::Body::from_stream(stream).into_response();
+    response.headers_mut().insert(axum::http::header::CONTENT_TYPE,axum::http::HeaderValue::from_static("application/octet-stream"));
+    response.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION,axum::http::HeaderValue::from_static("attachment"));
+    response.headers_mut().insert(axum::http::header::CONTENT_LENGTH,size.to_string().parse().map_err(failed)?);
+    Ok(response)
 }
 async fn generation_image(State(state):State<Shared>,Json(input):Json<GenerationImage>)->Result<Response,ApiError>{
     conversation_view(&state,&input.project_id,Some(&input.chat_id)).map_err(failed)?;

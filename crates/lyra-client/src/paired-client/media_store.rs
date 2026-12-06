@@ -301,6 +301,22 @@ pub(crate) fn begin_generation_download(base:&Path,project:&str,id:&str,media:&s
     Ok(GenerationDownload::Pending(PendingGeneration{pending,target,id:id.into(),media:media.into(),extension:extension.into(),byte_size}))
 }
 
+/// Store an owner edit from a bounded temporary file through the same
+/// verified, quota-accounted, no-clobber publication as remote results.
+pub(crate) fn save_staged_generation(base:&Path,project:&str,id:&str,media:&str,extension:&str,size:usize,source:&mut fs::File)->io::Result<GeneratedAsset>{
+    verify_generation_file(source,id,media,size)?;
+    match begin_generation_download(base,project,id,media,extension,size)?{
+        GenerationDownload::Existing(asset)=>Ok(asset),
+        GenerationDownload::Pending(pending)=>{
+            let mut writer=pending.file()?;
+            let copied=io::copy(&mut source.take(size as u64+1),&mut writer)?;
+            if copied!=size as u64{return Err(invalid("Edited artifact size changed"));}
+            writer.flush()?;drop(writer);
+            pending.commit()
+        }
+    }
+}
+
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PortableImage{asset:ImageAsset,data:String}
@@ -641,6 +657,21 @@ mod tests{
     const PROJECT:&str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+    #[test]
+    fn staged_edit_checks_source_even_when_destination_blob_already_exists(){
+        let base=tempfile::tempdir().unwrap();
+        let bytes=b"edited animation";
+        let id=format!("{:x}",Sha256::digest(bytes));
+        let mut source=tempfile::tempfile().unwrap();source.write_all(bytes).unwrap();
+        let result=save_staged_generation(base.path(),PROJECT,&id,"application/x-motion","motion",bytes.len(),&mut source).unwrap();
+        let GeneratedAsset::File(asset)=result else{panic!("opaque asset")};
+        assert_eq!(read_generated_file(base.path(),PROJECT,&asset).unwrap(),bytes);
+        source.seek(SeekFrom::Start(0)).unwrap();source.write_all(b"X").unwrap();
+        assert!(save_staged_generation(base.path(),PROJECT,&id,"application/x-motion","motion",bytes.len(),&mut source).is_err());
+        assert_eq!(read_generated_file(base.path(),PROJECT,&asset).unwrap(),bytes);
+        let mut png=tempfile::tempfile().unwrap();png.write_all(bytes).unwrap();
+        assert!(save_staged_generation(base.path(),PROJECT,&id,"image/png","png",bytes.len(),&mut png).is_err());
+    }
     #[test]
     fn streamed_download_is_private_until_verified_and_reuses_identical_blob(){
         let base=tempfile::tempdir().unwrap();

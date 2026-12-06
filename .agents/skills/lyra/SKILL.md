@@ -188,3 +188,5 @@ Client streams generation inputs from verified private artifact handles and rece
 Compute streams generated output bodies into private temporary file handles and serves authenticated artifact chunks from disk. The Client must persist verified receipts before release. Do not assume Lyra deletes ComfyUI's own output files. Existing byte budgets remain unchanged.
 
 Project export streams one verified artifact through the guarded workspace layer, with exact size/hash checks and no-clobber publication. Explicit owner approval and an existing destination folder are required; do not retry an uncertain export automatically.
+
+Owner external edits can upload a binary file directly; the active paused pipeline version and original artifact format still determine acceptance. Original downloads stream from a verified scoped receipt. The browser may use a bounded Blob fallback when direct file saving is unavailable. Do not retry an uncertain edit automatically.
