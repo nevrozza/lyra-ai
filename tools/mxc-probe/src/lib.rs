@@ -29,6 +29,16 @@ pub struct LaunchSpec {
     pub timeout_ms: u32,
     #[serde(default)]
     pub internet: bool,
+    #[serde(default)]
+    pub tools: Vec<Toolchain>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Toolchain {
+    root: PathBuf,
+    bin: PathBuf,
+    java: bool,
 }
 
 pub fn path_string(path: &Path) -> Result<String> {
@@ -148,6 +158,38 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
         $succeeded = $?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (!$succeeded) {{ exit 1 }}",
         spec.script
     );
-    build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
-        spec.writable, spec.timeout_ms, spec.internet)
+    let mut request = build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
+        spec.writable, spec.timeout_ms, spec.internet)?;
+    let filesystem=request.filesystem.as_mut().ok_or("Missing filesystem policy")?;
+    let environment=request.environment.as_mut().ok_or("Missing environment")?;
+    if spec.tools.len()>24 { return Err("Too many toolchain roots".into()); }
+    let mut path=environment.iter().find(|(k,_)|k=="PATH").ok_or("Missing PATH")?.1.clone();
+    let scratch=directory(&spec.scratch)?;
+    let mut java_home=None;
+    for tool in &spec.tools {
+        let root=directory(&tool.root)?;
+        let bin=directory(&tool.bin)?;
+        if root.contains(';') || bin.contains(';') ||
+            !Path::new(&bin.to_uppercase()).starts_with(Path::new(&root.to_uppercase())) ||
+            filesystem.readonly_paths.iter().chain(&filesystem.readwrite_paths).any(|p|overlap(p,&root)) {
+            return Err("Invalid or overlapping toolchain grant".into());
+        }
+        if tool.java && java_home.is_none(){java_home=Some(root.clone());}
+        filesystem.readonly_paths.push(root);
+        path.push(';');path.push_str(&bin);
+    }
+    environment.iter_mut().find(|(k,_)|k=="PATH").ok_or("Missing PATH")?.1=path;
+    if let Some(java)=java_home{environment.push(("JAVA_HOME".into(),java));}
+    // Avoid inheriting tokens, user config, package-manager credentials or
+    // mutable host caches. These command-local directories are disposable.
+    for (name, relative) in [
+        ("CARGO_HOME","cargo"),("GRADLE_USER_HOME","gradle"),("NPM_CONFIG_CACHE","npm"),
+        ("PIP_CACHE_DIR","pip"),("APPDATA","appdata"),("LOCALAPPDATA","localappdata")
+    ]{
+        let dir=Path::new(&scratch).join(relative);
+        std::fs::create_dir_all(&dir)?;
+        environment.push((name.into(),path_string(&dir)?));
+    }
+    environment.push(("HOME".into(),scratch));
+    Ok(request)
 }
