@@ -2067,6 +2067,18 @@ impl CombinedFixtureJobSession{
         }
         self.lease.restore_preserving_known_fixture_outputs(paths)
     }
+    fn start_relocation_fixture(profile:&Profile,exe:&Path,line:&OsStr,cwd:&Path,env:&[u16],stdio:ChildStdio,
+        roots:&[std::path::PathBuf],journal:&Path)->io::Result<Self>{
+        let lease=crate::windows_acl_recovery::CombinedTreeFixtureLease::acquire_relocation_fixture(roots,journal,&profile.sid_string()?)?;
+        let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
+        Ok(Self{child,lease})
+    }
+    fn restore_relocated_after_empty(&self)->io::Result<()>{
+        if self.child.active_processes()?!=0{
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot restore relocated files while job is active"))
+        }
+        self.lease.restore_relocated_fixture_after_job_empty()
+    }
 }
 #[test]
 #[ignore="fixed live combined-permission AppContainer child"]
@@ -2286,4 +2298,143 @@ fn combined_job_lease_fixture(nested_outputs:bool){
         assert!(!root.join("after-revoke-dir").exists());
         assert!(!root.with_extension("moved-root").exists());
     }
+}
+
+
+#[test]
+#[ignore="fixed live relocation fixture, never a production shell policy"]
+fn windows_combined_relocation_child(){
+    use std::{fs,path::PathBuf};
+    verify_appcontainer(unsafe{windows_sys::Win32::System::Threading::GetCurrentProcess()}).unwrap();
+    let roots=["LYRA_RELOCATION_A","LYRA_RELOCATION_B"].map(|key|PathBuf::from(std::env::var_os(key).unwrap()));
+    let outside=PathBuf::from(std::env::var_os("LYRA_RELOCATION_OUTSIDE").unwrap());
+    let journal=PathBuf::from(std::env::var_os("LYRA_RELOCATION_JOURNAL").unwrap());
+    let mode=std::env::var("LYRA_RELOCATION_MODE").unwrap();
+    for p in [&outside,&journal]{
+        assert!(fs::read(p).is_err(),"unexpected private read");
+        assert!(fs::write(p,b"unexpected").is_err(),"unexpected private write");
+    }
+    assert!(fs::remove_file(&outside).is_err());
+    let renamed=roots[0].join("nested/renamed.txt");
+    let moved=roots[1].join("nested/moved.txt");
+    if mode=="granted"{
+        let mut gate=String::new();
+        io::stdin().read_line(&mut gate).unwrap();
+        assert_eq!(gate.trim(),"run");
+        let source_a=roots[0].join("nested/a.txt");
+        let source_b=roots[0].join("nested/b.txt");
+        assert_eq!(fs::read(&source_a).unwrap(),b"original a");
+        assert_eq!(fs::read(&source_b).unwrap(),b"original b");
+        assert!(fs::rename(&source_a,&outside).is_err(),"outside rename succeeded");
+        fs::rename(&source_a,&renamed).expect("rename within original root");
+        fs::rename(&source_b,&moved).expect("move between original roots");
+        fs::write(&renamed,b"modified a").unwrap();
+        fs::write(&moved,b"modified b").unwrap();
+        for root in &roots{
+            assert!(fs::rename(root,root.with_extension("moved-root")).is_err());
+        }
+    }else{
+        assert_eq!(mode,"revoked");
+        for p in [&renamed,&moved]{
+            assert_eq!(fs::read(p).unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::write(p,b"unexpected").unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+            assert!(fs::remove_file(p).is_err(),"revoked delete succeeded");
+        }
+        for root in &roots{
+            assert!(fs::read_dir(root).is_err());
+            assert!(fs::write(root.join("unexpected.txt"),b"unexpected").is_err());
+        }
+    }
+    std::process::exit(42);
+}
+#[test]
+fn windows_appcontainer_foundation_combined_relocated_files(){
+    use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
+    use crate::windows_acl_recovery as recovery;
+    let temp=tempfile::Builder::new().prefix("lyra-ac-relocation-").tempdir().unwrap();
+    let profile=Profile::new(&format!("Lyra.Relocation.{}.{}",std::process::id(),temp.path().file_name().unwrap().to_string_lossy())).unwrap();
+    let sid=profile.sid_string().unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let local=std::env::var_os("LOCALAPPDATA").unwrap();
+    let first=temp.path().join("first");
+    let second=temp.path().join("second");
+    let runner=temp.path().join("runner");
+    let state=temp.path().join("state");
+    for dir in [&first,&second,&runner,&state]{fs::create_dir(dir).unwrap();}
+    for root in [&first,&second]{fs::create_dir(root.join("nested")).unwrap();}
+    let a=first.join("nested/a.txt");
+    let b=first.join("nested/b.txt");
+    let unchanged=second.join("nested/unchanged.txt");
+    fs::write(&a,b"original a").unwrap();
+    fs::write(&b,b"original b").unwrap();
+    fs::write(&unchanged,b"unchanged").unwrap();
+    let who=Command::new(system.join(r"System32\whoami.exe")).args(["/user","/fo","csv","/nh"]).output().unwrap();
+    assert!(who.status.success());
+    let csv=String::from_utf8_lossy(&who.stdout);
+    let user=csv.trim().rsplit(',').next().unwrap().trim_matches('"');
+    let objects=[a.clone(),b.clone(),unchanged.clone(),first.join("nested"),second.join("nested"),first.clone(),second.clone()];
+    for p in &objects{recovery::fixture_prepare_combined_object(p,user).unwrap();}
+    let baseline:Vec<_>=objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
+    let roots=[first.canonicalize().unwrap(),second.canonicalize().unwrap()];
+    let journal=state.join("combined.json");
+    let outside=temp.path().join("outside.txt");
+    fs::write(&outside,b"outside").unwrap();
+    let exe=runner.join("reader.exe");
+    fs::copy(std::env::current_exe().unwrap(),&exe).unwrap();
+    fixture_acl(&system,&runner,&["/grant",&format!("*{sid}:(OI)(CI)RX")]);
+    let line=format!("\"{}\" --ignored --exact windows_appcontainer::windows_combined_relocation_child --test-threads=1",exe.display());
+    let env=|mode:&str|environment(&[
+        ("SystemRoot",system.as_os_str()),("LOCALAPPDATA",local.as_os_str()),
+        ("LYRA_RELOCATION_A",roots[0].as_os_str()),("LYRA_RELOCATION_B",roots[1].as_os_str()),
+        ("LYRA_RELOCATION_OUTSIDE",outside.as_os_str()),("LYRA_RELOCATION_JOURNAL",journal.as_os_str()),
+        ("LYRA_RELOCATION_MODE",OsStr::new(mode)),
+    ]).unwrap();
+    let (host,stdio)=pipes().unwrap();
+    let HostStdio{mut input,mut output,mut error}=host;
+    let mut session=CombinedFixtureJobSession::start_relocation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap();
+    assert!(session.child.active_processes().unwrap()>0);
+    let record=fs::read(&journal).unwrap();
+    let err=session.restore_relocated_after_empty().unwrap_err();
+    assert!(err.to_string().contains("while job is active"));
+    assert_eq!(fs::read(&journal).unwrap(),record);
+    input.write_all(b"run\n").unwrap();
+    drop(input);
+    let out=std::thread::spawn(move||{let mut buf=Vec::new();output.read_to_end(&mut buf).unwrap();buf});
+    let err=std::thread::spawn(move||{let mut buf=Vec::new();error.read_to_end(&mut buf).unwrap();buf});
+    let status=session.child.wait(30000).unwrap();
+    let drained=session.child.stop_and_wait(Duration::from_secs(5)).unwrap();
+    assert_eq!(status,42,"relocation job child: {}; {}",String::from_utf8_lossy(&out.join().unwrap()),String::from_utf8_lossy(&err.join().unwrap()));
+    assert_eq!(drained,42);
+    let renamed=first.join("nested/renamed.txt");
+    let moved=second.join("nested/moved.txt");
+    assert!(!a.exists()&&!b.exists());
+    assert_eq!(fs::read(&renamed).unwrap(),b"modified a");
+    assert_eq!(fs::read(&moved).unwrap(),b"modified b");
+    let final_objects=[renamed.clone(),moved.clone(),unchanged.clone(),first.join("nested"),second.join("nested"),first.clone(),second.clone()];
+    let granted:Vec<_>=final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
+    // Strict unchanged-path recovery must still fail closed.
+    assert!(session.restore_after_empty().is_err());
+    // Simulate an absent identity, then a different object at the same
+    // path. Neither proves deletion; retain the complete original journal.
+    let absent=temp.path().join("temporarily-moved.txt");
+    fs::rename(&moved,&absent).unwrap();
+    assert!(session.restore_relocated_after_empty().is_err());
+    fs::write(&moved,b"modified b").unwrap();
+    recovery::fixture_prepare_combined_object(&moved,user).unwrap();
+    assert!(session.restore_relocated_after_empty().is_err());
+    assert_eq!(fs::read(&journal).unwrap(),record);
+    fs::remove_file(&moved).unwrap(); // discard unrelated test conflict only
+    fs::rename(&absent,&moved).unwrap();
+    assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+    session.restore_relocated_after_empty().unwrap();
+    assert!(!journal.exists());
+    assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),baseline);
+    let mut fresh=launch(&profile,&exe,OsStr::new(&line),&runner,&env("revoked")).unwrap();
+    assert_eq!(fresh.wait(30000).unwrap(),42);
+    assert_eq!(fresh.stop_and_wait(Duration::from_secs(5)).unwrap(),42);
+    assert_eq!(fs::read(&renamed).unwrap(),b"modified a");
+    assert_eq!(fs::read(&moved).unwrap(),b"modified b");
+    assert_eq!(fs::read(&unchanged).unwrap(),b"unchanged");
+    assert_eq!(fs::read(&outside).unwrap(),b"outside");
+    assert!(!a.exists()&&!b.exists());
 }
