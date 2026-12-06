@@ -111,11 +111,13 @@ pub fn publication_available()->bool{
 pub fn internet_available()->bool{
     #[cfg(target_os="macos")]
     {return backend().is_ok()&&crate::macos_proxy::available()}
-    #[cfg(not(target_os="macos"))]
+    #[cfg(windows)]
+    {return crate::mxc::internet_available()}
+    #[cfg(not(any(target_os="macos",windows)))]
     {linux_internet_available()}
 }
 pub fn lan_available()->bool{cfg!(any(target_os="linux",target_os="macos"))&&internet_available()}
-#[cfg(not(target_os="macos"))]
+#[cfg(not(any(target_os="macos",windows)))]
 fn linux_internet_available()->bool{
     if !isolated_network_available()||!["/usr/bin/python3","/usr/bin/unshare","/usr/bin/slirp4netns","/usr/sbin/ip","/usr/sbin/nft"].iter().all(|p|Path::new(p).is_file()){return false}
     #[cfg(target_os="linux")]
@@ -421,8 +423,8 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
         if !roots.is_empty() || policy.project_writable() { return Err(denied("Legacy Windows adapter is read-only")); }
         windows.command(&workspace, script)?
     } else {
-        if !roots.is_empty() || policy.isolated_network || policy.internet || policy.lan.is_some() || policy.publication.is_some() {
-            return Err(denied("Experimental MXC supports only project scopes with offline networking"));
+        if !roots.is_empty() || policy.isolated_network || policy.lan.is_some() || policy.publication.is_some() {
+            return Err(denied("Experimental MXC does not support LAN, isolated networking or port publication"));
         }
         crate::mxc::command()?
     };
@@ -518,7 +520,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     }
     #[cfg(windows)]
     if start_gate {
-        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable())?;
+        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable(), policy.internet)?;
     }
     #[cfg(unix)]
     command.process_group(0);
