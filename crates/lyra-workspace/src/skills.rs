@@ -40,6 +40,7 @@ pub const UPLOAD_LIMIT: usize = 32 * 1024 * 1024;
 pub struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
+    router:Mutex<Option<RouterIndex>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +57,12 @@ pub struct Skill {
     package_files: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     package_bytes: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    profile_status: Option<String>,
+    #[serde(skip)]
+    revision:String,
+    #[serde(skip)]
+    search_text:String,
 }
 
 fn enabled_by_default() -> bool { true }
@@ -68,6 +75,121 @@ struct SkillState {
     removed: BTreeSet<String>,
     #[serde(default)]
     groups: BTreeMap<String,BTreeSet<String>>,
+    #[serde(default)]
+    profiles:BTreeMap<String,SearchProfile>,
+}
+
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchProfile{
+    pub name:String,
+    pub revision:String,
+    pub description_ru:String,
+    pub description_en:String,
+    pub keywords_ru:Vec<String>,
+    pub keywords_en:Vec<String>,
+}
+#[derive(Serialize)]
+pub struct PendingProfile{
+    name:String,revision:String,description:String,enabled:bool,status:String,
+}
+#[derive(Clone,Serialize)]
+pub struct SkillMatch{
+    pub name:String,
+    pub description:String,
+    pub score:f64,
+}
+fn profile_valid(p:&SearchProfile)->bool{
+    let valid=|text:&str,max:usize|!text.trim().is_empty()&&text.len()<=max&&!text.chars().any(char::is_control);
+    valid_name(&p.name)&&p.revision.len()==64&&p.revision.bytes().all(|b|b.is_ascii_hexdigit())
+        &&valid(&p.description_ru,4096)&&valid(&p.description_en,4096)
+        &&p.description_ru.chars().any(|c|matches!(c,'А'..='я'|'Ё'|'ё'))
+        &&p.description_en.chars().any(|c|c.is_ascii_alphabetic())
+        &&p.keywords_ru.iter().any(|word|word.chars().any(|c|matches!(c,'А'..='я'|'Ё'|'ё')))
+        &&p.keywords_en.iter().any(|word|word.chars().any(|c|c.is_ascii_alphabetic()))
+        &&[&p.keywords_ru,&p.keywords_en].into_iter().all(|words|!words.is_empty()&&words.len()<=32&&words.iter().all(|word|valid(word,160)))
+}
+fn profile_status(state:&SkillState,skill:&Skill)->&'static str{
+    match state.profiles.get(&skill.name){
+        None=>"missing",
+        Some(p) if p.revision==skill.revision&&profile_valid(p)=>"current",
+        Some(_)=>"stale",
+    }
+}
+fn search_tokens(text:&str)->Vec<String>{
+    let mut result=Vec::new();
+    for word in text.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()){
+        let word=word.to_lowercase().replace('ё',"е");
+        if word.chars().count()>64||matches!(word.as_str(),"the"|"and"|"for"|"with"|"from"|"this"|"that"|"are"|"use"|"not"|"you"|"your"|"can"|"will"|"all"|"как"|"для"|"что"|"это"|"или"|"при"|"надо"|"нужно"|"сделай"|"который"|"которые"|"чтобы"|"если"){continue}
+        if word.chars().count()>=5&&word.chars().all(|c|('а'..='я').contains(&c)){
+            for suffix in ["иями","ами","ями","ого","ему","ыми","ими","ить","ать","ять","ение","ения","ость","ости","овать","ировать","ая","ое","ые","ий","ый","ой","ов","ам","ям","ах","ях","ом","ем","ей","ую","юю","а","я","ы","и","у","ю","е","о"]{
+                if let Some(stem)=word.strip_suffix(suffix){
+                    if stem.chars().count()>=4{result.push(stem.to_owned());break}
+                }
+            }
+        }else if word.len()>4&&word.is_ascii()&&word.ends_with('s'){result.push(word[..word.len()-1].to_owned());}
+        result.push(word);
+    }
+    result
+}
+struct SearchDocument{
+    name:String,description:String,frequencies:BTreeMap<String,usize>,length:usize,
+}
+struct RouterIndex{
+    key:[u8;32],docs:Vec<SearchDocument>,
+}
+impl RouterIndex{
+    fn key(skills:&[Skill],state:&SkillState)->io::Result<[u8;32]>{
+        let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
+        // Manifest digests also cover edits outside the UI. Group changes,
+        // toggles and profile saves automatically invalidate the cache.
+        hash.update(&serde_json::to_vec(state)?);
+        for skill in skills{hash.update(skill.name.as_bytes());hash.update(skill.revision.as_bytes());hash.update(&[u8::from(skill.enabled)]);}
+        Ok(hash.finish().as_ref().try_into().expect("SHA256 length"))
+    }
+    fn build(key:[u8;32],skills:&[Skill],state:&SkillState)->Self{
+        let mut docs=Vec::new();
+        for skill in skills.iter().filter(|s|s.enabled&&!s.role_template){
+            let mut frequencies:BTreeMap<String,usize>=BTreeMap::new();
+            let mut length=0usize;
+            let mut add=|text:&str,weight:usize|{
+                for term in search_tokens(text){*frequencies.entry(term).or_default()+=weight;length+=weight;}
+            };
+            add(&skill.name,8);add(&skill.description,4);add(&skill.search_text,1);
+            for (group,members) in &state.groups{if members.contains(&skill.name){add(group,3);}}
+            if profile_status(state,skill)=="current"{
+                if let Some(p)=state.profiles.get(&skill.name){
+                    add(&p.description_ru,4);add(&p.description_en,4);
+                    for word in p.keywords_ru.iter().chain(&p.keywords_en){add(word,6);}
+                }
+            }
+            docs.push(SearchDocument{name:skill.name.clone(),description:skill.description.clone(),frequencies,length});
+        }
+        Self{key,docs}
+    }
+    fn search(&self,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->Vec<SkillMatch>{
+        let terms:BTreeSet<_>=search_tokens(query).into_iter().filter(|w|w.chars().count()>1).take(128).collect();
+        if terms.is_empty(){return Vec::new()}
+        let docs:Vec<_>=self.docs.iter().filter(|d|allowed.is_none_or(|names|names.contains(&d.name))).collect();
+        if docs.is_empty(){return Vec::new()}
+        let n=docs.len() as f64;
+        let average=(docs.iter().map(|d|d.length).sum::<usize>() as f64/n).max(1.0);
+        let idf:Vec<_>=terms.iter().map(|term|{
+            let df=docs.iter().filter(|d|d.frequencies.contains_key(term)).count() as f64;
+            (term,((n-df+0.5)/(df+0.5)+1.0).ln())
+        }).collect();
+        let mut matches=Vec::new();
+        for doc in docs{
+            let norm=1.2*(0.25+0.75*doc.length as f64/average);
+            let score:f64=idf.iter().map(|(term,idf)|{
+                let tf=doc.frequencies.get(*term).copied().unwrap_or(0) as f64;
+                idf*tf*2.2/(tf+norm)
+            }).sum();
+            if score>=0.15{matches.push(SkillMatch{name:doc.name.clone(),description:doc.description.clone(),score});}
+        }
+        matches.sort_by(|a,b|b.score.total_cmp(&a.score).then_with(||a.name.cmp(&b.name)));
+        matches.truncate(limit);matches
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,6 +197,7 @@ struct SkillState {
 pub enum GroupAction {
     Create { name:String, #[serde(default)] members:Vec<String> },
     Rename { name:String, new_name:String },
+    Edit { name:String, new_name:String, members:Vec<String> },
     SetEnabled { name:String, enabled:bool },
     Move { skill:String, group:Option<String> },
     Delete { name:String },
@@ -135,7 +258,7 @@ fn collect_portable(root: &Path, directory: &Path, files: &mut Vec<UploadedFile>
 
 impl Store {
     pub fn new(directory: PathBuf) -> Self {
-        Self { directory, lock: Mutex::new(()) }
+        Self { directory, lock: Mutex::new(()), router:Mutex::new(None) }
     }
 
     pub fn export_portable(&self) -> io::Result<Vec<PortableSkill>> {
@@ -330,6 +453,7 @@ impl Store {
                 return Err(storage_error(error));
             }
             skill.enabled = !state.disabled.contains(name);
+            skill.profile_status=Some(profile_status(&state,&skill).into());
             skill.role_template = false;
             skill.builtin = false;
             return Ok(skill);
@@ -401,6 +525,19 @@ impl Store {
             GroupAction::Rename{name,new_name}=>{
                 if !valid_group_name(&new_name)||state.groups.contains_key(&new_name){return Err(bad("Invalid or duplicate skill group name"))}
                 let members=state.groups.remove(&name).ok_or_else(||bad("Unknown skill group"))?;
+                state.groups.insert(new_name,members);
+            }
+            GroupAction::Edit{name,new_name,members}=>{
+                if !state.groups.contains_key(&name)||!valid_group_name(&new_name)||(name!=new_name&&state.groups.contains_key(&new_name))||members.len()>512{
+                    return Err(bad("Invalid skill group edit"))
+                }
+                let members:BTreeSet<_>=members.into_iter().collect();
+                for skill in &members{
+                    self.installed_skill(skill)?;
+                    if state.removed.contains(skill){return Err(bad("Skill is not installed"))}
+                }
+                state.groups.remove(&name);
+                for skill in &members{state.ungroup(skill);}
                 state.groups.insert(new_name,members);
             }
             GroupAction::SetEnabled{name,enabled}=>{
@@ -487,6 +624,7 @@ impl Store {
         let mut state = self.state().map_err(storage_error)?;
         state.disabled.remove(name);
         state.ungroup(name);
+        state.profiles.remove(name);
         let trash = staging(&self.directory)?;
         let package = trash.path().join("package");
         fs::rename(&target, &package).map_err(storage_error)?;
@@ -532,12 +670,55 @@ impl Store {
                 )));
             }
             skill.enabled = !state.disabled.contains(name);
+            skill.profile_status=Some(profile_status(&state,&skill).into());
             skill.role_template = is_role_skill(name);
             skill.builtin = is_builtin(name);
             skills.push(skill);
         }
         skills.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         Ok(skills)
+    }
+
+    /// Return only incomplete or stale profiles, including disabled skills.
+    pub fn pending_profiles(&self,limit:usize)->io::Result<Vec<PendingProfile>>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        let state=self.state()?;
+        Ok(self.list_unlocked()?.into_iter().filter_map(|s|{
+            let status=profile_status(&state,&s);
+            (status!="current").then(||PendingProfile{name:s.name,revision:s.revision,description:s.description,enabled:s.enabled,status:status.into()})
+        }).take(limit.min(20)).collect())
+    }
+
+    /// Check revision and pending status under the same lock as the write.
+    pub fn save_profiles(&self,profiles:Vec<SearchProfile>)->Result<usize,HttpError>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        let mut state=self.state().map_err(storage_error)?;
+        let bad=|message:&str|(StatusCode::BAD_REQUEST,message.to_owned());
+        if profiles.is_empty()||profiles.len()>20{return Err(bad("Provide 1–20 search profiles"))}
+        let mut seen=BTreeSet::new();
+        for p in &profiles{
+            if !profile_valid(p)||!seen.insert(p.name.clone()){return Err(bad("Invalid bilingual profile or duplicate name"))}
+            let (_,skill)=self.installed_skill(&p.name)?;
+            if state.removed.contains(&p.name)||skill.revision!=p.revision||profile_status(&state,&skill)=="current"{
+                return Err((StatusCode::CONFLICT,format!("Profile no longer pending or manifest changed: {}",p.name)))
+            }
+        }
+        let count=profiles.len();
+        for p in profiles{state.profiles.insert(p.name.clone(),p);}
+        self.save_state(&state).map_err(storage_error)?;
+        Ok(count)
+    }
+
+    pub fn search(&self,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->io::Result<Vec<SkillMatch>>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        let state=self.state()?;
+        let skills=self.list_unlocked()?;
+        let key=RouterIndex::key(&skills,&state)?;
+        let mut router=self.router.lock().expect("skill router lock");
+        if router.as_ref().is_none_or(|index|index.key!=key){
+            *router=Some(RouterIndex::build(key,&skills,&state));
+        }
+        Ok(router.as_ref().expect("skill router index").search(query,allowed,limit.min(10)))
     }
 
     /// One dispatch-time catalog, independent of the inference provider.
@@ -738,6 +919,9 @@ fn manifest(directory: &Path) -> io::Result<Skill> {
     skill.builtin = is_builtin(&skill.name);
     skill.package_files = None;
     skill.package_bytes = None;
+    skill.profile_status=None;
+    skill.revision=ring::digest::digest(&ring::digest::SHA256,text.as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect();
+    skill.search_text=text[..text.floor_char_boundary(text.len().min(32*1024))].to_owned();
     Ok(skill)
 }
 
@@ -988,6 +1172,35 @@ mod tests {
     }
 
     #[test]
+    fn bilingual_profiles_are_revision_bound_and_disabled_skills_are_not_ranked(){
+        let temp=tempfile::tempdir().unwrap();
+        let store=Store::new(temp.path().join("skills"));
+        store.install_defaults().unwrap();
+        let name="ast-index";
+        store.set_enabled(name,false).unwrap();
+        let pending=store.pending_profiles(20).unwrap().into_iter().find(|p|p.name==name).unwrap();
+        let profile=SearchProfile{name:name.into(),revision:pending.revision,description_ru:"Поиск синтаксического дерева".into(),description_en:"Syntax tree search".into(),keywords_ru:vec!["синтаксическое дерево".into()],keywords_en:vec!["syntax tree".into()]};
+        let mut incomplete=profile.clone();incomplete.keywords_ru.clear();
+        assert!(store.save_profiles(vec![incomplete]).is_err());
+        assert_eq!(store.save_profiles(vec![profile.clone()]).unwrap(),1);
+        assert!(store.save_profiles(vec![profile.clone()]).is_err());
+        assert!(store.pending_profiles(20).unwrap().iter().all(|p|p.name!=name));
+        assert!(store.search("синтаксическое дерево",None,5).unwrap().iter().all(|p|p.name!=name));
+        store.set_enabled(name,true).unwrap();
+        assert_eq!(store.search("синтаксическое дерево",None,5).unwrap()[0].name,name);
+        let file=store.directory.join(name).join(MANIFEST);
+        let original=fs::read_to_string(&file).unwrap();
+        fs::write(file,format!("{original}\nupdated")).unwrap();
+        assert_eq!(store.pending_profiles(20).unwrap().into_iter().find(|p|p.name==name).unwrap().status,"stale");
+        assert!(store.search("синтаксическое дерево",None,5).unwrap().iter().all(|p|p.name!=name));
+        assert!(store.save_profiles(vec![profile.clone()]).is_err());
+        let next=store.pending_profiles(20).unwrap().into_iter().find(|p|p.name==name).unwrap();
+        let updated=SearchProfile{revision:next.revision,..profile};
+        assert_eq!(store.save_profiles(vec![updated]).unwrap(),1);
+        assert_eq!(store.search("синтаксическое дерево",None,5).unwrap()[0].name,name);
+    }
+
+    #[test]
     fn group_toggle_sets_all_members_and_preserves_independent_switches(){
         let temp=tempfile::tempdir().unwrap();
         let directory=temp.path().join("skills");
@@ -1008,6 +1221,9 @@ mod tests {
         reopened.change_group(GroupAction::Create{name:"Other".into(),members:vec![first.into()]}).unwrap();
         assert!(!reopened.groups().unwrap()["Dev"].contains(first));
         reopened.change_group(GroupAction::Rename{name:"Other".into(),new_name:"Tools".into()}).unwrap();
+        reopened.change_group(GroupAction::Edit{name:"Tools".into(),new_name:"Tools".into(),members:vec![second.into()]}).unwrap();
+        assert!(reopened.groups().unwrap()["Tools"].contains(second));
+        assert!(!reopened.groups().unwrap()["Tools"].contains(first));
         reopened.change_group(GroupAction::Delete{name:"Tools".into()}).unwrap();
         assert!(reopened.enabled(first).unwrap());
         assert!(!reopened.enabled(second).unwrap());
