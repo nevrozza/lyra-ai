@@ -41,9 +41,10 @@ pub(super) struct OutputSpec{
     pub(super) media_type:String,
     pub(super) node:Option<String>,
     pub(super) history_key:String,
+    pub(super) registered:Option<(String,String)>,
 }
 impl OutputSpec{
-    pub(super) fn legacy_png()->Self{Self{media_type:"image/png".into(),node:None,history_key:"images".into()}}
+    pub(super) fn legacy_png()->Self{Self{media_type:"image/png".into(),node:None,history_key:"images".into(),registered:None}}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,14 +78,14 @@ impl Workflow {
         };
         if let Some(output)=&self.output{
             if !output.valid()||self.graph.get(&output.node).is_none(){return Err("Invalid output binding or missing graph node".into());}
-            return Ok(OutputSpec{media_type:kind.clone(),node:Some(output.node.clone()),history_key:output.history_key.clone()});
+            return Ok(OutputSpec{media_type:kind.clone(),node:Some(output.node.clone()),history_key:output.history_key.clone(),registered:None});
         }
         // Compatibility only: preserve old on-disk definitions and revisions.
         let (saver,key)=if kind=="image/png"{("SaveImage","images")}else{("SaveGLB","3d")};
         if !self.graph.as_object().is_some_and(|nodes|nodes.values().any(|node|node["class_type"]==saver)){
             return Err("Legacy workflow requires its standard save node; declare an explicit output binding instead".into());
         }
-        Ok(OutputSpec{media_type:kind.clone(),node:None,history_key:key.into()})
+        Ok(OutputSpec{media_type:kind.clone(),node:None,history_key:key.into(),registered:None})
     }
     fn needs_owner_review(&self)->bool{self.output.is_some()||self.bindings.values().any(|b|b.owner_reviewed)}
     fn validate(&self) -> Result<(), String> {
@@ -344,7 +345,14 @@ impl Store {
 
     pub(super) fn output_spec(&self,id:&str,revision:&str)->Result<OutputSpec,String>{
         let registry=self.load()?;
-        registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?.output_spec()
+        let mut output=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?.output_spec()?;
+        output.registered=Some((id.into(),revision.into()));
+        Ok(output)
+    }
+    pub(super) fn check_live_registration(&self,id:&str,revision:&str,inventory:&Value)->Result<(),String>{
+        let registry=self.load()?;
+        let workflow=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?;
+        workflow.check_inventory(inventory)
     }
     pub(super) fn prepare(&self, id: &str, revision: &str, values: &Map<String, Value>) -> Result<Value, String> {
         let registry = self.load()?;
@@ -510,6 +518,9 @@ mod tests {
         let catalog=store.catalog().unwrap();let op=&catalog.tabs[0].operations[0];
         let output=store.output_spec(&op.id,&op.revision).unwrap();
         assert_eq!(output.node.as_deref(),Some("7"));assert_eq!(output.history_key,"generated_meshes");
+        assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_ok());
+        inv["CustomSave"]["output_node"]=json!(false);
+        assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_err());
         let graph=store.prepare(&op.id,&op.revision,json!({"prompt":"tree"}).as_object().unwrap()).unwrap();
         assert_eq!(graph["2"]["inputs"]["text"],"tree");
         assert_eq!(graph["7"]["inputs"]["filename_prefix"],"Lyra");
