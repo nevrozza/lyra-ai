@@ -45,6 +45,36 @@ It is a test fixture, **not** an advertisement of installed capabilities.
   The same shared job manager is used by chat UI and MCP. A widget is not an
   execution grant.
 
+## Native Lyra pipelines
+
+A ComfyUI graph executes one provider operation. A Lyra pipeline orchestrates
+operations from different sources, including external APIs, and human decisions.
+The Client owns the pipeline state, chat/project identity, staged artifacts,
+and approved source bindings. Compute retains physical resource admission;
+the user never has to switch the active chat model to change generators.
+
+The versioned JSON plan in `lyra-protocol::generation_pipeline` supports
+topologically ordered steps, explicit dependencies, artifact bindings, generation
+operations pinned to source/operation/revision, human selection and review.
+Independent ready steps may run concurrently subject to resource admission.
+The in-memory transition engine rejects premature execution, invalid selection,
+stale completions and retry while an affected job is running. It does not
+dispatch jobs, authorize user actions, persist state or transfer files yet.
+The fixture is illustrative: requesting five concepts in prose is not a
+guaranteed batch size. A real operation must declare and implement batch count.
+Likewise multi-view inputs require a catalog that supports them; validation
+must reject incompatible inputs rather than silently discard images.
+
+The next runner layer must persist run IDs, attempt snapshots and job references,
+associate callbacks with run/attempt/source, stage verified artifacts centrally,
+upload them only to the authorized destination, and resume without re-submitting
+unknown jobs. Explicit review feedback blocks descendants; keep prior results
+and feedback in history and create a validated plan revision for changed
+parameters before re-running the affected branch. Review and selection are
+structured chat actions, not executable model text. Manual prompts and
+orchestrator proposals use the same validated plan. A separate node editor is
+optional; JSON definitions can be imported and reused without a graphical editor.
+
 ## Project context
 
 Reuse the existing project registry and authorized roots. Do not invent a
@@ -64,6 +94,7 @@ Generated artifacts are staged until an authorized project write is requested.
 3. Shared LLM/generation resource admission, cancellation, progress and artifact handling.
 4. Authenticated catalog and job RPC; equivalent owner-configured external API adapter.
 5. Generic inline chat widget and source selector; persistent job cards and preview by result type.
+   Add a native pipeline runner and human gate cards over the shared job API.
 6. MCP tools using the same operations, validation, permissions and queue.
 7. Project folder roles with import/export and owner UI.
 8. Add image, mesh, rigging and animation workflows only after end-to-end testing.
