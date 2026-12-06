@@ -184,3 +184,5 @@ Reference uploads negotiate Compute capabilities; updated peers transfer files i
 Compute stages input files on disk and advertises owner-configured reference limits. Respect the negotiated values and workflow field constraints. Current protocol ceilings remain 64 files / 32 MiB per file / 64 MiB total; no caller-provided temporary paths.
 
 Client streams generation inputs from verified private artifact handles and receives outputs into quota-accounted pending files before verified publication. A receipt is not complete until all results are published; never use arbitrary file paths or automatically replay an uncertain generation.
+
+Compute streams generated output bodies into private temporary file handles and serves authenticated artifact chunks from disk. The Client must persist verified receipts before release. Do not assume Lyra deletes ComfyUI's own output files. Existing byte budgets remain unchanged.
