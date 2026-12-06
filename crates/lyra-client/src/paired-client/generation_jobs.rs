@@ -1978,6 +1978,14 @@ mod pipeline_tests{
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
     }
     #[test]
+    fn mixed_manifest_accepts_distinct_formats_and_rejects_conflicting_digest(){
+        let mut v=json!({"artifacts":[{"artifact":0,"filename":"out.png","media_type":"image/png","byte_size":12,"sha256":"a".repeat(64)},
+            {"artifact":1,"filename":"walk.motion","media_type":"application/x-motion","byte_size":12,"sha256":"b".repeat(64)}]});
+        assert_eq!(manifest(&v).unwrap().len(),2);
+        v["artifacts"][1]["sha256"]=json!("a".repeat(64));
+        assert!(manifest(&v).is_err());
+    }
+    #[test]
     fn arbitrary_file_reference_and_export_use_declared_format(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();plan.steps.truncate(2);
