@@ -196,3 +196,37 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
     }
     Ok(request)
 }
+
+
+#[cfg(test)]
+mod environment_tests{
+    use super::*;
+    #[test]
+    fn host_environment_and_private_deny_are_translated_without_inheritance(){
+        let t=tempfile::tempdir().unwrap();
+        let data=t.path().join("private");
+        let scratch=data.join("scratch");
+        let project=t.path().join("project");
+        let tools=t.path().join("tools");
+        for p in [&scratch,&project,&tools]{std::fs::create_dir_all(p).unwrap();}
+        let mut spec=LaunchSpec{
+            roots:vec![project.clone()],scratch:scratch.clone(),script:"exit 0".into(),
+            writable:true,timeout_ms:2000,internet:false,
+            environment:vec![("PATH".into(),path_string(&tools).unwrap()),("HOME".into(),path_string(t.path()).unwrap()),
+                ("LYRA_CLIENT_TOKEN".into(),"hidden".into()),("TEMP".into(),"bad".into())],
+            read_roots:vec![tools.clone()],private_roots:vec![data.clone()],
+        };
+        let request=launch_request(&spec).unwrap();
+        let fs=request.filesystem.unwrap();
+        assert!(fs.readonly_paths.contains(&path_string(&tools).unwrap()));
+        assert!(fs.readwrite_paths.contains(&path_string(&scratch).unwrap()));
+        assert!(fs.denied_paths.contains(&path_string(&data).unwrap()));
+        let env=request.environment.unwrap();
+        assert!(env.iter().any(|(k,v)|k=="PATH"&&v==&path_string(&tools).unwrap()));
+        assert!(env.iter().any(|(k,v)|k=="TEMP"&&v==&path_string(&scratch).unwrap()));
+        assert!(!env.iter().any(|(k,_)|k=="LYRA_CLIENT_TOKEN"));
+        assert_eq!(request.inherit_default_environment,Some(false));
+        spec.read_roots.push(data);
+        assert!(launch_request(&spec).is_err());
+    }
+}
