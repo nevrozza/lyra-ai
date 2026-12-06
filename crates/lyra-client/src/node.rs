@@ -13,6 +13,28 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+// Canonical Windows paths are used internally for identity checks. Present
+// ordinary DOS paths to the shell/model, not Rust's extended-length prefix.
+fn terminal_display_path(path:&Path)->String{
+    let value=path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc)=value.strip_prefix(r"\\?\UNC\"){return format!(r"\\{unc}")}
+        if let Some(dos)=value.strip_prefix(r"\\?\"){
+            if dos.as_bytes().get(1)==Some(&b':'){return dos.to_owned()}
+        }
+    }
+    value.into_owned()
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn terminal_display_uses_normal_windows_paths(){
+    assert_eq!(terminal_display_path(Path::new(r"\\?\C:\projects\game")),r"C:\projects\game");
+    assert_eq!(terminal_display_path(Path::new(r"\\?\UNC\host\share\game")),r"\\host\share\game");
+    assert_eq!(terminal_display_path(Path::new(r"C:\projects\game")),r"C:\projects\game");
+}
+
 fn relative_path(request: &Value) -> io::Result<&Path> {
     let path = request["path"].as_str().ok_or_else(|| invalid("Expected a relative path"))?;
     let path = Path::new(path);
@@ -66,7 +88,7 @@ impl<'a> Workspace<'a> {
     pub(super) fn multi_root(&self)->bool{!self.additional_roots.is_empty()}
     pub(super) fn root_options(&self)->Value{
         let describe=|id:&str,path:&Path|{
-            let terminal=path.to_string_lossy().into_owned();
+            let terminal=terminal_display_path(path);
             json!({"id":id,"name":path.file_name().unwrap_or_default().to_string_lossy(),"terminal_path":terminal})
         };
         let mut roots=vec![describe("primary",self.root)];
@@ -131,7 +153,7 @@ impl<'a> Workspace<'a> {
         let backend = self.native_backend.ok_or_else(|| invalid("Native terminal unavailable"))?;
         let name = request["tool"].as_str().unwrap_or_default();
         if name == "terminal_exec" {
-            if self.terminal_active()? { return Err(invalid("A terminal command is already running; collect or stop it first")); }
+            if self.terminal_active()? { return Err(invalid("WORKSPACE_BUSY: a terminal command is already running; collect or stop it first")); }
             let command = request["command"].as_str().ok_or_else(|| invalid("Expected command"))?;
             let stdin = request["stdin"].as_bool().unwrap_or(false);
             let timeout_secs = request["timeout_secs"].as_u64().unwrap_or(super::workspace_policy::TERMINAL_DEFAULT_SECS);
