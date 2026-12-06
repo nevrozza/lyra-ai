@@ -1179,6 +1179,133 @@ mod tests {
         }
     }
 
+    // Real native Runtime -> Job Object -> runner -> PSEC -> PowerShell.
+    // The test is deliberately ignored in the portable suite and must fail
+    // (not silently skip) if invoked without a supported, opted-in backend.
+    #[tokio::test]
+    #[ignore = "requires bundled MXC runner and a supported native Windows host"]
+    async fn native_windows_terminal_runtime() {
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle,HANDLE,WAIT_OBJECT_0,WAIT_TIMEOUT},
+            System::Threading::{OpenProcess,TerminateProcess,WaitForSingleObject},
+        };
+        struct Witness(HANDLE);
+        impl Drop for Witness {
+            fn drop(&mut self){
+                // Only a handle to the exact disposable child created below.
+                unsafe{
+                    if WaitForSingleObject(self.0,0)==WAIT_TIMEOUT{
+                        TerminateProcess(self.0,1);
+                        WaitForSingleObject(self.0,5000);
+                    }
+                    CloseHandle(self.0);
+                }
+            }
+        }
+        async fn settled(runtime:&Runtime,id:u64)->Snapshot{
+            tokio::time::timeout(Duration::from_secs(30),async{
+                loop{
+                    let snapshot=runtime.poll(id).unwrap();
+                    if snapshot.status!=Status::Running{return snapshot}
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("Native command did not settle")
+        }
+        async fn ready(runtime:&Runtime,id:u64,path:&Path)->u32{
+            tokio::time::timeout(Duration::from_secs(20),async{
+                loop{
+                    if let Ok(raw)=fs::read_to_string(path){
+                        if let Ok(pid)=raw.trim().parse::<u32>(){if pid!=0{return pid}}
+                    }
+                    let snapshot=runtime.poll(id).unwrap();
+                    if snapshot.status!=Status::Running{
+                        let out=runtime.read(id,Stream::Stdout,0,8192).await.unwrap();
+                        let err=runtime.read(id,Stream::Stderr,0,8192).await.unwrap();
+                        panic!("Child not started: {snapshot:?}; {out:?}; {err:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("No native child witness")
+        }
+        assert_eq!(sandbox::backend().expect("Native PSEC is required"),"mxc-psec-experimental");
+        let fixture=tempfile::tempdir().unwrap();
+        let data=fixture.path().join("private");
+        let first=fixture.path().join("first");
+        let second=fixture.path().join("second");
+        for p in [&data,&first,&second]{fs::create_dir(p).unwrap();}
+        let first=first.canonicalize().unwrap();
+        let second=second.canonicalize().unwrap();
+        let data=data.canonicalize().unwrap();
+        let private=data.join("sentinel");
+        fs::write(&private,b"private").unwrap();
+        fs::write(first.join("original"),b"host").unwrap();
+        let quote=|p:&Path|{
+            let raw=p.to_string_lossy();
+            format!("'{}'",raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\'',"''"))
+        };
+        let mut a=Runtime::new(&data,&first).unwrap();
+        let mut b=Runtime::new(&data,&second).unwrap();
+        let pa=sandbox::Policy::project(&first).unwrap();
+        let pb=sandbox::Policy::project(&second).unwrap();
+
+        // Start a finite descendant. Host opens its exact process handle
+        // before cancellation; PID reuse cannot satisfy the wait assertion.
+        let child_script=r#"
+$ErrorActionPreference='Stop'
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'child.ready'),[string]$PID)
+Start-Sleep -Seconds 90
+"#;
+        let encoded=STANDARD.encode(child_script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let script=format!(r#"
+$ErrorActionPreference='Stop'
+if ([IO.File]::ReadAllText((Join-Path (Get-Location).Path 'original')) -ne 'host') {{ throw 'original missing' }}
+try {{ [void][IO.File]::ReadAllText({private}); throw 'private data readable' }}
+catch {{ if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) {{ throw }} }}
+[Console]::WriteLine('ready-for-input')
+[Console]::Error.WriteLine('stderr-ready')
+$line=[Console]::ReadLine()
+if ($line -ne 'model-input') {{ throw 'stdin corrupted' }}
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'original'),$line)
+$p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}' -PassThru -NoNewWindow
+$p.WaitForExit()
+"#,private=quote(&private));
+        let id=a.start_native(&script,&pa,Duration::from_secs(60),true).unwrap().id;
+        tokio::time::timeout(Duration::from_secs(20),async{
+            loop{
+                let out=a.read(id,Stream::Stdout,0,8192).await.unwrap();
+                let err=a.read(id,Stream::Stderr,0,8192).await.unwrap();
+                if out.text.contains("ready-for-input")&&err.text.contains("stderr-ready"){break}
+                assert_eq!(a.poll(id).unwrap().status,Status::Running,"{out:?}; {err:?}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("Live stdout/stderr did not arrive");
+        a.stdin(id,Some(b"model-input\n".to_vec())).unwrap();
+        a.stdin(id,None).unwrap();
+        let pid=ready(&a,id,&first.join("child.ready")).await;
+        // SYNCHRONIZE | PROCESS_TERMINATE; the latter is only for test
+        // fixture cleanup if the actual runtime fails to stop the child.
+        let handle=unsafe{OpenProcess(0x0010_0001,0,pid)};
+        assert!(!handle.is_null(),"Cannot open descendant: {}",io::Error::last_os_error());
+        let witness=Witness(handle);
+        assert_eq!(unsafe{WaitForSingleObject(witness.0,0)},WAIT_TIMEOUT);
+        let id2=b.start_native("$ErrorActionPreference='Stop'; [IO.File]::WriteAllText((Join-Path (Get-Location).Path 'parallel'),'second'); [Console]::WriteLine('parallel-ok')",&pb,Duration::from_secs(30),false).unwrap().id;
+        assert!(b.stdin(id2,Some(b"forbidden".to_vec())).is_err());
+        let s=settled(&b,id2).await;
+        let out=b.read(id2,Stream::Stdout,0,8192).await.unwrap();
+        let err=b.read(id2,Stream::Stderr,0,8192).await.unwrap();
+        assert_eq!(s.exit_code,Some(0),"{s:?}; {out:?}; {err:?}");
+        assert!(out.text.contains("parallel-ok"));
+        assert_eq!(a.poll(id).unwrap().status,Status::Running);
+        assert_eq!(fs::read(first.join("original")).unwrap(),b"model-input");
+        assert_eq!(fs::read(second.join("parallel")).unwrap(),b"second");
+        a.stop(id).unwrap();
+        assert_eq!(settled(&a,id).await.status,Status::Stopped);
+        assert_eq!(unsafe{WaitForSingleObject(witness.0,5000)},WAIT_OBJECT_0,"Descendant survived terminal stop");
+        assert_eq!(fs::read(&private).unwrap(),b"private");
+        println!("NATIVE_WINDOWS_TERMINAL_PASSED: live streams, stdin, direct project writes, private data denial, parallel sessions, descendant stop");
+    }
+
     #[tokio::test]
     async fn unsupported_windows_native_sandbox_never_launches() {
         let data=tempfile::tempdir().unwrap();
