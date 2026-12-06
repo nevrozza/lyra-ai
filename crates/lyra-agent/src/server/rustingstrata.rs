@@ -20,7 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{App, context_policy::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry}};
+use super::{App, context_policy::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry, strata_stem_matches}};
 use crate::{benchmark, context, ollama::ModelAction, telemetry};
 
 const LINK_PREFIX: &str = "lyra-ollama--";
@@ -89,7 +89,7 @@ struct LocalGguf {
 fn local_gguf(model: &str, directory: &Path, models: &[Model]) -> Result<LocalGguf, String> {
     let target = ModelRef::parse(model)?;
     if target.provider != Provider::RustingStrata { return Err("Wrong provider for local GGUF".into()); }
-    let mut candidates = models.iter().filter(|entry| entry.name == target.id);
+    let mut candidates = models.iter().filter(|entry| strata_stem_matches(&entry.name, target.id));
     let entry = candidates.next().ok_or("Unique local GGUF identity unavailable")?;
     if candidates.next().is_some() { return Err("Unique local GGUF identity unavailable".into()); }
     let path = fs::canonicalize(directory.join(&entry.file)).map_err(|error| error.to_string())?;
@@ -432,7 +432,7 @@ impl Models {
             let file = local_gguf(model, &directory, &models)?;
             let digest = file.path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("sha256-"))
                 .filter(|value| is_digest(value)).map(str::to_owned);
-            Ok((digest, file.bytes))
+            Ok((digest, thinking_gguf_bytes(&directory, &file)?))
         };
         match lookup() {
             Ok((digest, bytes)) => serde_json::json!({"blob_sha256":digest,"bytes":bytes,"digest_source":"ollama_blob_filename_if_linked"}),
@@ -1192,8 +1192,15 @@ mod residency_tests {
         fs::create_dir_all(first.parent().unwrap()).unwrap();
         fs::write(&first, b"GGUFfirst").unwrap();
         fs::write(&second, b"GGUFsecond").unwrap();
-        let file = LocalGguf { relative, path: fs::canonicalize(&first).unwrap(), bytes: 9 };
-        let model = "rustingstrata::Qwen4-00001-of-00002";
+        let files = ModelFiles { directory: directory.to_owned(), sources: BTreeMap::new() };
+        let mut models = Vec::new();
+        files.read_models(directory, 0, &mut models).unwrap();
+        let model = "rustingstrata::Qwen4";
+        let file = local_gguf(model, directory, &models).unwrap();
+        assert_eq!(file.relative, relative);
+        assert_eq!(file.path, fs::canonicalize(&first).unwrap());
+        assert_eq!(local_gguf("rustingstrata::Qwen4-00001-of-00002", directory, &models).unwrap().path, file.path);
+        assert!(local_gguf("rustingstrata::Qwen", directory, &models).is_err());
         let inventory = serde_json::json!({"models":[{"id":"qwen/Qwen4-00001-of-00002.gguf","bytes":19}]});
         let bytes = thinking_gguf_bytes(directory, &file).unwrap();
         assert_eq!(bytes, 19);
@@ -1204,6 +1211,10 @@ mod residency_tests {
         assert!(verify_gguf_bytes(&other, model, directory, &file, bytes).is_err());
         fs::remove_file(second).unwrap();
         assert!(thinking_gguf_bytes(directory, &file).is_err());
+        fs::write(directory.join("Qwen4.gguf"), b"GGUFduplicate").unwrap();
+        let mut models = Vec::new();
+        files.read_models(directory, 0, &mut models).unwrap();
+        assert!(local_gguf(model, directory, &models).is_err());
     }
 
     #[test]

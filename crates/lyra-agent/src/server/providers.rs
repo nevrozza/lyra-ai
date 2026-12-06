@@ -98,6 +98,18 @@ pub(super) fn resolve_model(installed: &[String], name: &str) -> Result<String, 
         .cloned().ok_or_else(|| format!("Model is not installed: {name}"))
 }
 
+// RS may advertise the logical name of a split GGUF in /v1/models,
+// while /api/models identifies the first shard. Only recognize the standard
+// five-digit first-shard suffix; never select a later shard or a prefix match.
+pub(super) fn strata_stem_matches(stem: &str, model: &str) -> bool {
+    if stem == model { return true; }
+    let Some((prefix, count)) = stem.rsplit_once("-of-") else { return false; };
+    let Some(base) = prefix.strip_suffix("-00001") else { return false; };
+    !base.is_empty() && base == model
+        && count.len() == 5 && count.bytes().all(|b| b.is_ascii_digit())
+        && count.parse::<u32>().is_ok_and(|count| count >= 2)
+}
+
 // /v1/models uses a file stem, whereas the admin inventory uses
 // relative filenames (including .gguf), cache paths or absolute paths.
 // Resolve exactly one entry; never rely on upstream's first-match fallback.
@@ -107,7 +119,7 @@ pub(super) fn strata_inventory_entry<'a>(inventory: &'a Value, model: &str) -> R
         let Some(id) = entry["id"].as_str() else { return false; };
         if id == model { return true; } // legacy admin API
         let filename = id.rsplit(['/', '\\']).next().unwrap_or(id);
-        filename.strip_suffix(".gguf").is_some_and(|stem| stem == model)
+        filename.strip_suffix(".gguf").is_some_and(|stem| strata_stem_matches(stem, model))
     });
     let entry = matches.next().ok_or_else(|| format!(
         "RustingStrata model '{model}' is absent from the admin inventory ({} entries)", entries.len()))?;
@@ -660,6 +672,37 @@ mod tests {
         assert!(strata_inventory_entry(&duplicate, "qwen").is_err());
         let mixed = json!({"models":[{"id":"qwen"},{"id":"other/qwen.gguf"}]});
         assert!(strata_inventory_entry(&mixed, "qwen").is_err());
+    }
+
+    #[test]
+    fn strata_admin_inventory_resolves_split_gguf_logical_alias() {
+        let inventory = json!({"models":[
+            {"id":r"nested\example-IQ3-00002-of-00002.gguf"},
+            {"id":"nested/example-IQ3-00001-of-00002.gguf","loaded":true},
+            {"id":"nested/example-IQ2-00001-of-00002.gguf"}
+        ]});
+        let entry = strata_inventory_entry(&inventory, "example-IQ3").unwrap();
+        assert_eq!(entry["id"], "nested/example-IQ3-00001-of-00002.gguf");
+        assert_eq!(entry["loaded"], true);
+        assert!(strata_inventory_entry(&inventory, "example-IQ3-00001-of-00002").is_ok());
+        assert!(strata_inventory_entry(&inventory, "example").is_err());
+        let windows = json!({"models":[{"id":r"D:\models\example-00001-of-00003.gguf"}]});
+        assert!(strata_inventory_entry(&windows, "example").is_ok());
+        for id in ["example-00002-of-00002.gguf", "example-00001-of-00001.gguf",
+            "example-00001-of-00000.gguf", "example-00001-of-2.gguf",
+            "example-00001-of-0000x.gguf", "example-00001-of-00002-extra.gguf"] {
+            assert!(strata_inventory_entry(&json!({"models":[{"id":id}]}), "example").is_err(), "{id}");
+        }
+        let duplicates = json!({"models":[
+            {"id":"one/example-00001-of-00002.gguf"},
+            {"id":"two/example-00001-of-00003.gguf"}
+        ]});
+        assert!(strata_inventory_entry(&duplicates, "example").is_err());
+        let mixed = json!({"models":[
+            {"id":"example.gguf"},
+            {"id":"nested/example-00001-of-00002.gguf"}
+        ]});
+        assert!(strata_inventory_entry(&mixed, "example").is_err());
     }
 
     #[test]
