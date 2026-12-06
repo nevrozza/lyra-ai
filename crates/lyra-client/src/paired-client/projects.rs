@@ -71,7 +71,7 @@ fn folder_guard<'a>(entry:&'a Approved,id:&str)->Option<&'a remote_fs::Root>{
 fn folder_available(f:&FolderReference,approved:Option<&Approved>)->bool{
     approved.and_then(|a|folder_guard(a,f.root_id.as_deref()?)).is_some_and(|guard|{
         guard.check().is_ok()&&guard.identity().ok().as_ref()==f.root_identity.as_ref()
-            &&(f.path.is_empty()||guard.resolve(Path::new(&f.path),true).is_ok())
+            &&(f.path.is_empty()||guard.resolve(Path::new(&f.path),true).is_ok_and(|p|p.is_dir()))
     })
 }
 fn folder_view(f:&FolderReference,approved:Option<&Approved>)->Value{
@@ -828,7 +828,7 @@ impl Live {
             if let Some(root_id)=&f.root_id{
                 let guard=folder_guard(pinned,root_id).ok_or_else(||invalid("Select a current approved root"))?;
                 guard.check()?;
-                if !f.path.is_empty(){guard.resolve(Path::new(&f.path),true)?;}
+                if !f.path.is_empty()&&!guard.resolve(Path::new(&f.path),true)?.is_dir(){return Err(invalid("Named folder must already exist"));}
                 f.root_identity=Some(guard.identity()?);
             }
         }
@@ -1137,7 +1137,7 @@ impl Live {
                 let mut reference=FolderReference{name:folder.name,purpose:folder.purpose,path:folder.path,root_id:None,root_identity:None};
                 if let Some(id)=root_id{
                     if let Some(guard)=folder_guard(&pinned,&id){
-                        if reference.path.is_empty()||guard.resolve(Path::new(&reference.path),true).is_ok(){
+                        if reference.path.is_empty()||guard.resolve(Path::new(&reference.path),true).is_ok_and(|p|p.is_dir()){
                             reference.root_id=Some(id);reference.root_identity=Some(guard.identity()?);
                         }
                     }
@@ -1253,7 +1253,11 @@ mod hub_policy_tests {
         fs::create_dir(&primary).unwrap();
         fs::create_dir(&extra).unwrap();
         let live=Live::open(data).unwrap();
-        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],named_folders:vec![],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed,preferences:None};
+        fs::create_dir(extra.join("refs")).unwrap();
+        let source=PortableProject{id:"a".repeat(32),name:"Game".into(),root:"C:/old/game".into(),additional_roots:vec!["C:/old/assets".into()],named_folders:vec![
+            PortableFolder{name:"References".into(),purpose:"Art style".into(),path:"refs".into(),root_index:Some(1)},
+            PortableFolder{name:"Missing".into(),purpose:"Audio".into(),path:"missing".into(),root_index:Some(0)}
+        ],archived:false,parallel_allowed:false,orchestration_strategy:OrchestrationStrategy::Speed,preferences:None};
         let result=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![primary.clone(),extra.clone()],root_indices:None,keep_preferences:true}]).unwrap();
         assert_eq!(result.len(),1);
         assert_ne!(result[0],source.id);
@@ -1263,12 +1267,20 @@ mod hub_policy_tests {
         let e=&local.registry.entries[0];
         assert_eq!(e.root,primary.canonicalize().unwrap());
         assert_eq!(e.additional_roots[0].root,extra.canonicalize().unwrap());
+        assert_eq!(e.named_folders[0].root_id.as_deref(),Some(e.additional_roots[0].id.as_str()));
+        assert!(e.named_folders[1].root_id.is_none());
+        assert!(validate_folder_text("Escape","Test","../outside").is_err());
+        assert!(validate_folder_text("Escape","Test","C:/outside").is_err());
         assert!(!e.mutation_allowed()&&!e.native_checks&&!e.terminal_root_approved);
         assert!(e.worker_nodes.is_empty()&&e.api_grants.is_empty()&&!e.parallel_allowed);
         assert_eq!(e.orchestration_strategy,OrchestrationStrategy::Speed);
         drop(local);
         assert!(live.import_portable(vec![ProjectImport{project:source,roots:vec![primary],root_indices:None,keep_preferences:true}]).is_err());
-        assert_eq!(live.export_portable(&result).unwrap().len(),1);
+        let exported=live.export_portable(&result).unwrap();
+        assert_eq!(exported.len(),1);
+        assert_eq!(exported[0].named_folders[0].root_index,Some(1));
+        assert_eq!(exported[0].named_folders[1].root_index,None);
+        assert_eq!(live.named_folder_context(&result[0]).as_array().unwrap().len(),1);
         assert!(live.export_portable(&[]).unwrap().is_empty());
     }
     #[test]
