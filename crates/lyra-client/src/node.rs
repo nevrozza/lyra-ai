@@ -163,7 +163,7 @@ impl<'a> Workspace<'a> {
             }
             let internet=self.terminal_network_available();
             let workspace_writable=self.terminal_writable();
-            let pending = super::node_approval::begin_terminal(self.root,&self.extra_paths(), command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,false,None,internet,None,self.permissions.terminal,&self.terminal_scope, || self.check())?;
+            let pending = super::node_approval::begin_terminal(self.root,&self.extra_paths(), command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,internet,self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
             if self.terminal.is_none() {
                 self.terminal=Some(Terminal::new(self.root.to_path_buf(),self.root_guard.duplicate(self.root)?,self.extra_guards()?,
@@ -197,7 +197,7 @@ impl<'a> Workspace<'a> {
         let backend = self.native_backend.ok_or_else(|| invalid("Sandbox unavailable"))?;
         let policy = super::sandbox::Policy::default().with_additional_projects(self.root,self.extra_policy()?)?;
         let pending = super::node_approval::begin_terminal(self.root,&self.extra_paths(), script, backend,
-            self.mode == Some(true), false,300,false,false,None,false,None,self.permissions.terminal,&self.terminal_scope, || {
+            self.mode == Some(true), false,300,false,false,self.permissions.terminal,&self.terminal_scope, || {
                 check_compute(self.compute)?;
                 self.admission.check()?;
                 self.root_guard.check()?;
