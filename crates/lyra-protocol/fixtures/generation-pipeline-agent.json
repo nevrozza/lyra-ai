@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "id": "character-agent",
+  "revision": "1",
+  "label": "Character with agent review and project integration (illustrative)",
+  "steps": [
+    {
+      "id": "concepts",
+      "label": "Generate concepts",
+      "action": {
+        "kind": "generate",
+        "source": "images",
+        "operation": "illustration.generate",
+        "revision": "1",
+        "inputs": {
+          "prompt": {
+            "kind": "literal",
+            "value": "Five character concepts"
+          }
+        }
+      }
+    },
+    {
+      "id": "choose",
+      "label": "Choose concept",
+      "action": {
+        "kind": "select",
+        "from": "concepts",
+        "min": 1,
+        "max": 1
+      }
+    },
+    {
+      "id": "views",
+      "label": "Generate turnaround",
+      "action": {
+        "kind": "generate",
+        "source": "images",
+        "operation": "illustration.generate",
+        "revision": "1",
+        "inputs": {
+          "prompt": {
+            "kind": "literal",
+            "value": "Consistent front, side and back views"
+          },
+          "references": {
+            "kind": "artifacts",
+            "from": "choose"
+          }
+        }
+      }
+    },
+    {
+      "id": "review",
+      "label": "Review views",
+      "action": {
+        "kind": "review",
+        "from": "views"
+      }
+    },
+    {
+      "id": "inspect",
+      "label": "AI quality check",
+      "action": {
+        "kind": "agent",
+        "target": "worker",
+        "access": "inspect",
+        "instruction": "Check the approved reference images for visual consistency. Return a negative verdict if corrections are required.",
+        "from": [
+          "review"
+        ],
+        "output": "pass_through"
+      }
+    },
+    {
+      "id": "mesh",
+      "label": "Create mesh",
+      "action": {
+        "kind": "generate",
+        "source": "geometry",
+        "operation": "mesh.create",
+        "revision": "1",
+        "inputs": {
+          "reference": {
+            "kind": "artifacts",
+            "from": "inspect"
+          }
+        }
+      }
+    },
+    {
+      "id": "integrate",
+      "label": "Integrate into project",
+      "action": {
+        "kind": "agent",
+        "target": "orchestrator",
+        "access": "work",
+        "instruction": "Use the project's named folder references and permitted tools to import the approved mesh into the game. Report the files and scene changes.",
+        "from": [
+          "mesh"
+        ],
+        "output": "completion"
+      }
+    }
+  ]
+}

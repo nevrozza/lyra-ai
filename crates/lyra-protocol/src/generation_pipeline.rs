@@ -50,6 +50,15 @@ pub enum Action {
         revision: String,
         inputs: BTreeMap<String, Binding>,
     },
+    /// An ordinary Client-owned agent task, not a generator provider call.
+    Agent {
+        target: AgentTarget,
+        access: AgentAccess,
+        instruction: String,
+        #[serde(default)]
+        from: Vec<String>,
+        output: AgentOutput,
+    },
     Select {
         from: String,
         min: usize,
@@ -62,6 +71,33 @@ pub enum Action {
     Edit {
         from: String,
     },
+}
+
+/// Resolve the actual model through existing project routing and grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTarget {
+    Orchestrator,
+    Worker,
+}
+
+/// This is a requested scope ceiling, never a permission grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAccess {
+    Inspect,
+    Work,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentOutput {
+    /// Forward the existing artifacts after successful inspection.
+    PassThrough,
+    /// Return newly staged or explicitly retained artifacts.
+    Artifacts,
+    /// Report completion; no artifact output. Use an after edge for ordering.
+    Completion,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +116,7 @@ impl Step {
                     if let Binding::Artifacts { from } = input { deps.insert(from.as_str()); }
                 }
             }
+            Action::Agent { from, .. } => { deps.extend(from.iter().map(String::as_str)); }
             Action::Select { from, .. } | Action::Review { from } | Action::Edit { from } => { deps.insert(from.as_str()); }
         }
         deps
@@ -115,6 +152,14 @@ impl Plan {
                         return Err("Invalid pipeline operation".into());
                     }
                 }
+                Action::Agent { access, instruction, from, output, .. } => {
+                    if !bounded_text(instruction, 32768) || from.len() > MAX_STEPS
+                        || from.iter().collect::<BTreeSet<_>>().len() != from.len()
+                        || (*output == AgentOutput::PassThrough && from.is_empty())
+                        || (*access == AgentAccess::Inspect && *output == AgentOutput::Artifacts) {
+                        return Err("Invalid pipeline agent task".into());
+                    }
+                }
                 Action::Select { min, max, .. } if *min == 0 || min > max || *max > MAX_ARTIFACTS => {
                     return Err("Invalid pipeline selection bounds".into());
                 }
@@ -138,11 +183,14 @@ pub enum State {
     Succeeded(Vec<Artifact>),
     Failed(String),
     ChangesRequested(String),
+    /// A previously dispatched work agent may have changed the project.
+    ReplayRequired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ready {
     Generate(String),
+    Agent(String),
     Select(String),
     Review(String),
     Edit(String),
@@ -158,6 +206,7 @@ pub enum Editor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultOrigin {
     Generated,
+    AgentCompleted { target: AgentTarget },
     Selected,
     Approved,
     Edited(Editor),
@@ -169,6 +218,7 @@ pub enum ResultOrigin {
 pub struct ResultVersion {
     pub artifacts: Vec<Artifact>,
     pub origin: ResultOrigin,
+    pub summary: Option<String>,
 }
 
 /// A lease on one result and its dependent branch. The runner must stage
@@ -190,12 +240,24 @@ pub struct Dispatch {
     pub attempt: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct AgentDispatch {
+    pub target: AgentTarget,
+    pub access: AgentAccess,
+    pub instruction: String,
+    /// Immutable staged input identities grouped by producing step.
+    pub inputs: BTreeMap<String, Vec<Artifact>>,
+    pub output: AgentOutput,
+    pub attempt: u32,
+}
+
 pub struct Run {
     plan: Plan,
     states: BTreeMap<String, State>,
     next_attempt: u32,
     versions: BTreeMap<String, Vec<ResultVersion>>,
     intervention: Option<Intervention>,
+    dispatched_work: BTreeSet<String>,
 }
 
 fn valid_artifacts(artifacts: &[Artifact]) -> bool {
@@ -208,7 +270,7 @@ impl Run {
     pub fn new(plan: Plan) -> Result<Self, String> {
         plan.validate()?;
         let states = plan.steps.iter().map(|s| (s.id.clone(), State::Pending)).collect();
-        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None })
+        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None, dispatched_work: BTreeSet::new() })
     }
 
     pub fn state(&self, id: &str) -> Option<&State> { self.states.get(id) }
@@ -247,6 +309,7 @@ impl Run {
     pub fn ready(&self) -> Vec<Ready> {
         self.plan.steps.iter().filter(|step| self.is_ready(step)).map(|step| match &step.action {
             Action::Generate { .. } => Ready::Generate(step.id.clone()),
+            Action::Agent { .. } => Ready::Agent(step.id.clone()),
             Action::Select { .. } => Ready::Select(step.id.clone()),
             Action::Review { .. } => Ready::Review(step.id.clone()),
             Action::Edit { .. } => Ready::Edit(step.id.clone()),
@@ -266,7 +329,7 @@ impl Run {
         let step = self.step(id)?;
         if !self.is_ready(step) { return Err("Pipeline step is not ready".into()); }
         let Action::Generate { source: expected, operation, revision, inputs } = &step.action else {
-            return Err("Pipeline step requires human input".into());
+            return Err("Not a pipeline generation step".into());
         };
         if source != expected { return Err("Wrong pipeline source".into()); }
         catalog.validate()?;
@@ -286,7 +349,9 @@ impl Run {
                     if !op.fields.iter().any(|f| f.id == *key && matches!(&f.control, crate::generation::Control::Assets { .. })) {
                         return Err("Artifact binding requires an asset field".into());
                     }
-                    Value::Array(self.artifacts(from)?.iter().map(|a| Value::String(a.0.clone())).collect())
+                    let artifacts = self.artifacts(from)?;
+                    if artifacts.is_empty() { return Err("Pipeline dependency has no artifact output".into()); }
+                    Value::Array(artifacts.iter().map(|a| Value::String(a.0.clone())).collect())
                 }
             };
             values.insert(key.clone(), value);
@@ -301,15 +366,90 @@ impl Run {
 
     pub fn complete(&mut self, id: &str, attempt: u32, artifacts: Vec<Artifact>) -> Result<(), String> {
         self.check_attempt(id, attempt)?;
+        if !matches!(&self.step(id)?.action, Action::Generate { .. }) {
+            return Err("Not a pipeline generation step".into());
+        }
         if !valid_artifacts(&artifacts) { return Err("Invalid pipeline artifacts".into()); }
         self.publish(id, artifacts, ResultOrigin::Generated)
     }
 
+    /// Reserve an agent attempt. The caller must enforce existing project
+    /// routing, permissions and the requested access ceiling before dispatch.
+    /// No generator endpoint, terminal permission or filesystem grant is
+    /// implied by this transition.
+    pub fn begin_agent(&mut self, id: &str) -> Result<AgentDispatch, String> {
+        let step = self.step(id)?;
+        if !self.is_ready(step) { return Err("Pipeline step is not ready".into()); }
+        let Action::Agent { target, access, instruction, from, output } = &step.action else {
+            return Err("Not a pipeline agent step".into());
+        };
+        let mut inputs = BTreeMap::new();
+        for dependency in from {
+            let artifacts = self.artifacts(dependency)?;
+            if artifacts.is_empty() { return Err("Pipeline agent dependency has no artifact output".into()); }
+            inputs.insert(dependency.clone(), artifacts.to_vec());
+        }
+        if *output == AgentOutput::PassThrough { self.pass_through(from)?; }
+        let attempt = self.next_attempt;
+        let dispatch = AgentDispatch { target: *target, access: *access, instruction: instruction.clone(),
+            inputs, output: *output, attempt };
+        self.next_attempt = attempt.checked_add(1).ok_or("Pipeline attempt limit reached")?;
+        if dispatch.access == AgentAccess::Work { self.dispatched_work.insert(id.to_owned()); }
+        self.states.insert(id.into(), State::Running { attempt });
+        Ok(dispatch)
+    }
+
+    fn pass_through(&self, from: &[String]) -> Result<Vec<Artifact>, String> {
+        let mut seen = BTreeSet::new();
+        let mut result = Vec::new();
+        for dependency in from {
+            for artifact in self.artifacts(dependency)? {
+                if seen.insert(artifact.0.clone()) { result.push(artifact.clone()); }
+            }
+        }
+        if !valid_artifacts(&result) { return Err("Invalid agent pass-through output".into()); }
+        Ok(result)
+    }
+
+    /// The caller authenticates the completed agent attempt and validates
+    /// any staged files, project writes and permission decisions. A model's
+    /// ordinary text is not itself a successful completion.
+    pub fn complete_agent(&mut self, id: &str, attempt: u32, summary: String, artifacts: Vec<Artifact>) -> Result<(), String> {
+        self.check_attempt(id, attempt)?;
+        let Action::Agent { target, from, output, .. } = &self.step(id)?.action else {
+            return Err("Not a pipeline agent step".into());
+        };
+        if !bounded_text(&summary, 4096) { return Err("Invalid pipeline agent summary".into()); }
+        let target = *target;
+        let artifacts = match output {
+            AgentOutput::PassThrough if artifacts.is_empty() => self.pass_through(from)?,
+            AgentOutput::Completion if artifacts.is_empty() => artifacts,
+            AgentOutput::Artifacts if valid_artifacts(&artifacts) => artifacts,
+            _ => return Err("Unexpected pipeline agent output".into()),
+        };
+        self.publish_result(id, artifacts, ResultOrigin::AgentCompleted { target }, Some(summary))
+    }
+
+    /// A negative quality verdict blocks dependent work, rather than silently
+    /// approving or retrying generation. Changes require a new explicit action.
+    pub fn agent_requests_changes(&mut self, id: &str, attempt: u32, feedback: String) -> Result<(), String> {
+        self.check_attempt(id, attempt)?;
+        if !matches!(&self.step(id)?.action, Action::Agent { .. }) || !bounded_text(&feedback, 8192) {
+            return Err("Invalid pipeline agent feedback".into());
+        }
+        self.states.insert(id.into(), State::ChangesRequested(feedback));
+        Ok(())
+    }
+
     fn publish(&mut self, id: &str, artifacts: Vec<Artifact>, origin: ResultOrigin) -> Result<(), String> {
+        self.publish_result(id, artifacts, origin, None)
+    }
+
+    fn publish_result(&mut self, id: &str, artifacts: Vec<Artifact>, origin: ResultOrigin, summary: Option<String>) -> Result<(), String> {
         if self.versions.values().map(Vec::len).sum::<usize>() >= MAX_RESULT_VERSIONS {
             return Err("Pipeline result history limit reached".into());
         }
-        self.versions.entry(id.into()).or_default().push(ResultVersion { artifacts: artifacts.clone(), origin });
+        self.versions.entry(id.into()).or_default().push(ResultVersion { artifacts: artifacts.clone(), origin, summary });
         self.states.insert(id.into(), State::Succeeded(artifacts));
         Ok(())
     }
@@ -344,6 +484,7 @@ impl Run {
         if !self.is_ready(step) { return Err("Pipeline review is not ready".into()); }
         let Action::Review { from } = &step.action else { return Err("Not a review step".into()); };
         let approved = self.artifacts(from)?.to_vec();
+        if !valid_artifacts(&approved) { return Err("Review requires artifact output".into()); }
         self.publish(id, approved, ResultOrigin::Approved)
     }
 
@@ -363,8 +504,13 @@ impl Run {
         if self.intervention.is_some() { return Err("Finish the current intervention first".into()); }
         let step = self.step(id)?;
         let original = match (&step.action, self.state(id)) {
-            (Action::Generate { .. } | Action::Edit { .. }, Some(State::Succeeded(items))) => items.clone(),
-            (Action::Edit { from }, Some(State::Pending)) if self.is_ready(step) => self.artifacts(from)?.to_vec(),
+            (Action::Generate { .. } | Action::Edit { .. } | Action::Agent { output: AgentOutput::Artifacts, .. },
+                Some(State::Succeeded(items))) if valid_artifacts(items) => items.clone(),
+            (Action::Edit { from }, Some(State::Pending)) if self.is_ready(step) => {
+                let artifacts = self.artifacts(from)?;
+                if !valid_artifacts(artifacts) { return Err("Edit requires artifact output".into()); }
+                artifacts.to_vec()
+            }
             _ => return Err("Pipeline step cannot be edited".into()),
         };
         if self.affected(id).iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
@@ -431,7 +577,7 @@ impl Run {
         // unchanged. Old versions remain addressable even after invalidation.
         self.publish(&id, artifacts, origin)?;
         for step in affected {
-            if step != id { self.states.insert(step, State::Pending); }
+            if step != id { self.invalidate(step); }
         }
         self.intervention = None;
         Ok(())
@@ -455,7 +601,25 @@ impl Run {
         if affected.iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
             return Err("Wait for affected pipeline jobs before retrying".into());
         }
-        for step in affected { self.states.insert(step, State::Pending); }
+        for step in affected { self.invalidate(step); }
+        Ok(())
+    }
+
+    fn invalidate(&mut self, id: String) {
+        let state = if self.dispatched_work.contains(&id) { State::ReplayRequired } else { State::Pending };
+        self.states.insert(id, state);
+    }
+
+    /// Only a trusted, explicit owner action may authorize repeating an
+    /// invalidated work step. Its previous project effects are NOT undone.
+    /// Dependencies must be current; a later invalidation revokes this release.
+    pub fn authorize_replay(&mut self, id: &str) -> Result<(), String> {
+        let step = self.step(id)?;
+        if self.state(id) != Some(&State::ReplayRequired) || self.edit_blocks(id)
+            || !step.dependencies().iter().all(|dep| matches!(self.state(dep), Some(State::Succeeded(_)))) {
+            return Err("Pipeline work replay is not ready".into());
+        }
+        self.states.insert(id.into(), State::Pending);
         Ok(())
     }
 }
@@ -596,6 +760,85 @@ mod tests {
         assert!(run.begin("views", "images", &catalog).is_err());
         run.cancel_intervention(edit.attempt).unwrap();
         assert!(run.begin("views", "images", &catalog).is_ok());
+    }
+
+    #[test]
+    fn inspect_agent_gates_generation_and_work_agent_replay_requires_owner_release() {
+        let mut p = plan();
+        p.steps.insert(4, Step {
+            id: "inspect".into(), label: "Inspect views".into(), after: vec![],
+            action: Action::Agent { target: AgentTarget::Worker, access: AgentAccess::Inspect,
+                instruction: "Check consistency".into(), from: vec!["review".into()], output: AgentOutput::PassThrough },
+        });
+        if let Action::Generate { inputs, .. } = &mut p.steps[5].action {
+            inputs.insert("reference".into(), Binding::Artifacts { from: "inspect".into() });
+        } else { panic!("expected mesh operation"); }
+        p.steps.push(Step {
+            id: "integrate".into(), label: "Integrate into game".into(), after: vec![],
+            action: Action::Agent { target: AgentTarget::Orchestrator, access: AgentAccess::Work,
+                instruction: "Import model into Godot".into(), from: vec!["mesh".into()], output: AgentOutput::Completion },
+        });
+        let mut run = Run::new(p).unwrap();
+        let catalog = catalog();
+        let first = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", first.attempt, items(&["a"])).unwrap();
+        run.select("choose", items(&["a"])).unwrap();
+        let views = run.begin("views", "images", &catalog).unwrap();
+        run.complete("views", views.attempt, items(&["front"])).unwrap();
+        run.approve("review").unwrap();
+        assert_eq!(run.ready(), vec![Ready::Agent("inspect".into())]);
+        assert!(run.begin("inspect", "images", &catalog).is_err());
+        let check = run.begin_agent("inspect").unwrap();
+        assert_eq!(check.access, AgentAccess::Inspect);
+        assert_eq!(check.inputs["review"], items(&["front"]));
+        assert!(run.complete("inspect", check.attempt, items(&["fake"])).is_err());
+        assert!(run.complete_agent("inspect", check.attempt, "OK".into(), items(&["fake"])).is_err());
+        run.agent_requests_changes("inspect", check.attempt, "Fix the view".into()).unwrap();
+        assert!(run.ready().is_empty());
+        run.retry("inspect").unwrap();
+        let next = run.begin_agent("inspect").unwrap();
+        assert!(run.complete_agent("inspect", check.attempt, "Stale".into(), vec![]).is_err());
+        run.complete_agent("inspect", next.attempt, "Consistent".into(), vec![]).unwrap();
+        assert_eq!(run.versions("inspect")[0].summary.as_deref(), Some("Consistent"));
+        let mesh = run.begin("mesh", "geometry", &catalog).unwrap();
+        assert_eq!(mesh.inputs["reference"], json!(["front"]));
+        run.complete("mesh", mesh.attempt, items(&["mesh-v1"])).unwrap();
+        let integrate = run.begin_agent("integrate").unwrap();
+        assert_eq!(integrate.target, AgentTarget::Orchestrator);
+        assert_eq!(integrate.inputs["mesh"], items(&["mesh-v1"]));
+        run.complete_agent("integrate", integrate.attempt, "Imported".into(), vec![]).unwrap();
+        let edit = run.begin_intervention("mesh", Editor::User).unwrap();
+        run.finish_intervention(edit.attempt, items(&["mesh-v2"])).unwrap();
+        assert_eq!(run.state("integrate"), Some(&State::ReplayRequired));
+        assert!(run.ready().is_empty());
+        assert!(run.begin_agent("integrate").is_err());
+        assert_eq!(run.versions("integrate")[0].summary.as_deref(), Some("Imported"));
+        run.authorize_replay("integrate").unwrap();
+        let integrate = run.begin_agent("integrate").unwrap();
+        assert_eq!(integrate.inputs["mesh"], items(&["mesh-v2"]));
+        run.fail("integrate", integrate.attempt, "Uncertain import".into()).unwrap();
+        run.retry("integrate").unwrap();
+        assert_eq!(run.state("integrate"), Some(&State::ReplayRequired));
+    }
+
+    #[test]
+    fn inspect_scope_cannot_declare_artifact_writes_and_completion_is_order_only() {
+        let mut p = plan();
+        p.steps.push(Step {
+            id: "agent".into(), label: "Check".into(), after: vec![],
+            action: Action::Agent { target: AgentTarget::Worker, access: AgentAccess::Inspect,
+                instruction: "Check".into(), from: vec![], output: AgentOutput::Artifacts },
+        });
+        assert!(p.validate().is_err());
+        p.steps = vec![Step { id: "check".into(), label: "Check".into(), after: vec![],
+            action: Action::Agent { target: AgentTarget::Worker, access: AgentAccess::Inspect,
+                instruction: "Check".into(), from: vec![], output: AgentOutput::Completion } },
+            Step { id: "review".into(), label: "Review".into(), after: vec![],
+                action: Action::Review { from: "check".into() } }];
+        let mut run = Run::new(p).unwrap();
+        let job = run.begin_agent("check").unwrap();
+        run.complete_agent("check", job.attempt, "OK".into(), vec![]).unwrap();
+        assert!(run.approve("review").is_err());
     }
 
     #[test]

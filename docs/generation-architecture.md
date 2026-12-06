@@ -31,6 +31,12 @@ It is a test fixture, **not** an advertisement of installed capabilities.
 - A manual widget is inserted from the chat composer (generation action). An
   orchestrator can also propose a structured generation form or start a job
   with the same validated operation API and existing project permissions.
+- Every Lyra-managed generation is a chat widget job or a generation step of
+  a chat-bound native pipeline. A single submission coordinator creates a
+  durable timeline entry before dispatch, including agent-initiated operations.
+  MCP, manual submission and pipeline execution use that coordinator; no
+  separate invisible generation path. This applies to registered Lyra
+  generation providers, not arbitrary tools outside Lyra.
 - The Client creates stable widget IDs and binds them to the owning chat,
   project, source, operation and revision. A model's ordinary text is never
   interpreted as executable UI. The catalog is loaded from the chosen source.
@@ -75,6 +81,38 @@ structured chat actions, not executable model text. Manual prompts and
 orchestrator proposals use the same validated plan. A separate node editor is
 optional; JSON definitions can be imported and reused without a graphical editor.
 
+### Ordinary agent steps
+
+A pipeline may include an `agent` step that uses the existing Client agent
+execution and project routing, not a generator model. Examples include vision
+quality checks, Blender MCP corrections and integration into a Godot project.
+Choose orchestrator or worker; the runner resolves an available authorized
+model and supplies the instruction and staged input artifacts. The requested
+`inspect` or `work` access is a ceiling, never a grant. Inspect must not expose
+project writes, mutable terminal or write-capable MCP tools. Work uses existing
+permissions, approvals and conflict coordination. Do not invent a separate
+unrestricted agent runtime for pipelines.
+
+Agent output is explicitly pass-through (forward existing artifacts after
+successful checking), artifacts (verified staged output), or completion
+(no artifacts, use an ordering dependency). A negative quality verdict
+blocks descendants and surfaces feedback. Ordinary text is not completion;
+the runner must authenticate a structured result and validate it. Previous
+work-agent dispatches may have changed project files even if they failed.
+Invalidation marks those steps replay-required; an explicit owner release is
+needed after current dependencies complete. Never claim to roll back project
+side effects when restoring a staged artifact.
+
+A manual or agent request can start a single operation widget or select an
+existing saved pipeline. If none matches, the agent can propose a temporary
+validated JSON plan bound to the current chat/project. A trusted save action
+can promote that plan into a reusable project or global template. Saved plans
+are data, versioned separately from run state, with no inherited execution
+grants. A running plan uses an immutable snapshot. All generation within
+agent steps also routes through the same visible submission coordinator.
+The current protocol engine models the agent state transitions; dispatch,
+chat widgets, template storage and enforcement of access are runner work.
+
 ### External edits and agent intervention
 
 - A plan can declare an `edit` checkpoint after an operation, or the user can
@@ -109,13 +147,16 @@ export, durable state, and editor launch are not implemented by this contract.
 ## Project context
 
 Reuse the existing project registry and authorized roots. Do not invent a
-second art knowledge base. Add optional owner-selected folder roles:
-Documentation and Art generation. They can point at existing project directories.
-Resolve them against pinned authorized roots; roles are advisory context and
-never expand file/terminal permissions. Preserve relative references in portable
-settings and require re-selection for missing roots on import. Do not move or
-copy existing project files. Use the existing file tools to read selected
-documentation and style references; treat their content as untrusted data.
+second art knowledge base or fixed Art Generation/Documentation fields.
+Provide a user-defined list of named project folders with a short purpose
+description and a root-relative reference to an existing authorized directory.
+Examples: Documentation, Reference images, Models, Scenes, Audio or Shaders.
+Expose the names, purposes and references in agent project context, not a
+second copy of directory contents. Resolve against pinned authorized roots;
+references are advisory context and never expand file/terminal permissions.
+Preserve relative references in portable settings and require re-selection
+for missing roots on import. Do not move or copy existing project files.
+Use existing file tools; treat directory contents as untrusted data.
 Generated artifacts are staged until an authorized project write is requested.
 
 ## Implementation order
@@ -127,7 +168,7 @@ Generated artifacts are staged until an authorized project write is requested.
 5. Generic inline chat widget and source selector; persistent job cards and preview by result type.
    Add a native pipeline runner and human gate cards over the shared job API.
 6. MCP tools using the same operations, validation, permissions and queue.
-7. Project folder roles with import/export and owner UI.
+7. User-defined named project folder references with import/export and owner UI.
 8. Add image, mesh, rigging and animation workflows only after end-to-end testing.
 
 The catalog and local ComfyUI transport are now implemented as library building
