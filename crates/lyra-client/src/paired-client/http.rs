@@ -910,6 +910,12 @@ enum GenerationAction{
     Capabilities{project_id:String,chat_id:String,node_id:String},
     Validate{project_id:String,chat_id:String,node_id:String,graph:Value},
     Start{project_id:String,chat_id:String,job_id:String,node_id:String,submission:lyra_protocol::client_link::GenerationSubmission},
+    DraftCreate{project_id:String,chat_id:String,job_id:String,node_id:String,submission:lyra_protocol::client_link::GenerationSubmission},
+    DraftRead{project_id:String,chat_id:String,job_id:String},
+    DraftUpdate{project_id:String,chat_id:String,job_id:String,revision:u64,node_id:String,submission:lyra_protocol::client_link::GenerationSubmission},
+    DraftStart{project_id:String,chat_id:String,job_id:String,revision:u64},
+    DraftControl{project_id:String,chat_id:String,job_id:String,revision:u64,controller:super::generation_jobs::Actor},
+    DraftDiscard{project_id:String,chat_id:String,job_id:String,revision:u64},
     List{project_id:String,chat_id:String},
     Cancel{project_id:String,chat_id:String,job_id:String},
 }
@@ -939,6 +945,44 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
             let view=conversation_view(&state,&project_id,Some(&chat_id)).map_err(failed)?;
             let after_sequence=view["turns"].as_array().into_iter().flatten().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0);
             state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor).map_err(failed)
+        }
+        GenerationAction::DraftCreate{project_id,chat_id,job_id,node_id,submission}=>{
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            generation_handle(state,&project_id,&chat_id,&node_id)?;
+            let view=conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?;
+            let anchor=view["turns"].as_array().into_iter().flatten().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0);
+            state.generation_jobs.draft_create(Scope{project_id,chat_id,job_id},node_id,submission,anchor,actor).map_err(failed)
+        }
+        GenerationAction::DraftRead{project_id,chat_id,job_id}=>{
+            require_working_project(state,&project_id).map_err(failed)?;
+            ensure_active_chat(&conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?,&chat_id).map_err(failed)?;
+            state.generation_jobs.draft_read(&Scope{project_id,chat_id,job_id},actor).map_err(failed)
+        }
+        GenerationAction::DraftUpdate{project_id,chat_id,job_id,revision,node_id,submission}=>{
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            generation_handle(state,&project_id,&chat_id,&node_id)?;
+            state.generation_jobs.draft_update(&Scope{project_id,chat_id,job_id},revision,actor,node_id,submission).map_err(failed)
+        }
+        GenerationAction::DraftStart{project_id,chat_id,job_id,revision}=>{
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            let scope=Scope{project_id,chat_id,job_id};
+            let (node,submission,anchor)=state.generation_jobs.draft_definition(&scope,revision,actor).map_err(failed)?;
+            let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
+            state.generation_jobs.start_revision(scope,node,submission,handle,anchor,actor,Some(revision)).map_err(failed)
+        }
+        GenerationAction::DraftControl{project_id,chat_id,job_id,revision,controller}=>{
+            if actor!=super::generation_jobs::Actor::Manual{return Err(failed("Only the owner can change draft control"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            require_working_project(state,&project_id).map_err(failed)?;
+            ensure_active_chat(&conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?,&chat_id).map_err(failed)?;
+            state.generation_jobs.draft_control(&Scope{project_id,chat_id,job_id},revision,controller).map_err(failed)
+        }
+        GenerationAction::DraftDiscard{project_id,chat_id,job_id,revision}=>{
+            if actor!=super::generation_jobs::Actor::Manual{return Err(failed("Only the owner can discard a draft"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            require_working_project(state,&project_id).map_err(failed)?;
+            ensure_active_chat(&conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?,&chat_id).map_err(failed)?;
+            state.generation_jobs.draft_discard(&Scope{project_id,chat_id,job_id},revision).map_err(failed)
         }
         GenerationAction::Capabilities{project_id,chat_id,node_id}=>{
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
@@ -1394,7 +1438,7 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-const GENERATION_TOOLS:&[&str]=&["generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel"];
+const GENERATION_TOOLS:&[&str]=&["generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start"];
 fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
 fn generation_tools()->Vec<Value>{
     let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
@@ -1411,6 +1455,11 @@ fn generation_tools()->Vec<Value>{
         {"type":"object","properties":{"kind":{"const":"client"},"graph":{"type":"object"},"revision":revision},"required":["kind","graph","revision"],"additionalProperties":false}
     ]});
     start["required"]=json!(["client_project_id","chat_id","node_id","job_id","submission"]);
+    let mut draft_update=start.clone();
+    draft_update["properties"]["revision"]=json!({"type":"integer","minimum":1});
+    draft_update["required"].as_array_mut().unwrap().push(json!("revision"));
+    let mut draft_start=job.clone();draft_start["properties"]["revision"]=json!({"type":"integer","minimum":1});
+    draft_start["required"].as_array_mut().unwrap().push(json!("revision"));
     let mut image=job.clone();
     image["properties"]["image_id"]=json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     image["properties"]["quality"]=json!({"enum":["preview","high","original"],"default":"preview"});
@@ -1419,7 +1468,11 @@ fn generation_tools()->Vec<Value>{
     vec![
         json!({"name":"generation_capabilities","description":"Discover registered workflows, sanitized model inventory and supported nodes on an authorized Compute for an existing project chat. Execution must be enabled by Compute owner.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_validate","description":"Validate a temporary API-format workflow on selected Compute. Returns normalized graph and exact revision. Validation is not execution permission. Unsupported graphs are rejected; never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start}),
+        json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
+        json!({"name":"generation_draft_create","description":"Create a persistent visible editable draft without dispatching. Use the same submission schema as generation_start. Default controller is orchestrator. Inspect the returned draft_revision before update or start. Owner can take control.","inputSchema":start.clone()}),
+        json!({"name":"generation_draft_read","description":"Read the current definition of an orchestrator-controlled draft. Fails if owner has taken control or it has already started.","inputSchema":job.clone(),"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_draft_update","description":"Replace the definition of an orchestrator-controlled draft using its exact current draft_revision. Rejects stale writes and manual control.","inputSchema":draft_update}),
+        json!({"name":"generation_draft_start","description":"Start the exact current revision of an orchestrator-controlled draft. Never bypass a changed revision by submitting a new job. On error inspect the original receipt.","inputSchema":draft_start}),
         json!({"name":"generation_list","description":"List up to 32 most recent generation receipts in a project chat, including image IDs and status. No pixels or raw graph. Use exact job IDs for inspection.","inputSchema":base,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_status","description":"Inspect one exact generation receipt. Image IDs are not pixels.","inputSchema":job.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_wait","description":"Wait for an exact existing generation to settle, or return active status at timeout. Repeat only the wait on the original ID. No replay. Image IDs are not pixels.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
@@ -1446,6 +1499,12 @@ struct GenJob{client_project_id:String,chat_id:String,job_id:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenWait{client_project_id:String,chat_id:String,job_id:String,timeout_seconds:Option<u64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenDraftUpdate{client_project_id:String,chat_id:String,job_id:String,revision:u64,node_id:String,submission:lyra_protocol::client_link::GenerationSubmission}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenDraftStart{client_project_id:String,chat_id:String,job_id:String,revision:u64}
 fn gen_args<T:serde::de::DeserializeOwned>(args:Value)->Result<T,String>{serde_json::from_value(args).map_err(|e|e.to_string())}
 fn gen_chat(state:&StateData,project:&str,chat:&str)->Result<(),String>{
     known_project(state,project)?;
@@ -1462,6 +1521,24 @@ async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,
         "generation_validate"=>{
             let a:GenValidate=gen_args(args)?;
             generation_action_as(state,GenerationAction::Validate{project_id:a.client_project_id,chat_id:a.chat_id,node_id:a.node_id,graph:a.graph},Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_draft_create"=>{
+            let a:GenStart=gen_args(args)?;
+            generation_action_as(state,GenerationAction::DraftCreate{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id,node_id:a.node_id,submission:a.submission},Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_draft_read"=>{
+            let a:GenJob=gen_args(args)?;
+            generation_action_as(state,GenerationAction::DraftRead{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id},Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_draft_update"=>{
+            let a:GenDraftUpdate=gen_args(args)?;
+            generation_action_as(state,GenerationAction::DraftUpdate{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id,revision:a.revision,node_id:a.node_id,submission:a.submission},Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_draft_start"=>{
+            let a:GenDraftStart=gen_args(args)?;
+            let scope=Scope{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id};
+            generation_action_as(state,GenerationAction::DraftStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),revision:a.revision},Actor::Orchestrator).await.map_err(|(_,e)|e)?;
+            state.generation_jobs.agent_status(&scope).map_err(|e|e.to_string())
         }
         "generation_start"=>{
             let a:GenStart=gen_args(args)?;

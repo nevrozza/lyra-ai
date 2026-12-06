@@ -72,7 +72,7 @@ pub enum GenerationSubmission {
     Client { graph:Value, revision:String },
 }
 impl GenerationSubmission {
-    fn valid(&self)->bool {
+    pub fn valid(&self)->bool {
         fn digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
         match self {
             Self::Registered{operation_id,revision,values} => !operation_id.is_empty()&&operation_id.len()<=128

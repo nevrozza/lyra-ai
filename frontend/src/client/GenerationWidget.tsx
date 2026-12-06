@@ -15,9 +15,9 @@ type Capabilities={catalog:{schema_version:number;tabs:{id:string;label:string;o
 type Submission={kind:'registered';operation_id:string;revision:string;values:Record<string,Scalar>}|{kind:'client';graph:unknown;revision:string};
 type Validated={graph:unknown;revision:string;policy:string};
 type Scope={project_id:string;chat_id:string;job_id:string};
-export type GenerationReceipt={scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;after_sequence?:number;created_ms:number;updated_ms:number;state:'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[]};
+export type GenerationReceipt={scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;draft_revision?:number;after_sequence?:number;created_ms:number;updated_ms:number;state:'draft'|'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[]};
 const phases:Record<string,string>={submitting:'Отправка задания',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение изображений',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
-const states={active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
+const states={draft:'Черновик',active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
 const queryKey=(project:string,chat:string)=>['client-owner','generation',project,chat];
 
@@ -58,12 +58,12 @@ function formValues(operation:Operation,draft:Record<string,Scalar|undefined>):R
  }
  return result;
 }
-export function GenerationDraft({project,chat,status,disabled,onClose}:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void}){
+export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void;initial?:GenerationReceipt}){
  const nodes=nodeOptions(status,project);
- const [source,setSource]=useState(nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>('registered');
- const [selection,setSelection]=useState(''),[values,setValues]=useState<Record<string,Scalar|undefined>>({});
- const [raw,setRaw]=useState(''),[checked,setChecked]=useState<Validated>(),[error,setError]=useState(''),[pending,setPending]=useState(false);
- const [attempt,setAttempt]=useState<{job_id:string;node_id:string;submission:Submission}>();
+ const [source,setSource]=useState(initial?.node_id??nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>(initial?.submission.kind??'registered');
+ const [selection,setSelection]=useState(initial?.submission.kind==='registered'?initial.submission.operation_id+':'+initial.submission.revision:''),[values,setValues]=useState<Record<string,Scalar|undefined>>(initial?.submission.kind==='registered'?initial.submission.values:{});
+ const [raw,setRaw]=useState(initial?.submission.kind==='client'?JSON.stringify(initial.submission.graph,null,2):''),[checked,setChecked]=useState<Validated>(),[error,setError]=useState(''),[pending,setPending]=useState(false);
+ const [attempt,setAttempt]=useState<{job_id:string;node_id:string;submission:Submission;saveDraft:boolean}>();
  const lock=useRef(false),sourceReady=nodes.some(n=>n.id===source);
  const capabilities=useQuery({queryKey:['client-owner','generation-capabilities',project,chat,source],queryFn:({signal})=>clientRequest<Capabilities>('/local/generation',{action:'capabilities',project_id:project,chat_id:chat,node_id:source},signal),enabled:sourceReady&&!disabled,retry:false,staleTime:0,refetchOnWindowFocus:false});
  const tabs=capabilities.data?.catalog?.schema_version===1?capabilities.data.catalog.tabs:[];
@@ -89,7 +89,7 @@ export function GenerationDraft({project,chat,status,disabled,onClose}:{project:
    setChecked(v);
   }catch(e){setError(errorText(e));}finally{setPending(false);lock.current=false;}
  }
- async function submit(){
+ async function submit(saveDraft=false){
   if(lock.current||disabled||(!attempt&&!ready))return;
   lock.current=true;setPending(true);setError('');
   try{
@@ -103,10 +103,12 @@ export function GenerationDraft({project,chat,status,disabled,onClose}:{project:
      if(!checked)throw new Error('Сначала проверь workflow.');
      submission={kind:'client',graph:checked.graph,revision:checked.revision};
     }
-    request={job_id:crypto.randomUUID().replaceAll('-',''),node_id:source,submission};
+    request={job_id:initial?.scope.job_id??crypto.randomUUID().replaceAll('-',''),node_id:source,submission,saveDraft};
     setAttempt(request);
    }
-   const row=await clientRequest<GenerationReceipt>('/local/generation',{action:'start',project_id:project,chat_id:chat,...request});
+   const action=initial?'draft_update':request.saveDraft?'draft_create':'start';
+   const {saveDraft:_,...payload}=request;
+   const row=await clientRequest<GenerationReceipt>('/local/generation',{action,project_id:project,chat_id:chat,...payload,...(initial?{revision:initial.draft_revision}:{})});
    if(row.scope.job_id!==request.job_id||row.scope.chat_id!==chat||row.scope.project_id!==project)throw new Error('Неверная квитанция генерации.');
    clientQueries.setQueryData<GenerationReceipt[]>(queryKey(project,chat),old=>[...(old??[]).filter(r=>r.scope.job_id!==row.scope.job_id),row]);
    void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});onClose();
@@ -114,7 +116,7 @@ export function GenerationDraft({project,chat,status,disabled,onClose}:{project:
   finally{setPending(false);lock.current=false;}
  }
  return <section className="generation-widget generation-draft" aria-label="Новая генерация">
-  <header className="generation-header"><div><strong>Новая генерация</strong><small className="secondary">Вручную · Compute</small></div><button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></header>
+  <header className="generation-header"><div><strong>{initial?'Редактирование черновика':'Новая генерация'}</strong><small className="secondary">Вручную · Compute</small></div><button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></header>
   <div className="generation-body">
    <label className="generation-field"><span>Источник</span><select disabled={frozen} value={source} onChange={e=>changeSource(e.target.value)}><option value="">Выбери Compute</option>{source&&!sourceReady&&<option value={source}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
    {!nodes.length&&<p className="secondary">Нет подключённых Compute с разрешением проекта и поддержкой генерации.</p>}
@@ -138,14 +140,21 @@ export function GenerationDraft({project,chat,status,disabled,onClose}:{project:
    </>}
    {error&&<p role="alert" className="settings-feedback" data-error="true">{error}</p>}
    {attempt&&!pending&&<p className="secondary">Повтор использует тот же ID. Если закроешь форму, проверь историю перед новым запуском.</p>}
-   <div className="generation-actions"><button type="button" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit()}>{pending?'Обработка…':attempt?'Повторить отправку':'Сгенерировать'}</button></div>
+   <div className="generation-actions">{(!attempt||initial||attempt.saveDraft)&&<button type="button" className="unload" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit(true)}>{initial?'Сохранить изменения':'Сохранить черновик'}</button>}{!initial&&!attempt?.saveDraft&&<button type="button" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit()}>{pending?'Обработка…':attempt?'Повторить отправку':'Сгенерировать'}</button>}</div>
   </div>
  </section>;
 }
 export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationReceipt;status?:Status;readOnly:boolean}){
- const [pending,setPending]=useState(false),[error,setError]=useState('');
+ const [pending,setPending]=useState(false),[error,setError]=useState(''),[editing,setEditing]=useState<number>();
  const source=status?.execution_nodes?.find(n=>n.id===receipt.node_id)?.name??receipt.node_id;
- const active=receipt.state==='active';
+ const active=receipt.state==='active',draft=receipt.state==='draft',revision=receipt.draft_revision??0,manual=receipt.actor!=='orchestrator';
+ async function draftAction(action:'draft_control'|'draft_start'|'draft_discard',controller?:'manual'|'orchestrator'){
+  if(pending||readOnly)return;
+  setPending(true);setError('');
+  try{const row=await clientRequest<GenerationReceipt>('/local/generation',{action,...receipt.scope,revision,...(controller?{controller}:{})});
+   clientQueries.setQueryData<GenerationReceipt[]>(queryKey(receipt.scope.project_id,receipt.scope.chat_id),old=>old?.map(r=>r.scope.job_id===row.scope.job_id?row:r));setEditing(undefined);
+  }catch(e){setError(errorText(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:queryKey(receipt.scope.project_id,receipt.scope.chat_id)});}
+ }
  const title=receipt.submission.kind==='registered'?receipt.submission.operation_id:'Пользовательский workflow';
  async function cancel(){
   if(pending||receipt.cancel_requested||readOnly)return;
@@ -155,6 +164,7 @@ export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationRece
    void clientQueries.invalidateQueries({queryKey:queryKey(receipt.scope.project_id,receipt.scope.chat_id)});
   }catch(e){setError(errorText(e));}finally{setPending(false);}
  }
+ if(draft&&manual&&!readOnly&&editing===revision)return <GenerationDraft key={receipt.scope.job_id+':'+revision} initial={receipt} project={receipt.scope.project_id} chat={receipt.scope.chat_id} status={status} disabled={readOnly} onClose={()=>setEditing(undefined)}/>;
  return <section className="generation-widget" aria-label="Генерация" data-state={receipt.state}>
   <header className="generation-header"><div><strong>Генерация · {title}</strong><small className="secondary">{receipt.actor==='orchestrator'?'Оркестратор':'Вручную'} · {source} · {new Date(receipt.created_ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</small></div><span className="generation-status" role="status">{active&&<span className="project-spinner" aria-hidden="true"/>}{states[receipt.state]}</span></header>
   <div className="generation-body">
@@ -163,6 +173,11 @@ export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationRece
    {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets}/>}
    {(receipt.error||error)&&<p className="settings-feedback" data-error="true" role="alert">{error||receipt.error}</p>}
    {receipt.state==='unknown'&&<p className="secondary">Проверь Compute перед новой генерацией. Задание автоматически не повторяется.</p>}
+   {draft&&!readOnly&&<>
+    <div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={!manual} disabled={pending||!manual} onClick={()=>void draftAction('draft_control','orchestrator')}>Оркестратор</button><button type="button" className="unload" aria-pressed={manual} disabled={pending||manual} onClick={()=>void draftAction('draft_control','manual')}>Вручную</button></div>
+    <p className="secondary">{manual?'Ты управляешь черновиком.':'Оркестратор управляет черновиком. Переключись на ручной режим, чтобы изменить параметры.'} · Ревизия {revision}</p>
+    <div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>void draftAction('draft_discard')}>Удалить черновик</button>{manual&&<><button type="button" className="unload" disabled={pending} onClick={()=>setEditing(revision)}>Редактировать</button><button type="button" disabled={pending} onClick={()=>void draftAction('draft_start')}>Запустить</button></>}</div>
+   </>}
    {active&&!readOnly&&<div className="generation-actions"><button type="button" className="unload" disabled={pending||receipt.cancel_requested} onClick={()=>void cancel()}>{receipt.cancel_requested?'Отмена запрошена':'Остановить'}</button></div>}
   </div>
  </section>;

@@ -38,7 +38,7 @@ impl Scope{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
-enum State{Active,Succeeded,Cancelled,Failed,Unknown}
+enum State{Draft,Active,Succeeded,Cancelled,Failed,Unknown}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum Actor{#[default] Manual,Orchestrator}
@@ -49,6 +49,8 @@ struct Receipt{
     node_id:String,
     #[serde(default)]
     actor:Actor,
+    #[serde(default)]
+    draft_revision:u64,
     submission:Value,
     #[serde(default)]
     after_sequence:u64,
@@ -66,7 +68,7 @@ impl Receipt{
         json!({"scope":self.scope,"node_id":self.node_id,"actor":self.actor,
             "operation_id":self.submission.get("operation_id"),"revision":self.submission["revision"],
             "kind":self.submission["kind"],"created_ms":self.created_ms,"updated_ms":self.updated_ms,
-            "state":self.state,"phase":self.phase,"cancel_requested":self.cancel_requested,
+            "state":self.state,"draft_revision":self.draft_revision,"phase":self.phase,"cancel_requested":self.cancel_requested,
             "error":self.error.as_ref().map(|_|"See Client generation card for diagnostic details"),
             "image_assets":self.image_assets})
     }
@@ -75,7 +77,8 @@ impl Receipt{
             &&self.phase.len()<=128&&self.image_assets.len()<=64
             &&self.image_assets.iter().all(ImageAsset::valid)
             &&self.image_assets.iter().map(|a|serde_json::to_value(a).ok().and_then(|v|v["byte_size"].as_u64()).unwrap_or(u64::MAX)).try_fold(0u64,u64::checked_add).is_some_and(|n|n<=MAX_BATCH as u64)
-            &&serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok()
+            &&serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok_and(|s|s.valid())
+            &&(self.state!=State::Draft||self.draft_revision>0)
     }
 }
 #[derive(Clone,Default,Deserialize,Serialize)]
@@ -163,19 +166,103 @@ impl Store{
         next.receipts.retain(|_,r|r.scope.project_id!=project||(!whole&&!chats.contains(&r.scope.chat_id)));
         self.update(&mut live,next)
     }
-    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor)->io::Result<Value>{
-        if !scope.valid(){return Err(invalid("Invalid generation identity"));}
-        let definition=serde_json::to_value(&submission).map_err(invalid)?;
+    pub(super) fn draft_create(&self,scope:Scope,node_id:String,submission:GenerationSubmission,after_sequence:u64,actor:Actor)->io::Result<Value>{
+        if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation draft"));}
+        let definition=serde_json::to_value(submission).map_err(invalid)?;
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
         if let Some(old)=live.saved.receipts.get(&scope.job_id){
-            if old.scope!=scope||old.node_id!=node_id||old.actor!=actor||old.submission!=definition{return Err(invalid("Generation identity already used"));}
-            return serde_json::to_value(old).map_err(invalid);
+            if old.scope==scope&&old.actor==actor&&old.node_id==node_id&&old.submission==definition&&old.state==State::Draft&&old.draft_revision==1{
+                return serde_json::to_value(old).map_err(invalid);
+            }
+            return Err(invalid("Generation identity already used; inspect the original receipt"));
         }
+        let receipt=Receipt{scope:scope.clone(),node_id,actor,draft_revision:1,submission:definition,after_sequence,
+            created_ms:now(),updated_ms:now(),state:State::Draft,phase:"draft".into(),cancel_requested:false,error:None,image_assets:vec![]};
+        if !receipt.valid(){return Err(invalid("Invalid generation draft"));}
+        let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
+        self.update(&mut live,next)?;
+        serde_json::to_value(receipt).map_err(invalid)
+    }
+    fn checked_draft<'a>(live:&'a Live,scope:&Scope,revision:u64,actor:Actor)->io::Result<&'a Receipt>{
+        let row=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation draft"))?;
+        if row.state!=State::Draft||row.draft_revision!=revision||row.actor!=actor{
+            return Err(invalid("Generation draft changed or is controlled by another actor; refresh it"));
+        }
+        Ok(row)
+    }
+    pub(super) fn draft_read(&self,scope:&Scope,actor:Actor)->io::Result<Value>{
+        let live=self.lock()?;
+        let row=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Draft&&r.actor==actor)
+            .ok_or_else(||invalid("Draft unavailable to this controller"))?;
+        serde_json::to_value(row).map_err(invalid)
+    }
+    pub(super) fn draft_update(&self,scope:&Scope,revision:u64,actor:Actor,node_id:String,submission:GenerationSubmission)->io::Result<Value>{
+        if !submission.valid(){return Err(invalid("Invalid generation draft definition"));}
+        let mut live=self.lock()?;
+        let mut row=Self::checked_draft(&live,scope,revision,actor)?.clone();
+        row.node_id=node_id;row.submission=serde_json::to_value(submission).map_err(invalid)?;
+        row.draft_revision=row.draft_revision.checked_add(1).ok_or_else(||invalid("Draft revision exhausted"))?;
+        row.updated_ms=now();
+        if !row.valid(){return Err(invalid("Invalid generation draft"));}
+        let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),row.clone());
+        self.update(&mut live,next)?;
+        serde_json::to_value(row).map_err(invalid)
+    }
+    /// Only the owner route calls this. Taking control revokes all old agent
+    /// revisions, including after a later handback to the orchestrator.
+    pub(super) fn draft_control(&self,scope:&Scope,revision:u64,controller:Actor)->io::Result<Value>{
+        let mut live=self.lock()?;
+        let old=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Draft&&r.draft_revision==revision)
+            .ok_or_else(||invalid("Generation draft changed; refresh it"))?;
+        let mut row=old.clone();
+        if row.actor!=controller{
+            row.actor=controller;row.draft_revision=row.draft_revision.checked_add(1).ok_or_else(||invalid("Draft revision exhausted"))?;
+            row.updated_ms=now();
+            let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),row.clone());self.update(&mut live,next)?;
+        }
+        serde_json::to_value(row).map_err(invalid)
+    }
+    pub(super) fn draft_discard(&self,scope:&Scope,revision:u64)->io::Result<Value>{
+        let mut live=self.lock()?;
+        let mut row=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Draft&&r.draft_revision==revision)
+            .ok_or_else(||invalid("Generation draft changed; refresh it"))?.clone();
+        // Keep a tombstone: a delayed create/start must not resurrect it.
+        row.state=State::Cancelled;row.phase="discarded".into();row.updated_ms=now();
+        let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),row.clone());self.update(&mut live,next)?;
+        serde_json::to_value(row).map_err(invalid)
+    }
+    pub(super) fn draft_definition(&self,scope:&Scope,revision:u64,actor:Actor)->io::Result<(String,GenerationSubmission,u64)>{
+        let live=self.lock()?;
+        let row=Self::checked_draft(&live,scope,revision,actor)?;
+        Ok((row.node_id.clone(),serde_json::from_value(row.submission.clone()).map_err(invalid)?,row.after_sequence))
+    }
+    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor)->io::Result<Value>{
+        self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None)
+    }
+    pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>)->io::Result<Value>{
+        if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation identity or definition"));}
+        let definition=serde_json::to_value(&submission).map_err(invalid)?;
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let draft=if let Some(old)=live.saved.receipts.get(&scope.job_id){
+            if old.scope!=scope||old.node_id!=node_id||old.actor!=actor||old.submission!=definition{return Err(invalid("Generation identity already used"));}
+            if old.state==State::Draft{
+                if expected!=Some(old.draft_revision){return Err(invalid("Start the exact current draft revision"));}
+                Some(old.clone())
+            }else{
+                if expected.unwrap_or(0)!=old.draft_revision{return Err(invalid("Generation revision already consumed"));}
+                return serde_json::to_value(old).map_err(invalid);
+            }
+        }else{
+            if expected.is_some(){return Err(invalid("Unknown generation draft"));}
+            None
+        };
         if live.active.len()>=4||live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node_id)){
             return Err(invalid("Generation already active on selected node"));
         }
-        let receipt=Receipt{scope:scope.clone(),node_id,actor,submission:definition,after_sequence,created_ms:now(),updated_ms:now(),
+        let receipt=Receipt{scope:scope.clone(),node_id,actor,draft_revision:expected.unwrap_or(0),submission:definition,after_sequence,
+            created_ms:draft.as_ref().map_or_else(now,|r|r.created_ms),updated_ms:now(),
             state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid generation receipt"));}
         let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
@@ -388,9 +475,31 @@ mod tests{
         assert_eq!(Store::open(dir.path()).unwrap().list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"succeeded");
     }
     #[test]
+    fn draft_control_and_revision_prevent_stale_dispatch(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
+        let row=store.draft_create(s.clone(),"pc:test".into(),submission(),7,Actor::Orchestrator).unwrap();
+        assert_eq!(row["draft_revision"],1);
+        assert_eq!(row["state"],"draft");
+        assert!(store.draft_definition(&s,1,Actor::Orchestrator).is_ok());
+        let row=store.draft_control(&s,1,Actor::Manual).unwrap();assert_eq!(row["draft_revision"],2);
+        assert!(store.draft_definition(&s,1,Actor::Orchestrator).is_err());
+        assert!(store.draft_read(&s,Actor::Orchestrator).is_err());
+        let row=store.draft_update(&s,2,Actor::Manual,"pc:test".into(),submission()).unwrap();
+        assert_eq!(row["draft_revision"],3);
+        assert!(store.draft_update(&s,2,Actor::Manual,"pc:test".into(),submission()).is_err());
+        let row=store.draft_control(&s,3,Actor::Orchestrator).unwrap();assert_eq!(row["draft_revision"],4);
+        assert!(store.draft_definition(&s,1,Actor::Orchestrator).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.draft_read(&s,Actor::Orchestrator).unwrap()["after_sequence"],7);
+        store.draft_discard(&s,4).unwrap();
+        assert!(store.draft_definition(&s,4,Actor::Orchestrator).is_err());
+        assert!(store.draft_create(s,"pc:test".into(),submission(),7,Actor::Orchestrator).is_err());
+    }
+    #[test]
     fn restart_marks_active_receipts_unknown_and_bad_chunks_are_rejected(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
-        let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),actor:Actor::Manual,submission:serde_json::to_value(submission()).unwrap(),
+        let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,submission:serde_json::to_value(submission()).unwrap(),
             after_sequence:0,created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
         let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)])};persist(&store.path,&saved).unwrap();
         let scoped=Store::open(dir.path()).unwrap();

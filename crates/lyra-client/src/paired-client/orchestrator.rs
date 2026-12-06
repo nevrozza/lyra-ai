@@ -19,7 +19,7 @@ const MAX_ROUNDS:usize=128;
 const MAX_SESSIONS:usize=64;
 const MAX_STORE:usize=64*1024*1024;
 const SLOT_WAIT:Duration=Duration::from_secs(120);
-const PROJECT_TOOLS:&[&str]=&["create_chat_group","create_chat","get_project_chats","get_chat_group","await_chat_group","send_chat_message","await_chat_message","cancel_chat_message","resolve_chat_message","get_group_context","update_group_context","list_terminal_approvals","resolve_terminal_approval","read_orchestrator_image","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel"];
+const PROJECT_TOOLS:&[&str]=&["create_chat_group","create_chat","get_project_chats","get_chat_group","await_chat_group","send_chat_message","await_chat_message","cancel_chat_message","resolve_chat_message","get_group_context","update_group_context","list_terminal_approvals","resolve_terminal_approval","read_orchestrator_image","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start"];
 fn allowed(name:&str)->bool{
     PROJECT_TOOLS.contains(&name)||matches!(name,"list_projects"|"list_execution_nodes"|"inspect"|"get_orchestrator_skill")
         ||crate::agent_settings::requests::handles(name)
@@ -556,7 +556,7 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
     }else{
         instructions.push_str("\nYour current model has no enabled Vision setting. Delegate all visual inspection to a Vision worker; image IDs alone are not observations.");
     }
-    instructions.push_str("\nFor generation, use the generation MCP tools in an existing visible project chat. The receipt is rendered there, not in this standalone orchestrator transcript. Use a stable job ID and wait on it; never automatically repeat uncertain outcomes. Inspect generated images with read_orchestrator_image using source.chat_id and source.job_id, or delegate them to a vision worker through send_chat_message.image_refs with job_id. Image IDs alone are metadata.");
+    instructions.push_str("\nFor generation, use the generation MCP tools in an existing visible project chat. The receipt is rendered there, not in this standalone orchestrator transcript. Prefer generation_draft_create/update/start for editable visible drafts. Respect current draft_revision and controller; owner takeover blocks your changes. Use a stable job ID and wait on it; never automatically repeat uncertain outcomes. Inspect generated images with read_orchestrator_image using source.chat_id and source.job_id, or delegate them to a vision worker through send_chat_message.image_refs with job_id. Image IDs alone are metadata.");
     if switched{instructions.push_str("\nThe owner selected a different model or node for this turn. Continue the same conversation using historical records. Do not recreate existing worker chats or restart already completed tasks. Before resuming delegated work, inspect their current state through MCP.");}
     if recovery{instructions.push_str("\nPrevious orchestration was stopped or failed. Before resuming any previous work, inspect original project chats and approvals through MCP; do not replay uncertain mutations.");}
     let mut history=vec![json!({"role":"system","content":instructions})];
