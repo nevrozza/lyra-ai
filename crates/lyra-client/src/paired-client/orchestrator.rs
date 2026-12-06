@@ -977,8 +977,19 @@ mod tests{
     #[test]fn lyra_gate_requires_completed_strict_json_without_tools(){
         let mut out=Output::default();
         out.finish_reason=Some("stop".into());out.text=r#"{"kind":"approve"}"#.into();
-        assert!(matches!(parse_gate_output(&out),Ok(GateDecision::Approve)));
-        out.text=r#"{"kind":"approve","extra":true}"#.into();assert!(parse_gate_output(&out).is_err());
+        assert!(matches!(parse_gate_output(&out),Ok(GateDecision::Approve{})));
+        // The persisted and MCP wire shape remains unchanged.
+        assert_eq!(serde_json::to_value(GateDecision::Approve{}).unwrap(),json!({"kind":"approve"}));
+        for malformed in [
+            r#"{"kind":"approve","extra":true}"#,
+            r#"{"kind":"approve","images":[]}"#,
+            r#"{"kind":"approve","feedback":"unexpected"}"#,
+            r#"{"kind":"select","images":[],"extra":true}"#,
+            r#"{"kind":"reject","feedback":"issue","extra":true}"#,
+            r#"{"kind":"approve","kind":"reject"}"#,
+        ]{
+            out.text=malformed.into();assert!(parse_gate_output(&out).is_err(),"accepted {malformed}");
+        }
         out.text=r#"{"kind":"approve"}"#.into();out.finish_reason=Some("length".into());assert!(parse_gate_output(&out).is_err());
         let ticket=json!({"pipeline_label":"P","label":"Review","kind":"review","min":0,"max":0});
         for protocol in [Protocol::Compatible,Protocol::Openai]{

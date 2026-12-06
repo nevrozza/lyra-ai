@@ -581,14 +581,16 @@ enum PipelineEvent{
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub(super) enum GateDecision{
     Select{images:Vec<String>},
-    Approve,
+    // Empty struct variant, not unit: Serde rejects extra keys with
+    // deny_unknown_fields rather than silently discarding them.
+    Approve{},
     Reject{feedback:String},
 }
 impl GateDecision{
     fn kernel(&self)->gp::Decision{
         match self{
             Self::Select{images}=>gp::Decision::Select(images.iter().cloned().map(gp::Artifact).collect()),
-            Self::Approve=>gp::Decision::Approve,
+            Self::Approve{}=>gp::Decision::Approve,
             Self::Reject{feedback}=>gp::Decision::RequestChanges(feedback.clone()),
         }
     }
@@ -1140,10 +1142,10 @@ mod pipeline_tests{
         let ticket=store.pipeline_lyra_begin(&scope,12,"review".into(),"pc:test".into(),"vision".into()).unwrap();
         let attempt=ticket["attempt"].as_u64().unwrap() as u32;
         assert!(store.pipeline_lyra_current(&scope,13,"review",attempt));
-        assert!(store.pipeline_decision_finish(&scope,13,"review".into(),attempt,Some(GateDecision::Approve)).is_err());
+        assert!(store.pipeline_decision_finish(&scope,13,"review".into(),attempt,Some(GateDecision::Approve{})).is_err());
         store.pipeline_decide(&scope,13,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Manual}).unwrap();
         assert!(!store.pipeline_lyra_current(&scope,13,"review",attempt));
-        assert!(store.pipeline_lyra_finish(&scope,14,"review".into(),attempt,GateDecision::Approve).is_err());
+        assert!(store.pipeline_lyra_finish(&scope,14,"review".into(),attempt,GateDecision::Approve{}).is_err());
         store.pipeline_lyra_failed(&scope,"review",attempt).unwrap();
         store.pipeline_decide(&scope,14,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Lyra}).unwrap();
         let ticket=store.pipeline_lyra_begin(&scope,15,"review".into(),"pc:test".into(),"vision".into()).unwrap();
@@ -1153,7 +1155,7 @@ mod pipeline_tests{
         assert_eq!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0]["auto"],false);
         store.pipeline_decide(&scope,17,PipelineDecision::Auto{enabled:true}).unwrap();
         let ticket=store.pipeline_lyra_begin(&scope,18,"review".into(),"pc:test".into(),"vision".into()).unwrap();
-        let row=store.pipeline_lyra_finish(&scope,19,"review".into(),ticket["attempt"].as_u64().unwrap() as u32,GateDecision::Approve).unwrap();
+        let row=store.pipeline_lyra_finish(&scope,19,"review".into(),ticket["attempt"].as_u64().unwrap() as u32,GateDecision::Approve{}).unwrap();
         assert_eq!(row["steps"][2]["decision_origin"],"lyra");
         assert_eq!(row["steps"][2]["decision_worker"]["model"],"vision");
         assert_eq!(row["done"],true);
