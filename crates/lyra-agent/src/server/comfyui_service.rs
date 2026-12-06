@@ -10,6 +10,40 @@ use crate::comfyui::ComfyUi;
 use super::App;
 
 const STARTUP_GRACE: Duration = Duration::from_secs(120);
+const MIB:usize=1024*1024;
+#[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(default,deny_unknown_fields)]
+struct ReferenceLimits{
+    max_count:usize,
+    max_file_mib:usize,
+    max_total_mib:usize,
+}
+impl Default for ReferenceLimits{
+    fn default()->Self{
+        use lyra_protocol::client_link::*;
+        Self{max_count:GENERATION_UPLOAD_MAX_COUNT,max_file_mib:GENERATION_UPLOAD_MAX_FILE/MIB,max_total_mib:GENERATION_UPLOAD_MAX_BYTES/MIB}
+    }
+}
+impl ReferenceLimits{
+    fn validate(&self)->Result<(),String>{
+        let ceiling=Self::default();
+        if self.max_count==0||self.max_count>ceiling.max_count||self.max_file_mib==0||self.max_file_mib>ceiling.max_file_mib||
+            self.max_total_mib<self.max_file_mib||self.max_total_mib>ceiling.max_total_mib{
+            return Err("Некорректные лимиты входных артефактов Compute.".into());
+        }
+        Ok(())
+    }
+    fn check(&self,sizes:impl IntoIterator<Item=usize>)->Result<(),String>{
+        self.validate()?;
+        let mut count=0usize;let mut total=0usize;
+        for size in sizes{
+            count+=1;
+            if count>self.max_count||size==0||size>self.max_file_mib*MIB{return Err("Compute reference count or file limit exceeded".into());}
+            total=total.checked_add(size).filter(|n|*n<=self.max_total_mib*MIB).ok_or("Compute reference total limit exceeded")?;
+        }
+        Ok(())
+    }
+}
 type HttpError = (StatusCode, String);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -18,6 +52,7 @@ struct Settings {
     python: Option<PathBuf>,
     directory: Option<PathBuf>,
     allow_paired_generation: bool,
+    reference_limits:ReferenceLimits,
 }
 
 impl Settings {
@@ -30,6 +65,7 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.reference_limits.validate()?;
         if let Some(python) = &self.python {
             if !python.is_absolute() || !python.is_file() {
                 return Err("Укажи абсолютный путь к установленному Python.".into());
@@ -159,6 +195,16 @@ impl Service {
     /// uses a fresh dedicated process, never an externally used instance.
     pub(super) fn paired_generation_enabled(&self) -> Result<bool,String> {
         Ok(Settings::load(&self.settings).map_err(|e|e.to_string())?.allow_paired_generation)
+    }
+
+    pub(super) fn check_reference_sizes(&self,sizes:impl IntoIterator<Item=usize>)->Result<(),String>{
+        Settings::load(&self.settings).map_err(|e|e.to_string())?.reference_limits.check(sizes)
+    }
+    pub(super) fn reference_upload_capability(&self)->Result<serde_json::Value,String>{
+        let limits=Settings::load(&self.settings).map_err(|e|e.to_string())?.reference_limits;
+        limits.validate()?;
+        Ok(serde_json::json!({"version":1,"chunk_bytes":lyra_protocol::client_link::GENERATION_CHUNK_BYTES,
+            "max_count":limits.max_count,"max_file_bytes":limits.max_file_mib*MIB,"max_total_bytes":limits.max_total_mib*MIB}))
     }
 
     pub(super) fn check_generation_start(&self) -> Result<(), String> {
@@ -293,7 +339,7 @@ mod tests {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
         fs::write(&python, "").unwrap();
         fs::write(dir.join("main.py"), "").unwrap();
-        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false }
+        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false,reference_limits:ReferenceLimits::default() }
     }
 
     #[test]
@@ -324,7 +370,7 @@ mod tests {
         assert_eq!(service.view().unwrap().status, "stopped");
         let settings = setup(dir.path());
         service.save(settings.clone()).unwrap();
-        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false }).is_err());
+        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false,reference_limits:ReferenceLimits::default() }).is_err());
         assert_eq!(service.view().unwrap().settings, settings);
         assert!(service.start(|| false).is_err());
         service.stop().unwrap();
