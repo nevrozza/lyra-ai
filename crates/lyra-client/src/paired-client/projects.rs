@@ -60,13 +60,13 @@ struct Entry {
     _legacy_lan:Option<std::net::SocketAddrV4>,
     #[serde(default)]
     terminal_network:bool,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
     file_mutation:Option<bool>,
     // Legacy registry inputs only. Normalize on deserialization before any
     // entry is used or persisted; explicit old denials always win.
-    #[serde(default,rename="file_write",skip_serializing_if="Option::is_none")]
+    #[serde(default,rename="file_write",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
     legacy_write:Option<bool>,
-    #[serde(default,rename="file_delete",skip_serializing_if="Option::is_none")]
+    #[serde(default,rename="file_delete",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
     legacy_delete:Option<bool>,
     // Existing graphs still require explicit opt-in; old registries permit it.
     #[serde(default = "parallel_default")]
@@ -90,6 +90,11 @@ struct Entry {
     import_source:Option<String>,
 }
 
+// Missing legacy settings have their historical default; an explicit null
+// is malformed, not a way to silently restore write access.
+fn present_bool<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<bool>,D::Error>{
+    bool::deserialize(deserializer).map(Some)
+}
 fn mutation_allowed(current:Option<bool>,write:Option<bool>,delete:Option<bool>,default:bool)->bool{
     current.unwrap_or(default)&&write.unwrap_or(true)&&delete.unwrap_or(true)
 }
@@ -350,11 +355,11 @@ impl Registry {
 #[serde(deny_unknown_fields)]
 pub(super) struct PortablePreferences {
     terminal_mode:TerminalMode,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
     file_mutation:Option<bool>,
-    #[serde(default,rename="file_write",skip_serializing_if="Option::is_none")]
+    #[serde(default,rename="file_write",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
     legacy_write:Option<bool>,
-    #[serde(default,rename="file_delete",skip_serializing_if="Option::is_none")]
+    #[serde(default,rename="file_delete",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
     legacy_delete:Option<bool>,
     terminal_long_commands:bool,
     terminal_isolated_network:bool,
@@ -1125,7 +1130,7 @@ mod hub_policy_tests {
     }
     #[test]
     fn old_network_and_split_file_permissions_do_not_expand_implicitly(){
-        let mut entry:Entry=serde_json::from_value(json!({
+        let entry:Entry=serde_json::from_value(json!({
             "id":"a".repeat(32),"name":"A","root":"/project","identity":"test","enabled":true,"native_checks":true,
             "terminal_internet":true,"terminal_isolated_network":true,"terminal_lan":"192.168.1.10:80",
             "file_write":true,"file_delete":false
@@ -1172,6 +1177,11 @@ mod hub_policy_tests {
             let entry=&serialized["entries"][0];
             assert_eq!(entry["file_mutation"],expected);
             assert!(entry.get("file_write").is_none()&&entry.get("file_delete").is_none());
+        }
+        for key in ["file_mutation","file_write","file_delete"]{
+            let mut item=base.clone();
+            item[key]=Value::Null;
+            assert!(serde_json::from_value::<Registry>(json!({"entries":[item]})).is_err());
         }
     }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
