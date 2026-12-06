@@ -22,6 +22,7 @@ import {confirmAction} from '../components/confirm';
 import {modelLabel,thinkingModeLabel} from '../state/model-label';
 import type {Status} from './types';
 import {projectTargets,externalTargetReasons} from './project-targets';
+import {externalChatConsentKey,hasExternalChatConsent,rememberExternalChatConsent} from './external-chat-consent';
 import {CreateProjectDialog,ProjectSettingsDialog,McpChatApprovals} from './Projects';
 import {WorkImages} from '../components/WorkImages';
 import {GenerationCard,GenerationDraft,useGenerationReceipts} from './GenerationWidget';
@@ -258,7 +259,15 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
   lock.current=true;setPending(true);
   const request_id=draft.request?.id??uuid();
   try{
-   if(node.kind!=='compute'&&!draft.request&&!await confirmAction(mode==='chat'?'Отправить сообщение, прикреплённые изображения выбранного качества, недавний текст диалога и глобальный AGENTS.md выбранному внешнему API? Файлы проекта не передаются автоматически.':'Отправить запрос, историю, глобальные инструкции, выбранные скиллы и необходимые данные проекта и прикреплённые изображения внешнему API? В режиме Work нода может изменять файлы.'))return;
+   if(node.kind!=='compute'&&!draft.request){
+    const consent=externalChatConsentKey(status,id,chatId,node,mode);
+    if(!hasExternalChatConsent(consent)){
+     const disclosure=mode==='chat'?'Сообщения, прикреплённые изображения выбранного качества, недавний текст диалога и глобальный AGENTS.md будут передаваться выбранному внешнему API. Файлы проекта не передаются автоматически.':'Запросы, история, глобальные инструкции, выбранные скиллы, необходимые данные проекта и прикреплённые изображения будут передаваться внешнему API. В режиме Work нода может изменять файлы.';
+     const scope=consent?'\n\nПодтверждение запомнится для этого чата, подключения и режима.':'\n\nПодтверждение действует только на эту отправку: адрес подключения не определён.';
+     if(!await confirmAction(disclosure+'\n\nРазрешить отправку в '+node.name+'?'+scope))return;
+     rememberExternalChatConsent(consent);
+    }
+   }
    const encoded=await Promise.all(images.map(image=>encodeAttachment(image.file)));
    follow.current=true;setFollowing(true);patch({request:{id:request_id,fingerprint},error:undefined});
    const result=encoded.length?await clientRequest<ChatView>(mode==='chat'?'/local/chat-send-images':'/local/work-send-images',{input:{...fields,request_id},images:encoded,...(mode==='chat'?{quality:imageQuality}:{})}):await clientRequest<ChatView>('/local/project-chat',{action:mode==='chat'?'send_text':'send',input:{...fields,request_id}});
