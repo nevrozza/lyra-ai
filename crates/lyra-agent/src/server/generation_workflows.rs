@@ -330,11 +330,11 @@ impl Store {
         if let Ok(mut inventory)=self.inventory.lock(){*inventory=None;}
     }
 
-    pub(super) fn capabilities(&self) -> Result<Value,String> {
+    pub(super) fn capabilities(&self,reference_upload:Value) -> Result<Value,String> {
         let catalog=self.catalog()?;
         let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         Ok(serde_json::json!({"catalog":catalog,"inventory_status":if inventory.is_some(){"last_observed"}else{"unknown"},
-            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1","generation_references":true,"reference_upload":{"version":1,"chunk_bytes":lyra_protocol::client_link::GENERATION_CHUNK_BYTES,"max_count":lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT,"max_file_bytes":lyra_protocol::client_link::GENERATION_UPLOAD_MAX_FILE,"max_total_bytes":lyra_protocol::client_link::GENERATION_UPLOAD_MAX_BYTES}}))
+            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1","generation_references":true,"reference_upload":reference_upload}))
     }
 
     pub(super) fn validate_client(&self, graph:&Value)->Result<super::client_workflows::Checked,String>{
@@ -439,7 +439,7 @@ async fn read(State(app): State<Arc<App>>) -> Result<Json<Catalog>, HttpError> {
 }
 
 async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>, HttpError> {
-    tokio::task::spawn_blocking(move || app.generation_workflows.capabilities())
+    tokio::task::spawn_blocking(move || app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?))
         .await.map_err(internal)?.map(Json).map_err(internal)
 }
 
