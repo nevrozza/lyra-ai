@@ -91,7 +91,37 @@ impl Receipt{
 }
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Saved{receipts:BTreeMap<String,Receipt>,#[serde(default)] pipelines:BTreeMap<String,PipelineRecord>}
+struct Saved{receipts:BTreeMap<String,Receipt>,#[serde(default)] pipelines:BTreeMap<String,PipelineRecord>,#[serde(default)] templates:BTreeMap<String,PipelineTemplate>}
+const MAX_TEMPLATES:usize=64;
+const MAX_TEMPLATE_BYTES:usize=4*1024*1024;
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PipelineTemplate{
+    schema_version:u32,
+    plan:gp::Plan,
+}
+impl PipelineTemplate{
+    fn validate(&self)->io::Result<()>{
+        if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
+        let sources=self.plan.steps.iter().filter_map(|s|match &s.action{
+            gp::Action::Generate{source,..}=>Some((source.clone(),"unassigned".into())),
+            _=>None,
+        }).collect();
+        // Reuse the runner's allowlist and graph validation, without real nodes or grants.
+        PipelineRecord{scope:Scope{project_id:"0".repeat(32),chat_id:"0".repeat(32),job_id:"0".repeat(32)},
+            actor:Actor::Manual,plan:self.plan.clone(),sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None}.validate()
+    }
+}
+fn validate_templates(templates:&BTreeMap<String,PipelineTemplate>)->io::Result<()>{
+    if templates.len()>MAX_TEMPLATES||serde_json::to_vec(templates).map_err(invalid)?.len()>MAX_TEMPLATE_BYTES{
+        return Err(invalid("Pipeline library quota reached (64 templates / 4 MiB)"));
+    }
+    for (id,template) in templates{
+        if !hex(id,32){return Err(invalid("Invalid template identity"));}
+        template.validate()?;
+    }
+    Ok(())
+}
 struct Live{
     saved:Saved,
     active:BTreeMap<String,watch::Sender<bool>>,
@@ -116,9 +146,11 @@ fn load(path:&Path)->io::Result<Saved>{
         if id!=&p.scope.job_id{return Err(invalid("Invalid saved pipeline identity"));}
         p.replay()?;
     }
+    validate_templates(&saved.templates)?;
     Ok(saved)
 }
 fn persist(path:&Path,saved:&Saved)->io::Result<()>{
+    validate_templates(&saved.templates)?;
     if saved.receipts.len()>MAX_RECEIPTS||saved.pipelines.len()>MAX_PIPELINES||serde_json::to_vec(saved).map_err(invalid)?.len()>MAX_STORE_BYTES{
         return Err(invalid("Generation history quota reached; delete unused archived conversations"));
     }
@@ -1005,6 +1037,52 @@ impl Store{
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
         record.view(&live.saved.receipts)
     }
+    pub(super) fn pipeline_template_list(&self)->io::Result<Value>{
+        let live=self.lock()?;
+        let mut rows=live.saved.templates.iter().map(|(id,t)|json!({"id":id,"label":t.plan.label,"steps":t.plan.steps.len()})).collect::<Vec<_>>();
+        rows.sort_by(|a,b|a["label"].as_str().cmp(&b["label"].as_str()).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
+        Ok(json!(rows))
+    }
+    pub(super) fn pipeline_template_read(&self,id:&str)->io::Result<Value>{
+        let live=self.lock()?;
+        let t=live.saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))?;
+        serde_json::to_value(t).map_err(invalid)
+    }
+    fn insert_template(&self,live:&mut Live,id:String,template:PipelineTemplate)->io::Result<Value>{
+        if live.closing||!hex(&id,32){return Err(invalid("Invalid template identity or Client stopping"));}
+        template.validate()?;
+        if let Some(old)=live.saved.templates.get(&id){
+            if serde_json::to_value(old).map_err(invalid)?==serde_json::to_value(&template).map_err(invalid)?{
+                return Ok(json!({"id":id,"label":old.plan.label,"steps":old.plan.steps.len()}));
+            }
+            return Err(invalid("Template identity already used"));
+        }
+        let row=json!({"id":id,"label":template.plan.label,"steps":template.plan.steps.len()});
+        let mut next=live.saved.clone();next.templates.insert(id,template);
+        self.update(live,next)?;
+        Ok(row)
+    }
+    pub(super) fn pipeline_template_save(&self,scope:&Scope,revision:usize,id:String,label:String)->io::Result<Value>{
+        let mut live=self.lock()?;
+        self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let record=Self::pipeline_record(&live,scope,revision)?;
+        let mut plan=record.replay()?.run.plan().clone();
+        plan.label=label;
+        // A template contains definitions only. Runtime gate choices, receipts,
+        // concrete source mappings and auto-advance grants are never copied.
+        self.insert_template(&mut live,id,PipelineTemplate{schema_version:1,plan})
+    }
+    pub(super) fn pipeline_template_import(&self,id:String,template:PipelineTemplate)->io::Result<Value>{
+        let mut live=self.lock()?;
+        self.insert_template(&mut live,id,template)
+    }
+    pub(super) fn pipeline_template_delete(&self,id:&str)->io::Result<Value>{
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut next=live.saved.clone();
+        if next.templates.remove(id).is_some(){self.update(&mut live,next)?;}
+        Ok(json!({"ok":true}))
+    }
     /// One candidate per tick; no scheduler state is entrusted to a browser.
     /// Existing local active slots are checked before selecting a candidate.
     pub(super) fn pipeline_auto_next(&self)->io::Result<Option<(Scope,usize,String,Actor)>>{
@@ -1555,6 +1633,39 @@ mod pipeline_tests{
                 {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":8192,"multiline":true}}
             ],"output_media_types":["image/png"]}
         ]}]})).unwrap()
+    }
+    #[test]
+    fn portable_library_snapshots_current_plan_without_execution_state(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (plan,sources)=plan();let template_id="1".repeat(32);
+        store.pipeline_create(scope.clone(),plan,sources,7,Actor::Orchestrator).unwrap();
+        store.pipeline_decide(&scope,0,PipelineDecision::Pause).unwrap();
+        let mut action=self::plan().0.steps[0].action.clone();
+        if let gp::Action::Generate{inputs,..}=&mut action{inputs.insert("prompt".into(),gp::Binding::Literal{value:json!("portable prompt")});}
+        store.pipeline_decide(&scope,1,PipelineDecision::Revise{step:"concepts".into(),action}).unwrap();
+        assert!(store.pipeline_template_save(&scope,1,template_id.clone(),"Stale".into()).is_err());
+        store.pipeline_template_save(&scope,2,template_id.clone(),"Reusable".into()).unwrap();
+        let file=store.pipeline_template_read(&template_id).unwrap();
+        assert_eq!(file["plan"]["label"],"Reusable");
+        assert_eq!(file["plan"]["steps"][0]["action"]["inputs"]["prompt"]["value"],"portable prompt");
+        assert_eq!(file.as_object().unwrap().len(),2);
+        assert!(file.get("sources").is_none());assert!(file.get("scope").is_none());
+        let mut wrong=file.clone();wrong["schema_version"]=json!(99);
+        assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(wrong).unwrap()).is_err());
+        let mut extra=file.clone();extra["sources"]=json!({"images":"pc:foreign"});
+        assert!(serde_json::from_value::<PipelineTemplate>(extra).is_err());
+        store.pipeline_template_import("2".repeat(32),serde_json::from_value(file.clone()).unwrap()).unwrap();
+        store.delete_history(&scope.project_id,&BTreeSet::new(),true).unwrap();
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_template_list().unwrap().as_array().unwrap().len(),2);
+        let next_scope=Scope{project_id:"d".repeat(32),chat_id:"e".repeat(32),job_id:"f".repeat(32)};
+        let template:PipelineTemplate=serde_json::from_value(store.pipeline_template_read(&template_id).unwrap()).unwrap();
+        let next=store.pipeline_create(next_scope.clone(),template.plan,BTreeMap::from([("images".into(),"pc:new".into())]),0,Actor::Manual).unwrap();
+        assert_eq!(next["revision"],0);assert_eq!(next["auto"],false);assert_eq!(next["actor"],"manual");
+        assert_eq!(next["steps"][0]["state"],"pending");assert_eq!(next["steps"][0]["result_versions"],0);
+        store.pipeline_template_delete(&template_id).unwrap();
+        assert_eq!(store.pipeline_list(&next_scope.project_id,&next_scope.chat_id).unwrap().as_array().unwrap().len(),1);
     }
     #[tokio::test]
     async fn dispatch_persists_pipeline_attempt_and_child_before_start_then_restores_manual_gates(){

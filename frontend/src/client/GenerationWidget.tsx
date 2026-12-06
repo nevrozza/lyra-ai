@@ -25,7 +25,7 @@ export function useGenerationReceipts(project:string,chat:string|null,visible:bo
  return useQuery({queryKey:queryKey(project,chat??''),queryFn:({signal})=>clientRequest<GenerationReceipt[]>('/local/generation',{action:'list',project_id:project,chat_id:chat},signal),enabled:visible&&!!project&&!!chat,retry:false,
   refetchInterval:q=>visible?(q.state.data?.some(r=>r.state==='active')?750:2500):false});
 }
-function nodeOptions(status:Status|undefined,project:string){
+export function nodeOptions(status:Status|undefined,project:string){
  const p=status?.projects.find(p=>p.id===project);
  if(!p?.enabled||p.issue||!status?.workspace_access)return [];
  return (status.execution_nodes??[]).filter(n=>n.kind==='computer'&&n.execution_enabled&&n.project_ids?.includes(project)&&p.worker_nodes?.includes(n.id)&&

@@ -389,7 +389,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
        </Fragment>;
       })}
       {chat&&pipelines.isError&&<p className="settings-feedback" data-error="true">Пайплайны: {pipelines.error.message}</p>}
-      {chat&&showPipelineDraft&&!generationReadOnly&&<PipelineDraft key={draftKey} project={id} chat={chat.id} onClose={()=>setPipelineDraft(undefined)}/>}
+      {chat&&showPipelineDraft&&!generationReadOnly&&<PipelineDraft key={draftKey} project={id} chat={chat.id} status={status} onClose={()=>setPipelineDraft(undefined)}/>}
       {chat&&generation.isError&&<p className="settings-feedback" data-error="true">История генераций: {generation.error.message} <button type="button" className="unload" onClick={()=>void generation.refetch()}>Повторить</button></p>}
       {chat&&showGenerationDraft&&!generationReadOnly&&<GenerationDraft key={draftKey} project={id} chat={chat.id} status={status} disabled={!!group?.archived||!!project?.issue||!status?.workspace_access||query.isError} onClose={()=>setGenerationDraft(undefined)}/>}
       </HistoryDisclosureContext.Provider></div>
