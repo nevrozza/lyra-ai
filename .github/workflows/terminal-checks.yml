@@ -103,6 +103,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Install native network tools and Bubblewrap build dependencies
         run: sudo apt-get update && sudo apt-get install -y slirp4netns nftables iproute2 meson ninja-build libcap-dev libselinux1-dev pkg-config
       - name: Build pinned rootless Bubblewrap for compatibility runner
@@ -118,6 +121,7 @@ jobs:
           /usr/bin/bwrap --version
           /usr/bin/bwrap --help > bwrap-help.txt
           grep -F -- --disable-userns bwrap-help.txt
+      - run: cargo +stable test --locked -p lyra-workspace native_terminal_shared_npm_build -- --ignored --nocapture
       - run: cargo +stable test --locked -p lyra-workspace native_terminal_public_internet_blocks_private_destinations -- --ignored --nocapture
       - name: Verify exact LAN destination and deny the other real listener
         run: |
