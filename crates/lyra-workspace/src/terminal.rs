@@ -663,6 +663,92 @@ else:
         assert_eq!(fs::read(data.path().join("sentinel")).unwrap(),b"untouched");
     }
 
+    // Real package manager and existing host build output, not a mock tool.
+    // Run in a separate test process so fixture HOME never changes other tests'
+    // environment or the actual user's package manager configuration.
+    #[tokio::test]
+    #[ignore = "requires a working unprivileged native OS sandbox and Node/npm"]
+    async fn native_terminal_shared_npm_build() {
+        const MARKER:&str="LYRA_TEST_SHARED_NPM_HOME";
+        let Some(home)=std::env::var_os(MARKER) else {
+            let home=PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+            let fixture=tempfile::Builder::new().prefix("lyra-native-build-").tempdir_in(home).unwrap();
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","terminal::tests::native_terminal_shared_npm_build","--ignored","--nocapture"])
+                .env(MARKER,fixture.path()).env("HOME",fixture.path())
+                .env_remove("XDG_CACHE_HOME").env_remove("XDG_DATA_HOME").env_remove("XDG_CONFIG_HOME")
+                .output().unwrap();
+            assert!(output.status.success(),"{} \n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        let home=PathBuf::from(home).canonicalize().unwrap();
+        assert_eq!(PathBuf::from(std::env::var_os("HOME").unwrap()).canonicalize().unwrap(),home);
+        let project=home.join("project");
+        let dependency=project.join("dependency");
+        let data=home.join("private");
+        for p in [&project,&dependency,&data]{fs::create_dir_all(p).unwrap();}
+        fs::write(dependency.join("package.json"),r#"{"name":"lyra-test-dependency","version":"1.0.0","main":"index.js"}"#).unwrap();
+        fs::write(dependency.join("index.js"),"module.exports = 'shared-dependency';").unwrap();
+        fs::write(project.join("package.json"),r#"{"name":"lyra-test-project","version":"1.0.0","private":true,"dependencies":{"lyra-test-dependency":"file:lyra-test-dependency-1.0.0.tgz"},"scripts":{"build":"node build.js"}}"#).unwrap();
+        fs::write(project.join("build.js"),r#"
+const fs = require('node:fs');
+const dep = require('lyra-test-dependency');
+fs.mkdirSync('build', {recursive:true});
+const p = 'build/result.txt';
+const previous = fs.existsSync(p) ? fs.readFileSync(p,'utf8') : '';
+fs.writeFileSync(p, previous + dep + '\n');
+"#).unwrap();
+        fs::write(data.join("sentinel"),b"private").unwrap();
+        let host=|args:&[&str]|{
+            let output=std::process::Command::new("npm").args(args)
+                .current_dir(&project).env_clear()
+                .env("PATH",std::env::var_os("PATH").unwrap()).env("HOME",&home)
+                .output().unwrap();
+            assert!(output.status.success(),"host npm {args:?}: {}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        };
+        host(&["pack","./dependency","--offline","--ignore-scripts","--no-audit","--no-fund"]);
+        host(&["install","--offline","--ignore-scripts","--no-audit","--no-fund"]);
+        host(&["run","build"]);
+        let cache=home.join(".npm/_cacache");
+        assert!(cache.is_dir(),"host npm must populate the original cache");
+        assert_eq!(fs::read_to_string(project.join("build/result.txt")).unwrap(),"shared-dependency\n");
+        let mut runtime=Runtime::new(&data,&project).unwrap();
+        let policy=sandbox::Policy::project(&project).unwrap();
+        let script=r#"set -e
+test -d "$HOME/.npm/_cacache"
+test "$(cat build/result.txt)" = shared-dependency
+test "$(node -p "require('lyra-test-dependency')")" = shared-dependency
+npm cache add ./lyra-test-dependency-1.0.0.tgz --offline --ignore-scripts
+npm run build
+printf shared > "$HOME/.npm/_cacache/lyra-test-marker"
+if (cat "$HOME/private/sentinel" >/dev/null) 2>/dev/null; then exit 91; fi
+"#;
+        let id=runtime.start_native(script,&policy,Duration::from_secs(60),false).unwrap().id;
+        let snapshot=tokio::time::timeout(Duration::from_secs(70),async{
+            loop{
+                let s=runtime.poll(id).unwrap();
+                if s.status!=Status::Running{return s}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        let out=runtime.read(id,Stream::Stdout,0,8192).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,8192).await.unwrap();
+        assert_eq!(snapshot.exit_code,Some(0),"{snapshot:?}; {out:?}; {err:?}");
+        assert_eq!(fs::read_to_string(project.join("build/result.txt")).unwrap(),"shared-dependency\nshared-dependency\n");
+        assert_eq!(fs::read(cache.join("lyra-test-marker")).unwrap(),b"shared");
+        let script=r#"set -e
+test "$(cat "$HOME/.npm/_cacache/lyra-test-marker")" = shared
+if (printf no > "$HOME/.npm/_cacache/lyra-test-marker") 2>/dev/null; then exit 92; fi
+"#;
+        let id=runtime.start_native(script,&sandbox::Policy::default(),Duration::from_secs(10),false).unwrap().id;
+        assert_eq!(finished(&runtime,id).await.exit_code,Some(0));
+        assert_eq!(fs::read(cache.join("lyra-test-marker")).unwrap(),b"shared");
+        assert_eq!(fs::read(data.join("sentinel")).unwrap(),b"private");
+        // Host sees the output from both builds, without import/export.
+        host(&["run","build"]);
+        assert_eq!(fs::read_to_string(project.join("build/result.txt")).unwrap(),"shared-dependency\n".repeat(3));
+    }
+
     // Manual real-peer test: supply two HTTP listeners on the same
     // external on-link device. Deliberately not matched by native_terminal_
     // in the hosted CI matrix, which has no second physical LAN device.
