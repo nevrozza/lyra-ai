@@ -24,6 +24,8 @@ jobs:
       - run: rustup update stable --no-self-update
       - name: Compile isolated pinned SDK probe and launcher
         run: cargo +stable build --release --bins --manifest-path tools/mxc-probe/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Test Windows route discovery and network policy
+        run: cargo +stable test --manifest-path tools/mxc-probe/Cargo.toml --target x86_64-pc-windows-msvc --lib
       - name: Upload diagnostics and candidate launcher
         uses: actions/upload-artifact@v4
         with:
