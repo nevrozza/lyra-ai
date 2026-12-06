@@ -276,6 +276,7 @@ mod tests{
             assert!(file.append(offset as u64,&STANDARD.encode(chunk)).is_err());
         }
         assert!(file.finish().is_ok());
+        assert_eq!(std::fs::read(dir.path().join(format!("{}.motion",manifest.id))).unwrap(),bytes);
         let incomplete_dir=tempfile::tempdir().unwrap();
         let incomplete=UploadFile::new(incomplete_dir.path(),manifest.clone()).unwrap();
         assert!(incomplete.finish().is_err());
@@ -294,11 +295,15 @@ mod tests{
         let mut jobs=Jobs::default();jobs.seen.insert(identity.job.clone());
         let submission=||GenerationSubmission::Registered{operation_id:"test".into(),revision:"d".repeat(64),values:Default::default()};
         jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],directory:tempfile::tempdir().unwrap(),last_activity:Instant::now()-UPLOAD_IDLE,permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
-        jobs.expire_upload();assert!(jobs.upload.is_none());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));
+        let path=jobs.upload.as_ref().unwrap().directory.path().to_owned();
+        std::fs::write(path.join("partial"),b"temporary").unwrap();
+        jobs.expire_upload();assert!(jobs.upload.is_none());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));assert!(!path.exists());
         jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],directory:tempfile::tempdir().unwrap(),last_activity:Instant::now(),permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
         let other=Identity{chat:"e".repeat(32),..identity.clone()};
         assert!(jobs.upload_abort(&other).is_err());assert_eq!(sem.available_permits(),0);
-        assert!(jobs.upload_abort(&identity).is_ok());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));
+        let path=jobs.upload.as_ref().unwrap().directory.path().to_owned();
+        std::fs::write(path.join("partial"),b"temporary").unwrap();
+        assert!(jobs.upload_abort(&identity).is_ok());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));assert!(!path.exists());
     }
     #[test]
     fn artifact_chunks_are_bounded_and_reassemble_exact_bytes(){
