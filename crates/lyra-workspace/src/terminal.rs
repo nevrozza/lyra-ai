@@ -1155,6 +1155,155 @@ PY"#,ip=endpoint.ip(),port=endpoint.port(),other_port=other_port);
 #[cfg(all(test,windows))]
 mod tests {
     use super::*;
+
+    // These are opt-in real Windows PSEC checks, never a simulated sandbox.
+    async fn manual_finished(runtime:&Runtime,id:u64)->Snapshot{
+        tokio::time::timeout(Duration::from_secs(30),async{
+            loop{
+                let s=runtime.poll(id).unwrap();
+                if s.status!=Status::Running{return s}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("terminal did not settle")
+    }
+
+    async fn manual_wait_stdout(runtime:&Runtime,id:u64,marker:&str){
+        tokio::time::timeout(Duration::from_secs(20),async{
+            loop{
+                let out=runtime.read(id,Stream::Stdout,0,16384).await.unwrap();
+                if out.text.contains(marker){return}
+                let s=runtime.poll(id).unwrap();
+                assert_eq!(s.status,Status::Running,"early exit: {s:?}; {out:?}; stderr={:?}",runtime.read(id,Stream::Stderr,0,16384).await.unwrap());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("no live stdout marker");
+    }
+
+    fn manual_require_mxc(){
+        assert_eq!(sandbox::backend().expect("Opt in to native MXC on a supported Windows host and place lyra-mxc-runner.exe beside the test executable"),"mxc-psec-experimental");
+    }
+
+    #[tokio::test]
+    #[ignore = "manual: requires real native Windows MXC and the bundled launcher"]
+    async fn manual_mxc_native_stdio_and_original_paths(){
+        manual_require_mxc();
+        let data=tempfile::tempdir().unwrap();
+        let project=tempfile::tempdir().unwrap();
+        let root=project.path().canonicalize().unwrap();
+        let expected=root.to_str().unwrap();
+        let expected=expected.strip_prefix(r"\\?\").unwrap_or(expected);
+        fs::write(root.join("host-result"),b"host").unwrap();
+        let private=data.path().canonicalize().unwrap().join("private-sentinel");
+        fs::write(&private,b"untouched").unwrap();
+        let private_text=private.to_str().unwrap();
+        let private_text=private_text.strip_prefix(r"\\?\").unwrap_or(private_text);
+        let mut runtime=Runtime::new(data.path(),&root).unwrap();
+        let policy=sandbox::Policy::project(&root).unwrap();
+        let script=format!(r#"
+$ErrorActionPreference = 'Stop'
+if ((Get-Location).Path -ne '{}') {{ throw 'Wrong working directory' }}
+if ([IO.File]::ReadAllText((Join-Path (Get-Location).Path 'host-result')) -ne 'host') {{ throw 'Wrong original artifact' }}
+$private = '{}'
+$denied = $false
+try {{ [void][IO.File]::ReadAllText($private) }} catch {{ if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) {{ $denied = $true }} else {{ throw }} }}
+if (!$denied) {{ throw 'Private Client data readable' }}
+[IO.File]::WriteAllText((Join-Path $env:TEMP 'fixture'),'scratch')
+[Console]::WriteLine('ready')
+[Console]::Error.WriteLine('stderr-ready')
+$line = [Console]::ReadLine()
+if ($line -ne 'model-input') {{ throw 'Input lost or startup gate leaked' }}
+[IO.File]::AppendAllText((Join-Path (Get-Location).Path 'host-result'),'-model')
+[Console]::WriteLine('done')
+exit 7
+"#,expected.replace('\'',"''"),private_text.replace('\'',"''"));
+        let id=runtime.start_native(&script,&policy,Duration::from_secs(45),true).unwrap().id;
+        manual_wait_stdout(&runtime,id,"ready").await;
+        runtime.stdin(id,Some(b"model-input\n".to_vec())).unwrap();
+        runtime.stdin(id,None).unwrap();
+        let s=manual_finished(&runtime,id).await;
+        let out=runtime.read(id,Stream::Stdout,0,16384).await.unwrap();
+        let err=runtime.read(id,Stream::Stderr,0,16384).await.unwrap();
+        assert_eq!(s.status,Status::Exited,"{s:?}; {out:?}; {err:?}");
+        assert_eq!(s.exit_code,Some(7));
+        assert!(out.text.contains("done")&&err.text.contains("stderr-ready"));
+        assert_eq!(fs::read(root.join("host-result")).unwrap(),b"host-model");
+        let id=runtime.start_native(r#"
+$ErrorActionPreference = 'Stop'
+$p = Join-Path (Get-Location).Path 'host-result'
+if ([IO.File]::ReadAllText($p) -ne 'host-model') { throw 'Wrong original artifact' }
+try { [IO.File]::WriteAllText($p,'unexpected') }
+catch { if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { exit 0 }; throw }
+throw 'Read-only mutation allowed'
+"#,&sandbox::Policy::default(),Duration::from_secs(30),false).unwrap().id;
+        assert!(runtime.stdin(id,Some(b"not-granted".to_vec())).is_err());
+        let s=manual_finished(&runtime,id).await;
+        assert_eq!(s.exit_code,Some(0),"{s:?}; {:?}",runtime.read(id,Stream::Stderr,0,16384).await.unwrap());
+        assert_eq!(fs::read(root.join("host-result")).unwrap(),b"host-model");
+        assert_eq!(fs::read(private).unwrap(),b"untouched");
+    }
+
+    // Pin the exact descendant process handle before stopping its session.
+    // A settled terminal snapshot by itself does not prove a descendant died.
+    struct ManualProcess(windows_sys::Win32::Foundation::HANDLE);
+    impl ManualProcess{
+        fn open(pid:u32)->Self{
+            let handle=unsafe{windows_sys::Win32::System::Threading::OpenProcess(0x00100000,0,pid)};
+            assert!(!handle.is_null(),"Cannot open descendant {pid}: {}",io::Error::last_os_error());
+            Self(handle)
+        }
+        fn wait(&self,ms:u32)->u32{
+            unsafe{windows_sys::Win32::System::Threading::WaitForSingleObject(self.0,ms)}
+        }
+    }
+    impl Drop for ManualProcess{
+        fn drop(&mut self){unsafe{windows_sys::Win32::Foundation::CloseHandle(self.0);}}
+    }
+
+    #[tokio::test]
+    #[ignore = "manual: requires real native Windows MXC and the bundled launcher"]
+    async fn manual_mxc_native_stop_and_parallel_sessions(){
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        manual_require_mxc();
+        let data=tempfile::tempdir().unwrap();
+        let first=tempfile::tempdir().unwrap();
+        let second=tempfile::tempdir().unwrap();
+        let a=first.path().canonicalize().unwrap();
+        let b=second.path().canonicalize().unwrap();
+        let mut one=Runtime::new(data.path(),&a).unwrap();
+        let mut two=Runtime::new(data.path(),&b).unwrap();
+        let pa=sandbox::Policy::project(&a).unwrap();
+        let pb=sandbox::Policy::project(&b).unwrap();
+        let child=STANDARD.encode("Start-Sleep -Seconds 40".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let script=format!(r#"
+$ErrorActionPreference = 'Stop'
+$exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$p = Start-Process -FilePath $exe -ArgumentList '-NoLogo -NoProfile -NonInteractive -EncodedCommand {}' -PassThru
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'child-pid'),[string]$p.Id)
+[Console]::WriteLine('child-ready')
+$p.WaitForExit()
+"#,child);
+        let id1=one.start_native(&script,&pa,Duration::from_secs(60),false).unwrap().id;
+        let id2=two.start_native(r#"
+[Console]::WriteLine('second-ready')
+if ([Console]::ReadLine() -ne 'continue') { exit 3 }
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'second-result'),'independent')
+exit 0
+"#,&pb,Duration::from_secs(60),true).unwrap().id;
+        manual_wait_stdout(&one,id1,"child-ready").await;
+        manual_wait_stdout(&two,id2,"second-ready").await;
+        let pid=fs::read_to_string(a.join("child-pid")).unwrap().parse::<u32>().unwrap();
+        let descendant=ManualProcess::open(pid);
+        assert_eq!(descendant.wait(0),258,"child was not running before stop");
+        one.stop(id1).unwrap();
+        assert_eq!(manual_finished(&one,id1).await.status,Status::Stopped);
+        assert_eq!(descendant.wait(3000),0,"descendant survived native terminal stop");
+        assert_eq!(two.poll(id2).unwrap().status,Status::Running);
+        two.stdin(id2,Some(b"continue\n".to_vec())).unwrap();
+        two.stdin(id2,None).unwrap();
+        assert_eq!(manual_finished(&two,id2).await.exit_code,Some(0));
+        assert_eq!(fs::read(b.join("second-result")).unwrap(),b"independent");
+        assert!(!a.join("second-result").exists());
+    }
     #[tokio::test]
     async fn native_start_gate_does_not_consume_or_grant_model_stdin() {
         let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
