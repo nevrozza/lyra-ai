@@ -1,13 +1,13 @@
 import {useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
-import {clientRequest} from './api';
+import {clientRequest,clientWorkImage} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 
 type Candidate={job_id:string;asset:WorkImageAsset};
-type GenerationVersion={index:number;job_id:string;definition_revision:string;restored_from:number|null;active:boolean};
-type VersionPreview={job_id:string;submission:unknown;assets:WorkImageAsset[]};
+type GenerationVersion={index:number;job_id:string;definition_revision:string;restored_from:number|null;external_edit?:boolean;active:boolean};
+type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;assets:WorkImageAsset[]};
 type ExportRoot={id:string;root:string;identity:string};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
 type Step={export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
@@ -28,10 +28,23 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const roots=useQuery({queryKey:['pipeline-export-roots',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<ExportRoot[]>('/local/generation-pipeline',{action:'export_roots',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.kind==='export'),retry:false});
  const [workTarget,setWorkTarget]=useState<Record<string,string>>({});
  const targets=useQuery({queryKey:['pipeline-work-targets',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<WorkTarget[]>('/local/generation-pipeline',{action:'work_targets',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.action.access==='work'),refetchInterval:5000,retry:false});
- async function act(payload:Record<string,unknown>){
+ async function downloadOriginal(job:string,asset:WorkImageAsset){
   if(pending||readOnly)return;setPending(true);setError('');
   try{
-   const next=await clientRequest<Run>('/local/generation-pipeline',{...scope,revision:run.revision,...payload});
+   const blob=await clientWorkImage({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset,new AbortController().signal);
+   const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=asset.id+'.png';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(e){setError(err(e));}finally{setPending(false);}
+ }
+ async function act(payload:Record<string,unknown>,file?:File){
+  if(pending||readOnly)return;setPending(true);setError('');
+  try{
+   let data:string|undefined;
+   if(file){
+    if(file.size<8||file.size>32*1024*1024)throw new Error('Выбери PNG размером до 32 МиБ.');
+    if(file.type&&file.type!=='image/png')throw new Error('Поддерживается только PNG.');
+    data=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(new Error('Не удалось прочитать файл.'));reader.onabort=()=>reject(new Error('Чтение отменено.'));reader.onload=()=>resolve(String(reader.result).split(',')[1]??'');reader.readAsDataURL(file);});
+   }
+   const next=await clientRequest<Run>(file?'/local/generation-pipeline/edit-image':'/local/generation-pipeline',{...scope,revision:run.revision,...payload,...(file?{data}:{})});
    clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setEdit(null);setSelection({});
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
@@ -95,13 +108,18 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
     <div className="generation-fields">
      <select aria-label="Версия результата" value={history?.step===step.id?String(history.version):''} onChange={e=>setHistory(e.target.value===''?null:{step:step.id,version:Number(e.target.value)})}>
       <option value="">Посмотреть версию</option>
-      {[...step.generation_versions].reverse().map(v=><option key={v.index} value={v.index}>Версия {v.index+1}{v.active?' · текущая':''}{v.restored_from!==null?' · восстановлена из '+(v.restored_from+1):''} · {v.job_id.slice(0,8)}</option>)}
+      {[...step.generation_versions].reverse().map(v=><option key={v.index} value={v.index}>Версия {v.index+1}{v.active?' · текущая':''}{v.external_edit?' · внешняя правка':''}{v.restored_from!==null?' · восстановлена из '+(v.restored_from+1):''} · {v.job_id.slice(0,8)}</option>)}
      </select>
      {history?.step===step.id&&<>
       {historical.isFetching&&<small className="secondary">Загрузка версии…</small>}
       {historical.isError&&<p className="secondary">{err(historical.error)}</p>}
       {historical.data&&<>
        <WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:historical.data.job_id}} assets={historical.data.assets}/>
+       {historical.data.external_edit&&<p className="secondary">Результат изменён владельцем во внешнем редакторе. Новая генерация не запускалась.</p>}
+       {!readOnly&&historical.data.assets.map(asset=><div key={asset.id} className="generation-fields">
+        <button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(historical.data!.job_id,asset)}>Скачать оригинал PNG</button>
+        {step.generation_versions?.find(v=>v.index===history.version)?.active&&(run.paused&&!run.running?<label className="generation-field">Вернуть отредактированный PNG<input type="file" accept="image/png,.png" disabled={pending} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file&&window.confirm('Заменить это изображение новой версией? Оригинал сохранится; зависимые результаты станут неактуальны. Файлы проекта не изменятся.'))void act({step:step.id,version:history.version,image_id:asset.id},file);}}/></label>:<small className="secondary">Поставь пайплайн на паузу и дождись завершения активного этапа для импорта.</small>)}
+       </div>)}
        <details className="generation-details"><summary>Параметры исходной генерации</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(historical.data.submission,null,2)}</pre></details>
        <small className="secondary">Ревизия определения: {step.generation_versions.find(v=>v.index===history.version)?.definition_revision}</small>
        {!readOnly&&!step.generation_versions.find(v=>v.index===history.version)?.active&&<>

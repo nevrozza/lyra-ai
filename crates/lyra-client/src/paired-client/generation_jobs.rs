@@ -577,6 +577,7 @@ enum PipelineEvent{
     Reject{step:String,feedback:String},
     Retry{step:String},
     Restore{step:String,version:usize},
+    ExternalEdit{step:String,original_job:String,job_id:String,images:Vec<String>},
     Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
     AutoChanged,
     DecisionMode{step:String,mode:gp::DecisionMode},
@@ -725,6 +726,14 @@ impl PipelineRecord{
                     // output pointer to the original receipt, not the last
                     // attempted (possibly failed) generation.
                     jobs.insert(step.clone(),(job,0));
+                }
+                PipelineEvent::ExternalEdit{step,original_job,job_id,images}=>{
+                    if !hex(job_id,32)||!ids.insert(job_id.clone())||jobs.get(step).map(|(id,_)|id)!=Some(original_job){
+                        return Err(invalid("Invalid external edit receipt"));
+                    }
+                    run.edit_generation(step,images.iter().cloned().map(gp::Artifact).collect()).map_err(invalid)?;
+                    generation_versions.entry(step.clone()).or_default().push(job_id.clone());
+                    jobs.insert(step.clone(),(job_id.clone(),0));
                 }
                 PipelineEvent::Revise{step,expected_revision,new_revision,action}=>{
                     self.validate_action(action)?;
@@ -911,6 +920,7 @@ impl PipelineRecord{
                     let v=replay.run.versions(&s.id).get(index)?;
                     Some(json!({"index":index,"job_id":job,"definition_revision":v.definition_revision,
                         "restored_from":match &v.origin{gp::ResultOrigin::Restored{version}=>Some(*version),_=>None},
+                        "external_edit":matches!(&v.origin,gp::ResultOrigin::Edited(gp::Editor::User)),
                         "active":state=="succeeded"&&index+1==jobs.len()}))
                 }).collect::<Vec<_>>()).unwrap_or_default(),
                 "export_target":if state=="running"||state=="succeeded"||state=="failed"{replay.exports.get(&s.id).map(|(_,root,path,_,image)|json!({"root_id":root,"path":path,"image_id":image}))}else{None},
@@ -1061,7 +1071,7 @@ impl Store{
             if result.len()>=GENERATION_REFERENCE_MAX_COUNT{return Err(invalid("Too many reference images"));}
             // Resolve only exact successful child receipts in this run;
             // hashes from arbitrary project media or another run are not enough.
-            let owned=record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
+            let owned=record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
                 .any(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded&&r.image_assets.iter().any(|a|a.id()==id));
             if !owned{return Err(invalid("Reference not owned by pipeline"));}
             let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,id)?;
@@ -1414,7 +1424,54 @@ impl Store{
         let live=self.lock()?;
         let record=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope).ok_or_else(||invalid("Unknown pipeline"))?;
         let (receipt,ids)=Self::historical_generation(&live,record,step,version)?;
-        Ok(json!({"job_id":receipt.scope.job_id,"submission":receipt.submission,"assets":receipt.image_assets.iter().filter(|a|ids.iter().any(|id|id==a.id())).collect::<Vec<_>>() }))
+        Ok(json!({"job_id":receipt.scope.job_id,"submission":receipt.submission,"external_edit":receipt.phase=="external_edit","assets":receipt.image_assets.iter().filter(|a|ids.iter().any(|id|id==a.id())).collect::<Vec<_>>() }))
+    }
+    /// Only the authenticated owner route calls this. The browser sends bytes,
+    /// never a filesystem path or a command to launch an editor.
+    pub(super) fn pipeline_external_edit(&self,scope:&Scope,revision:usize,step:&str,version:usize,image_id:&str,data:&str)->io::Result<Value>{
+        if data.len()>MAX_IMAGE.div_ceil(3)*4{return Err(invalid("Edited PNG exceeds 32 MiB"));}
+        let bytes=STANDARD.decode(data).map_err(invalid)?;
+        if bytes.len()>MAX_IMAGE||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){return Err(invalid("Import a PNG image (up to 32 MiB)"));}
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        let replay=record.replay()?;
+        if !replay.run.paused()||version.checked_add(1)!=Some(replay.run.versions(step).len()){
+            return Err(invalid("Pause and select the current result version"));
+        }
+        let (original,mut images)=Self::historical_generation(&live,&record,step,version)?;
+        if replay.run.state(step)!=Some(&gp::State::Succeeded(images.iter().cloned().map(gp::Artifact).collect())){
+            return Err(invalid("Original result is no longer active"));
+        }
+        let index=images.iter().position(|id|id==image_id).ok_or_else(||invalid("Image is not in this version"))?;
+        let original_job=original.scope.job_id.clone();
+        let mut receipt=original.clone();
+        let new_id=format!("{:x}",Sha256::digest(&bytes));
+        if images.iter().any(|id|id==&new_id){return Err(invalid("Edited image is unchanged or duplicates another result"));}
+        images[index]=new_id;
+        let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+        let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        if live.saved.receipts.contains_key(&job_id)||live.saved.pipelines.contains_key(&job_id){return Err(invalid("Edit identity collision"));}
+        record.append(PipelineEvent::ExternalEdit{step:step.into(),original_job,job_id:job_id.clone(),images:images.clone()})?;
+        // Verify retained originals before publishing the replacement manifest.
+        let mut assets=Vec::with_capacity(images.len());
+        for (i,id) in images.iter().enumerate(){
+            if i==index{
+                assets.push(media_store::save_generated_image(&self.base,&scope.project_id,&bytes)?);
+            }else{
+                let (mime,original_bytes)=media_store::read_asset(&self.base,&scope.project_id,id)?;
+                if mime!="image/png"||format!("{:x}",Sha256::digest(&original_bytes))!=*id{return Err(invalid("Retained original PNG is invalid"));}
+                assets.push(receipt.image_assets.iter().find(|a|a.id()==id).ok_or_else(||invalid("Missing retained image"))?.clone());
+            }
+        }
+        receipt.scope.job_id=job_id.clone();receipt.node_id="local:external-editor".into();receipt.actor=Actor::Manual;
+        receipt.created_ms=now();receipt.updated_ms=receipt.created_ms;receipt.phase="external_edit".into();receipt.draft_revision=0;
+        receipt.image_assets=assets;receipt.cancel_requested=false;receipt.error=None;
+        // The copied submission is original generation provenance, not a new inference.
+        if !receipt.valid(){return Err(invalid("Edited result exceeds receipt limits"));}
+        let mut next=live.saved.clone();next.receipts.insert(job_id,receipt);next.pipelines.insert(scope.job_id.clone(),record.clone());
+        self.update(&mut live,next)?;
+        record.view(&live.saved.receipts)
     }
     fn verify_restore(&self,live:&Live,record:&PipelineRecord,step:&str,version:usize)->io::Result<()>{
         // Fail before reading bytes if the state or version is invalid.
@@ -1708,6 +1765,30 @@ mod pipeline_tests{
         assert_eq!(row["steps"][0]["job_id"],first);assert_eq!(row["steps"][0]["result_versions"],2);
         assert_eq!(store.pipeline_generation_version(&scope,"concepts",1).unwrap()["job_id"],first);
         assert!(store.pipeline_auto_next().unwrap().is_none());
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        let changed=b"\x89PNG\r\n\x1a\nedited";
+        let encoded=STANDARD.encode(changed);
+        assert!(store.pipeline_external_edit(&scope,revision-1,"concepts",1,&id,&encoded).is_err());
+        assert!(store.pipeline_external_edit(&scope,revision,"concepts",0,&id,&encoded).is_err());
+        assert!(store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&STANDARD.encode(original)).is_err());
+        assert!(store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&STANDARD.encode(b"not png")).is_err());
+        let edited=store.pipeline_external_edit(&scope,revision,"concepts",1,&id,&encoded).unwrap();
+        let changed_id=format!("{:x}",Sha256::digest(changed));
+        assert_eq!(edited["steps"][0]["images"],json!([changed_id]));
+        assert_eq!(edited["steps"][0]["generation_versions"][2]["external_edit"],true);
+        assert_eq!(edited["steps"][1]["candidates"][0]["asset"]["id"],changed_id);
+        assert_eq!(store.pipeline_generation_version(&scope,"concepts",0).unwrap()["assets"][0]["id"],id);
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        let row=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0].clone();
+        assert_eq!(row["steps"][0]["result_versions"],3);
+        assert_eq!(store.pipeline_generation_version(&scope,"concepts",2).unwrap()["external_edit"],true);
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        let restored=store.pipeline_decide(&scope,revision,PipelineDecision::Restore{step:"concepts".into(),version:0}).unwrap();
+        assert_eq!(restored["steps"][0]["images"],json!([id]));
+        let revision=restored["revision"].as_u64().unwrap() as usize;
+        let restored=store.pipeline_decide(&scope,revision,PipelineDecision::Restore{step:"concepts".into(),version:2}).unwrap();
+        assert_eq!(restored["steps"][0]["images"],json!([changed_id]));
     }
 
     #[test]
