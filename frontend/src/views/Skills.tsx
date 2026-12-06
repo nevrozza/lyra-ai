@@ -7,7 +7,7 @@ import { Switch } from '../components/Switch';
 import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
 import { AgentToolRequests } from '../components/AgentToolRequests';
-interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template:boolean;package_files?:number;package_bytes?:number}
+interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template:boolean;package_files?:number;package_bytes?:number;profile_status?:'missing'|'stale'|'current'}
 type SkillGroups=Record<string,string[]>;
 interface Entry{path:string;file:File}
 function fileData(file:File):Promise<string>{
@@ -22,16 +22,17 @@ export function Skills(){
   const disabled=!toolWritable()||action.pending||query.isError||groupQuery.isError;
   const skills=query.data?.data??[];
   const customGroups=Object.entries(groupQuery.data?.data??{});
+  const ready=skills.filter(s=>s.profile_status==='current').length;
+  const stale=skills.filter(s=>s.profile_status==='stale').length;
+  const missing=skills.length-ready-stale;
+  const searchable=skills.filter(s=>s.enabled&&!s.role_template).length;
   const memberships=new Map(customGroups.flatMap(([name,members])=>members.map(skill=>[skill,name] as const)));
   const ungrouped=skills.filter(skill=>!memberships.has(skill.name));
   const groups=[{id:'custom',name:'Без группы',items:ungrouped.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:ungrouped.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:ungrouped.filter(s=>s.role_template)}];
   function rows(items:Skill[],name:string){
     return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}>
-      <div className="settings-info"><strong>{skill.name}</strong>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div>
+      <div className="settings-info"><div className="skill-profile-title"><strong>{skill.name}</strong><span className="skill-profile-state" data-profile={skill.profile_status??'missing'}>{skill.profile_status==='current'?'RU / EN':skill.profile_status==='stale'?'Профиль устарел':'Без профиля'}</span></div>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div>
       <div className="settings-actions skill-member-actions">
-        {customGroups.length>0&&<select className="skill-group-picker" aria-label={'Группа скилла '+skill.name} value={memberships.get(skill.name)??''} disabled={disabled||groupQuery.isPending} onChange={e=>void action.perform('/skills/groups',{action:'move',skill:skill.name,group:e.target.value||null})}>
-          <option value="">Без группы</option>{customGroups.map(([group])=><option key={group} value={group}>{group}</option>)}
-        </select>}
         <Switch label="Включён" checked={skill.enabled} disabled={disabled} onChange={enabled=>void action.perform('/skills/enabled',{name:skill.name,enabled})}/>
         {!skill.builtin&&<button className="unload" disabled={disabled} onClick={()=>{if(window.confirm('Удалить скилл '+skill.name+'?'))void action.perform('/skills/remove',{name:skill.name});}}>Удалить</button>}
       </div></li>)}</ul>;
@@ -40,11 +41,16 @@ export function Skills(){
     <AgentToolRequests kind="skill"/>
     <QueryState data={query.data} pending={query.isPending} error={query.error}>
       <QueryState data={groupQuery.data} pending={groupQuery.isPending} error={groupQuery.error}>
+        <section className="skill-router-overview">
+          <div className="skill-router-heading"><div><strong>Маршрутизатор скиллов</strong><p className="secondary">BM25 · русский и английский</p></div><span className="skill-router-indicator"><i/> {searchable} в поиске</span></div>
+          <div className="skill-router-metrics"><div><span>Актуальны</span><strong>{ready}</strong></div><div><span>Устарели</span><strong>{stale}</strong></div><div><span>Без профиля</span><strong>{missing}</strong></div></div>
+          <p className="secondary">{stale+missing>0?'Попроси оркестратора обновить поисковые профили скиллов. Он обработает только '+(stale+missing)+' требующих обновления, включая отключённые.':'Все двуязычные профили актуальны.'} В Work поиск учитывает только включённые неролевые скиллы. До обновления профиля доступен поиск по исходному тексту.</p>
+        </section>
         {customGroups.map(([name,members])=>{
           const items=skills.filter(s=>members.includes(s.name));
           const enabledCount=items.filter(s=>s.enabled).length;
-          return <ManagedSkillGroup key={name} name={name} total={items.length} enabledCount={enabledCount} disabled={disabled} onToggle={enabled=>void action.perform('/skills/groups',{action:'set_enabled',name,enabled})} onRename={()=>setGroupEditor({name})} onDelete={()=>{if(window.confirm('Удалить группу «'+name+'»? Скиллы останутся установленными, их состояние не изменится.'))void action.perform('/skills/groups',{action:'delete',name});}}>
-            {rows(items,name)}{!items.length&&<p className="secondary">Пока пусто. Выбери эту группу у нужного скилла.</p>}
+          return <ManagedSkillGroup key={'managed:'+name} name={name} total={items.length} enabledCount={enabledCount} disabled={disabled} onToggle={enabled=>void action.perform('/skills/groups',{action:'set_enabled',name,enabled})} onRename={()=>setGroupEditor({name})} onDelete={()=>{if(window.confirm('Удалить группу «'+name+'»? Скиллы останутся установленными, их состояние не изменится.'))void action.perform('/skills/groups',{action:'delete',name});}}>
+            {rows(items,name)}{!items.length&&<p className="secondary">Пока пусто. Добавь скиллы через редактирование группы.</p>}
             {items.some(s=>s.role_template)&&<p className="secondary skill-role-note">При отключении ролевых скиллов базовая роль сохраняется.</p>}
           </ManagedSkillGroup>;
         })}
@@ -69,7 +75,7 @@ function ManagedSkillGroup({name,total,enabledCount,disabled,onToggle,onRename,o
       <button type="button" className="unload skill-managed-title" aria-expanded={open} onClick={()=>setOpen(!open)}><span aria-hidden="true">{open?'⌄':'›'}</span><strong>{name}</strong><span className="secondary">{enabledCount}/{total}</span></button>
       <div className="skill-managed-actions">
         <Switch label={enabledCount===0?'Выключена':enabledCount===total?'Включена':'Частично'} checked={enabledCount>0} disabled={disabled||!total} onChange={onToggle} help="Включает или выключает все скиллы группы."/>
-        <button type="button" className="unload" disabled={disabled} onClick={onRename}>Переименовать</button>
+        <button type="button" className="unload" disabled={disabled} onClick={onRename}>Редактировать</button>
         <button type="button" className="unload" disabled={disabled} onClick={onDelete}>Удалить группу</button>
       </div>
     </div>
@@ -79,20 +85,22 @@ function ManagedSkillGroup({name,total,enabledCount,disabled,onToggle,onRename,o
 function SkillGroupEditor({current,groups,skills,memberships,close}:{current?:string;groups:string[];skills:Skill[];memberships:Map<string,string>;close():void}){
   const action=useToolMutation('skills');
   const [name,setName]=useState(current??'');
-  const [members,setMembers]=useState<string[]>([]);
+  const [members,setMembers]=useState<string[]>(()=>current?skills.filter(s=>memberships.get(s.name)===current).map(s=>s.name):[]);
+  const [filter,setFilter]=useState('');
   const trimmed=name.trim();
-  const valid=!!trimmed&&Array.from(trimmed).length<=80&&trimmed!==current&&!groups.includes(trimmed)&&members.length<=512;
+  const valid=!!trimmed&&Array.from(trimmed).length<=80&&(trimmed===current||!groups.includes(trimmed))&&members.length<=512;
   async function save(){
     if(!valid||action.pending)return;
-    const payload=current?{action:'rename',name:current,new_name:trimmed}:{action:'create',name:trimmed,members};
+    const payload=current?{action:'edit',name:current,new_name:trimmed,members}:{action:'create',name:trimmed,members};
     if((await action.perform('/skills/groups',payload)).ok)close();
   }
-  return <Dialog title={current?'Переименовать группу':'Новая группа скиллов'} busy={action.pending} onClose={close}>
+  return <Dialog title={current?'Редактировать группу':'Новая группа скиллов'} busy={action.pending} onClose={close}>
     <form className="react-editor-body" onSubmit={e=>{e.preventDefault();void save();}}>
       <label>Название<input type="text" value={name} autoFocus maxLength={80} placeholder="Например, Godot" disabled={action.pending} onChange={e=>setName(e.target.value)}/></label>
-      {!current&&<><p className="secondary">Выбери скиллы для группы. Уже назначенные скиллы будут перенесены из прежних групп, их состояние не изменится.</p>
-        <div className="skill-group-selection">{skills.map(skill=><label key={skill.name}><input type="checkbox" checked={members.includes(skill.name)} disabled={action.pending} onChange={e=>setMembers(old=>e.target.checked?[...old,skill.name]:old.filter(s=>s!==skill.name))}/><span>{skill.name}{memberships.has(skill.name)&&<small className="secondary"> · {memberships.get(skill.name)}</small>}</span></label>)}</div>
-        <p className="secondary">Выбрано: {members.length}</p></>}
+      <p className="secondary">Выбери состав группы. Уже назначенные скиллы будут перенесены из прежних групп. Снятие выбора возвращает скилл в список без группы; состояние не изменится.</p>
+      <input type="search" aria-label="Поиск скиллов" placeholder="Найти скилл…" value={filter} onChange={e=>setFilter(e.target.value)}/>
+        <div className="skill-group-selection">{skills.filter(skill=>(skill.name+' '+skill.description).toLowerCase().includes(filter.trim().toLowerCase())).map(skill=><label key={skill.name}><input type="checkbox" checked={members.includes(skill.name)} disabled={action.pending} onChange={e=>setMembers(old=>e.target.checked?[...old,skill.name]:old.filter(s=>s!==skill.name))}/><span>{skill.name}{memberships.has(skill.name)&&<small className="secondary"> · {memberships.get(skill.name)}</small>}</span></label>)}</div>
+        <p className="secondary">Выбрано: {members.length}</p>
       {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
       <footer><button type="button" className="unload" disabled={action.pending} onClick={close}>Отмена</button><button type="submit" disabled={!valid||action.pending}>{current?'Сохранить':'Создать'}</button></footer>
     </form>
