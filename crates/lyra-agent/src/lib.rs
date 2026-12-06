@@ -1,6 +1,7 @@
 //! Lyra Compute inference host.
 mod benchmark;
 mod context;
+pub mod comfyui;
 mod ollama;
 mod ram;
 mod run;
