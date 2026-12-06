@@ -226,6 +226,81 @@ fn store_generated_bytes(base:&Path,project:&str,declared:&str,bytes:&[u8])->io:
     Ok(asset)
 }
 
+/// A download is an inert, quota-accounted pending file, not yet a
+/// generation receipt. The only publication path is a verified commit.
+pub(crate) enum GeneratedAsset{Image(ImageAsset),File(FileAsset)}
+impl GeneratedAsset{
+    fn new(id:&str,media:&str,extension:&str,byte_size:usize)->Self{
+        if media=="image/png"{
+            Self::Image(ImageAsset{id:id.into(),mime_type:media.into(),byte_size})
+        }else{
+            Self::File(FileAsset{id:id.into(),mime_type:media.into(),byte_size,extension:Some(extension.into())})
+        }
+    }
+}
+const GENERATION_PENDING_PREFIX:&str=".pending-generation-";
+const GENERATION_PENDING_RANDOM:usize=16;
+fn generation_pending_name(name:&str)->bool{
+    name.strip_prefix(GENERATION_PENDING_PREFIX).is_some_and(|s|s.len()==GENERATION_PENDING_RANDOM&&s.bytes().all(|b|b.is_ascii_alphanumeric()))
+}
+pub(crate) enum GenerationDownload{Existing(GeneratedAsset),Pending(PendingGeneration)}
+pub(crate) struct PendingGeneration{
+    pending:tempfile::NamedTempFile,
+    target:PathBuf,
+    id:String,
+    media:String,
+    extension:String,
+    byte_size:usize,
+}
+impl PendingGeneration{
+    pub(crate) fn file(&self)->io::Result<fs::File>{self.pending.as_file().try_clone()}
+    pub(crate) fn commit(mut self)->io::Result<GeneratedAsset>{
+        // Re-read the completed file before making it visible to history.
+        verify_generation_file(self.pending.as_file_mut(),&self.id,&self.media,self.byte_size)?;
+        self.pending.as_file().sync_all()?;
+        let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+        match checked_file(&self.target){
+            Ok(_)=>{
+                let mut existing=fs::File::open(&self.target)?;
+                verify_generation_file(&mut existing,&self.id,&self.media,self.byte_size)?;
+            }
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                self.pending.persist_noclobber(&self.target).map_err(|e|e.error)?;
+            }
+            Err(e)=>return Err(e),
+        }
+        Ok(GeneratedAsset::new(&self.id,&self.media,&self.extension,self.byte_size))
+    }
+}
+pub(crate) fn begin_generation_download(base:&Path,project:&str,id:&str,media:&str,extension:&str,byte_size:usize)->io::Result<GenerationDownload>{
+    if !hex_identity(project,32)||!hex_identity(id,64)||!lyra_protocol::generation::artifact_format(media,extension)||!(1..=MAX_IMAGE_BYTES).contains(&byte_size){
+        return Err(invalid("Invalid download manifest"));
+    }
+    let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+    let root=crate::private_child(base,"media")?;
+    let directory=crate::private_child(&root,project)?;
+    let target=directory.join(id);
+    match checked_file(&target){
+        Ok(_)=>{
+            let mut file=fs::File::open(&target)?;
+            verify_generation_file(&mut file,id,media,byte_size)?;
+            return Ok(GenerationDownload::Existing(GeneratedAsset::new(id,media,extension,byte_size)));
+        }
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let mut total=byte_size as u64;let mut count=1usize;
+    for entry in fs::read_dir(&directory)?{
+        total=total.saturating_add(checked_file(&entry?.path())?.len());count+=1;
+        if count>MAX_PROJECT_IMAGES||total>MAX_PROJECT_BYTES{return Err(invalid("Project media storage quota reached"));}
+    }
+    let pending=tempfile::Builder::new().prefix(GENERATION_PENDING_PREFIX).rand_bytes(GENERATION_PENDING_RANDOM).tempfile_in(&directory)?;
+    // Reserve logical quota immediately, including concurrent downloads.
+    // The filesystem may allocate physical blocks only when written.
+    pending.as_file().set_len(byte_size as u64)?;
+    Ok(GenerationDownload::Pending(PendingGeneration{pending,target,id:id.into(),media:media.into(),extension:extension.into(),byte_size}))
+}
+
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PortableImage{asset:ImageAsset,data:String}
@@ -404,8 +479,10 @@ fn candidates_at(base:&Path,now:SystemTime,out:&mut Vec<OrphanCandidate>)->io::R
         for file in fs::read_dir(entry.path())?{
             let file=file?;
             let id=file.file_name().to_string_lossy().into_owned();
-            // Never delete unknown names or follow linked/reparse candidates.
-            if !hex_identity(&id,64){continue}
+            // Only our content-addressed blobs or strictly recognized
+            // interrupted generation downloads are eligible for cleanup.
+            // Startup owns the process lock; no pending download is live.
+            if !hex_identity(&id,64)&&!generation_pending_name(&id){continue}
             let meta=checked_file(&file.path())?;
             if now.duration_since(meta.modified()?).is_ok_and(|age|age>=ORPHAN_GRACE){
                 out.push(OrphanCandidate{project:project.clone(),id,path:file.path(),bytes:meta.len()});
