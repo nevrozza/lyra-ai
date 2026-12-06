@@ -14,3 +14,5 @@ pub mod workspace_wire;
 pub mod work_activity;
 
 pub mod generation;
+
+pub mod generation_pipeline;

@@ -45,6 +45,67 @@ It is a test fixture, **not** an advertisement of installed capabilities.
   The same shared job manager is used by chat UI and MCP. A widget is not an
   execution grant.
 
+## Native Lyra pipelines
+
+A ComfyUI graph executes one provider operation. A Lyra pipeline orchestrates
+operations from different sources, including external APIs, and human decisions.
+The Client owns the pipeline state, chat/project identity, staged artifacts,
+and approved source bindings. Compute retains physical resource admission;
+the user never has to switch the active chat model to change generators.
+
+The versioned JSON plan in `lyra-protocol::generation_pipeline` supports
+topologically ordered steps, explicit dependencies, artifact bindings, generation
+operations pinned to source/operation/revision, human selection and review.
+Independent ready steps may run concurrently subject to resource admission.
+The in-memory transition engine rejects premature execution, invalid selection,
+stale completions and retry while an affected job is running. It does not
+dispatch jobs, authorize user actions, persist state or transfer files yet.
+The fixture is illustrative: requesting five concepts in prose is not a
+guaranteed batch size. A real operation must declare and implement batch count.
+Likewise multi-view inputs require a catalog that supports them; validation
+must reject incompatible inputs rather than silently discard images.
+
+The next runner layer must persist run IDs, attempt snapshots and job references,
+associate callbacks with run/attempt/source, stage verified artifacts centrally,
+upload them only to the authorized destination, and resume without re-submitting
+unknown jobs. Explicit review feedback blocks descendants; keep prior results
+and feedback in history and create a validated plan revision for changed
+parameters before re-running the affected branch. Review and selection are
+structured chat actions, not executable model text. Manual prompts and
+orchestrator proposals use the same validated plan. A separate node editor is
+optional; JSON definitions can be imported and reused without a graphical editor.
+
+### External edits and agent intervention
+
+- A plan can declare an `edit` checkpoint after an operation, or the user can
+  intervene at any completed generation/edit step without changing the plan.
+  Selection and approval gates retain their own semantics.
+- Start an intervention with a unique attempt and the current immutable artifact
+  IDs. Only one intervention is active per run initially. Wait for in-flight
+  descendants before taking the lease. Block all dependent work, including
+  indirect dependencies; unrelated branches remain runnable.
+- The future Client runner opens a separate writable working copy in an
+  owner-selected external editor or delegates to an agent under the existing
+  MCP/file/terminal permissions. Never edit staged originals in place. Import
+  and validate the saved files as new immutable artifact IDs, including type,
+  content, project ownership and destination compatibility. A Blender project
+  may be retained as an editable source, while the actual downstream input may
+  require an exported GLB/FBX or other declared format.
+- Only a trusted Client action may accept a staged replacement. Do not treat
+  a model's text or a file watcher event as approval. A planned checkpoint may
+  pass through unchanged. Cancelling leaves the original and dependent results
+  intact. Accepting a replacement keeps the producing step complete and
+  invalidates only descendants; their previous successful versions are retained.
+- Result history records generation, choice, approval, user/agent edit,
+  pass-through and explicit restore. Restore is a new revision of a result,
+  not deletion or mutation of old artifacts. A stale edit callback is rejected.
+  The transition engine bounds history; persistence and immutable file storage
+  still belong to the runner.
+
+This does not require a Blender-specific pipeline action. The same checkpoint
+can use any approved editor or agent. Runtime integration, actual file import/
+export, durable state, and editor launch are not implemented by this contract.
+
 ## Project context
 
 Reuse the existing project registry and authorized roots. Do not invent a
@@ -64,6 +125,7 @@ Generated artifacts are staged until an authorized project write is requested.
 3. Shared LLM/generation resource admission, cancellation, progress and artifact handling.
 4. Authenticated catalog and job RPC; equivalent owner-configured external API adapter.
 5. Generic inline chat widget and source selector; persistent job cards and preview by result type.
+   Add a native pipeline runner and human gate cards over the shared job API.
 6. MCP tools using the same operations, validation, permissions and queue.
 7. Project folder roles with import/export and owner UI.
 8. Add image, mesh, rigging and animation workflows only after end-to-end testing.
