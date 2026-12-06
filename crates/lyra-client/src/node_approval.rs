@@ -59,6 +59,16 @@ pub(super) struct Request {
     #[serde(default)] task_id:Option<String>,
 }
 impl Request {
+    /// Display-only receipt for a recorded decision, not a tool execution result.
+    /// Never copy invocation arguments or workspace paths to the receipt.
+    pub(super) fn mcp_receipt(&self,actor:&str,decision:impl Serialize)->Option<(&str,&str,serde_json::Value)>{
+        if self.backend!="mcp"{return None}
+        let (project,task)=(self.project_id.as_deref()?,self.task_id.as_deref()?);
+        let call:serde_json::Value=serde_json::from_str(&self.command).ok()?;
+        let server=call["server"].as_str()?;
+        let tool=call["tool"].as_str()?;
+        Some((project,task,serde_json::json!({"id":self.id,"actor":actor,"decision":decision,"server":server.chars().take(256).collect::<String>(),"tool":tool.chars().take(256).collect::<String>(),"recorded_at":now().unwrap_or(self.created)})))
+    }
     fn wait(&self)->Duration{if self.project_id.is_some(){TERMINAL_WAIT}else{WAIT}}
     fn live(&self,time:u64,running:bool)->bool{
         let seconds=self.wait().as_secs().saturating_add(if running{self.timeout_secs.unwrap_or(300).saturating_add(40)}else{0});
@@ -262,7 +272,7 @@ pub(super) fn pending() -> io::Result<Vec<View>> {
     Ok(requests)
 }
 
-pub(super) fn decide(id: &str, decision: Decision) -> io::Result<()> {
+pub(super) fn decide(id: &str, decision: Decision) -> io::Result<Request> {
     if !valid_id(id) { return Err(invalid("Invalid approval ID")); }
     let dir = directory()?;
     let request = read::<Request>(&path(&dir, id, "request"))?
@@ -272,7 +282,8 @@ pub(super) fn decide(id: &str, decision: Decision) -> io::Result<()> {
         return Err(invalid("Approval request expired"));
     }
     if read::<bool>(&path(&dir, id, "running"))?.is_some() { return Err(invalid("Command is already running")); }
-    publish(&path(&dir, id, "decision"), &decision)
+    publish(&path(&dir, id, "decision"), &decision)?;
+    Ok(request)
 }
 
 pub(super) fn stop(id: &str) -> io::Result<()> {
@@ -295,7 +306,7 @@ pub(super) fn orchestrator_pending(project:&str,group:Option<&str>,task:Option<&
 
 /// Only the exact delegated request can be decided. Never grants a broader
 /// policy, changes the command or permits a worker to approve a different run.
-pub(super) fn orchestrator_decide(id:&str,project:&str,task:&str,decision:OrchestratorDecision)->io::Result<()>{
+pub(super) fn orchestrator_decide(id:&str,project:&str,task:&str,decision:OrchestratorDecision)->io::Result<Request>{
     if !valid_id(id){return Err(invalid("Invalid approval ID"))}
     let dir=directory()?;
     let request=read::<Request>(&path(&dir,id,"request"))?.ok_or_else(||invalid("Approval request expired"))?;
@@ -305,7 +316,8 @@ pub(super) fn orchestrator_decide(id:&str,project:&str,task:&str,decision:Orches
         ||read::<bool>(&path(&dir,id,"running"))?.is_some(){
         return Err(invalid("Approval is not pending for this project and task"));
     }
-    publish(&path(&dir,id,"orchestrator"),&decision)
+    publish(&path(&dir,id,"orchestrator"),&decision)?;
+    Ok(request)
 }
 
 #[cfg(test)]

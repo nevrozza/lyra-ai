@@ -60,6 +60,7 @@ struct LiveProgress{ #[serde(skip)] last_checkpoint:Option<std::time::Instant>, 
 #[serde(default,deny_unknown_fields)]
 struct WorkHistory{
     ui_tools:Vec<Value>,
+    approval_receipts:Vec<Value>,
     ui_summary:Option<Value>,
     text:String,
     reasoning:String,
@@ -271,7 +272,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result
     let mut row=json!({"image_attachments":t.image_attachments,"request_id":t.request_id,"batch_id":t.batch_id,"prompt":t.prompt,"task_id":task.id,"sequence":t.sequence,"mode":"work",
         "node_id":a.node_id,"model":a.model,"status":task.phase,"remote_project_id":task.remote_project_id,"text":handoff(b,t.task_index),"error":task.error,"after":a.after,
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
-        "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":history.ui_tools,"ui_summary":history.ui_summary,"history_error":history_error,
+        "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":history.ui_tools,"ui_summary":history.ui_summary,"approval_receipts":history.approval_receipts,"history_error":history_error,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")});
     if task.phase!=Phase::Running{
         let has_text=history.ui_tools.iter().any(|r|r["kind"]=="text");
@@ -786,6 +787,19 @@ impl Queue {
         if !data.batches.iter().any(|b|b.tasks.iter().any(|t|t.id==task&&t.phase==Phase::Running&&t.remote_project_id.is_none())){return Err(invalid("Terminal task is not active"))}
         let snapshot=runtime.poll(id)?;
         crate::terminal_archive::save(&self.history_dir,task,launch,&snapshot,|stream,file|runtime.copy_completed_log(id,stream,file))
+    }
+    /// Persist only the recorded approval decision, separately from model output.
+    /// The queue lock serializes with Work history checkpoints and deletion.
+    pub(super) fn record_approval_receipt(&self,project:&str,task:&str,receipt:Value)->io::Result<()>{
+        let data=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        if !data.batches.iter().any(|b|b.input.client_project_id==project&&b.tasks.iter().any(|t|t.id==task)){
+            return Err(invalid("Unknown Work task for approval history"))
+        }
+        let mut history=read_history(&self.history_dir,task)?;
+        if history.approval_receipts.iter().any(|r|r["id"]==receipt["id"]&&r["actor"]==receipt["actor"]&&r["decision"]==receipt["decision"]){return Ok(())}
+        if history.approval_receipts.len()>=256{return Err(invalid("Work approval history limit reached"))}
+        history.approval_receipts.push(receipt);
+        write_history(&self.history_dir,task,&history)
     }
     /// An owner preview is only available for an image actually referenced
     /// by this exact project/task. Deleted history cannot authorize retrieval.
@@ -1518,6 +1532,11 @@ mod tests{
             ui_tools:vec![json!({"kind":"tool","phase":"returned","terminal":{"archive_id":"old","archive_task":old_task,"approval_id":"old","stdout_tail":"retained"}})],
             ..WorkHistory::default()
         }).unwrap();
+        let approval=json!({"id":"a".repeat(32),"actor":"owner","decision":"allow","server":"godot","tool":"get_scene_tree","recorded_at":1});
+        assert!(q.record_approval_receipt(&target,&old_task,approval.clone()).is_err());
+        q.record_approval_receipt(&source,&old_task,approval.clone()).unwrap();
+        q.record_approval_receipt(&source,&old_task,approval.clone()).unwrap();
+        assert_eq!(q.read_chat(&source,Some(&old_chat)).unwrap()["turns"][0]["approval_receipts"],json!([approval.clone()]));
         let portable=q.export_portable(&source).unwrap();
         let portable:PortableWork=serde_json::from_slice(&serde_json::to_vec(&portable).unwrap()).unwrap();
         let ids=portable.chat_names().enumerate().map(|(i,(id,_))|(id.to_owned(),format!("{:032x}",i+1))).collect::<BTreeMap<_,_>>();
@@ -1536,10 +1555,12 @@ mod tests{
         assert_ne!(view["turns"][0]["task_id"],old_task);
         assert!(view["turns"][0]["ui_tools"][0]["terminal"]["archive_id"].is_null());
         assert_eq!(view["turns"][0]["ui_tools"][0]["terminal"]["stdout_tail"],"retained");
+        assert_eq!(view["turns"][0]["approval_receipts"],json!([approval.clone()]));
         assert!(dest.data.lock().unwrap().batches.iter().flat_map(|b|&b.tasks).all(|t|t.phase==Phase::Completed));
         drop(dest);
         let reopened=Queue::open(target_dir.path()).unwrap();
         assert_eq!(reopened.read_chat(&target,Some(&new_chat)).unwrap()["turns"][0]["text"],"confirmed answer");
+        assert_eq!(reopened.read_chat(&target,Some(&new_chat)).unwrap()["turns"][0]["approval_receipts"],json!([approval]));
     }
     #[test]fn thinking_override_is_persisted_and_only_for_compute(){
         let mut batch=input();

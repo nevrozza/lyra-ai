@@ -33,7 +33,8 @@ type ToolActivity={name:string;phase:'generating'|'queued'|'executing'|'returned
 type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{creation_order?:number;archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={creation_order?:number;id:string;name:string;parallel:boolean;archived?:boolean};
-type Turn={image_attachments?:WorkImageAsset[];image_quality?:ChatImageQuality;mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type ApprovalReceipt={id:string;actor:'owner'|'orchestrator';decision:'allow'|'deny'|'escalate';server:string;tool:string;recorded_at:number};
+type Turn={approval_receipts?:ApprovalReceipt[];image_attachments?:WorkImageAsset[];image_quality?:ChatImageQuality;mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;images?:DraftImage[];imageQuality?:ChatImageQuality;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -45,6 +46,9 @@ const uuid=()=>crypto.randomUUID().replaceAll('-','');
 type CreateTarget={project:string;kind:'chat'|'group';group?:string};
 function stored<T>(key:string,fallback:T):T{try{const raw=localStorage.getItem('lyra.client.projects.'+key);return raw===null?fallback:JSON.parse(raw) as T;}catch{return fallback;}}
 function store<T>(key:string,value:T){try{localStorage.setItem('lyra.client.projects.'+key,JSON.stringify(value));}catch{}}
+function ApprovalIndicator({count}:{count:number}){
+ return count>0?<span className="client-tree-approval" role="img" aria-label={'Ожидают подтверждения: '+count} title={'Ожидают подтверждения: '+count}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5v4"/><circle cx="8" cy="11.5" r=".7" fill="currentColor" stroke="none"/></svg></span>:null;
+}
 function TreeStatus({chats,expanded=false}:{chats:ChatRow[];expanded?:boolean}){
  const status=projectTreeState(chats.map(c=>c.status??''),expanded);
  return <TreeStatusIcon status={status}/>;
@@ -64,6 +68,15 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const [knownProjects,setKnownProjects]=useState<Status['projects']>(status?.projects??[]);
  useEffect(()=>{if(status)setKnownProjects(status.projects);},[status?.projects]);
  const allProjects=status?.projects??knownProjects;
+ // Map approval identity through the active queue, never through model names or chat order.
+ const pendingApprovalRows=(status?.approvals??[]).filter(a=>!a.running&&a.approval_stage!=='orchestrator');
+ const pendingTaskChats=new Map<string,string>();
+ for(const batch of status?.client_queue??[])for(const task of batch.tasks){
+  if(task.chat_id)pendingTaskChats.set(JSON.stringify([batch.client_project_id,task.id]),task.chat_id);
+ }
+ const projectApprovals=(p:string)=>pendingApprovalRows.filter(a=>a.project_id===p);
+ const chatApprovalCount=(p:string,c:string)=>projectApprovals(p).filter(a=>a.task_id&&pendingTaskChats.get(JSON.stringify([p,a.task_id]))===c).length;
+ const groupApprovalCount=(p:string,g:string,members:ChatRow[])=>projectApprovals(p).filter(a=>a.group_id===g||a.task_id&&members.some(c=>pendingTaskChats.get(JSON.stringify([p,a.task_id]))===c.id)).length;
  const activeProject=allProjects.find(p=>p.enabled&&p.id===projectId)?.id??newestFirst(allProjects).find(p=>p.enabled)?.id;
  const treeQueries=useQueries({queries:allProjects.map(p=>({queryKey:['client-owner','project-chat',p.id,null],queryFn:({signal}:{signal:AbortSignal})=>clientRequest<ChatView>('/local/project-chat',{action:'read',project_id:p.id,chat_id:null},signal),enabled:visible&&(archiveView||p.id===activeProject||tree&&p.enabled),refetchInterval:visible&&(archiveView||p.id===activeProject||tree&&p.enabled)?2000:false as const,staleTime:0,retry:false}))});
  const summary=(p:string)=>treeQueries[allProjects.findIndex(row=>row.id===p)];
@@ -162,7 +175,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  function chatRow(p:string,c:ChatRow,index?:number){
   const project=allProjects.find(row=>row.id===p),g=summary(p)?.data?.groups?.find(g=>g.id===c.group_id);
   const inherited=!project?.enabled||!!g?.archived;
-  return <div key={c.id} className="react-chat-entry client-conversation-entry"><button type="button" className="react-chat-row" aria-pressed={id===p&&chatId===c.id} disabled={pending} onClick={()=>selectChat(p,c)}><span className="client-tree-label" title={c.name}><TreeIcon kind="chat"/><span>{index===undefined?'':index+1+'. '}{c.name}</span></span><TreeStatus chats={[c]}/></button>
+  return <div key={c.id} className="react-chat-entry client-conversation-entry"><button type="button" className="react-chat-row" aria-pressed={id===p&&chatId===c.id} disabled={pending} onClick={()=>selectChat(p,c)}><span className="client-tree-label" title={c.name}><TreeIcon kind="chat"/><span>{index===undefined?'':index+1+'. '}{c.name}</span></span>{chatApprovalCount(p,c.id)>0?<ApprovalIndicator count={chatApprovalCount(p,c.id)}/>:<TreeStatus chats={[c]}/>}</button>
    <ProjectTreeMenu name={c.name} disabled={!status||pending}>
     {!archiveView&&<button type="button" disabled={pending} onClick={()=>void changeArchive(p,'archive',{chat_id:c.id})}>Архивировать</button>}
     {archiveView&&!inherited&&<button type="button" disabled={pending} onClick={()=>void changeArchive(p,'restore',{chat_id:c.id})}>Восстановить</button>}
@@ -274,7 +287,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
      const treeError=summary(p.id)?.error;
      return <section key={p.id} className="client-local-project">
       <div className="react-project-heading client-project-tree-row">
-       <button type="button" className="react-project-toggle client-local-project-name" aria-expanded={open} title={p.name} onClick={()=>setProjectOpen(p.id,!open)}><span className="client-tree-label"><TreeIcon kind="project"/><span>{p.name}</span></span><TreeStatus chats={chats} expanded={open}/><Chevron/></button>
+       <button type="button" className="react-project-toggle client-local-project-name" aria-expanded={open} title={p.name} onClick={()=>setProjectOpen(p.id,!open)}><span className="client-tree-label"><TreeIcon kind="project"/><span>{p.name}</span></span>{!open&&projectApprovals(p.id).length>0?<ApprovalIndicator count={projectApprovals(p.id).length}/>:<TreeStatus chats={chats} expanded={open}/>}<Chevron/></button>
        <ProjectTreeMenu name={p.name} disabled={!status||pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat'}):undefined}>
         {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat'})}>Новый чат</button>
         <button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'group'})}>Новая группа</button>
@@ -287,7 +300,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
       {open&&<div className="client-local-chat-list">
        {treeError&&!result?<small className="settings-feedback" data-error="true">{treeError.message}</small>:!result?<small className="secondary">Загрузка…</small>:<>
         {orderedTreeRoots(chats,projectGroups).map(root=>{if(root.kind==='chat')return chatRow(p.id,root.chat);const g=root.group,members=chats.filter(c=>c.group_id===g.id),expanded=groupOpen(p.id,g.id);return <div className="client-conversation-group" key={g.id}>
-         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span><TreeStatus chats={members} expanded={expanded}/><Chevron/></button>
+         <div className="react-project-heading client-group-heading"><button type="button" className="react-project-toggle" aria-expanded={expanded} title={g.name} onClick={()=>setGroupOpen(p.id,g.id,!expanded)}><span className="client-tree-label"><TreeIcon kind="group"/><span>{g.name}</span></span>{!expanded&&groupApprovalCount(p.id,g.id,members)>0?<ApprovalIndicator count={groupApprovalCount(p.id,g.id,members)}/>:<TreeStatus chats={members} expanded={expanded}/>}<Chevron/></button>
          <ProjectTreeMenu name={g.name} disabled={!status||pending} onAdd={!archiveView?()=>beginCreate({project:p.id,kind:'chat',group:g.id}):undefined}>
           <button type="button" onClick={()=>setContextGroup({project:p.id,id:g.id,name:g.name,readOnly:!p.enabled||!!g.archived})}>CONTEXT.md</button>
           {!archiveView?<><button type="button" disabled={pending} onClick={()=>beginCreate({project:p.id,kind:'chat',group:g.id})}>Новый чат</button><button type="button" disabled={pending} onClick={()=>void changeArchive(p.id,'archive',{group_id:g.id})}>Архивировать</button></>:<>
@@ -337,6 +350,13 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
         {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||(t.summary_pending?undefined:t.text)||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
          (showReportFallback||(!ordered&&!!t.reasoning))&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:reportText,thinking:t.reasoning,model:t.model}} labels={labelsForModel}/>}
         {live&&t.task_id&&<McpChatApprovals status={status} requests={inlineApprovals.filter(a=>a.task_id===t.task_id)}/>}
+        {!!t.approval_receipts?.length&&<div className="client-approval-receipts" aria-label="Решения по MCP">
+         {t.approval_receipts.map((receipt,index)=><div className="client-approval-receipt" key={receipt.id+':'+index} data-decision={receipt.decision}>
+          <span className="client-approval-receipt-icon" aria-hidden="true">{receipt.decision==='allow'?'✓':receipt.decision==='deny'?'×':'↗'}</span>
+          <div><strong>{receipt.decision==='allow'?'Вызов разрешён':receipt.decision==='deny'?'Вызов отклонён':receipt.decision==='escalate'?'Передан пользователю':'Решение записано'}</strong><span className="secondary">MCP · {receipt.server} · {receipt.tool} · {receipt.actor==='owner'?'Пользователь':'Оркестратор'}</span></div>
+          <time className="secondary" dateTime={Number.isFinite(receipt.recorded_at)&&Math.abs(receipt.recorded_at)<=8640000000000?new Date(receipt.recorded_at*1000).toISOString():undefined}>{Number.isFinite(receipt.recorded_at)?new Date(receipt.recorded_at*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):''}</time>
+         </div>)}
+        </div>}
         {!live&&(t.ui_partial_text||t.ui_partial_reasoning)&&<HistoryMessage id={t.request_id+':interrupted-output'} message={{role:'assistant',text:t.ui_partial_text??'',thinking:t.ui_partial_reasoning,model:t.model}} labels={labelsForModel}/>}
         {t.history_error&&<p className="settings-feedback" data-error="true">Не удалось сохранить или прочитать историю выполнения: {t.history_error}</p>}
         {(!live||t.summary_pending)&&(usage||t.duration_ms!=null)&&<MessageUsage message={{role:'assistant',text:'',usage}} durationMs={t.duration_ms??undefined}/>}

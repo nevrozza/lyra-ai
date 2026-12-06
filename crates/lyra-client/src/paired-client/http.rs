@@ -1132,8 +1132,13 @@ async fn project_decision(State(state): State<Shared>, Path(id): Path<String>, J
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn decide(Path(id): Path<String>, Json(input): Json<node_approval::Decision>) -> Result<StatusCode, ApiError> {
-    node_approval::decide(&id, input).map_err(failed)?;
+async fn decide(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<node_approval::Decision>) -> Result<StatusCode, ApiError> {
+    let request=node_approval::decide(&id, input).map_err(failed)?;
+    if let Some((project,task,receipt))=request.mcp_receipt("owner",input){
+        if let Err(e)=state.queue.record_approval_receipt(project,task,receipt){
+            eprintln!("Could not record Work approval receipt: {e}");
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1292,7 +1297,12 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
                 let input:TerminalApprovalResolve=serde_json::from_value(args).map_err(|e|e.to_string())?;
                 require_working_project(state,&input.client_project_id)?;
                 state.projects.check_approved(&input.client_project_id).map_err(|e|e.to_string())?;
-                node_approval::orchestrator_decide(&input.approval_id,&input.client_project_id,&input.task_id,input.decision).map_err(|e|e.to_string())?;
+                let request=node_approval::orchestrator_decide(&input.approval_id,&input.client_project_id,&input.task_id,input.decision).map_err(|e|e.to_string())?;
+                if let Some((project,task,receipt))=request.mcp_receipt("orchestrator",input.decision){
+                    if let Err(e)=state.queue.record_approval_receipt(project,task,receipt){
+                        eprintln!("Could not record Work approval receipt: {e}");
+                    }
+                }
                 Ok(json!({"decision":input.decision,"approval_id":input.approval_id,"message":"Decision recorded for this exact request; resume waiting for the original task."}))
             },
             _=>Err("Unknown terminal approval tool".into())
@@ -1450,6 +1460,7 @@ fn public_message(mut turn:Value,limit:usize)->Value{
         row.remove("reasoning");
         row.remove("ui_tools");
         row.remove("ui_summary");
+        row.remove("approval_receipts");
         row.remove("summary_pending");
     }
     turn
@@ -1512,9 +1523,9 @@ fn public_message_exports_only_valid_settled_image_manifests(){
 }
 #[test]
 fn public_message_does_not_export_human_report(){
-    let public=public_message(json!({"request_id":"r","text":"confirmed receipt","ui_summary":{"text":"human only"},"summary_pending":true,"progress":{"text":"draft report"},"ui_tools":[{"body":"report"}]}),8000);
+    let public=public_message(json!({"request_id":"r","text":"confirmed receipt","ui_summary":{"text":"human only"},"summary_pending":true,"progress":{"text":"draft report"},"ui_tools":[{"body":"report"}],"approval_receipts":[{"id":"private decision"}]}),8000);
     assert_eq!(public["text"],"confirmed receipt");
-    for key in ["ui_summary","summary_pending","progress","ui_tools"]{assert!(public.get(key).is_none());}
+    for key in ["ui_summary","summary_pending","progress","ui_tools","approval_receipts"]{assert!(public.get(key).is_none());}
 }
 #[test]
 fn report_pending_blocks_only_a_new_message_in_that_conversation(){
