@@ -238,5 +238,11 @@ mod environment_tests{
         assert_eq!(request.inherit_default_environment,Some(false));
         spec.read_roots.push(data);
         assert!(launch_request(&spec).is_err());
+        spec.read_roots.clear();
+        spec.write_roots.push(tools.clone());
+        let fs=launch_request(&spec).unwrap().filesystem.unwrap();
+        assert!(fs.readwrite_paths.contains(&path_string(&tools).unwrap()));
+        spec.writable=false;
+        assert!(launch_request(&spec).is_err());
     }
 }
