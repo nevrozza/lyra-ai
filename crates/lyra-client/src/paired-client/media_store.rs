@@ -661,6 +661,22 @@ mod tests{
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
+    fn disk_backed_artifact_above_old_limit_does_not_enter_buffered_image_path(){
+        let base=tempfile::tempdir().unwrap();
+        let size=MAX_IMAGE_BYTES+1;
+        let mut source=tempfile::tempfile().unwrap();source.set_len(size as u64).unwrap();
+        let zero=vec![0u8;256*1024];let mut hash=Sha256::new();
+        let mut remaining=size;
+        while remaining>0{let n=remaining.min(zero.len());hash.update(&zero[..n]);remaining-=n;}
+        let id=format!("{:x}",hash.finalize());
+        let GeneratedAsset::File(asset)=save_staged_generation(base.path(),PROJECT,&id,"application/x-motion","motion",size,&mut source).unwrap() else{panic!("opaque asset")};
+        assert!(asset.valid());assert_eq!(asset.byte_size(),size);
+        let file=open_generation_blob(base.path(),PROJECT,&id,asset.media_type(),asset.extension(),size).unwrap();
+        assert_eq!(file.metadata().unwrap().len(),size as u64);
+        assert!(read_blob_at(base.path(),PROJECT,&id).is_err());
+        assert!(begin_generation_download(base.path(),PROJECT,&id,"image/png","png",size).is_err());
+    }
+    #[test]
     fn staged_edit_checks_source_even_when_destination_blob_already_exists(){
         let base=tempfile::tempdir().unwrap();
         let bytes=b"edited animation";
