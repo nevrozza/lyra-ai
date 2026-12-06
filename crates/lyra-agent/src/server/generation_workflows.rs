@@ -570,6 +570,39 @@ mod tests {
         assert!(store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&wrong).is_err());
     }
     #[test]
+    fn multiple_output_slots_and_json_file_list_are_declarative(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("workflows.json"));
+        let mut w:Workflow=serde_json::from_str(include_str!("../../fixtures/comfyui-reference-workflow.json")).unwrap();
+        w.graph["4"]["class_type"]=json!("CustomArtifactLoader");
+        let binding=w.bindings.get_mut("reference").unwrap();binding.owner_reviewed=true;binding.asset_list_json=true;
+        w.operation.fields.iter_mut().find(|f|f.id=="reference").unwrap().control=Control::Assets{media_types:vec!["application/x-motion".into(),"image/png".into()],max_count:2};
+        w.operation.output_media_types=vec!["application/x-motion".into(),"image/png".into()];
+        let save=w.graph.as_object().unwrap().iter().find(|(_,n)|n["class_type"]=="SaveImage").unwrap().0.clone();
+        w.outputs=vec![
+            TypedOutputBinding{node:save.clone(),history_key:"images".into(),extension:"png".into(),media_type:"image/png".into()},
+            TypedOutputBinding{node:save,history_key:"motions".into(),extension:"motion".into(),media_type:"application/x-motion".into()}
+        ];
+        let mut inv=inventory();
+        inv["CustomArtifactLoader"]=json!({"input":{"required":{"image":["STRING"]}}});
+        inv["VAEEncode"]=json!({"input":{"required":{"pixels":["IMAGE"],"vae":["VAE"]}}});
+        inv["SaveImage"]["output_node"]=json!(true);
+        assert!(store.register(w.clone(),None,&inv,false).is_err());
+        let mut bad=w.clone();bad.outputs[1]=bad.outputs[0].clone();
+        assert!(store.register(bad,None,&inv,true).is_err());
+        let mut bad=w.clone();bad.operation.output_media_types.pop();
+        assert!(store.register(bad,None,&inv,true).is_err());
+        store.register(w,None,&inv,true).unwrap();
+        let cat=store.catalog().unwrap();let op=&cat.tabs[0].operations[0];
+        let specs=store.output_specs(&op.id,&op.revision).unwrap();assert_eq!(specs.len(),2);assert_eq!(specs[1].extension,"motion");
+        let a="a".repeat(64);let b="b".repeat(64);
+        let refs=BTreeMap::from([(a.clone(),lyra_protocol::client_link::ReferenceFormat::png()),(b.clone(),lyra_protocol::client_link::ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()})]);
+        let values=json!({"prompt":"tree","reference":[b,a]});
+        let graph=store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&refs).unwrap();
+        let names:Vec<String>=serde_json::from_str(graph["4"]["inputs"]["image"].as_str().unwrap()).unwrap();
+        assert_eq!(names,vec![format!("{b}.motion"),format!("{a}.png")]);
+    }
+    #[test]
     fn declarative_output_and_reviewed_binding_do_not_require_known_node_classes(){
         let dir=tempfile::tempdir().unwrap();
         let store=Store::new(dir.path().join("workflows.json"));
