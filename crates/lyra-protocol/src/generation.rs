@@ -90,6 +90,21 @@ mod glb_tests{
         let mut bytes=b"glTF".to_vec();bytes.extend(2u32.to_le_bytes());bytes.extend(((20+chunk.len()) as u32).to_le_bytes());
         bytes.extend((chunk.len() as u32).to_le_bytes());bytes.extend(b"JSON");bytes.extend(chunk);bytes
     }
+    #[test]fn disk_artifact_limits_are_separate_from_preview_and_inline_limits(){
+        assert!(artifact_size_valid("application/x-motion",ARTIFACT_MAX_FILE));
+        assert!(artifact_size_valid(GLB_MEDIA_TYPE,ARTIFACT_MAX_FILE));
+        assert!(!artifact_size_valid("application/x-motion",ARTIFACT_MAX_FILE+1));
+        assert!(!artifact_size_valid("image/png",ARTIFACT_MAX_PREVIEW+1));
+        assert!(artifact_size_valid("image/png",ARTIFACT_MAX_PREVIEW));
+        // Validate only GLB metadata and the binary header, without allocating
+        // a binary chunk representing a large mesh.
+        let mut bytes=make(r#"{"asset":{"version":"2.0"}}"#);
+        let len=64*1024*1024u32;
+        let bin_len=len-bytes.len() as u32-8;
+        bytes[8..12].copy_from_slice(&len.to_le_bytes());
+        bytes.extend(bin_len.to_le_bytes());bytes.extend(b"BIN\0");
+        assert!(valid_glb_reader(std::io::Cursor::new(bytes),u64::from(len)));
+    }
     #[test]fn arbitrary_media_and_extensions_are_data_not_handlers(){
         assert!(artifact_format("application/vnd.example.motion+binary","motion"));
         assert!(valid_artifact_bytes("application/vnd.example.motion+binary",b"custom"));
