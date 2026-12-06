@@ -146,7 +146,7 @@ export function LauncherSettings(){
 }
 
 type ComfySettings={python:string|null;directory:string|null};
-type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable';error:string|null;log:string};
+type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string};
 export function ComfyUiSettings(){
   const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
   const action=useOwnerMutation('comfyui');
@@ -157,7 +157,7 @@ export function ComfyUiSettings(){
   const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory));
   const active=!!view&&view.status!=='stopped';
   const disabled=!ownerReady()||query.isError||action.pending;
-  const status=view?({stopped:'Остановлен',starting:'Запускается…',running:'API доступен',unavailable:'API недоступен'}[view.status]):'—';
+  const status=view?({stopped:'Остановлен',starting:'Запускается…',running:'API доступен',unavailable:'API недоступен',recovery_required:'Требуется остановка'}[view.status]):'—';
   async function send(command:unknown){const result=await action.perform('/local/comfyui',command);if(result.ok)await query.refetch();return result.ok;}
   return <CollapsiblePanel name="comfyui-engine" title="Генерация · ComfyUI" bodyClass="strata-management-body" actions={<span className="secondary" role="status">{status}</span>}>
     <QueryState data={view} pending={query.isPending} error={query.error}>

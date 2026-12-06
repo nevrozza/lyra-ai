@@ -234,9 +234,21 @@ owner selects an installed Python executable and ComfyUI directory (main.py).
 The process starts on an OS-selected loopback port, without a browser, logs
 to the Compute logs directory, and is stopped only through its owned child
 handle. Starting/stopping/configuring uses the existing idle inference admission
-guard; API health is distinguished from process startup. This is not memory
-arbitration: no generation submission route, automatic switching, installation,
-autostart, running interruption or workflow execution is wired yet. External
-ComfyUI instances are not adopted or killed. Custom nodes are owner-trusted
-Python code; the managed process is not a security sandbox.
-The inline chat widget is still a design requirement, not yet UI.
+guard; API health is distinguished from process startup. The first internal image job executor now shares FIFO inference admission
+and reserves the physical Compute snapshot for the whole job, including
+cleanup. It verifies text residency, unloads only non-pinned Lyra Ollama
+context runners, empties an idle managed RustingStrata runner using its
+existing restart path, and starts a fresh dedicated ComfyUI process. Explicit
+pins, unknown residency and a manually started ComfyUI are conflicts.
+It submits once, polls queue/history, downloads bounded saved image bytes,
+and terminates its own process even on cancellation/error. If cleanup is
+unverified, the reservation blocks new work until the local owner confirms
+stop. The executor currently retains outputs only in memory (64 MiB total),
+uses coarse status and a fixed 30-minute job deadline. Text weights reload
+on the next normal inference; no automatic pin eviction, GPU memory
+estimation, concurrent generation, or instant provider interruption.
+External direct requests to local engines are not coordinated by Lyra.
+No production submission RPC is exposed: approved workflow registration,
+chat ownership, durable artifact transfer and widget integration are still
+required. Custom nodes remain owner-trusted Python code, not sandboxed.
+Installation/autostart and actual GPU integration tests remain outstanding.

@@ -1,5 +1,6 @@
 mod inference_admission;
 mod comfyui_service;
+mod generation_runtime;
 mod executable_picker;
 mod ai_settings;
 mod assets;

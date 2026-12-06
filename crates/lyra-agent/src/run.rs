@@ -29,6 +29,7 @@ pub struct Snapshot {
     model_action: Option<ModelAction>,
     operation_model: Option<String>,
     model_error: Option<String>,
+    generation: GenerationState,
     benchmark_running: bool,
     benchmark_profile_running: bool,
     benchmark_stop_requested: bool,
@@ -37,6 +38,15 @@ pub struct Snapshot {
     benchmark_batch: Option<BenchmarkBatch>,
     benchmark_revision: u64,
     metrics_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GenerationState {
+    #[default]
+    Idle,
+    Active,
+    CleanupRequired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -110,6 +120,7 @@ impl Snapshot {
             model_action: None,
             operation_model: None,
             model_error: None,
+            generation: GenerationState::Idle,
             benchmark_running: false,
             benchmark_profile_running: false,
             benchmark_stop_requested: false,
@@ -138,6 +149,35 @@ impl Snapshot {
             || self.delegated_model.is_some()
             || self.model_action.is_some()
             || self.benchmark_running
+            || self.generation != GenerationState::Idle
+    }
+
+    /// Called only under the shared physical admission lock. Generation is
+    /// not a text delegation and must not appear as a fake model/chat task.
+    pub(crate) fn begin_generation(&mut self) -> bool {
+        if self.busy() || self.active_delegation_count() != 0 { return false; }
+        self.generation = GenerationState::Active;
+        self.metrics_revision += 1;
+        true
+    }
+
+    pub(crate) fn finish_generation(&mut self, cleanup_verified: bool) {
+        if self.generation == GenerationState::Active {
+            self.generation = if cleanup_verified { GenerationState::Idle } else { GenerationState::CleanupRequired };
+            self.metrics_revision += 1;
+        }
+    }
+
+    pub(crate) fn generation_cleanup_required(&self) -> bool {
+        self.generation == GenerationState::CleanupRequired
+    }
+
+    /// The local owner may recover only after the managed process has stopped.
+    pub(crate) fn recover_generation(&mut self) {
+        if self.generation_cleanup_required() {
+            self.generation = GenerationState::Idle;
+            self.metrics_revision += 1;
+        }
     }
 
     pub fn select_model(&mut self, model: String) -> bool {
@@ -504,6 +544,31 @@ mod inference_tests {
         state.finish_delegation(id, true);
         assert!(!state.busy());
         assert!(state.begin_delegation("b").is_some());
+    }
+
+    #[test]
+    fn generation_excludes_text_actions_and_benchmarks_until_verified_cleanup() {
+        let mut state = Snapshot::new(None);
+        let id = state.begin_delegation("a").unwrap();
+        assert!(!state.begin_generation());
+        state.finish_delegation(id, true);
+        assert!(state.begin_generation());
+        assert!(state.busy());
+        assert!(!state.begin_generation());
+        assert!(state.begin_delegation("a").is_none());
+        assert!(!state.begin_model_action("a".into(), ModelAction::Load));
+        assert!(!state.begin_benchmark_profile("a".into()));
+        state.recover_generation();
+        assert!(state.busy());
+        state.finish_generation(false);
+        assert!(state.generation_cleanup_required());
+        assert!(state.busy());
+        assert!(state.begin_delegation("a").is_none());
+        state.recover_generation();
+        assert!(!state.busy());
+        assert!(state.begin_generation());
+        state.finish_generation(true);
+        assert!(state.begin_delegation("a").is_some());
     }
 
     #[test]

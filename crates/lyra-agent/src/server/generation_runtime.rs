@@ -1,0 +1,270 @@
+//! First local image execution path. Only trusted, already approved workflow
+//! graphs may enter here. Do not expose this as a raw graph RPC. The future
+//! chat-bound coordinator owns registration, artifact persistence and job IDs.
+use std::{sync::Arc, time::{Duration, Instant}};
+use serde_json::Value;
+use tokio::sync::watch;
+use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
+use super::{App, inference_admission, providers::Provider};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+const JOB_TIMEOUT: Duration = Duration::from_secs(1800);
+const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Progress {
+    Waiting,
+    ReleasingTextModels,
+    Starting,
+    Queued,
+    Running,
+    Downloading,
+    ReleasingGenerator,
+}
+
+#[derive(Debug)]
+pub(super) struct GeneratedImage {
+    pub filename: String,
+    pub media_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(super) enum Outcome {
+    Completed(Vec<GeneratedImage>),
+    Cancelled,
+}
+
+fn stopped(app: &App, cancel: &watch::Receiver<bool>) -> bool {
+    app.task.borrow().closed() || *cancel.borrow() || cancel.has_changed().is_err()
+}
+
+/// Do not evict arbitrary Ollama models or explicitly pinned runners.
+/// The configured text-retention preference is not an explicit pin.
+fn releasable_ollama(loaded: &[ollama::Model]) -> bool {
+    loaded.iter().all(|model| context::is_alias(&model.name) && !model.is_pinned())
+}
+
+/// Same physical isolation checks as the benchmark paths. A failed
+/// residency query is not proof of empty VRAM. No active Lyra text task
+/// can start while the generation reservation exists.
+fn release_text_models(app: &App) -> Result<(), String> {
+    let loaded = app.ollama_service.benchmark_runners()?;
+    if !releasable_ollama(&loaded) {
+        return Err("Unload external or pinned Ollama runners before generation".into());
+    }
+    if app.strata_models.pinned() {
+        return Err("Unpin RustingStrata before generation".into());
+    }
+    let strata_running = !app.strata_models.confirmed_stopped()?;
+    if strata_running {
+        let provider = Provider::RustingStrata.pi(Some(app))?;
+        let stats = provider.strata_stats()?;
+        provider.ensure_strata_idle(&stats)?;
+    }
+    if app.task.borrow().closed() { return Err("Compute is stopping".into()); }
+    for model in &loaded { ollama::unload_profile(&model.name)?; }
+    if !loaded.is_empty() { ollama::wait_unloaded(|_| true)?; }
+    if strata_running {
+        app.strata_models.empty_for_profile(app)?;
+    }
+    if !app.ollama_service.benchmark_runners()?.is_empty()
+        || app.strata_models.benchmark_resident(app)?.is_some() {
+        return Err("Cannot verify text runner isolation before generation".into());
+    }
+    Ok(())
+}
+
+fn execute_images(
+    client: &ComfyUi, graph: Value, mut cancelled: impl FnMut() -> bool,
+    mut progress: impl FnMut(Progress), deadline: Instant,
+) -> Result<Outcome, String> {
+    if cancelled() { return Ok(Outcome::Cancelled); }
+    let id = client.submit_approved(graph)?;
+    let mut unknown_since = None;
+    loop {
+        if cancelled() { return Ok(Outcome::Cancelled); }
+        if Instant::now() >= deadline { return Err("ComfyUI generation deadline exceeded".into()); }
+        match client.state(&id)? {
+            JobState::Queued => { unknown_since = None; progress(Progress::Queued); }
+            JobState::Running => { unknown_since = None; progress(Progress::Running); }
+            JobState::Succeeded => break,
+            JobState::Failed => return Err("ComfyUI generation failed; inspect Compute log".into()),
+            JobState::Cancelled => return Ok(Outcome::Cancelled),
+            JobState::Unknown => {
+                let since = unknown_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(10) {
+                    return Err("ComfyUI job outcome unknown; never resubmit automatically".into());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    progress(Progress::Downloading);
+    let outputs = client.images(&id)?;
+    if outputs.is_empty() { return Err("ComfyUI returned no saved images".into()); }
+    let mut images = Vec::new();
+    let mut bytes = 0usize;
+    for output in outputs {
+        if cancelled() { return Ok(Outcome::Cancelled); }
+        let image = client.download_image(&output)?;
+        bytes = bytes.checked_add(image.bytes.len()).ok_or("Image batch too large")?;
+        if bytes > MAX_OUTPUT_BYTES { return Err("Image batch exceeds staging limit".into()); }
+        images.push(GeneratedImage { filename: output.filename().into(), media_type: image.media_type, bytes: image.bytes });
+    }
+    Ok(Outcome::Completed(images))
+}
+
+/// Returns both the job outcome and proof of managed-process cleanup. Once
+/// started, this process belongs exclusively to this job; terminating it
+/// on cancellation/error is not a global interrupt of a shared server.
+fn run_reserved(app: &App, graph: Value, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+    let prepared = (|| {
+        if stopped(app, cancel) { return Ok(false); }
+        app.comfyui_service.check_generation_start()?;
+        progress.send_replace(Progress::ReleasingTextModels);
+        release_text_models(app)?;
+        if stopped(app, cancel) { return Ok(false); }
+        progress.send_replace(Progress::Starting);
+        app.comfyui_service.start(|| !stopped(app, cancel))?;
+        Ok::<_, String>(true)
+    })();
+    match prepared {
+        Ok(false) => return (Ok(Outcome::Cancelled), true),
+        Err(error) => return (Err(error), true),
+        Ok(true) => {}
+    }
+    let result = (|| {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let client = loop {
+            if stopped(app, cancel) { return Ok(Outcome::Cancelled); }
+            if Instant::now() >= deadline { return Err("ComfyUI API startup timed out".into()); }
+            let client = app.comfyui_service.generation_client()?;
+            if client.health().is_ok() { break client; }
+            std::thread::sleep(Duration::from_millis(400));
+        };
+        execute_images(&client, graph, || stopped(app, cancel),
+            |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
+    })();
+    progress.send_replace(Progress::ReleasingGenerator);
+    match app.comfyui_service.stop() {
+        Ok(()) => (result, true),
+        Err(cleanup) => {
+            let message = match result {
+                Ok(_) => format!("ComfyUI cleanup: {cleanup}"),
+                Err(error) => format!("{error}; ComfyUI cleanup: {cleanup}"),
+            };
+            (Err(message), false)
+        }
+    }
+}
+
+/// Spawn a supervised operation so dropping the caller's future cannot
+/// release admission while the blocking provider request is in flight.
+/// The caller must retain the cancellation sender for the life of the job.
+/// No production submit route is wired until registered workflow and
+/// chat ownership checks are implemented.
+pub(super) fn spawn_approved_images(
+    app: Arc<App>, graph: Value, mut cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
+) -> Result<tokio::task::JoinHandle<Result<Outcome, String>>, String> {
+    ComfyUi::validate_graph(&graph)?;
+    Ok(tokio::spawn(async move {
+        progress.send_replace(Progress::Waiting);
+        if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
+        let admission = tokio::select! {
+            guard = inference_admission::acquire(&app) => guard?,
+            _ = cancel.wait_for(|value| *value) => return Ok(Outcome::Cancelled),
+        };
+        if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
+        if !app.task.send_if_modified(|state| state.begin_generation()) {
+            return Err("Compute is busy".into());
+        }
+        drop(admission);
+        let store = app.clone();
+        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, &cancel, &progress)).await;
+        // A panic/failed worker does not prove process cleanup. Keep the
+        // physical reservation fail-closed until local owner recovery.
+        let (outcome, clean) = match result {
+            Ok(result) => result,
+            Err(error) => (Err(format!("Generation worker failed: {error}")), false),
+        };
+        app.metrics.lock().await.invalidate();
+        app.task.send_modify(|state| state.finish_generation(clean));
+        outcome
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{io::{Read, Write}, net::TcpListener};
+
+    const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+    fn graph() -> Value { json!({"1":{"class_type":"SaveImage","inputs":{}}}) }
+    fn mock(responses: Vec<(&'static str, Vec<u8>)>) -> (ComfyUi, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ComfyUi::with_timeout(listener.local_addr().unwrap(), Duration::from_secs(3)).unwrap();
+        let thread = std::thread::spawn(move || {
+            for (route, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                    assert!(header.len() < 16384);
+                }
+                let header = String::from_utf8(header).unwrap();
+                assert!(header.starts_with(route), "{header}");
+                let size = header.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                }).unwrap_or(0);
+                let mut request_body = vec![0; size];
+                stream.read_exact(&mut request_body).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (client, thread)
+    }
+
+    fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
+
+    #[test]
+    fn image_job_submits_once_polls_and_downloads_saved_output() {
+        let entry = bytes(json!({(ID):{"status":{"status_str":"success","completed":true},"outputs":{"1":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}}}}));
+        let png = b"\x89PNG\r\n\x1a\nmock".to_vec();
+        let (client, thread) = mock(vec![
+            ("POST /prompt ", bytes(json!({"prompt_id":ID}))),
+            ("GET /queue ", bytes(json!({"queue_running":[[1,ID]],"queue_pending":[]}))),
+            ("GET /queue ", bytes(json!({"queue_running":[],"queue_pending":[]}))),
+            ("GET /history/", entry.clone()),
+            ("GET /history/", entry),
+            ("GET /view?", png.clone()),
+        ]);
+        let mut phases = Vec::new();
+        let result = execute_images(&client, graph(), || false, |p| phases.push(p), Instant::now() + Duration::from_secs(10)).unwrap();
+        let Outcome::Completed(images) = result else { panic!("expected images"); };
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].filename, "out.png");
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(images[0].bytes, png);
+        assert_eq!(phases, vec![Progress::Running, Progress::Downloading]);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn cancellation_after_submission_never_resubmits_or_claims_provider_stopped() {
+        let (client, thread) = mock(vec![("POST /prompt ", bytes(json!({"prompt_id":ID})))]);
+        let mut checks = 0;
+        let result = execute_images(&client, graph(), || { checks += 1; checks > 1 },
+            |_| {}, Instant::now() + Duration::from_secs(10)).unwrap();
+        // Internal cancellation outcome is returned to the caller only after
+        // run_reserved has confirmed termination of its dedicated process.
+        assert!(matches!(result, Outcome::Cancelled));
+        thread.join().unwrap();
+    }
+}
