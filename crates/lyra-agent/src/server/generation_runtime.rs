@@ -28,7 +28,7 @@ pub(super) enum Progress {
 #[derive(Debug)]
 pub(super) struct GeneratedImage {
     pub filename: String,
-    pub media_type: &'static str,
+    pub media_type: String,
     pub bytes: Vec<u8>,
 }
 
@@ -108,13 +108,13 @@ fn execute_outputs(
         std::thread::sleep(Duration::from_millis(250));
     }
     progress(Progress::Downloading);
-    let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.media_type)?;
+    let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension)?;
     if outputs.is_empty(){return Err("ComfyUI returned no saved outputs of declared type".into());}
     let mut images = Vec::new();
     let mut bytes = 0usize;
     for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
-        let image = client.download_image(&output)?;
+        let image = client.download_artifact(&output,&output_spec.media_type)?;
         if image.media_type != output_spec.media_type { return Err("Registered workflow returned an unexpected media type".into()); }
         bytes = bytes.checked_add(image.bytes.len()).ok_or("Image batch too large")?;
         if bytes > MAX_OUTPUT_BYTES { return Err("Image batch exceeds staging limit".into()); }

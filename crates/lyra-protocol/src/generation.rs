@@ -7,6 +7,33 @@ use serde_json::{Map, Value};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const GLB_MEDIA_TYPE:&str="model/gltf-binary";
+/// Metadata is an opaque declaration, never an executable handler or URL.
+pub fn artifact_media_type(value:&str)->bool{
+    value.len()<=128&&value.split_once('/').is_some_and(|(a,b)|id(a)&&id(b))
+}
+pub fn artifact_extension(value:&str)->bool{
+    !value.is_empty()&&value.len()<=16&&value.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit())
+}
+pub fn filename_extension(filename:&str)->Option<&str>{
+    let (_,ext)=filename.rsplit_once('.')?;
+    artifact_extension(ext).then_some(ext)
+}
+/// Compatibility for descriptors created before explicit extensions.
+pub fn legacy_artifact_extension(media:&str)->Option<&'static str>{
+    match media{"image/png"=>Some("png"),GLB_MEDIA_TYPE=>Some("glb"),_=>None}
+}
+pub fn artifact_format(media:&str,ext:&str)->bool{
+    artifact_media_type(media)&&artifact_extension(ext)&&legacy_artifact_extension(media).is_none_or(|expected|expected==ext)
+}
+/// Unrecognized formats are inert bytes. Never render, execute or fetch
+/// external resources based on a declared media type.
+pub fn valid_artifact_bytes(media:&str,bytes:&[u8])->bool{
+    artifact_media_type(media)&&!bytes.is_empty()&&bytes.len()<=32*1024*1024&&match media{
+        "image/png"=>bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        GLB_MEDIA_TYPE=>valid_glb(bytes),
+        _=>true,
+    }
+}
 /// Bounded GLB 2.0 container validation, not a full geometry decoder.
 /// Only self-contained assets; no external resources are fetched by Lyra.
 pub fn valid_glb(bytes:&[u8])->bool{

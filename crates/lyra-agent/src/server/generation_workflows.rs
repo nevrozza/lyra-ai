@@ -29,6 +29,8 @@ fn is_false(value:&bool)->bool{!*value}
 pub(super) struct OutputBinding{
     pub(super) node:String,
     pub(super) history_key:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(super) extension:Option<String>,
 }
 impl OutputBinding{
     fn valid(&self)->bool{
@@ -42,9 +44,10 @@ pub(super) struct OutputSpec{
     pub(super) node:Option<String>,
     pub(super) history_key:String,
     pub(super) registered:Option<(String,String)>,
+    pub(super) extension:String,
 }
 impl OutputSpec{
-    pub(super) fn legacy_png()->Self{Self{media_type:"image/png".into(),node:None,history_key:"images".into(),registered:None}}
+    pub(super) fn legacy_png()->Self{Self{media_type:"image/png".into(),node:None,history_key:"images".into(),registered:None,extension:"png".into()}}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,19 +76,22 @@ impl Workflow {
 
     fn output_spec(&self)->Result<OutputSpec,String>{
         let kind=match self.operation.output_media_types.as_slice(){
-            [kind] if matches!(kind.as_str(),"image/png"|lyra_protocol::generation::GLB_MEDIA_TYPE)=>kind,
-            _=>return Err("No installed transport for this output media type".into()),
+            [kind] if lyra_protocol::generation::artifact_media_type(kind)=>kind,
+            _=>return Err("Declare exactly one valid output media type".into()),
         };
         if let Some(output)=&self.output{
             if !output.valid()||self.graph.get(&output.node).is_none(){return Err("Invalid output binding or missing graph node".into());}
-            return Ok(OutputSpec{media_type:kind.clone(),node:Some(output.node.clone()),history_key:output.history_key.clone(),registered:None});
+            let extension=output.extension.as_deref().or_else(||lyra_protocol::generation::legacy_artifact_extension(kind)).ok_or("Explicit output extension required")?;
+            if !lyra_protocol::generation::artifact_format(kind,extension){return Err("Invalid output extension or media type".into());}
+            return Ok(OutputSpec{media_type:kind.clone(),node:Some(output.node.clone()),history_key:output.history_key.clone(),registered:None,extension:extension.into()});
         }
         // Compatibility only: preserve old on-disk definitions and revisions.
+        let extension=lyra_protocol::generation::legacy_artifact_extension(kind).ok_or("Declare an explicit output node, history key and extension")?;
         let (saver,key)=if kind=="image/png"{("SaveImage","images")}else{("SaveGLB","3d")};
         if !self.graph.as_object().is_some_and(|nodes|nodes.values().any(|node|node["class_type"]==saver)){
             return Err("Legacy workflow requires its standard save node; declare an explicit output binding instead".into());
         }
-        Ok(OutputSpec{media_type:kind.clone(),node:None,history_key:key.into(),registered:None})
+        Ok(OutputSpec{media_type:kind.clone(),node:None,history_key:key.into(),registered:None,extension:extension.into()})
     }
     fn needs_owner_review(&self)->bool{self.output.is_some()||self.bindings.values().any(|b|b.owner_reviewed)}
     fn validate(&self) -> Result<(), String> {
@@ -506,7 +512,7 @@ mod tests {
         w.graph["2"]["class_type"]=json!("CustomPrompt");
         w.graph["7"]["class_type"]=json!("CustomSave");
         w.bindings.get_mut("prompt").unwrap().owner_reviewed=true;
-        w.output=Some(OutputBinding{node:"7".into(),history_key:"generated_meshes".into()});
+        w.output=Some(OutputBinding{node:"7".into(),history_key:"generated_meshes".into(),extension:None});
         let mut inv=inventory();
         inv["CustomPrompt"]=inv["CLIPTextEncode"].clone();
         inv["CustomSave"]=inv["SaveImage"].clone();
@@ -514,10 +520,12 @@ mod tests {
         assert!(store.register(w.clone(),None,&inv,false).is_err());
         let mut invalid=w.clone();invalid.output.as_mut().unwrap().history_key="../bad".into();
         assert!(store.register(invalid,None,&inv,true).is_err());
+        w.operation.output_media_types=vec!["application/x-custom-motion".into()];
+        w.output.as_mut().unwrap().extension=Some("motion".into());
         store.register(w,None,&inv,true).unwrap();
         let catalog=store.catalog().unwrap();let op=&catalog.tabs[0].operations[0];
         let output=store.output_spec(&op.id,&op.revision).unwrap();
-        assert_eq!(output.node.as_deref(),Some("7"));assert_eq!(output.history_key,"generated_meshes");
+        assert_eq!(output.node.as_deref(),Some("7"));assert_eq!(output.history_key,"generated_meshes");assert_eq!(output.extension,"motion");assert_eq!(output.media_type,"application/x-custom-motion");
         assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_ok());
         inv["CustomSave"]["output_node"]=json!(false);
         assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_err());

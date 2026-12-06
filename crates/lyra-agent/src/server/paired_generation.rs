@@ -173,7 +173,7 @@ mod tests{
     #[test]
     fn artifact_chunks_are_bounded_and_reassemble_exact_bytes(){
         let bytes=vec![42;GENERATION_CHUNK_BYTES+7];
-        let artifact=Artifact::new(GeneratedImage{filename:"x.png".into(),media_type:"image/png",bytes:bytes.clone()});
+        let artifact=Artifact::new(GeneratedImage{filename:"x.png".into(),media_type:"image/png".into(),bytes:bytes.clone()});
         let first=artifact.read(0,0).unwrap();
         let last=artifact.read(0,GENERATION_CHUNK_BYTES as u64).unwrap();
         assert_eq!(first["eof"],false);assert_eq!(last["eof"],true);
