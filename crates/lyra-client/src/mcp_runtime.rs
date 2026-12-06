@@ -312,6 +312,10 @@ done"#;
     #[tokio::test]
     async fn live_invocation_does_not_require_a_previous_listing(){
         tokio::task::spawn_blocking(||{
+            // The real approval mailbox expects the Client data root to exist.
+            // Keep the isolated root alive for the lifetime of the test process.
+            static TEST_CLIENT_DATA:std::sync::OnceLock<tempfile::TempDir>=std::sync::OnceLock::new();
+            crate::CLIENT_DATA.get_or_init(||TEST_CLIENT_DATA.get_or_init(||tempfile::tempdir().unwrap()).path().to_path_buf());
             let dir=tempfile::tempdir().unwrap();
             let path=dir.path().join("mcp.json");
             let script=r#"enabled=no
