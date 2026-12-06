@@ -1,9 +1,9 @@
 import {confirmAction} from '../components/confirm';
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
 import {Dialog} from '../components/Dialog';
-import type {Status,Project,ProjectApproval,CommandApproval,TerminalMode} from './types';
+import type {Status,Project,ProjectApproval,CommandApproval,TerminalMode,OrchestrationStrategy} from './types';
 
 export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
  const action=useClientAction('projects');
@@ -70,18 +70,108 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const settingsChanged=rootsChanged||confirmTerminalRoot||internet!==(project.terminal_network??false)||longCommands!==(project.terminal_long_commands??false)||name.trim()!==project.name||terminalMode!==originalMode||fileMutation!==originalMutation;
  const [drafts,setDrafts]=useState<Record<string,string>>({});
  const [nodeTargets,setNodeTargets]=useState<Record<string,string>>({});
+ const [parallelDraft,setParallelDraft]=useState<boolean>();
+ const [strategyDraft,setStrategyDraft]=useState<OrchestrationStrategy>();
+ const [accessDrafts,setAccessDrafts]=useState<Record<string,'none'|'chat'|'work'>>({});
+ const [dismissImport,setDismissImport]=useState(false);
+ const [saving,setSaving]=useState(false);
+ const savingRef=useRef(false);
+ const [saveError,setSaveError]=useState('');
  const prefs=project.imported_preferences;
- const busy=action.pending;
+ const busy=action.pending||saving;
+ const parallel=parallelDraft??project.parallel_allowed??true;
+ const strategy=strategyDraft??project.orchestration_strategy??'balanced';
+ const parallelChanged=parallel!==(project.parallel_allowed??true);
+ const strategyChanged=strategy!==(project.orchestration_strategy??'balanced');
  const unsettled=!!status.client_queue?.some(b=>b.client_project_id===project.id&&b.tasks.some(t=>['queued','running','attention','unknown'].includes(t.status)));
  const nodes=status.execution_nodes??[];
  const editable=project.enabled&&!project.issue;
- const dirty=rootPending||settingsChanged||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
+ type AccessMode='none'|'chat'|'work';
+ type Node=(typeof nodes)[number];
+ function currentAccess(node:Node):AccessMode{
+  const granted=node.kind==='computer'?!!project.worker_nodes?.includes(node.id):!!project.api_grants?.includes(node.id);
+  return !granted?'none':node.kind==='webui'&&project.webui_work_grant!==node.id?'chat':'work';
+ }
+ function nodeLocked(node:Node){
+  return node.kind==='computer'&&!!status.compute_nodes?.some(c=>c.node_id===node.id&&(c.pairing_busy||c.failed_cleanup));
+ }
+ function stageAccess(node:Node,mode:AccessMode){
+  setAccessDrafts(old=>{
+   const next={...old,[node.id]:mode};
+   // Only one WebUI session can have Work access, as on the server.
+   if(node.kind==='webui'&&mode==='work')for(const other of nodes){
+    if(other.kind==='webui'&&other.id!==node.id&&(next[other.id]??currentAccess(other))==='work')next[other.id]='chat';
+   }
+   return next;
+  });
+ }
+ const accessChanges=Object.entries(accessDrafts).filter(([id,mode])=>{
+  const node=nodes.find(n=>n.id===id);
+  return !node||mode!==currentAccess(node);
+ });
+ const dutiesChanges=Object.entries(drafts).filter(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
+ const importChanged=!!prefs&&dismissImport;
+ const hasChanges=settingsChanged||parallelChanged||strategyChanged||accessChanges.length>0||dutiesChanges.length>0||importChanged;
+ const dirty=rootPending||hasChanges;
+ const invalidDuties=dutiesChanges.some(([,value])=>new TextEncoder().encode(value.trim()).length>8000||value.includes('\0'));
+ const unavailableNode=[...accessChanges,...dutiesChanges].some(([id])=>{
+  const node=nodes.find(n=>n.id===id);
+  return !node||nodeLocked(node);
+ });
+ const blockedReason=rootPending?'Добавь или очисти введённый путь':!name.trim()?'Укажи название проекта':invalidDuties?'Обязанности ноды: максимум 8000 байт, без нулевых символов':unavailableNode?'Изменённая нода сейчас недоступна':parallelChanged&&unsettled?'Дождись завершения текущих задач для изменения параллельной работы':'';
+ async function save(){
+  if(savingRef.current||busy||!editable||rootPicking||blockedReason||!hasChanges)return;
+  savingRef.current=true;setSaving(true);setSaveError('');
+  let completed=0;
+  try{
+   const warnings:string[]=[];
+   if(settingsChanged){
+    warnings.push('Изменение параметров проекта может остановить текущие рабочие сессии.');
+    if(internet&&!project.terminal_network)warnings.push('Будет разрешён полный доступ к интернету, локальной сети и localhost, включая входящие подключения к запущенным серверам.');
+    if(rootsChanged)warnings.push('Разрешённые ноды получат доступ к добавленным папкам с правами проекта. Удалённые папки больше не будут доступны.');
+    if(confirmTerminalRoot)warnings.push('Терминалу будет разрешено создавать, изменять и удалять файлы в разрешённых папках. Системная песочница останется включённой.');
+   }
+   for(const [id,mode] of accessChanges){
+    const node=nodes.find(n=>n.id===id)!;
+    warnings.push(node.name+': '+(mode==='none'?'отозвать доступ и остановить текущие сессии. Уже отправленные данные не отзываются.':node.kind==='computer'?'разрешить работу с проектом.':mode==='chat'?'разрешить передачу текста диалога и инструкций на сервер Open WebUI; Work запрещён.':'разрешить отправку данных проекта, инструкций и скиллов внешнему сервису и защищённые изменения файлов через Work.'));
+   }
+   if(importChanged)warnings.push('Сохранённый шаблон импорта будет удалён. Уже применённые настройки и доступы останутся.');
+   if(warnings.length&&!await confirmAction(warnings.join('\n\n')+'\n\nСохранить изменения?'))return;
+   const projectId=project.id;
+   const steps:{label:string;path:string;body:unknown;done?:()=>void}[]=[];
+   function addAccess(id:string,mode:AccessMode){
+    const node=nodes.find(n=>n.id===id)!;
+    const pc=node.kind==='computer';
+    steps.push({label:'Доступ: '+node.name,path:node.kind==='webui'?'/local/webui-project-mode':pc?'/local/worker-grant':'/local/api-project-grant',body:node.kind==='webui'?{client_project_id:projectId,node_id:id,mode}:pc?{client_project_id:projectId,node_id:id,enabled:mode!=='none'}:{client_project_id:projectId,api_id:id,enabled:mode!=='none'},done:()=>setAccessDrafts(old=>{const next={...old};delete next[id];return next;})});
+   }
+   // Revoke or narrow access before expanding project folders or granting access.
+   const rank={none:0,chat:1,work:2};
+   const reductions=accessChanges.filter(([id,mode])=>rank[mode]<rank[currentAccess(nodes.find(n=>n.id===id)!)]);
+   const expansions=accessChanges.filter(([id,mode])=>rank[mode]>rank[currentAccess(nodes.find(n=>n.id===id)!)]);
+   for(const [id,mode] of reductions)addAccess(id,mode);
+   if(settingsChanged)steps.push({label:'Параметры проекта',path:'/local/project-settings',body:{client_project_id:projectId,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootDrafts}:{})}});
+   if(parallelChanged)steps.push({label:'Параллельная работа',path:'/local/project-parallel',body:{client_project_id:projectId,enabled:parallel},done:()=>setParallelDraft(undefined)});
+   if(strategyChanged)steps.push({label:'Стратегия оркестрации',path:'/local/project-orchestration',body:{client_project_id:projectId,strategy},done:()=>setStrategyDraft(undefined)});
+   for(const [id,value] of dutiesChanges)steps.push({label:'Обязанности: '+nodes.find(n=>n.id===id)!.name,path:'/local/node-duties',body:{client_project_id:projectId,node_id:id,duties:value.trim()},done:()=>setDrafts(old=>{const next={...old};delete next[id];return next;})});
+   for(const [id,mode] of expansions)addAccess(id,mode);
+   if(importChanged)steps.push({label:'Удаление шаблона импорта',path:'/local/project-imported-preferences/dismiss',body:{client_project_id:projectId},done:()=>setDismissImport(false)});
+   for(const step of steps){
+    const result=await action.perform(step.path,step.body);
+    if(!result.ok){
+     setSaveError((completed?'Сохранено действий: '+completed+'. ':'')+'Не удалось сохранить: '+step.label+'. Остальные изменения не отправлены. Проверь ошибку и повтори сохранение.');
+     return;
+    }
+    completed++;step.done?.();
+   }
+   onClose();
+  }finally{savingRef.current=false;setSaving(false);}
+ }
  const sections=[
   {id:'general',label:'Основное'},
   ...(editable?[{id:'permissions',label:'Разрешения'},{id:'execution',label:'Оркестрация'},{id:'nodes',label:'Ноды · '+nodes.length},...(prefs?[{id:'imported',label:'Импорт'}]:[])]:[])
  ] as {id:typeof section;label:string}[];
  const activeSection=sections.some(item=>item.id===section)?section:'general';
- function close(){if(!dirty||window.confirm('Закрыть без сохранения изменений?'))onClose();}
+ function close(){if(!busy&&(!dirty||window.confirm('Закрыть без сохранения изменений?')))onClose();}
  return <Dialog title="Настройки проекта" busy={busy} onClose={close} className="client-project-settings">
   <div className="project-settings-identity">
    <span className="project-settings-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3z"/><path d="M3 11h18"/></svg></span>
@@ -117,7 +207,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
     <div className="react-editor-body">
      <p className="secondary">Это сохранённый шаблон, а не действующие разрешения. Подставь нужные параметры, проверь их и сохрани обычным способом. Старые ограниченные сетевые разрешения не превращаются в полный доступ автоматически. Пока шаблон не удалён, при повторном экспорте будут сохранены его исходные параметры.</p>
      <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Всегда разрешать'})[prefs.terminal_mode]}. Изменение файлов: {((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true))?'да':'нет'}. Сеть: {prefs.terminal_network?'да':'нет'}.</p>
-     <button type="button" className="unload" disabled={busy} onClick={()=>{
+     <button type="button" className="unload" disabled={busy||dismissImport} onClick={()=>{
       const mode=status.native_checks_available?prefs.terminal_mode:'disabled';
       setTerminalMode(mode);setFileMutation(((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true)));
       setLongCommands(mode!=='disabled'&&prefs.terminal_long_commands);
@@ -133,15 +223,10 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
        {source.duties&&<p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{source.duties}</p>}
        <label>Нода на этом Client<select disabled={busy} value={target?.id??''} onChange={e=>setNodeTargets(old=>({...old,[source.source_id]:e.target.value}))}><option value="">Не переносить / выбрать позже</option>{choices.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
        <button className="unload" type="button" disabled={busy||!target||!source.duties} onClick={()=>{if(target)setDrafts(old=>({...old,[target.id]:source.duties}));}}>Подставить обязанности ноды</button>
-       {target&&source.granted&&<button type="button" className="unload" disabled={busy} onClick={async()=>{
-        if(!await confirmAction(kind==='computer'?`Разрешить ${target.name} доступ к новым папкам проекта?`:kind==='webui'&&!source.webui_work?`Разрешить ${target.name} получение текста диалога и инструкций в Chat?`:`Разрешить ${target.name} получение данных проекта, инструкций и скиллов и работу с файлами в Work?`))return;
-        if(kind==='webui')await action.perform('/local/webui-project-mode',{client_project_id:project.id,node_id:target.id,mode:source.webui_work?'work':'chat'});
-        else if(kind==='computer')await action.perform('/local/worker-grant',{client_project_id:project.id,node_id:target.id,enabled:true});
-        else await action.perform('/local/api-project-grant',{client_project_id:project.id,api_id:target.id,enabled:true});
-       }}>Подтвердить прежний доступ для выбранной ноды</button>}
+       {target&&source.granted&&<button type="button" className="unload" disabled={busy||dismissImport||nodeLocked(target)} onClick={()=>stageAccess(target,kind==='webui'&&!source.webui_work?'chat':'work')}>Перенести доступ в черновик</button>}
       </div>;
      })}
-     <button type="button" className="unload" disabled={busy} onClick={async()=>{if(await confirmAction('Удалить сохранённый шаблон? Уже применённые настройки и доступы останутся.'))await action.perform('/local/project-imported-preferences/dismiss',{client_project_id:project.id});}}>Удалить шаблон после проверки</button>
+     <Switch label="Удалить шаблон после сохранения" checked={dismissImport} disabled={busy} onChange={setDismissImport} help="Уже применённые настройки и доступы останутся."/>
     </div>
    </section>}
    <section className="project-settings-page" hidden={activeSection!=='permissions'}>
@@ -174,41 +259,40 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    {confirmTerminalRoot&&<p className="secondary">Этот проект был зарегистрирован до расширения терминала. Однократно подтверди доступ к уже выбранной папке, чтобы команды могли создавать, изменять и удалять файлы внутри неё.</p>}
    </section>
    <section className="project-settings-page" hidden={activeSection!=='execution'}>
-   <div className="project-settings-heading"><h3>Оркестрация</h3><p className="secondary">Как оркестратор распределяет задачи между нодами. Изменения в этом разделе применяются сразу.</p></div>
+   <div className="project-settings-heading"><h3>Оркестрация</h3><p className="secondary">Как оркестратор распределяет задачи между нодами.</p></div>
    <div className="project-settings-card">
-   <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
-   <label>Стратегия оркестрации<select value={project.orchestration_strategy??'balanced'} disabled={busy} onChange={e=>void action.perform('/local/project-orchestration',{client_project_id:project.id,strategy:e.target.value})}><option value="speed">Скорость</option><option value="balanced">Сбалансированная</option><option value="local_first">Приоритет Compute</option></select></label>
-   <p className="secondary">{(project.orchestration_strategy??'balanced')==='speed'?'Минимум времени до готового результата. Только полезные параллельные ветки.':project.orchestration_strategy==='local_first'?'Предпочитать подходящие локальные модели; внешние ноды — для сложных задач и полезного параллелизма.':'Распределять самостоятельные компоненты по сильным сторонам нод без лишних чатов и задержек.'} Настройка относится к новым планам оркестратора и не меняет права нод.</p>
+   <Switch label="Параллельная работа нод" checked={parallel} disabled={busy||unsettled} onChange={setParallelDraft} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
+   <label>Стратегия оркестрации<select value={strategy} disabled={busy} onChange={e=>setStrategyDraft(e.target.value as OrchestrationStrategy)}><option value="speed">Скорость</option><option value="balanced">Сбалансированная</option><option value="local_first">Приоритет Compute</option></select></label>
+   <p className="secondary">{strategy==='speed'?'Минимум времени до готового результата. Только полезные параллельные ветки.':strategy==='local_first'?'Предпочитать подходящие локальные модели; внешние ноды — для сложных задач и полезного параллелизма.':'Распределять самостоятельные компоненты по сильным сторонам нод без лишних чатов и задержек.'} Настройка относится к новым планам оркестратора и не меняет права нод.</p>
    </div>
    </section>
    <section className="project-settings-page" hidden={activeSection!=='nodes'}>
-   <div className="project-settings-heading"><h3>Ноды проекта</h3><p className="secondary">Доступ применяется сразу. Обязанности — рекомендация оркестратору, а не ограничение; сохраняются отдельно.</p></div>
+   <div className="project-settings-heading"><h3>Ноды проекта</h3><p className="secondary">Разрешения и обязанности применяются после сохранения. Обязанности — рекомендация оркестратору, а не ограничение.</p></div>
    {!nodes.length&&<div className="project-settings-empty"><strong>Нет подключённых нод</strong><p className="secondary">Подключи ноду, чтобы назначить ей доступ и обязанности.</p></div>}
    {nodes.map(node=>{
-    const pc=node.kind==='computer',webui=node.kind==='webui',granted=pc?!!project.worker_nodes?.includes(node.id):!!project.api_grants?.includes(node.id);
-    const webMode=!granted?'none':project.webui_work_grant===node.id?'work':'chat';
+    const pc=node.kind==='computer',webui=node.kind==='webui';
+    const webMode=accessDrafts[node.id]??currentAccess(node),granted=webMode!=='none';
     const value=drafts[node.id]??project.node_duties?.[node.id]??'';
     const valid=new TextEncoder().encode(value.trim()).length<=8000&&!value.includes('\0');
-    const changed=value.trim()!==(project.node_duties?.[node.id]??'');
-    const locked=busy||(pc&&!!status.compute_nodes?.some(c=>c.node_id===node.id&&(c.pairing_busy||c.failed_cleanup)));
+    const locked=busy||nodeLocked(node);
     return <section className="client-project-node" key={node.id}>
      <div className="client-item-title"><div className="project-settings-node-name"><strong>{node.name}</strong><span className="secondary">{pc?'Compute':webui?'Open WebUI':'API'}</span></div><span className="project-settings-node-status" data-ready={node.status==='ready'}>{node.status==='ready'?'Подключена':'Не готова'}</span></div>
-     {webui?<label>Доступ<select value={webMode} disabled={locked} onChange={async e=>{const mode=e.target.value;if(!await confirmAction(mode==='none'?'Отозвать доступ Open WebUI? Уже отправленные данные не отзываются.':mode==='chat'?'Разрешить передачу текста диалога и инструкций на сервер Open WebUI? Work будет запрещён.':'Разрешить Chat и передачу данных проекта, инструкций и скиллов на сервер Open WebUI, а также защищённые изменения файлов через Work?'))return;void action.perform('/local/webui-project-mode',{client_project_id:project.id,node_id:node.id,mode});}}><option value="none">Запрещено</option><option value="chat">Chat</option><option value="work">Chat + Work</option></select></label>:<Switch label={pc?'Доступ к проекту':'Передача данных и Work'} checked={granted} disabled={locked} onChange={async enabled=>{if(!await confirmAction(enabled?(pc?'Разрешить этой ноде работу с проектом?':'Разрешить отправку данных проекта, глобальных инструкций и скиллов внешнему API, включая изменения файлов в Work?'):'Отозвать доступ ноды и остановить текущие сессии?'))return;void action.perform(pc?'/local/worker-grant':'/local/api-project-grant',pc?{client_project_id:project.id,node_id:node.id,enabled}:{client_project_id:project.id,api_id:node.id,enabled});}}/>}
+     {webui?<label>Доступ<select value={webMode} disabled={locked} onChange={e=>stageAccess(node,e.target.value as AccessMode)}><option value="none">Запрещено</option><option value="chat">Chat</option><option value="work">Chat + Work</option></select></label>:<Switch label={pc?'Доступ к проекту':'Передача данных и Work'} checked={granted} disabled={locked} onChange={enabled=>stageAccess(node,enabled?'work':'none')}/>}
      <label>Обязанности для оркестратора<textarea rows={2} placeholder="Без специализации" value={value} disabled={locked} onChange={e=>setDrafts(old=>({...old,[node.id]:e.target.value}))}/></label>
-     <div className="react-composer-actions"><button className="unload" disabled={locked||!changed||!valid} onClick={async()=>{const result=await action.perform<{duties:string}>('/local/node-duties',{client_project_id:project.id,node_id:node.id,duties:value.trim()});if(result.ok)setDrafts(old=>{const next={...old};delete next[node.id];return next;});}}>Сохранить обязанности</button>{!valid&&<span className="secondary">Максимум 8000 байт</span>}</div>
+     {!valid&&<span className="secondary">Максимум 8000 байт, без нулевых символов</span>}
     </section>;
    })}
    </section>
   </>}
   </div>
   <footer className="project-settings-footer">
-   {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
+   {(saveError||action.error)&&<p className="settings-feedback" data-error="true" role="alert">{[saveError,action.error].filter(Boolean).join(' ')}</p>}
    <div className="project-settings-footer-row">
-    <span className="secondary" role="status">{rootPending?'Добавь или очисти введённый путь':dirty?'Есть несохранённые изменения':'Все изменения сохранены'}</span>
+    <span className="secondary" role="status">{saving?'Сохранение…':blockedReason|| (dirty?'Есть несохранённые изменения':'Все изменения сохранены')}</span>
     <div className="react-composer-actions">
      {project.enabled&&project.issue&&<button className="unload" disabled={busy} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>Проверить папку</button>}
-     <button className="unload" disabled={busy} onClick={close}>Закрыть</button>
-     {editable&&<button type="button" disabled={busy||rootPicking||rootPending||!name.trim()||!settingsChanged} onClick={async()=>{if(!await confirmAction(internet&&!project.terminal_network?'Разрешить полный доступ к интернету, локальной сети и localhost, включая входящие подключения к запущенным серверам?'+(rootsChanged?' Также будет изменён список разрешённых папок.':'')+(confirmTerminalRoot?' Также будет подтверждена запись и удаление в разрешённых папках проекта.':'')+' Изменение может остановить текущие рабочие сессии.':rootsChanged?'Сохранить список папок? Разрешённые ноды получат доступ к добавленным папкам с текущими правами проекта. Удалённые из списка папки больше не будут доступны. Изменение может остановить текущие сессии.':confirmTerminalRoot?'Разрешить терминалу создавать, изменять и удалять файлы во всей выбранной папке проекта? Системная песочница останется включённой.':'Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootDrafts}:{})});}}>{confirmTerminalRoot?'Сохранить и подтвердить папку':'Сохранить изменения'}</button>}
+     <button className="unload" disabled={busy} onClick={close}>{dirty?'Отмена':'Закрыть'}</button>
+     {editable&&<button type="button" disabled={busy||rootPicking||!!blockedReason||!hasChanges} onClick={()=>void save()}>{saving?'Сохранение…':'Сохранить изменения'}</button>}
     </div>
    </div>
   </footer>
