@@ -77,3 +77,13 @@ export async function clientWorkImage(scope:ImageScope|GenerationImageScope,asse
   if(bytes.byteLength!==asset.byte_size)throw new Error('Размер изображения изменился.');
   return new Blob([bytes],{type:mime!});
 }
+
+export async function downloadGenerationModel(scope:GenerationImageScope,asset:{id:string;mime_type:string;byte_size:number}){
+ if(asset.mime_type!=='model/gltf-binary'||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024)throw new Error('Некорректный GLB.');
+ const response=await ownerResponse('/local/generation-model',{body:{...scope,image_id:asset.id}});
+ if(response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный ответ GLB.');
+ const bytes=await response.arrayBuffer();
+ if(bytes.byteLength!==asset.byte_size)throw new Error('Размер GLB изменился.');
+ const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+ const link=document.createElement('a');link.href=url;link.download=asset.id+'.glb';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}

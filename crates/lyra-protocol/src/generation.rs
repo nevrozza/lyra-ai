@@ -6,6 +6,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub const GLB_MEDIA_TYPE:&str="model/gltf-binary";
+/// Bounded GLB 2.0 container validation, not a full geometry decoder.
+/// Only self-contained assets; no external resources are fetched by Lyra.
+pub fn valid_glb(bytes:&[u8])->bool{
+    if bytes.len()<20||bytes.len()>32*1024*1024||bytes.get(..4)!=Some(b"glTF") {return false;}
+    let read=|offset:usize|bytes.get(offset..offset+4).and_then(|b|b.try_into().ok()).map(u32::from_le_bytes);
+    if read(4)!=Some(2)||read(8)!=Some(bytes.len() as u32){return false;}
+    let Some(json_len)=read(12).map(|n|n as usize) else{return false;};
+    if json_len==0||json_len>4*1024*1024||json_len%4!=0||bytes.get(16..20)!=Some(b"JSON"){return false;}
+    let end=20+json_len;
+    let Some(json)=bytes.get(20..end) else{return false;};
+    let Ok(value)=serde_json::from_slice::<Value>(json) else{return false;};
+    if value["asset"]["version"]!="2.0"{return false;}
+    fn no_external(v:&Value)->bool{
+        match v{
+            Value::Object(o)=>!o.contains_key("uri")&&o.values().all(no_external),
+            Value::Array(a)=>a.iter().all(no_external),
+            _=>true,
+        }
+    }
+    if !no_external(&value){return false;}
+    if end==bytes.len(){return true;}
+    let Some(bin_len)=read(end).map(|n|n as usize) else{return false;};
+    bin_len%4==0&&bytes.get(end+4..end+8)==Some(b"BIN\0")&&end.checked_add(8+bin_len)==Some(bytes.len())
+}
+#[cfg(test)]
+mod glb_tests{
+    use super::*;
+    fn make(json:&str)->Vec<u8>{
+        let mut chunk=json.as_bytes().to_vec();while chunk.len()%4!=0{chunk.push(b' ');}
+        let mut bytes=b"glTF".to_vec();bytes.extend(2u32.to_le_bytes());bytes.extend(((20+chunk.len()) as u32).to_le_bytes());
+        bytes.extend((chunk.len() as u32).to_le_bytes());bytes.extend(b"JSON");bytes.extend(chunk);bytes
+    }
+    #[test]fn validates_container_and_rejects_external_resources(){
+        let good=make(r#"{"asset":{"version":"2.0"},"animations":[]}"#);
+        assert!(valid_glb(&good));assert!(!valid_glb(&good[..good.len()-1]));
+        assert!(!valid_glb(&make(r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"https://example.com/a.bin"}]}"#)));
+    }
+}
 pub const MAX_CATALOG_BYTES: usize = 512 * 1024;
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
 

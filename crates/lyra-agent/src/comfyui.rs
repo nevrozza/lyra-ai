@@ -63,7 +63,7 @@ impl ImageOutput {
             || (!subfolder.is_empty() && !subfolder.split('/').all(path_component)) {
             return Err("Invalid ComfyUI output path".into());
         }
-        if ![".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| filename.to_ascii_lowercase().ends_with(ext)) {
+        if ![".png", ".jpg", ".jpeg", ".webp", ".glb"].iter().any(|ext| filename.to_ascii_lowercase().ends_with(ext)) {
             return Err("Unsupported ComfyUI image format".into());
         }
         Ok(Self { filename: filename.to_owned(), subfolder: subfolder.to_owned() })
@@ -218,7 +218,9 @@ impl ComfyUi {
         self.state(id)
     }
 
-    pub fn images(&self, id: &PromptId) -> Result<Vec<ImageOutput>, String> {
+    pub fn images(&self, id: &PromptId) -> Result<Vec<ImageOutput>, String> {self.saved_outputs(id,"images")}
+    pub fn models(&self, id: &PromptId) -> Result<Vec<ImageOutput>, String> {self.saved_outputs(id,"3d")}
+    fn saved_outputs(&self,id:&PromptId,key:&str)->Result<Vec<ImageOutput>,String>{
         let history = self.history(id)?;
         let entry = history.get(id.as_str()).ok_or("ComfyUI job has no history")?;
         if history_state(entry) != JobState::Succeeded {
@@ -227,12 +229,14 @@ impl ComfyUi {
         let outputs = entry["outputs"].as_object().ok_or("Missing ComfyUI outputs")?;
         let mut images = Vec::new();
         for output in outputs.values() {
-            if let Some(items) = output.get("images") {
+            if let Some(items) = output.get(key) {
                 for item in items.as_array().ok_or("Invalid ComfyUI image list")? {
                     // Preview files are not durable outputs.
                     if item["type"] != "output" { continue; }
                     if images.len() >= 64 { return Err("Too many ComfyUI outputs".into()); }
-                    images.push(ImageOutput::parse(item)?);
+                    let output=ImageOutput::parse(item)?;
+                    if output.filename.to_ascii_lowercase().ends_with(".glb")!=(key=="3d"){return Err("Unexpected output extension".into());}
+                    images.push(output);
                 }
             }
         }
@@ -249,7 +253,10 @@ impl ComfyUi {
             .call().map_err(http_error)?;
         if !(200..300).contains(&response.status()) { return Err("Unexpected ComfyUI HTTP response".into()); }
         let bytes = read_bounded(response, MAX_IMAGE)?;
-        let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+        let media_type = if output.filename.to_ascii_lowercase().ends_with(".glb"){
+                if !lyra_protocol::generation::valid_glb(&bytes){return Err("Invalid or non-self-contained GLB".into());}
+                lyra_protocol::generation::GLB_MEDIA_TYPE
+            } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
             else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
             else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { "image/webp" }
             else { return Err("Unexpected ComfyUI image bytes".into()); };
