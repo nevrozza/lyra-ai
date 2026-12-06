@@ -172,3 +172,5 @@ Named project folders in list_projects are owner-defined advisory references (na
 Registered workflow declarations on Compute may use an explicit output node/history_key and owner-reviewed custom input bindings. These require local owner review, not remote agent approval. Discover the resulting catalog dynamically; never assume a model or node class. Existing client-submitted untrusted graphs retain their restricted policy. Binary format adapters remain implementation-owned.
 
 Generic generation files: registered Compute output declarations can specify an arbitrary valid MIME type and exact extension; unknown types are opaque, not executable or Vision inputs. Use the actual returned artifact type/extension for owner export. Never invent file paths or treat a custom output declaration as a permission grant.
+
+Artifact bindings can now pass a typed file between registered stages (one per input field, up to four files / 8 MiB total). Match the destination's declared media_types exactly. No paths or extensions from user prompts are admitted; the immutable artifact manifest determines the staged name.
