@@ -78,11 +78,25 @@ pub const GENERATION_REFERENCE_MAX_BYTES:usize=8*1024*1024;
 pub const GENERATION_REFERENCE_MAX_COUNT:usize=4;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GenerationReference{pub id:String,pub data:String}
+pub struct GenerationReference{
+    pub id:String,pub data:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub format:Option<ReferenceFormat>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceFormat{pub media_type:String,pub extension:String}
+impl ReferenceFormat{
+    pub fn png()->Self{Self{media_type:"image/png".into(),extension:"png".into()}}
+    pub fn valid(&self)->bool{crate::generation::artifact_format(&self.media_type,&self.extension)}
+}
+impl GenerationReference{
+    pub fn effective_format(&self)->ReferenceFormat{self.format.clone().unwrap_or_else(ReferenceFormat::png)}
+}
 pub fn valid_generation_references(items:&[GenerationReference])->bool{
     !items.is_empty()&&items.len()<=GENERATION_REFERENCE_MAX_COUNT
         &&items.iter().map(|r|&r.id).collect::<std::collections::BTreeSet<_>>().len()==items.len()
-        &&items.iter().all(|r|r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        &&items.iter().all(|r|r.effective_format().valid()&&r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
             &&!r.data.is_empty()&&r.data.len()%4==0&&r.data.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'=')))
         &&items.iter().map(|r|r.data.len()).try_fold(0usize,usize::checked_add)
             .is_some_and(|n|n<=4*((GENERATION_REFERENCE_MAX_BYTES+2)/3)+12)
@@ -721,7 +735,7 @@ mod generation_request_tests {
         let bad=Request::GenerationStart{project_id:id.clone(),chat_id:"../other".into(),job_id:id.clone(),
             submission:GenerationSubmission::Client{graph:serde_json::json!({}),revision:"b".repeat(64)}};
         assert!(!bad.allowed_from(Role::Client));
-        let refs=vec![GenerationReference{id:"a".repeat(64),data:"AAAA".into()}];
+        let refs=vec![GenerationReference{id:"a".repeat(64),data:"AAAA".into(),format:None}];
         let request=Request::GenerationStartWithReferences{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),
             submission:GenerationSubmission::Registered{operation_id:"image.reference".into(),revision:"b".repeat(64),values:serde_json::Map::new()},references:refs.clone()};
         assert!(request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));

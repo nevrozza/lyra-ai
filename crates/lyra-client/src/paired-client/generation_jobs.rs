@@ -3,7 +3,7 @@
 //! attempt or switch its pinned connection. Project export is a separate owner action.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GenerationReference,GENERATION_REFERENCE_MAX_BYTES,GENERATION_REFERENCE_MAX_COUNT,GENERATION_CHUNK_BYTES};
+use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GenerationReference,ReferenceFormat,GENERATION_REFERENCE_MAX_BYTES,GENERATION_REFERENCE_MAX_COUNT,GENERATION_CHUNK_BYTES};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
@@ -1252,27 +1252,44 @@ impl Store{
         if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
         record.ready_source(step)
     }
-    fn pipeline_references(&self,record:&PipelineRecord,step:&str,values:&serde_json::Map<String,Value>)->io::Result<Vec<GenerationReference>>{
+    fn pipeline_references(&self,record:&PipelineRecord,step:&str,values:&serde_json::Map<String,Value>,op:&lyra_protocol::generation::Operation)->io::Result<Vec<GenerationReference>>{
         let replay=record.replay()?;
         let gp::Action::Generate{inputs,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
         let live=self.lock()?;
-        let mut result=BTreeMap::new();let mut total=0usize;
+        let mut result:BTreeMap<String,GenerationReference>=BTreeMap::new();let mut total=0usize;
         for (field,binding) in inputs{
             let gp::Binding::Artifacts{from}=binding else{continue};
             let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
-            let ids=values.get(field).and_then(Value::as_array).filter(|a|a.len()==1).ok_or_else(||invalid("Select exactly one PNG for each reference field"))?;
+            let Some(lyra_protocol::generation::Control::Assets{media_types,..})=op.fields.iter().find(|f|f.id==*field).map(|f|&f.control) else{return Err(invalid("Artifact input not declared by destination"));};
+            let ids=values.get(field).and_then(Value::as_array).filter(|a|a.len()==1).ok_or_else(||invalid("Select exactly one artifact for each reference field"))?;
             let id=ids[0].as_str().filter(|id|hex(id,64)&&artifacts.iter().any(|a|a.0==*id)).ok_or_else(||invalid("Invalid reference identity"))?;
-            if result.contains_key(id){continue;}
-            if result.len()>=GENERATION_REFERENCE_MAX_COUNT{return Err(invalid("Too many reference images"));}
+            if let Some(previous)=result.get(id){
+                if !media_types.contains(&previous.effective_format().media_type){return Err(invalid("Reference media type not accepted by destination"));}
+                continue;
+            }
+            if result.len()>=GENERATION_REFERENCE_MAX_COUNT{return Err(invalid("Too many artifact references"));}
             // Resolve only exact successful child receipts in this run;
             // hashes from arbitrary project media or another run are not enough.
-            let owned=record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
-                .any(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded&&r.image_assets.iter().any(|a|a.id()==id));
-            if !owned{return Err(invalid("Reference not owned by pipeline"));}
-            let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,id)?;
-            if mime!="image/png"||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Invalid reference PNG or digest"));}
-            total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or_else(||invalid("Reference images exceed 8 MiB total"))?;
-            result.insert(id.to_owned(),GenerationReference{id:id.to_owned(),data:STANDARD.encode(bytes)});
+            let mut found:Option<(ReferenceFormat,Vec<u8>)>=None;
+            for receipt in record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
+                .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded){
+                let candidate=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
+                    Some((ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},media_store::read_generated_file(&self.base,&record.scope.project_id,asset)?))
+                }else if receipt.image_assets.iter().any(|a|a.id()==id){
+                    let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,id)?;
+                    if mime!="image/png"{return Err(invalid("Reference image is not PNG"));}
+                    Some((ReferenceFormat::png(),bytes))
+                }else{None};
+                if let Some(candidate)=candidate{
+                    if let Some((format,_))=&found{
+                        if format!=&candidate.0{return Err(invalid("Conflicting reference format declarations"));}
+                    }else{found=Some(candidate);}
+                }
+            }
+            let (format,bytes)=found.ok_or_else(||invalid("Reference not owned by pipeline"))?;
+            if !media_types.contains(&format.media_type)||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Incompatible reference media type or digest"));}
+            total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed 8 MiB total"))?;
+            result.insert(id.to_owned(),GenerationReference{id:id.to_owned(),data:STANDARD.encode(bytes),format:if format==ReferenceFormat::png(){None}else{Some(format)}});
         }
         Ok(result.into_values().collect())
     }
@@ -1296,12 +1313,12 @@ impl Store{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
-        if op.output_media_types.len()!=1||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{media_types,max_count} if media_types!=&["image/png"]||*max_count!=1)){
-            return Err(invalid("Pipeline runner requires one declared output type and single PNG reference fields"));
+        if op.output_media_types.len()!=1||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{max_count,..} if *max_count!=1)){
+            return Err(invalid("Pipeline runner requires one declared output type and single-file reference fields"));
         }
-        let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op]}]};
+        let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]};
         let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
-        let references=self.pipeline_references(&record,step,&dispatch.inputs)?;
+        let references=self.pipeline_references(&record,step,&dispatch.inputs,&op)?;
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
         let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         record.append(PipelineEvent::Begin{step:step.into(),source,catalog,job_id:job_id.clone()})?;
@@ -1939,17 +1956,19 @@ mod pipeline_tests{
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let values=json!({"reference":[id]});
-        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap()).is_err());
+        let mut target=catalog().tabs[0].operations[0].clone();
+        target.fields.push(serde_json::from_value(json!({"id":"reference","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}})).unwrap());
+        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).is_err());
         let mut receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:"f".repeat(32),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
             submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],file_assets:vec![]};
         {let mut live=store.lock().unwrap();live.saved.receipts.insert(job.clone(),receipt.clone());}
-        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap()).is_err());
+        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).is_err());
         receipt.scope.chat_id=scope.chat_id.clone();
         {let mut live=store.lock().unwrap();live.saved.receipts.insert(job,receipt);}
-        let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap()).unwrap();
+        let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
         assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
         let wrong=json!({"reference":["f".repeat(64)]});
-        assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap()).is_err());
+        assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
     }
     #[test]
     fn pipeline_summary_binding_replays_the_successful_text_version(){

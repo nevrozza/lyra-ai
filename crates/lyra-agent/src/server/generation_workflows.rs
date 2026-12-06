@@ -126,7 +126,7 @@ impl Workflow {
                     Control::Integer{..}=>value.is_i64()||value.is_u64(),
                     Control::Number{..}=>value.is_number(),
                     Control::Boolean=>value.is_boolean(),
-                    Control::Assets{media_types,max_count}=>*max_count==1&&media_types==&["image/png"]&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
+                    Control::Assets{media_types,max_count}=>*max_count==1&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
                 }
             }else{match (class, binding.input.as_str(), &field.control) {
                 ("CLIPTextEncode", "text", Control::Text { .. }) => value.is_string(),
@@ -143,18 +143,21 @@ impl Workflow {
         Ok(())
     }
 
-    fn bind(&self, values: &Map<String, Value>) -> Result<Value, String> {self.bind_references(values,&BTreeSet::new())}
-    fn bind_references(&self, values: &Map<String, Value>, references:&BTreeSet<String>) -> Result<Value, String> {
+    fn bind(&self, values: &Map<String, Value>) -> Result<Value, String> {self.bind_references(values,&BTreeMap::new())}
+    fn bind_references(&self, values: &Map<String, Value>, references:&BTreeMap<String,lyra_protocol::client_link::ReferenceFormat>) -> Result<Value, String> {
         self.validate()?;
         let normalized = self.operation.normalize_inputs(values)?;
         let mut graph = self.graph.clone();
         let mut used=BTreeSet::new();
         for (field, mut value) in normalized {
-            if self.operation.fields.iter().any(|f|f.id==field&&matches!(&f.control,Control::Assets{..})){
-                let id=value.as_array().filter(|a|a.len()==1).and_then(|a|a[0].as_str()).ok_or("Exactly one PNG reference required per LoadImage")?;
-                if !references.contains(id){return Err("Missing admitted reference bytes".into());}
+            if let Some(Control::Assets{media_types,..})=self.operation.fields.iter().find(|f|f.id==field).map(|f|&f.control){
+                let id=value.as_array().filter(|a|a.len()==1).and_then(|a|a[0].as_str()).ok_or("Exactly one artifact reference required per staged input")?;
+                let format=references.get(id).ok_or("Missing admitted reference bytes")?;
+                if !format.valid()||!media_types.contains(&format.media_type)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+                    return Err("Incompatible staged artifact reference".into());
+                }
                 used.insert(id.to_owned());
-                value=Value::String(format!("{id}.png"));
+                value=Value::String(format!("{id}.{}",format.extension));
             }
             let binding = self.bindings.get(&field).ok_or("Missing field binding")?;
             let target = graph.get_mut(&binding.node)
@@ -163,7 +166,7 @@ impl Workflow {
                 .ok_or("Missing approved graph target")?;
             *target = value;
         }
-        if &used!=references{return Err("Unexpected unused reference bytes".into());}
+        if used.len()!=references.len()||references.keys().any(|id|!used.contains(id)){return Err("Unexpected unused reference bytes".into());}
         ComfyUi::validate_graph(&graph)?;
         Ok(graph)
     }
@@ -366,7 +369,7 @@ impl Store {
             .ok_or("Registered workflow revision unavailable")?;
         workflow.bind(values)
     }
-    pub(super) fn prepare_references(&self,id:&str,revision:&str,values:&Map<String,Value>,references:&BTreeSet<String>)->Result<Value,String>{
+    pub(super) fn prepare_references(&self,id:&str,revision:&str,values:&Map<String,Value>,references:&BTreeMap<String,lyra_protocol::client_link::ReferenceFormat>)->Result<Value,String>{
         let registry=self.load()?;
         let workflow=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?;
         workflow.bind_references(values,references)
@@ -490,7 +493,7 @@ mod tests {
         store.register(w.clone(),None,&inv,false).unwrap();
         let cat=store.catalog().unwrap();let op=&cat.tabs[0].operations[0];
         let id="a".repeat(64);let values=json!({"prompt":"forest guardian","reference":[id]});
-        let ids=BTreeSet::from([id.clone()]);
+        let ids=BTreeMap::from([(id.clone(),lyra_protocol::client_link::ReferenceFormat::png())]);
         assert!(store.prepare(&op.id,&op.revision,values.as_object().unwrap()).is_err());
         let graph=store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&ids).unwrap();
         assert_eq!(graph["4"]["inputs"]["image"],format!("{id}.png"));
@@ -499,7 +502,7 @@ mod tests {
         validate_inventory(&graph,&inv).unwrap();
         let wrong=json!({"prompt":"x","reference":["other.png"]});
         assert!(store.prepare_references(&op.id,&op.revision,wrong.as_object().unwrap(),&ids).is_err());
-        let extra=BTreeSet::from([id,"b".repeat(64)]);
+        let extra=BTreeMap::from([(id,lyra_protocol::client_link::ReferenceFormat::png()),("b".repeat(64),lyra_protocol::client_link::ReferenceFormat::png())]);
         assert!(store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&extra).is_err());
         let mut unsafe_workflow=w;unsafe_workflow.graph["4"]["inputs"]["image"]=json!("../private.png");
         assert!(store.register(unsafe_workflow,Some(op.revision.clone()),&inv,false).is_err());
