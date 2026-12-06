@@ -308,6 +308,45 @@ done"#;
             });
         }).await.unwrap();
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_invocation_does_not_require_a_previous_listing(){
+        tokio::task::spawn_blocking(||{
+            let dir=tempfile::tempdir().unwrap();
+            let path=dir.path().join("mcp.json");
+            let script=r#"enabled=no
+while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+case "$line" in
+  *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":true}}}}\n' "$id" ;;
+  *'"method":"tools/list"'*) if [ "$enabled" = yes ]; then
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"enable","inputSchema":{"type":"object"}},{"name":"scene","inputSchema":{"type":"object"}}]}}\n' "$id"
+    else printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"enable","inputSchema":{"type":"object"}}]}}\n' "$id"; fi ;;
+  *'"method":"tools/call"'*) case "$line" in *'"name":"enable"'*) enabled=yes; printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}';; esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id" ;;
+esac
+done"#;
+            std::fs::write(&path,json!({"mcpServers":{"local":{"command":"/bin/sh","args":["-c",script],"access":"allowed","timeout":5,"toolExposure":{"hidden":"hidden"}}}}).to_string()).unwrap();
+            let store=Store::new(path);let broker=Broker::default();
+            broker.probe_all(&store,&||false);
+            let mut run=broker.snapshot(&store).unwrap();
+            let scope=TerminalScope{project:"a".repeat(32),group:None,task:"b".repeat(32)};
+            let request=|name:&str|json!({"server":"local","name":name,"arguments":{}});
+            // Unknown and hidden names cannot dispatch or close a usable session.
+            for name in ["scene","hidden"]{
+                let error=run.call(&broker,&store,dir.path(),&scope,&request(name),&||Ok(())).unwrap_err();
+                assert!(not_executed(&error));assert!(run.available());
+            }
+            assert_eq!(run.total_calls,0);
+            assert!(run.page.is_none());
+            run.call(&broker,&store,dir.path(),&scope,&request("enable"),&||Ok(())).unwrap();
+            assert!(run.page.is_none());
+            let result=run.call(&broker,&store,dir.path(),&scope,&request("scene"),&||Ok(())).unwrap();
+            assert_eq!(result["result"]["text"],json!(["done"]));
+            assert_eq!(run.total_calls,2);
+            assert!(run.page.is_none());
+        }).await.unwrap();
+    }
     #[test]fn disabled_policy_overrides_exposure(){
         let server:Server=serde_json::from_value(json!({"command":"test","access":"disabled","toolExposure":{"visible":"direct"}})).unwrap();
         assert!(!exposed(&server,"visible"));

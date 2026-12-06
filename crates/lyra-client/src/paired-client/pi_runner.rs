@@ -599,7 +599,7 @@ impl TurnGuard{
     // The parent is confirmed like any other model tool call. Keep it pending
     // until Pi reports the terminal event, and authorize only bounded read RPCs.
     fn begin_code(&mut self,args:&Value)->io::Result<()>{
-        if self.finished||self.code_parent.is_some()||self.pending.len()!=1{
+        if self.finished||self.batch_rejection.is_some()||self.code_parent.is_some()||self.pending.len()!=1{
             return Err(invalid("Code Mode requires one confirmed standalone tool call"));
         }
         let id=args["id"].as_str().filter(|s|call_id(s)).ok_or_else(||invalid("Invalid Code Mode parent"))?;
@@ -1556,7 +1556,13 @@ mod tests{
         let start=json!({"id":"c","code":args["code"]});
         let read=json!({"id":"c","tool":"read","arguments":{"path":"a"}});
         assert!(g.nested_code_read(&read).is_err());
-        assert!(g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args.clone()),tool_call("w","write",json!({}))]),cap).is_err());
+        g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args.clone()),tool_call("w","write",json!({}))]),cap).unwrap();
+        assert!(g.batch_rejection.is_some());
+        assert!(g.begin_code(&start).is_err());
+        g.authorize(&tool_rpc("w","write",json!({}))).unwrap();
+        assert!(g.begin_code(&start).is_err()); // still rejected after sibling settles
+        assert!(g.skipped_tool(&json!({"toolCallId":"c","toolName":"lyra_codemode","isError":true})).unwrap());
+        g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args)]),cap).unwrap();
         assert!(g.begin_code(&json!({"id":"c","code":"changed"})).is_err());
         g.begin_code(&start).unwrap();
