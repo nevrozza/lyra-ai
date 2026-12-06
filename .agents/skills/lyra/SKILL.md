@@ -186,3 +186,5 @@ Compute stages input files on disk and advertises owner-configured reference lim
 Client streams generation inputs from verified private artifact handles and receives outputs into quota-accounted pending files before verified publication. A receipt is not complete until all results are published; never use arbitrary file paths or automatically replay an uncertain generation.
 
 Compute streams generated output bodies into private temporary file handles and serves authenticated artifact chunks from disk. The Client must persist verified receipts before release. Do not assume Lyra deletes ComfyUI's own output files. Existing byte budgets remain unchanged.
+
+Project export streams one verified artifact through the guarded workspace layer, with exact size/hash checks and no-clobber publication. Explicit owner approval and an existing destination folder are required; do not retry an uncertain export automatically.

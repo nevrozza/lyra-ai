@@ -10,6 +10,25 @@ mod unix;
 fn denied(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
+/// Verify the exact bytes that are written, not just the previously
+/// inspected source. A failed copy must never publish its temporary file.
+fn copy_binary_verified(mut source:impl Read,mut destination:impl io::Write,size:u64,digest:&str,check_access:&impl Fn()->io::Result<()>)->io::Result<()>{
+    let mut buffer=vec![0u8;256*1024];
+    let mut remaining=size;
+    let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
+    while remaining>0{
+        check_access()?;
+        let n=remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..n])?;
+        destination.write_all(&buffer[..n])?;
+        hash.update(&buffer[..n]);
+        remaining-=n as u64;
+    }
+    if source.read(&mut buffer[..1])?!=0{return Err(denied("Binary export source exceeds declared length"));}
+    let actual=hash.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    if actual!=digest{return Err(denied("Binary export source digest mismatch"));}
+    check_access()
+}
 
 pub struct Root {
     path: PathBuf,
@@ -226,7 +245,15 @@ impl Root {
     /// Owner-directed binary publication, not a model write primitive.
     /// No overwrites; the selected parent must already exist.
     pub fn create_binary(&self,relative:&Path,bytes:&[u8],limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
-        if bytes.is_empty()||bytes.len() as u64>limit{return Err(denied("Invalid binary export size"));}
+        let digest=ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        self.create_binary_stream(relative,bytes,bytes.len() as u64,&digest,limit,check_access)
+    }
+    /// Stream a verified immutable artifact into an existing, guarded
+    /// directory. Publication is atomic no-clobber on supported platforms.
+    pub fn create_binary_stream(&self,relative:&Path,source:impl Read,size:u64,digest:&str,limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        if size==0||size>limit||digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+            return Err(denied("Invalid binary export size or digest"));
+        }
         let target=self.resolve(relative,false)?;
         let parent=target.parent().ok_or_else(||denied("Missing export parent"))?;
         if !parent.is_dir(){return Err(denied("Choose an existing destination directory"));}
@@ -234,11 +261,11 @@ impl Root {
         #[cfg(unix)]
         {
             // Existing descriptor-based no-clobber publication.
-            self.replace(relative,bytes,None,limit,&check_access)?;
+            self.replace_with(relative,None,limit,true,&check_access,|file|copy_binary_verified(source,file,size,digest,&check_access))?;
         }
         #[cfg(windows)]
         {
-            use std::{io::Write,os::windows::fs::OpenOptionsExt};
+            use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
             // Pin root and each directory through publication, withholding
             // FILE_SHARE_DELETE so cooperating and ordinary rename/delete
@@ -265,7 +292,8 @@ impl Root {
                 Err(e)=>return Err(e),
             }
             let mut temp=tempfile::Builder::new().prefix(".lyra-export-").tempfile_in(parent)?;
-            temp.write_all(bytes)?;temp.as_file().sync_all()?;
+            copy_binary_verified(source,temp.as_file_mut(),size,digest,&check_access)?;
+            temp.as_file().sync_all()?;
             check_handle(temp.as_file(),&self.handle)?;
             check_access()?;self.check()?;
             if self.resolve(relative,false)?!=target{return Err(denied("Export path changed"));}
@@ -410,6 +438,54 @@ fn same_identity(a: &fs::File, b: &fs::File) -> io::Result<bool> {
 mod exclusive_creation_tests {
     use super::*;
 
+    #[test]
+    fn streamed_export_checks_digest_exact_length_and_revocation_before_publication(){
+        use std::cell::Cell;
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().canonicalize().unwrap();
+        let root=Root::capture(&directory).unwrap();
+        let bytes=vec![42u8;256*1024+17];
+        let size=bytes.len() as u64;
+        let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let path=Path::new("out.motion");
+        assert!(root.create_binary_stream(path,&bytes[..bytes.len()-1],size,&hash,size,||Ok(())).is_err());
+        assert!(root.create_binary_stream(path,bytes.as_slice(),size-1,&hash,size,||Ok(())).is_err());
+        assert!(root.create_binary_stream(path,bytes.as_slice(),size,&"0".repeat(64),size,||Ok(())).is_err());
+        assert!(!directory.join(path).exists());
+        struct RevokingReader<'a>{inner:std::io::Cursor<&'a [u8]>,revoked:&'a Cell<bool>}
+        impl Read for RevokingReader<'_>{
+            fn read(&mut self,buf:&mut [u8])->io::Result<usize>{let n=self.inner.read(buf)?;self.revoked.set(true);Ok(n)}
+        }
+        let revoked=Cell::new(false);
+        let source=RevokingReader{inner:std::io::Cursor::new(bytes.as_slice()),revoked:&revoked};
+        assert!(root.create_binary_stream(path,source,size,&hash,size,||if revoked.get(){Err(denied("revoked"))}else{Ok(())}).is_err());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),0);
+        root.create_binary_stream(path,bytes.as_slice(),size,&hash,size,||Ok(())).unwrap();
+        assert_eq!(fs::read(directory.join(path)).unwrap(),bytes);
+        assert!(root.create_binary_stream(path,bytes.as_slice(),size,&hash,size,||Ok(())).is_err());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),1);
+    }
+    #[test]
+    fn streamed_export_does_not_replace_a_destination_created_mid_copy(){
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().canonicalize().unwrap();
+        let root=Root::capture(&directory).unwrap();
+        let bytes=b"source bytes";
+        let hash=ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        struct RacingReader<'a>{inner:std::io::Cursor<&'a [u8]>,target:PathBuf,created:bool}
+        impl Read for RacingReader<'_>{
+            fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+                if !self.created{fs::write(&self.target,b"other writer")?;self.created=true;}
+                self.inner.read(buf)
+            }
+        }
+        let path=Path::new("out.motion");
+        let target=directory.join(path);
+        let source=RacingReader{inner:std::io::Cursor::new(bytes.as_slice()),target:target.clone(),created:false};
+        assert!(root.create_binary_stream(path,source,bytes.len() as u64,&hash,1024,||Ok(())).is_err());
+        assert_eq!(fs::read(target).unwrap(),b"other writer");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),1);
+    }
     #[test]
     fn binary_export_keeps_original_bytes_and_never_clobbers(){
         let temp=tempfile::tempdir().unwrap();

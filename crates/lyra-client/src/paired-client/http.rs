@@ -1097,6 +1097,9 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
         }
         PipelineAction::ExportStart{project_id,chat_id,run_id,revision,step,root_id,root_identity,path}=>{
             if actor!=Actor::Manual{return Err(failed("Export requires explicit owner authorization"));}
+            let state=state.clone();
+            tokio::task::spawn_blocking(move||{
+            let state=&state;
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let scope=Scope{project_id,chat_id,job_id:run_id};
             pipeline_chat(state,&scope.project_id,&scope.chat_id)?;
@@ -1112,18 +1115,19 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(e)=>return Err(failed(e)),
             }
-            let (image_id,bytes,extension)=state.generation_jobs.pipeline_export_prepare(&scope,revision,&step).map_err(failed)?;
+            let (image_id,source,extension,size)=state.generation_jobs.pipeline_export_prepare(&scope,revision,&step).map_err(failed)?;
             if lyra_protocol::generation::filename_extension(&path)!=Some(extension.as_str()){return Err(failed("Export extension must match the declared artifact extension"));}
-            let attempt=state.generation_jobs.pipeline_export_begin(&scope,revision,step.clone(),root_id,path.clone(),root_identity,image_id).map_err(failed)?;
+            let attempt=state.generation_jobs.pipeline_export_begin(&scope,revision,step.clone(),root_id,path.clone(),root_identity,image_id.clone()).map_err(failed)?;
             let check=||{
                 admission.check()?;
                 if !state.projects.permissions_for(&scope.project_id,&admission)?.file_mutation{return Err(std::io::Error::other("File mutation revoked"));}
                 Ok(())
             };
-            let result=root.create_binary(std::path::Path::new(&path),&bytes,32*1024*1024,check);
+            let result=root.create_binary_stream(std::path::Path::new(&path),source,size as u64,&image_id,super::generation_jobs::MAX_EXPORT as u64,check);
             let row=state.generation_jobs.pipeline_export_finish(&scope,step,attempt,result.is_ok()).map_err(failed)?;
             if let Err(error)=result{return Err(failed(format!("Export failed; inspect destination before retrying: {error}")));}
             Ok(row)
+            }).await.map_err(failed)?
         }
         PipelineAction::WorkTargets{project_id,chat_id}=>{
             if actor!=Actor::Manual{return Err(failed("Work is owner-controlled"));}
