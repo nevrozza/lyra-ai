@@ -65,7 +65,7 @@ fn validate_folders(folders:&[FolderReference])->io::Result<()>{
     }
     Ok(())
 }
-fn folder_guard(entry:&Approved,id:&str)->Option<&remote_fs::Root>{
+fn folder_guard<'a>(entry:&'a Approved,id:&str)->Option<&'a remote_fs::Root>{
     if id=="primary"{Some(&entry.guard)}else{entry.additional_roots.iter().find(|r|r.id==id).map(|r|&r.guard)}
 }
 fn folder_available(f:&FolderReference,approved:Option<&Approved>)->bool{
