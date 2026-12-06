@@ -41,6 +41,7 @@ export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreate
 export function ProjectSettingsDialog({status,project,onClose}:{status:Status;project:Project;onClose():void}){
  const action=useClientAction('projects');
  const [name,setName]=useState(project.name);
+ const [section,setSection]=useState<'general'|'permissions'|'execution'|'nodes'|'imported'>('general');
  const initialRoots=(project.additional_roots??[]).map(r=>r.root);
  const [rootDrafts,setRootDrafts]=useState(initialRoots);
  const [newRoot,setNewRoot]=useState('');
@@ -75,30 +76,47 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const nodes=status.execution_nodes??[];
  const editable=project.enabled&&!project.issue;
  const dirty=rootPending||settingsChanged||Object.entries(drafts).some(([id,value])=>value.trim()!==(project.node_duties?.[id]??''));
+ const sections=[
+  {id:'general',label:'Основное'},
+  ...(editable?[{id:'permissions',label:'Разрешения'},{id:'execution',label:'Оркестрация'},{id:'nodes',label:'Ноды · '+nodes.length},...(prefs?[{id:'imported',label:'Импорт'}]:[])]:[])
+ ] as {id:typeof section;label:string}[];
+ const activeSection=sections.some(item=>item.id===section)?section:'general';
  function close(){if(!dirty||window.confirm('Закрыть без сохранения изменений?'))onClose();}
  return <Dialog title="Настройки проекта" busy={busy} onClose={close} className="client-project-settings">
-  <label>Название<input value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
-  <div><span className="secondary">Основная папка</span><code className="client-code">{project.root}</code></div>
-  <div className="react-editor-body">
-   <h3>Дополнительные папки</h3>
+  <div className="project-settings-identity">
+   <span className="project-settings-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3z"/><path d="M3 11h18"/></svg></span>
+   <div><strong>{project.name}</strong><span>{project.root}</span></div>
+  </div>
+  <nav className="project-settings-nav" aria-label="Разделы настроек проекта">
+   {sections.map(item=><button key={item.id} type="button" className="unload" aria-pressed={activeSection===item.id} onClick={()=>setSection(item.id)}>{item.label}</button>)}
+  </nav>
+  <div className="project-settings-scroll" key={activeSection}>
+  <section className="project-settings-page" hidden={activeSection!=='general'}>
+   <div className="project-settings-heading"><h3>Основное</h3><p className="secondary">Название и папки, доступные агентам.</p></div>
+   <label>Название проекта<input value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
+   <div className="project-settings-card"><span className="secondary">Основная папка</span><code className="client-code">{project.root}</code></div>
+   <div className="project-settings-card">
+   <div className="project-settings-card-title"><strong>Дополнительные папки</strong><span className="secondary">{rootDrafts.length} / 7</span></div>
+   {!rootDrafts.length&&<p className="secondary">Дополнительных папок пока нет.</p>}
    {rootDrafts.map((root,i)=><div className="client-item" key={root}><code className="client-code">{root}</code>{editable&&<button type="button" className="unload" disabled={busy||rootPicking} onClick={()=>setRootDrafts(rootDrafts.filter((_,index)=>index!==i))}>Убрать доступ</button>}</div>)}
    {editable&&rootDrafts.length<7&&<div className="react-editor-body">
      <label>Папка на этом устройстве<input value={newRoot} disabled={busy||rootPicking} onChange={e=>setNewRoot(e.target.value)} placeholder="Абсолютный путь"/></label>
-     <div className="react-composer-actions">
+     <div className="react-composer-actions project-settings-folder-actions">
        {rootLauncher?.available&&<button type="button" className="unload" disabled={busy||rootPicking||rootLauncher.pending} onClick={async()=>{const result=await rootPicker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setRootPickId(result.data.id);}}>{rootPicking?'Выбери папку…':'Выбрать папку…'}</button>}
        <button type="button" className="unload" disabled={busy||rootPicking||!rootPending||newRoot.trim()===project.root||rootDrafts.includes(newRoot.trim())} onClick={addRoot}>Добавить папку</button>
      </div>
    </div>}
    {rootPicker.error&&<p className="settings-feedback" data-error="true">{rootPicker.error}</p>}
-   <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта и доступ разрешённых нод распространяются на добавленные папки. Исполнитель работает во всех разрешённых папках и их подпапках одновременно, без переключений. Удаление доступа не удаляет файлы.</p>
-  </div>
-  {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
+   <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта действуют во всех этих папках и их подпапках. Удаление доступа не удаляет файлы.</p>
+   </div>
+   {project.issue&&<p className="settings-feedback" data-error="true">{project.issue}</p>}
+  </section>
   {editable&&<>
-   {prefs&&<details className="client-item" open>
-    <summary><strong>Перенесённые настройки проекта</strong></summary>
+   {prefs&&<section className="project-settings-page" hidden={activeSection!=='imported'}>
+    <div className="project-settings-heading"><h3>Перенесённые настройки</h3><p className="secondary">Проверь параметры перед применением.</p></div>
     <div className="react-editor-body">
      <p className="secondary">Это сохранённый шаблон, а не действующие разрешения. Подставь нужные параметры, проверь их и сохрани обычным способом. Старые ограниченные сетевые разрешения не превращаются в полный доступ автоматически. Пока шаблон не удалён, при повторном экспорте будут сохранены его исходные параметры.</p>
-     <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Песочница'})[prefs.terminal_mode]}. Изменение файлов: {((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true))?'да':'нет'}. Сеть: {prefs.terminal_network?'да':'нет'}.</p>
+     <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Всегда разрешать'})[prefs.terminal_mode]}. Изменение файлов: {((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true))?'да':'нет'}. Сеть: {prefs.terminal_network?'да':'нет'}.</p>
      <button type="button" className="unload" disabled={busy} onClick={()=>{
       const mode=status.native_checks_available?prefs.terminal_mode:'disabled';
       setTerminalMode(mode);setFileMutation(((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true)));
@@ -125,24 +143,47 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
      })}
      <button type="button" className="unload" disabled={busy} onClick={async()=>{if(await confirmAction('Удалить сохранённый шаблон? Уже применённые настройки и доступы останутся.'))await action.perform('/local/project-imported-preferences/dismiss',{client_project_id:project.id});}}>Удалить шаблон после проверки</button>
     </div>
-   </details>}
-   <h3>Терминал и права на файлы</h3>
-   <label>Доступ к терминалу<select value={terminalMode} disabled={busy} onChange={e=>setTerminalMode(e.target.value as TerminalMode)}>
-    <option value="disabled">Нельзя</option><option value="ask_user" disabled={!status.native_checks_available}>Спрашивать</option>
-    <option value="ask_orchestrator" disabled={!status.native_checks_available}>Спрашивать оркестратора</option>
-    <option value="sandbox" disabled={!status.native_checks_available}>Можно в песочнице</option>
-   </select></label>
-   <p className="secondary">Все ноды в Work используют песочницу Client и права проекта. Интерактивный ввод требует явного разрешения.</p>
+   </section>}
+   <section className="project-settings-page" hidden={activeSection!=='permissions'}>
+   <div className="project-settings-heading"><h3>Разрешения</h3><p className="secondary">Управляй доступом агентов к файлам, терминалу и сети.</p></div>
+   <div className="project-settings-card">
+   <strong>Файлы проекта</strong>
+   <Switch label="Изменение файлов проекта" checked={fileMutation} disabled={busy} onChange={setFileMutation}/>
+   <p className="secondary">Создание, изменение и удаление файлов в разрешённых папках. При выключении — только чтение. Review всегда только для чтения; MCP имеет отдельные права.</p>
+   </div>
+   <div className="project-settings-card">
+   <fieldset className="project-settings-terminal">
+    <legend>Доступ к терминалу</legend>
+    <div className="project-settings-modes">
+     {([
+      ['disabled','Запрещено','Не запускать команды'],
+      ['ask_user','Спрашивать пользователя','Подтверждать каждый запуск'],
+      ['ask_orchestrator','Спрашивать оркестратора','Решение принимает оркестратор'],
+      ['sandbox','Всегда разрешать','Без подтверждения в песочнице']
+     ] as [TerminalMode,string,string][]).map(([mode,label,description])=><label key={mode} className="project-settings-mode" data-selected={terminalMode===mode}>
+      <input type="radio" name="project-terminal-mode" value={mode} checked={terminalMode===mode} disabled={busy||(mode!=='disabled'&&!status.native_checks_available)} onChange={()=>setTerminalMode(mode)}/>
+      <span><strong>{label}</strong><small>{description}</small></span>
+     </label>)}
+    </div>
+   </fieldset>
+   <p className="secondary">Песочница и файловые права действуют во всех разрешённых режимах. Интерактивный ввод требует явного разрешения.</p>
+   {!status.native_checks_available&&<p className="secondary">Терминал недоступен: системная песочница не поддерживается.</p>}
    <Switch label="Длительные команды (до 1 часа)" checked={longCommands} disabled={busy||terminalMode==='disabled'} onChange={setLongCommands} help="По умолчанию команда работает до 5 минут. Допускает продолжительные сборки и проверки, но не снимает песочницу. При завершении или отмене задачи процессы останавливаются. Review — до 5 минут."/>
    <Switch label="Доступ в интернет" checked={internet} disabled={busy||terminalMode==='disabled'||(!status.terminal_network_available&&!internet)} onChange={setInternet} help="Интернет, локальная сеть, localhost и запуск серверов. Действует на все команды в рамках выбранного режима терминала. Не меняет файловые права. Включай только для доверенных проектов."/>
-   <Switch label="Изменение файлов проекта" checked={fileMutation} disabled={busy} onChange={setFileMutation} help="Создание, запись, изменение и удаление файлов в разрешённых папках проекта. При выключении — только чтение. Review всегда только для чтения; MCP имеет отдельные права."/>
+   </div>
    {confirmTerminalRoot&&<p className="secondary">Этот проект был зарегистрирован до расширения терминала. Однократно подтверди доступ к уже выбранной папке, чтобы команды могли создавать, изменять и удалять файлы внутри неё.</p>}
-   <button className="unload" disabled={busy||rootPicking||rootPending||!name.trim()||!settingsChanged} onClick={async()=>{if(!await confirmAction(internet&&!project.terminal_network?'Разрешить полный доступ к интернету, локальной сети и localhost, включая входящие подключения к запущенным серверам?'+(rootsChanged?' Также будет изменён список разрешённых папок.':'')+(confirmTerminalRoot?' Также будет подтверждена запись и удаление в разрешённых папках проекта.':'')+' Изменение может остановить текущие рабочие сессии.':rootsChanged?'Сохранить список папок? Разрешённые ноды получат доступ к добавленным папкам с текущими правами проекта. Удалённые из списка папки больше не будут доступны. Изменение может остановить текущие сессии.':confirmTerminalRoot?'Разрешить терминалу создавать, изменять и удалять файлы во всей выбранной папке проекта? Системная песочница останется включённой.':'Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootDrafts}:{})});}}>{confirmTerminalRoot?'Сохранить и подтвердить папку':'Сохранить параметры'}</button>
+   </section>
+   <section className="project-settings-page" hidden={activeSection!=='execution'}>
+   <div className="project-settings-heading"><h3>Оркестрация</h3><p className="secondary">Как оркестратор распределяет задачи между нодами. Изменения в этом разделе применяются сразу.</p></div>
+   <div className="project-settings-card">
    <Switch label="Параллельная работа нод" checked={project.parallel_allowed??true} disabled={busy||unsettled} onChange={enabled=>void action.perform('/local/project-parallel',{client_project_id:project.id,enabled})} help="Независимые ветки могут выполняться одновременно на разных нодах."/>
    <label>Стратегия оркестрации<select value={project.orchestration_strategy??'balanced'} disabled={busy} onChange={e=>void action.perform('/local/project-orchestration',{client_project_id:project.id,strategy:e.target.value})}><option value="speed">Скорость</option><option value="balanced">Сбалансированная</option><option value="local_first">Приоритет Compute</option></select></label>
    <p className="secondary">{(project.orchestration_strategy??'balanced')==='speed'?'Минимум времени до готового результата. Только полезные параллельные ветки.':project.orchestration_strategy==='local_first'?'Предпочитать подходящие локальные модели; внешние ноды — для сложных задач и полезного параллелизма.':'Распределять самостоятельные компоненты по сильным сторонам нод без лишних чатов и задержек.'} Настройка относится к новым планам оркестратора и не меняет права нод.</p>
-   <h3>Ноды проекта</h3><p className="secondary">Разрешения определяют доступ. Обязанности — необязательная рекомендация оркестратору, а не ограничение.</p>
-   {!nodes.length&&<p className="secondary">Подключи ноду, чтобы назначить ей доступ и обязанности.</p>}
+   </div>
+   </section>
+   <section className="project-settings-page" hidden={activeSection!=='nodes'}>
+   <div className="project-settings-heading"><h3>Ноды проекта</h3><p className="secondary">Доступ применяется сразу. Обязанности — рекомендация оркестратору, а не ограничение; сохраняются отдельно.</p></div>
+   {!nodes.length&&<div className="project-settings-empty"><strong>Нет подключённых нод</strong><p className="secondary">Подключи ноду, чтобы назначить ей доступ и обязанности.</p></div>}
    {nodes.map(node=>{
     const pc=node.kind==='computer',webui=node.kind==='webui',granted=pc?!!project.worker_nodes?.includes(node.id):!!project.api_grants?.includes(node.id);
     const webMode=!granted?'none':project.webui_work_grant===node.id?'work':'chat';
@@ -151,18 +192,26 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
     const changed=value.trim()!==(project.node_duties?.[node.id]??'');
     const locked=busy||(pc&&!!status.compute_nodes?.some(c=>c.node_id===node.id&&(c.pairing_busy||c.failed_cleanup)));
     return <section className="client-project-node" key={node.id}>
-     <div className="client-item-title"><strong>{node.name}</strong><span className="secondary">{node.status==='ready'?'Подключена':'Не готова'}</span></div>
+     <div className="client-item-title"><div className="project-settings-node-name"><strong>{node.name}</strong><span className="secondary">{pc?'Compute':webui?'Open WebUI':'API'}</span></div><span className="project-settings-node-status" data-ready={node.status==='ready'}>{node.status==='ready'?'Подключена':'Не готова'}</span></div>
      {webui?<label>Доступ<select value={webMode} disabled={locked} onChange={async e=>{const mode=e.target.value;if(!await confirmAction(mode==='none'?'Отозвать доступ Open WebUI? Уже отправленные данные не отзываются.':mode==='chat'?'Разрешить передачу текста диалога и инструкций на сервер Open WebUI? Work будет запрещён.':'Разрешить Chat и передачу данных проекта, инструкций и скиллов на сервер Open WebUI, а также защищённые изменения файлов через Work?'))return;void action.perform('/local/webui-project-mode',{client_project_id:project.id,node_id:node.id,mode});}}><option value="none">Запрещено</option><option value="chat">Chat</option><option value="work">Chat + Work</option></select></label>:<Switch label={pc?'Доступ к проекту':'Передача данных и Work'} checked={granted} disabled={locked} onChange={async enabled=>{if(!await confirmAction(enabled?(pc?'Разрешить этой ноде работу с проектом?':'Разрешить отправку данных проекта, глобальных инструкций и скиллов внешнему API, включая изменения файлов в Work?'):'Отозвать доступ ноды и остановить текущие сессии?'))return;void action.perform(pc?'/local/worker-grant':'/local/api-project-grant',pc?{client_project_id:project.id,node_id:node.id,enabled}:{client_project_id:project.id,api_id:node.id,enabled});}}/>}
      <label>Обязанности для оркестратора<textarea rows={2} placeholder="Без специализации" value={value} disabled={locked} onChange={e=>setDrafts(old=>({...old,[node.id]:e.target.value}))}/></label>
      <div className="react-composer-actions"><button className="unload" disabled={locked||!changed||!valid} onClick={async()=>{const result=await action.perform<{duties:string}>('/local/node-duties',{client_project_id:project.id,node_id:node.id,duties:value.trim()});if(result.ok)setDrafts(old=>{const next={...old};delete next[node.id];return next;});}}>Сохранить обязанности</button>{!valid&&<span className="secondary">Максимум 8000 байт</span>}</div>
     </section>;
    })}
+   </section>
   </>}
-  <div className="react-composer-actions">
-   {project.enabled&&project.issue&&<button className="unload" disabled={busy} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>Проверить папку</button>}
-   <button className="unload" disabled={busy} onClick={close}>Закрыть</button>
   </div>
-  {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
+  <footer className="project-settings-footer">
+   {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
+   <div className="project-settings-footer-row">
+    <span className="secondary" role="status">{rootPending?'Добавь или очисти введённый путь':dirty?'Есть несохранённые изменения':'Все изменения сохранены'}</span>
+    <div className="react-composer-actions">
+     {project.enabled&&project.issue&&<button className="unload" disabled={busy} onClick={()=>void action.perform('/local/projects',{root:project.root,native_checks:project.native_checks})}>Проверить папку</button>}
+     <button className="unload" disabled={busy} onClick={close}>Закрыть</button>
+     {editable&&<button type="button" disabled={busy||rootPicking||rootPending||!name.trim()||!settingsChanged} onClick={async()=>{if(!await confirmAction(internet&&!project.terminal_network?'Разрешить полный доступ к интернету, локальной сети и localhost, включая входящие подключения к запущенным серверам?'+(rootsChanged?' Также будет изменён список разрешённых папок.':'')+(confirmTerminalRoot?' Также будет подтверждена запись и удаление в разрешённых папках проекта.':'')+' Изменение может остановить текущие рабочие сессии.':rootsChanged?'Сохранить список папок? Разрешённые ноды получат доступ к добавленным папкам с текущими правами проекта. Удалённые из списка папки больше не будут доступны. Изменение может остановить текущие сессии.':confirmTerminalRoot?'Разрешить терминалу создавать, изменять и удалять файлы во всей выбранной папке проекта? Системная песочница останется включённой.':'Изменение параметров обновит разрешения и может остановить текущие рабочие сессии. Продолжить?'))return;await action.perform('/local/project-settings',{client_project_id:project.id,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootDrafts}:{})});}}>{confirmTerminalRoot?'Сохранить и подтвердить папку':'Сохранить изменения'}</button>}
+    </div>
+   </div>
+  </footer>
  </Dialog>;
 }
 function visibleCommand(value:string){return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,char=>char==='\n'?char:'\\u{'+char.codePointAt(0)!.toString(16)+'}');}
