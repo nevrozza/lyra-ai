@@ -211,6 +211,31 @@ remain immutable; use cancel and create a new job rather than editing
 running provider inputs. This is single-operation draft control, not the
 native pipeline live-edit UI. No automatic agent notification on handback.
 
+## First native pipeline runner
+
+Client persists a pipeline record and a bounded journal of validated kernel
+transitions in the same store as generation receipts. Replaying the journal
+reconstructs the existing Run state; registration does not dispatch. Each
+Generate step resolves an explicit source alias to an authorized Compute,
+reads its current catalog and normalizes literal inputs using Run::begin.
+The journal Begin and child generation receipt are committed atomically
+before remote execution. The child is an ordinary visible generation card;
+subsequent listing reconciles only that receipt, never resubmits it. Unknown
+outcomes become blocked failures. Restarted active children are uncertain.
+Output identities are content hashes from successful child receipts.
+Selection/review use the kernel's manual gates and verified result members.
+
+The initial runner advances one ready Generate at a time through the owner
+UI or the orchestrator's pipeline_create/list/advance MCP tools. Manual
+gates and pause/resume remain owner-only; pause stops new dispatch, not an
+already running child. Cancel that child in its normal generation card.
+An inline pipeline card shows step states, selection previews and review.
+A JSON import accepts {plan, sources}; sources maps plan aliases to exact
+node IDs; see [example run descriptor](../crates/lyra-client/fixtures/native-pipeline-run.json), replacing the illustrative revision and node ID with actual values. No automatic scheduler, automatic decisions, retries/revisions,
+Agent/Edit dispatch, asset inputs, external editor integration or permanent
+template library yet. Archive history deletion removes both run records and
+child receipts. Local build/browser/GPU tests remain outstanding.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An
