@@ -38,7 +38,7 @@ impl Prepared{
             spec["compat"]=json!({"supportsDeveloperRole":false,"supportsStore":false});
         }
         fs::write(config.join("models.json"),serde_json::to_vec(&json!({"providers":{(provider):spec}}))?)?;
-        fs::write(config.join("settings.json"),serde_json::to_vec(&json!({"compaction":{
+        fs::write(config.join("settings.json"),serde_json::to_vec(&json!({"retry":{"enabled":false,"maxRetries":0},"compaction":{
             "reserveTokens":(context_tokens/4).min(16_384),"keepRecentTokens":(context_tokens/2).min(20_000)
         }}))?)?;
         let extension=root.join("commands.ts");
@@ -496,11 +496,18 @@ pub(super) fn settled_tool_rejection(error:&io::Error)->bool{
     error.get_ref().is_some_and(|e|e.is::<SettledToolRejection>())
 }
 #[derive(Debug)]
-struct IncompleteAgentOutcome;
+struct IncompleteAgentOutcome(String);
 impl std::fmt::Display for IncompleteAgentOutcome{
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Pi exited without a terminal agent outcome")}
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"Pi exited without a terminal agent outcome ({})",self.0)}
 }
 impl std::error::Error for IncompleteAgentOutcome{}
+/// A compact receipt from the installed extension can survive a missing
+/// native agent_end frame. It never substitutes for the assistant message,
+/// permits tool execution or converts an unfinished round to success.
+fn confirmed_agent_end(native:bool,receipt:Option<(usize,&str)>,round:usize,reason:Option<&str>,inference_active:bool)->bool{
+    round>0&&matches!(reason,Some("stop"|"length"))&&
+        (native||!inference_active&&receipt.is_some_and(|(r,terminal)|r==round&&Some(terminal)==reason))
+}
 #[derive(Debug)]
 pub(super) struct SettledWorkerFailure(pub(super) String);
 impl std::fmt::Display for SettledWorkerFailure{
@@ -735,6 +742,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
         let mut awaiting_provider=true;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(90);
         let mut ended=false;
+        let mut compact_end:Option<(usize,&'static str)>=None;
         loop{
             let next=async{
                 if awaiting_provider{
@@ -758,6 +766,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                         }
                         if ended{return Err(invalid("Inference after terminal agent outcome"))}
                         guard.start_round()?;
+                        compact_end=None;
                         if let Some(prepared)=prepared_at.take(){
                             lyra_protocol::client_connection::connection_log(&format!("client: prepare_write to next inference round={} gap_ms={}",guard.rounds,prepared.elapsed().as_millis()));
                         }
@@ -938,6 +947,17 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     }
                     prepared_hashes=Some(hashes);
                 },
+                Some("extension_ui_request") if event["method"]=="notify"&&event["message"].as_str().is_some_and(|s|s.starts_with("lyra:agent-end:"))=>{
+                    let terminal=match event["message"].as_str(){
+                        Some("lyra:agent-end:stop")=>"stop",
+                        Some("lyra:agent-end:length")=>"length",
+                        Some("lyra:agent-end:error")=>"error",
+                        Some("lyra:agent-end:aborted")=>"aborted",
+                        Some("lyra:agent-end:unfinished")=>"unfinished",
+                        _=>return Err(invalid("Invalid compact Pi agent outcome")),
+                    };
+                    compact_end=Some((guard.rounds,terminal));
+                },
                 Some("extension_error")=>return Err(invalid("Client Pi extension failed")),
                 Some("tool_execution_start"|"tool_execution_end") if !cap.work=>return Err(invalid("Client Pi tool boundary failed")),
                 Some("tool_execution_end")=>{
@@ -1016,7 +1036,13 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
             }
         }
         guard.settled()?;
-        if !ended||guard.rounds==0||!matches!(out.finish_reason.as_deref(),Some("stop"|"length")){return Err(io::Error::other(IncompleteAgentOutcome))}
+        if !confirmed_agent_end(ended,compact_end,guard.rounds,out.finish_reason.as_deref(),broker.has_active_inference()){
+            let reason=match out.finish_reason.as_deref(){
+                Some("stop")=>"stop",Some("length")=>"length",Some("toolUse")=>"toolUse",_=>"missing",
+            };
+            let receipt=compact_end.map(|(_,reason)|reason).unwrap_or("missing");
+            return Err(io::Error::other(IncompleteAgentOutcome(format!("rounds={}, last assistant={}, native agent_end={}, compact outcome={}, inference active={}",guard.rounds,reason,ended,receipt,broker.has_active_inference()))))
+        }
         Ok(())
     }.await;
     if let Err(error)=result{
@@ -1028,6 +1054,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
         out.watchdog=None;out.phase=Some(if idle{"inference_idle_cleanup"}else if looping{"loop_cleanup"}else{"finishing"});publish(&out);
         let api_failure=super::api_stream::api_failure(&error);
         process.terminate_protected().await.map_err(invalid)?;
+        let error=if let Some(incomplete)=error.get_ref().and_then(|e|e.downcast_ref::<IncompleteAgentOutcome>()){
+            let summary=process.protected_exit_summary().await;
+            io::Error::other(IncompleteAgentOutcome(format!("{}; {}",incomplete.0,summary)))
+        }else{error};
         // A typed API transport error from drain is returned only after the
         // blocking reader joined. Do not mask an unrelated cleanup failure.
         if let Err(cleanup)=broker.drain().await{
@@ -1581,6 +1611,22 @@ mod tests{
         g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("r","read",json!({"path":"a"}))]),cap).unwrap();
         assert!(g.authorize(&tool_rpc("r","read",json!({"path":"a"}))).is_ok());
+    }
+    #[test]fn compact_agent_end_requires_same_final_round_and_no_active_inference(){
+        assert!(confirmed_agent_end(true,None,2,Some("stop"),true));
+        assert!(confirmed_agent_end(false,Some((2,"stop")),2,Some("stop"),false));
+        assert!(confirmed_agent_end(false,Some((2,"length")),2,Some("length"),false));
+        for (receipt,round,reason,active) in [
+            (None,2,Some("stop"),false),
+            (Some((1,"stop")),2,Some("stop"),false),
+            (Some((2,"stop")),2,Some("toolUse"),false),
+            (Some((2,"unfinished")),2,Some("stop"),false),
+            (Some((2,"length")),2,Some("stop"),false),
+            (Some((2,"stop")),2,None,false),
+            (Some((2,"stop")),2,Some("stop"),true),
+            (Some((0,"stop")),0,Some("stop"),false),
+        ]{assert!(!confirmed_agent_end(false,receipt,round,reason,active));}
+        assert!(!confirmed_agent_end(true,None,2,Some("toolUse"),false));
     }
     #[test]fn final_text_rejects_tool_calls_and_unconfirmed_stop(){
         let mut out=Output::default();
