@@ -129,7 +129,10 @@ owner must enable paired generation. Use `generation_start` with a stable
 A timeout or disconnect is not permission to submit a new job. Read
 `generation_list` / `generation_status` to reconcile, and cancel only
 orchestrator-started jobs via `generation_cancel`. The user can cancel in
-the visible card. Image IDs are metadata, not visual evidence; generation
-image delivery to agents is not wired yet. Do not claim to have seen the
-result or integrated it into project files. Use the existing permission
-system for project work.
+the visible card. Inspect successful generation images with
+`generation_read_image` (external MCP, actual image blocks if supported by
+the host) or `read_orchestrator_image` (built-in Vision, source chat_id and
+job_id). Start with preview, request high/original when necessary. Delegate
+saved images to a Vision worker via `send_chat_message.image_refs` using
+chat_id, job_id and image_id instead of message_id. Image IDs alone are not
+pixels; verify actual delivery. Use existing permissions for project work.

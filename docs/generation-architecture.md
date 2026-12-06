@@ -167,9 +167,30 @@ graphs, prompts and pixels. The card appears in the targeted project chat,
 not a separate generation tab or standalone orchestrator conversation.
 
 This is single-operation orchestration. Editable agent-owned draft widgets,
-Lyra worker control, visual delivery of generated images to agents, native
+Lyra worker control, native
 pipeline dispatch, persistent workflow library and reference uploads remain
 future work. No new permission grants or direct project writes are implied.
+
+## Generated image feedback
+
+Successful generation receipts are an additional exact image source for
+the existing Vision transport. A saved manifest must belong to the given
+project/chat/job and the receipt must be succeeded. Existing project access,
+active-chat and attachment limits apply. Worker delegation accepts
+image_refs with job_id instead of message_id; mixed sources within a
+bounded list are supported. Originals are reused from the private media
+store, not recopied into base64 task prompts. Worker quality requests keep
+their existing behavior.
+
+The built-in Vision orchestrator accepts source.job_id in
+read_orchestrator_image and schedules pixels for one subsequent inference
+round using the existing preview/high/original/region helper. The external
+MCP generation_read_image tool returns a real bounded image content block
+and delivery metadata; external host support is not guaranteed. The
+built-in orchestrator deliberately does not advertise that raw-image MCP
+tool, so pixels do not enter its persisted tool transcript. No generated
+reference uploads to ComfyUI, automatic review loop, or native pipeline
+runner are introduced in this change.
 
 ## Inline chat widgets
 
