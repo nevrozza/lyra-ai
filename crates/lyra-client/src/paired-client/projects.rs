@@ -48,17 +48,18 @@ struct Entry {
     terminal_root_approved:bool,
     #[serde(default)]
     terminal_long_commands:bool,
-    #[serde(default)]
-    terminal_isolated_network:bool,
-    #[serde(default)]
-    terminal_publish_address:Option<std::net::Ipv4Addr>,
-    // Legacy filtered internet is deliberately not a full network grant.
-    #[serde(default)]
-    terminal_internet:bool,
+    // Read legacy registry fields only; they never grant full networking
+    // and disappear when the registry is saved again.
+    #[serde(default,rename="terminal_isolated_network",skip_serializing)]
+    _legacy_isolated_network:bool,
+    #[serde(default,rename="terminal_publish_address",skip_serializing)]
+    _legacy_publish_address:Option<std::net::Ipv4Addr>,
+    #[serde(default,rename="terminal_internet",skip_serializing)]
+    _legacy_internet:bool,
+    #[serde(default,rename="terminal_lan",skip_serializing)]
+    _legacy_lan:Option<std::net::SocketAddrV4>,
     #[serde(default)]
     terminal_network:bool,
-    #[serde(default)]
-    terminal_lan:Option<std::net::SocketAddrV4>,
     #[serde(default="file_permission_default")]
     file_write: bool,
     #[serde(default="file_permission_default")]
@@ -271,7 +272,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, terminal_isolated_network:false, terminal_publish_address:None, terminal_internet:false, terminal_network:false, terminal_lan:None, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, _legacy_isolated_network:false, _legacy_publish_address:None, _legacy_internet:false, _legacy_lan:None, terminal_network:false, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
             Ok(id)
         }
     }
@@ -688,9 +689,6 @@ impl Live {
         if internet&&!entry.terminal_network&&!lyra_workspace::sandbox::host_network_available(){
             return Err(invalid("Full native network access unavailable on this device"))
         }
-        let isolated_network=false;
-        let publish_address=None;
-        let lan=None;
         // Never recapture an existing path under a new identity. Only
         // explicitly owner-added paths get new stable opaque root IDs.
         let roots=match additional_roots{
@@ -715,7 +713,7 @@ impl Live {
         };
         if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_mutation:write,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_network:internet}){return Ok(())}
         self.check_approved(id)?;
-        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_isolated_network=isolated_network;entry.terminal_publish_address=publish_address;entry.terminal_internet=false;entry.terminal_network=internet;entry.terminal_lan=lan;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
+        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_network=internet;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
         let project=Registry::approve(entry)?;
         next.validate()?;
         // Compare with the original pinned root, not merely a path.
@@ -1088,7 +1086,7 @@ mod hub_policy_tests {
             let local=live.local.lock().unwrap();
             let entry=local.registry.entries.iter().find(|e|e.id==id).unwrap();
             assert_eq!(entry.permissions().terminal,TerminalMode::Disabled);
-            assert!(!entry.file_write&&!entry.file_delete&&!entry.terminal_root_approved&&!entry.terminal_internet);
+            assert!(!entry.file_write&&!entry.file_delete&&!entry.terminal_root_approved&&!entry.terminal_network);
             assert!(entry.worker_nodes.is_empty()&&entry.api_grants.is_empty()&&entry.node_duties.is_empty());
             assert_eq!(entry.imported_preferences,source.preferences);
             assert!(local.registry.entries.iter().find(|e|e.id==skipped).unwrap().imported_preferences.is_none());
@@ -1111,6 +1109,12 @@ mod hub_policy_tests {
         let p=entry.permissions();
         assert!(!p.terminal_network);
         assert!(!p.file_mutation);
+        let saved=serde_json::to_value(&entry).unwrap();
+        for key in ["terminal_internet","terminal_isolated_network","terminal_publish_address","terminal_lan"]{
+            assert!(saved.get(key).is_none());
+        }
+        let restored:Entry=serde_json::from_value(saved).unwrap();
+        assert!(!restored.permissions().terminal_network&&!restored.permissions().file_mutation);
         entry.file_delete=true;
         entry.terminal_network=true;
         let p=entry.permissions();
