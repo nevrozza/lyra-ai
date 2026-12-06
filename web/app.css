@@ -261,8 +261,8 @@ h2 { min-width: 0; font-size: 1rem; font-weight: 650; line-height: 1.35; letter-
 .project-activity > summary::before, .project-tool > summary::before { content: '▸'; flex: 0 0 10px; text-align: center; color: var(--muted); }
 .project-activity[open] > summary::before, .project-tool[open] > summary::before { content: '▾'; }
 .project-activity > summary { padding: 8px 10px; font-size: .8rem; }
-.project-activity-label { color: #dce0e3; font-weight: 550; flex: 1; }
-.project-activity-status { font-size: .7rem; text-align: right; }
+.project-activity-label { color: #dce0e3; font-weight: 550; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.project-activity-status { font-size: .7rem; text-align: right; flex-shrink: 0; }
 .project-activity-status[data-error="true"] { color: #f0a09a; }
 .project-activity-rows { display: grid; gap: 1px; border-top: 1px solid var(--line); padding: 4px; }
 .project-tool { min-width: 0; color: var(--muted); }
