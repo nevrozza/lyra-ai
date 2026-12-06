@@ -45,6 +45,8 @@ struct Receipt{
     scope:Scope,
     node_id:String,
     submission:Value,
+    #[serde(default)]
+    after_sequence:u64,
     created_ms:u64,
     updated_ms:u64,
     state:State,
@@ -130,7 +132,7 @@ impl Store{
         next.receipts.retain(|_,r|r.scope.project_id!=project||(!whole&&!chats.contains(&r.scope.chat_id)));
         self.update(&mut live,next)
     }
-    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle)->io::Result<Value>{
+    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64)->io::Result<Value>{
         if !scope.valid(){return Err(invalid("Invalid generation identity"));}
         let definition=serde_json::to_value(&submission).map_err(invalid)?;
         let mut live=self.lock()?;
@@ -142,7 +144,7 @@ impl Store{
         if live.active.len()>=4||live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node_id)){
             return Err(invalid("Generation already active on selected node"));
         }
-        let receipt=Receipt{scope:scope.clone(),node_id,submission:definition,created_ms:now(),updated_ms:now(),
+        let receipt=Receipt{scope:scope.clone(),node_id,submission:definition,after_sequence,created_ms:now(),updated_ms:now(),
             state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid generation receipt"));}
         let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
@@ -330,7 +332,7 @@ mod tests{
             reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
             let _=host.recv().await;
         });
-        store.start(s.clone(),"pc:test".into(),submission(),client.handle()).unwrap();
+        store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2).unwrap();
         tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
         let row=store.list(&s.project_id,&s.chat_id).unwrap();
         assert_eq!(row[0]["state"],"succeeded");
@@ -339,7 +341,7 @@ mod tests{
         let mut other=s.clone();other.chat_id="f".repeat(32);assert!(store.read_image(&other,asset).is_err());
         let mut refs=MediaReferences::new();mark_media_references(dir.path(),&mut refs).unwrap();
         assert!(refs[&s.project_id].contains(asset));
-        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle()).unwrap()["state"],"succeeded");
+        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2).unwrap()["state"],"succeeded");
         drop(client);peer.await.unwrap();
         assert_eq!(Store::open(dir.path()).unwrap().list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"succeeded");
     }
@@ -347,7 +349,7 @@ mod tests{
     fn restart_marks_active_receipts_unknown_and_bad_chunks_are_rejected(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
         let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),submission:serde_json::to_value(submission()).unwrap(),
-            created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
+            after_sequence:0,created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
         let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)])};persist(&store.path,&saved).unwrap();
         let restored=Store::open(dir.path()).unwrap();assert_eq!(restored.list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"unknown");
         let a=Artifact{artifact:0,filename:"x.png".into(),media_type:"image/png".into(),byte_size:3,sha256:"a".repeat(64)};

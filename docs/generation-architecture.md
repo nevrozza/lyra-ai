@@ -135,6 +135,24 @@ archive export for these new receipts. Local storage is bounded to 512
 receipts and 16 MiB metadata in addition to existing media quotas. Actual
 GPU integration remains untested.
 
+## First Client widget
+
+Project conversations show manual generation drafts opened from the composer
+and saved cards in the message viewport. Receipts store the preceding turn
+sequence as a placement anchor. Sources use authorized Compute nodes,
+independent of installed text models. Registered operations render fields
+and advanced options from the catalog. API-format JSON may be imported,
+validated and submitted as the normalized graph. Source and operation
+revision are pinned for a submission. Retrying an uncertain Start uses the
+same ID while the draft remains open. Cards show indeterminate progress,
+cancellation, parameters and paginated original image previews.
+
+The UI exposes Manual only. Orchestrator/Lyra control, native pipeline
+widgets, automatic workflow creation and agent tool integration remain
+future work. Reference inputs, external APIs, standalone orchestrator chats
+and cross-epoch recovery are not implemented. Generation cards are separate
+receipts anchored between text turns, not LLM messages.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

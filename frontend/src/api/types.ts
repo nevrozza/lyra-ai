@@ -54,6 +54,7 @@ export interface WorkImageScope {project_id:string;task_id:string}
 export interface ChatImageScope {project_id:string;chat_id:string;request_id:string}
 export interface OrchestratorImageScope {project_id:string;orchestrator_chat_id:string;request_id:string}
 export type ImageScope=WorkImageScope|ChatImageScope|OrchestratorImageScope;
+export interface GenerationImageScope {project_id:string;chat_id:string;job_id:string}
 export interface ToolTrace {
   id:string;name:string;target?:string;status:string;arguments?:string;result?:string;finished_at?:number;generation_ms?:number;execution_ms?:number;wire_stream?:ToolWireStream;
   write_preview?:{text:string;truncated:boolean};edit_preview?:EditPreview;read_requests?:ReadRequestTrace[];terminal?:TerminalPreview;image_assets?:WorkImageAsset[];image_assets_omitted?:boolean;image_model_omitted?:number;image_scope?:WorkImageScope;
