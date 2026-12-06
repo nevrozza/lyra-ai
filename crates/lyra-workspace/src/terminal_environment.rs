@@ -123,7 +123,20 @@ pub(crate) fn capture(data:&Path,projects:&[&Path],writable_project:bool)->Envir
             if in_project || safe_root(&p,&protected,&broad){
                 if let Some(s)=native_text(&p){
                     path.push(s);
-                    if !in_project{add(&mut read,&p,&protected,&broad);}
+                    if !in_project{
+                        add(&mut read,&p,&protected,&broad);
+                        // Standard install layout: bin executables frequently
+                        // load sibling libraries or scripts (e.g. npm). Grant
+                        // those directories individually, not the entire
+                        // installation parent or arbitrary user home.
+                        if p.file_name().is_some_and(|n|n.eq_ignore_ascii_case("bin")){
+                            if let Some(prefix)=p.parent(){
+                                for name in ["lib","lib64","libexec","share","include"]{
+                                    add(&mut read,&prefix.join(name),&protected,&broad);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
