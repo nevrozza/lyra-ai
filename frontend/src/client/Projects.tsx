@@ -3,6 +3,7 @@ import {useEffect,useRef,useState} from 'react';
 import {useClientAction,useStatus,currentStatus} from './state';
 import {Switch} from '../components/Switch';
 import {Dialog} from '../components/Dialog';
+import {namedFolderBinding,namedFolderDisplay} from './named-folder-paths';
 import type {Status,Project,ProjectApproval,CommandApproval,TerminalMode,OrchestrationStrategy,NamedFolder} from './types';
 
 export function CreateProjectDialog({onClose,onCreated}:{onClose():void;onCreated(id:string):void}){
@@ -57,38 +58,6 @@ function rootContains(parent:string,child:string,windows:boolean){
  return a!==b&&b.startsWith(a.endsWith('/')?a:a+'/');
 }
 
-// Convert an absolute path to the existing pinned-root reference format.
-// POSIX matching is case sensitive; traversal components are never collapsed.
-// The backend still verifies actual directory existence and pinned identity.
-function namedFolderBinding(value:string,roots:{id:string;root:string}[],windows:boolean):Pick<NamedFolder,'root_id'|'path'>|undefined{
- const parts=(path:string)=>{
-  const p=windows?path.replace(/\\/g,'/').replace(/^\/\/\?\/UNC\//i,'//').replace(/^\/\/\?\//,''):path;
-  if(!(windows?/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$))/i.test(p):p.startsWith('/')))return undefined;
-  const prefix=windows&&p.startsWith('//')?'//':p.startsWith('/')?'/':'';
-  const components=p.slice(prefix.length).split('/').filter(Boolean);
-  if(components.some(part=>part==='.'||part==='..'))return undefined;
-  return {prefix,components};
- };
- const target=parts(value);
- if(!target)return undefined;
- const equal=(a:string,b:string)=>windows?a.toLowerCase()===b.toLowerCase():a===b;
- const matches=roots.flatMap(root=>{
-  const base=parts(root.root);
-  if(!base||base.prefix!==target.prefix||base.components.length>target.components.length||!base.components.every((part,i)=>equal(part,target.components[i])))return [];
-  const relative=target.components.slice(base.components.length);
-  if(relative.some(part=>/[\\:<>"|?*\x00-\x1f\x7f-\x9f]/.test(part)||/[. ]$/.test(part)))return [];
-  const path=relative.join('/');
-  return new TextEncoder().encode(path).length<=512?[{root_id:root.id,path}]:[];
- });
- return matches.length===1?matches[0]:undefined;
-}
-function namedFolderDisplay(folder:NamedFolder,roots:{id:string;root:string}[],windows:boolean){
- const root=roots.find(r=>r.id===folder.root_id)?.root;
- if(!root)return '';
- const separator=windows?'\\':'/';
- return folder.path?root.replace(windows?/[\\/]+$/:/\/+$/,'')+separator+(windows?folder.path.replace(/\//g,'\\'):folder.path):root;
-}
-
 export function ProjectSettingsDialog({status,project,onClose}:{status:Status;project:Project;onClose():void}){
  const action=useClientAction('projects');
  const [name,setName]=useState(project.name);
@@ -109,12 +78,18 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const [rootPickId,setRootPickId]=useState<string>();
  const [namedPickIndex,setNamedPickIndex]=useState<number>();
  const [editingFolder,setEditingFolder]=useState<number>();
+ const [editorBaseline,setEditorBaseline]=useState<NamedFolder|null>(null);
  const [folderPathInput,setFolderPathInput]=useState<string|null>(null);
  const namedRoots=[{id:'primary',root:project.root},...(project.additional_roots??[])];
  const namedWindows=/^(?:[a-z]:[\\/]|\\\\)/i.test(project.root);
  const folderPathProblem=editingFolder!==undefined&&folderPathInput!==null&&folderPathInput!==''&&!namedFolderBinding(folderPathInput,namedRoots,namedWindows)?'Выбери папку внутри уже разрешённого корня. Проверь полный путь и название папки.':'';
- function editNamedFolder(index:number|undefined){
+ function editNamedFolder(index:number|undefined,isNew=false){
   setEditingFolder(index);setFolderPathInput(null);
+  setEditorBaseline(index===undefined||isNew?null:{...folders[index]});
+ }
+ function cancelNamedEdit(index:number){
+  setFolders(old=>editorBaseline?old.map((f,i)=>i===index?editorBaseline:f):old.filter((_,i)=>i!==index));
+  editNamedFolder(undefined);
  }
  function changeNamedPath(index:number,value:string){
   setFolderPathInput(value);
@@ -293,24 +268,25 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    <div className="project-settings-card">
    <div className="project-settings-card-title"><strong>Дополнительные папки</strong><span className="secondary">{rootsToSave.length} / 7</span></div>
    {!rootDrafts.length&&!rootPending&&<p className="secondary">Дополнительных папок пока нет.</p>}
-   {rootDrafts.map((root,i)=><div className="client-item" key={root}><code className="client-code">{root}</code>{editable&&<div className="project-settings-root-actions"><button type="button" className="unload" disabled={busy||rootPicking||unsettled} onClick={()=>promoteRoot(root)}>Сделать основной</button><button type="button" className="unload" disabled={busy||rootPicking} onClick={()=>setRootDrafts(rootDrafts.filter((_,index)=>index!==i))}>Убрать доступ</button></div>}</div>)}
+   {rootDrafts.map((root,i)=><div className="client-item" key={root}><code className="client-code">{root}</code>{editable&&<div className="project-settings-root-actions"><button type="button" className="unload" disabled={busy||rootPicking||unsettled||foldersChanged||!!folderPathProblem} onClick={()=>promoteRoot(root)}>Сделать основной</button><button type="button" className="unload" disabled={busy||rootPicking||foldersChanged||!!folderPathProblem} onClick={()=>setRootDrafts(rootDrafts.filter((_,index)=>index!==i))}>Убрать доступ</button></div>}</div>)}
    {unsettled&&rootDrafts.length>0&&<p className="secondary">Сменить основную папку можно после завершения или отмены текущих заданий.</p>}
    {editable&&<div className="project-settings-field">
      <label htmlFor="project-settings-folder">Папка на этом устройстве</label>
      <div className="project-settings-folder-input">
-      <input id="project-settings-folder" type="text" className="project-settings-input" value={newRoot} disabled={busy||rootPicking} onChange={e=>setNewRoot(e.target.value)} placeholder="Абсолютный путь" aria-invalid={!!rootError} onKeyDown={e=>{if(e.key==='Enter'&&rootPending&&!busy&&!rootPicking&&!rootError){e.preventDefault();stageRoot();}}}/>
-      {(rootPending||rootLauncher?.available)&&<button type="button" className="unload" disabled={busy||rootPicking||(rootPending?!!rootError:!!rootLauncher?.pending)} onClick={async()=>{if(rootPending){stageRoot();return;}const result=await rootPicker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setRootPickId(result.data.id);}}>{rootPicking?'Выбери папку…':rootPending?'Сохранить':'Выбрать папку'}</button>}
+      <input id="project-settings-folder" type="text" className="project-settings-input" value={newRoot} disabled={busy||rootPicking||foldersChanged||!!folderPathProblem} onChange={e=>setNewRoot(e.target.value)} placeholder="Абсолютный путь" aria-invalid={!!rootError} onKeyDown={e=>{if(e.key==='Enter'&&rootPending&&!busy&&!rootPicking&&!rootError){e.preventDefault();stageRoot();}}}/>
+      {(rootPending||rootLauncher?.available)&&<button type="button" className="unload" disabled={busy||rootPicking||foldersChanged||!!folderPathProblem||(rootPending?!!rootError:!!rootLauncher?.pending)} onClick={async()=>{if(rootPending){stageRoot();return;}const result=await rootPicker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setRootPickId(result.data.id);}}>{rootPicking?'Выбери папку…':rootPending?'Сохранить':'Выбрать папку'}</button>}
      </div>
      {rootError?<p className="settings-feedback" data-error="true" role="alert">{rootError}</p>:rootPending&&<p className="secondary">Путь будет добавлен при сохранении настроек проекта.</p>}
      {!rootError&&replacedRoots.length>0&&<div className="project-settings-card" role="status"><strong>Родительская папка заменит {replacedRoots.length===1?'дочернюю папку':'дочерние папки'}</strong>{replacedRoots.map(path=><code className="client-code" key={path}>{path}</code>)}<p className="secondary">Доступ расширится на всю родительскую папку. {replacesPrimary?'Она станет основной. ':''}Файлы не удаляются.</p></div>}
    </div>}
    {!rootPending&&consolidations.map(({parent,children})=><p className="secondary" role="status" key={parent}>{parent} заменит {children.join(', ')}. Доступ расширится на всю родительскую папку.</p>)}
    {rootPicker.error&&<p className="settings-feedback" data-error="true">{rootPicker.error}</p>}
-   <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта действуют во всех этих папках и их подпапках. Удаление доступа не удаляет файлы.</p>
+   {(foldersChanged||folderPathProblem)&&<p className="secondary">Сохрани или отмени правки именованных папок перед изменением доступа к папкам проекта.</p>}
+    <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта действуют во всех этих папках и их подпапках. Удаление доступа не удаляет файлы.</p>
    </div>
    <div className="project-settings-card">
      <div className="project-settings-card-title"><strong>Именованные папки <span className="secondary">· {folders.length}/16</span></strong>
-      {editable&&<button type="button" className="unload" disabled={busy||rootPicking||rootsChanged||!!folderPathProblem||folders.length>=16} onClick={()=>{setFolders(old=>[...old,{name:'',purpose:'',path:'',root_id:null}]);editNamedFolder(folders.length);}}>＋ Добавить</button>}
+      {editable&&<button type="button" className="unload" disabled={busy||rootPicking||rootPending||rootsChanged||!!folderPathProblem||folders.length>=16} onClick={()=>{setFolders(old=>[...old,{name:'',purpose:'',path:'',root_id:null}]);editNamedFolder(folders.length,true);}}>＋ Добавить</button>}
      </div>
      <p className="secondary">Быстрые ссылки для агентов и экспорта. Выбирай существующие папки проекта — доступ к файлам не расширяется.</p>
      {rootsChanged&&<p className="secondary" role="status">Изменения разрешённых папок необходимо сохранить отдельно, перед изменением ссылок.</p>}
@@ -318,7 +294,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
      {folders.map((f,i)=>{
       const expanded=editingFolder===i;
       const fullPath=namedFolderDisplay(f,namedRoots,namedWindows);
-      const locked=busy||rootPicking;
+      const locked=busy||rootPicking||rootPending||rootsChanged;
       return <div className="client-item" key={i}>
        <div className="client-item-title">
         <strong>{f.name.trim()||'Новая папка'}</strong>
@@ -345,6 +321,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
         </div>
         <div className="project-settings-root-actions">
          <button type="button" className="unload" disabled={locked} onClick={()=>{setFolders(old=>old.filter((_,n)=>n!==i));editNamedFolder(undefined);}}>Удалить ссылку</button>
+         <button type="button" className="unload" disabled={busy||rootPicking} onClick={()=>cancelNamedEdit(i)}>Отменить правки</button>
          <button type="button" className="unload" disabled={locked||!!folderPathProblem} onClick={()=>editNamedFolder(undefined)}>Готово</button>
         </div>
        </div>}
