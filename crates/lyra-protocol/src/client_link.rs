@@ -54,6 +54,7 @@ pub enum Request {
     GenerationCapabilities { project_id:String },
     GenerationValidate { project_id:String, graph:Value },
     GenerationStart { project_id:String, chat_id:String, job_id:String, submission:GenerationSubmission },
+    GenerationStartWithReferences { project_id:String, chat_id:String, job_id:String, submission:GenerationSubmission, references:Vec<GenerationReference> },
     GenerationStatus { project_id:String, chat_id:String, job_id:String },
     GenerationCancel { project_id:String, chat_id:String, job_id:String },
     GenerationRead { project_id:String, chat_id:String, job_id:String, artifact:u32, offset:u64 },
@@ -70,6 +71,21 @@ pub const GENERATION_CHUNK_BYTES:usize=256*1024;
 pub enum GenerationSubmission {
     Registered { operation_id:String, revision:String, values:serde_json::Map<String,Value> },
     Client { graph:Value, revision:String },
+}
+/// First reference transport: bounded inline PNGs in an authenticated Start
+/// frame. IDs are content digests; never names or paths.
+pub const GENERATION_REFERENCE_MAX_BYTES:usize=8*1024*1024;
+pub const GENERATION_REFERENCE_MAX_COUNT:usize=4;
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationReference{pub id:String,pub data:String}
+pub fn valid_generation_references(items:&[GenerationReference])->bool{
+    !items.is_empty()&&items.len()<=GENERATION_REFERENCE_MAX_COUNT
+        &&items.iter().map(|r|&r.id).collect::<std::collections::BTreeSet<_>>().len()==items.len()
+        &&items.iter().all(|r|r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+            &&!r.data.is_empty()&&r.data.len()%4==0&&r.data.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'=')))
+        &&items.iter().map(|r|r.data.len()).try_fold(0usize,usize::checked_add)
+            .is_some_and(|n|n<=4*((GENERATION_REFERENCE_MAX_BYTES+2)/3)+12)
 }
 impl GenerationSubmission {
     pub fn valid(&self)->bool {
@@ -193,6 +209,9 @@ impl Request {
                 &&serde_json::to_vec(graph).is_ok_and(|bytes|bytes.len()<=256*1024),
             (Role::Client, Self::GenerationStart{project_id,chat_id,job_id,submission})=>
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid(),
+            (Role::Client, Self::GenerationStartWithReferences{project_id,chat_id,job_id,submission,references})=>
+                text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid()
+                    &&matches!(submission,GenerationSubmission::Registered{..})&&valid_generation_references(references),
             (Role::Client, Self::GenerationStatus{project_id,chat_id,job_id}
                 |Self::GenerationCancel{project_id,chat_id,job_id}
                 |Self::GenerationRelease{project_id,chat_id,job_id})=>text_id(project_id)&&text_id(chat_id)&&text_id(job_id),
@@ -702,6 +721,14 @@ mod generation_request_tests {
         let bad=Request::GenerationStart{project_id:id.clone(),chat_id:"../other".into(),job_id:id.clone(),
             submission:GenerationSubmission::Client{graph:serde_json::json!({}),revision:"b".repeat(64)}};
         assert!(!bad.allowed_from(Role::Client));
+        let refs=vec![GenerationReference{id:"a".repeat(64),data:"AAAA".into()}];
+        let request=Request::GenerationStartWithReferences{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),
+            submission:GenerationSubmission::Registered{operation_id:"image.reference".into(),revision:"b".repeat(64),values:serde_json::Map::new()},references:refs.clone()};
+        assert!(request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
+        assert!(!valid_generation_references(&[refs[0].clone(),refs[0].clone()]));
+        let request=Request::GenerationStartWithReferences{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),
+            submission:GenerationSubmission::Client{graph:serde_json::json!({}),revision:"b".repeat(64)},references:refs};
+        assert!(!request.allowed_from(Role::Client));
         let chunk=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),artifact:0,offset:GENERATION_CHUNK_BYTES as u64};
         assert!(chunk.allowed_from(Role::Client));
         let bad=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id,artifact:0,offset:1};

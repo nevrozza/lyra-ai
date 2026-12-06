@@ -1593,7 +1593,7 @@ fn generation_tools()->Vec<Value>{
     draft_start["required"].as_array_mut().unwrap().push(json!("revision"));
     let mut run=base.clone();run["properties"]["run_id"]=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
     run["required"].as_array_mut().unwrap().push(json!("run_id"));
-    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: registered Generate with literal or summary bindings (summary from an earlier Agent step), Select, Review and Agent inspect (completion/pass_through). Source aliases map to exact Compute node IDs."});
+    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: registered Generate with literal, Agent summary or PNG artifact bindings (one PNG per registered LoadImage field), Select, Review and Agent inspect (completion/pass_through). Source aliases map to exact Compute node IDs."});
     plan["properties"]["sources"]=json!({"type":"object","additionalProperties":{"type":"string"}});
     plan["required"]=json!(["client_project_id","chat_id","run_id","plan","sources"]);
     let mut advance=run.clone();advance["properties"]["revision"]=json!({"type":"integer","minimum":0});
@@ -1620,7 +1620,7 @@ fn generation_tools()->Vec<Value>{
     image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
     vec![
-        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal or Agent summary inputs, Select, Review and read-only Agent steps. Use a stable run_id and exact source mapping.","inputSchema":plan}),
+        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal, Agent summary or PNG artifact inputs, Select, Review and read-only Agent steps. Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance.clone()}),
         json!({"name":"pipeline_agent_begin","description":"Claim an owner-armed ready Agent inspect step targeted at orchestrator. Returns the instruction, exact candidate image references, dependency summaries and attempt. Inspect actual pixels if present. No project edits or work tools for this step; return a bounded summary or reject.","inputSchema":advance.clone()}),

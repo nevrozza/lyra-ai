@@ -3,7 +3,7 @@
 //! cross the Compute link. The Client owns durable chat/asset persistence.
 use std::{collections::BTreeSet,sync::Arc};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
-use lyra_protocol::client_link::{GenerationSubmission,GENERATION_CHUNK_BYTES};
+use lyra_protocol::client_link::{GenerationSubmission,GenerationReference,GENERATION_CHUNK_BYTES};
 use serde_json::{Value,json};
 use tokio::{sync::{OwnedSemaphorePermit,oneshot,watch},task::JoinSet};
 use super::{App,generation_runtime::{self,GeneratedImage,Outcome,Progress}};
@@ -96,6 +96,9 @@ pub(super) struct Jobs{
 }
 impl Jobs{
     pub(super) fn start(&mut self,app:Arc<App>,identity:Identity,submission:GenerationSubmission,workers:&mut JoinSet<()>)->Result<Value,String>{
+        self.start_references(app,identity,submission,vec![],workers)
+    }
+    pub(super) fn start_references(&mut self,app:Arc<App>,identity:Identity,submission:GenerationSubmission,references:Vec<GenerationReference>,workers:&mut JoinSet<()>)->Result<Value,String>{
         if self.seen.contains(&identity.job){
             // A retry of the same identity is a status read, never a new
             // execution. After release it is rejected, not resurrected.
@@ -109,10 +112,13 @@ impl Jobs{
         let (cancel,rx)=watch::channel(false);
         let (progress_tx,progress)=watch::channel(Progress::Waiting);
         let worker=match submission{
+            GenerationSubmission::Registered{operation_id,revision,values} if !references.is_empty()=>
+                generation_runtime::spawn_registered_references(app.clone(),operation_id,revision,values,references,rx,progress_tx)?,
             GenerationSubmission::Registered{operation_id,revision,values}=>
                 generation_runtime::spawn_registered_images(app.clone(),operation_id,revision,values,rx,progress_tx)?,
-            GenerationSubmission::Client{graph,revision}=>
+            GenerationSubmission::Client{graph,revision} if references.is_empty()=>
                 generation_runtime::spawn_client_images(app.clone(),graph,revision,rx,progress_tx)?,
+            _=>return Err("Client graphs cannot receive references".into()),
         };
         let (tx,result)=oneshot::channel();
         let worker_permit=permit.clone();

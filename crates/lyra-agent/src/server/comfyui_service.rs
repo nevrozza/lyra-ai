@@ -63,6 +63,8 @@ struct Running {
     child: ManagedChild,
     address: SocketAddr,
     started: Instant,
+    // Keep the private input directory alive until the owned process stops.
+    _input:Option<tempfile::TempDir>,
 }
 
 #[derive(Default)]
@@ -181,7 +183,8 @@ impl Service {
         self.start_mode(false,allowed)
     }
 
-    pub(super) fn start_mode(&self, restricted: bool, allowed: impl Fn() -> bool) -> Result<(), String> {
+    pub(super) fn start_mode(&self, restricted: bool, allowed: impl Fn() -> bool) -> Result<(), String> {self.start_with_input(restricted,None,allowed)}
+    pub(super) fn start_with_input(&self,restricted:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<(),String>{
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if !allowed() { return Err("Compute завершает работу.".into()); }
@@ -191,6 +194,7 @@ impl Service {
         let address = socket.local_addr().map_err(|e| e.to_string())?;
         let mut command = settings.command(address.port())?;
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
+        if let Some(dir)=&input{command.arg("--input-directory").arg(dir.path());}
         let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
         let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
         command.stdout(stdout).stderr(stderr);
@@ -199,7 +203,7 @@ impl Service {
         // The socket has to be released before Python binds it.
         drop(socket);
         let child = ManagedChild::spawn(&mut command).map_err(|e| format!("Не удалось запустить ComfyUI: {e}"))?;
-        state.running = Some(Running { child, address, started: Instant::now() });
+        state.running = Some(Running { child, address, started: Instant::now(), _input:input });
         state.error = None;
         Ok(())
     }

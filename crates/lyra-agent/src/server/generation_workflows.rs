@@ -10,6 +10,7 @@ use super::App;
 
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_WORKFLOWS: usize = 32;
+const REFERENCE_PLACEHOLDER:&str="__lyra_reference__";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,8 +49,8 @@ impl Workflow {
         if self.operation.revision != self.revision()? {
             return Err("Workflow revision does not match approved definition".into());
         }
-        // This release can retrieve saved PNG images only; other outputs and
-        // asset inputs will require their own staging and transport support.
+        // This release retrieves saved PNG images and accepts only explicitly
+        // bound standard LoadImage inputs for staged PNG references.
         if self.operation.output_media_types != ["image/png"] ||
             !self.graph.as_object().is_some_and(|nodes| nodes.values().any(|node| node["class_type"] == "SaveImage")) {
             return Err("Workflow must save PNG images through SaveImage".into());
@@ -76,6 +77,7 @@ impl Workflow {
                 ("KSampler", "cfg" | "denoise", Control::Number { .. }) => value.is_number(),
                 ("KSampler", "sampler_name" | "scheduler", Control::Select { .. }) => value.is_string(),
                 ("CheckpointLoaderSimple", "ckpt_name", Control::Select { .. }) => value.is_string(),
+                ("LoadImage", "image", Control::Assets { media_types, max_count }) => *max_count==1&&media_types==&["image/png"]&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
                 _ => false,
             };
             if !permitted { return Err(format!("Unsupported mutable workflow field: {}", field.id)); }
@@ -83,11 +85,19 @@ impl Workflow {
         Ok(())
     }
 
-    fn bind(&self, values: &Map<String, Value>) -> Result<Value, String> {
+    fn bind(&self, values: &Map<String, Value>) -> Result<Value, String> {self.bind_references(values,&BTreeSet::new())}
+    fn bind_references(&self, values: &Map<String, Value>, references:&BTreeSet<String>) -> Result<Value, String> {
         self.validate()?;
         let normalized = self.operation.normalize_inputs(values)?;
         let mut graph = self.graph.clone();
-        for (field, value) in normalized {
+        let mut used=BTreeSet::new();
+        for (field, mut value) in normalized {
+            if self.operation.fields.iter().any(|f|f.id==field&&matches!(&f.control,Control::Assets{..})){
+                let id=value.as_array().filter(|a|a.len()==1).and_then(|a|a[0].as_str()).ok_or("Exactly one PNG reference required per LoadImage")?;
+                if !references.contains(id){return Err("Missing admitted reference bytes".into());}
+                used.insert(id.to_owned());
+                value=Value::String(format!("{id}.png"));
+            }
             let binding = self.bindings.get(&field).ok_or("Missing field binding")?;
             let target = graph.get_mut(&binding.node)
                 .and_then(|node| node.get_mut("inputs"))
@@ -95,12 +105,17 @@ impl Workflow {
                 .ok_or("Missing approved graph target")?;
             *target = value;
         }
+        if &used!=references{return Err("Unexpected unused reference bytes".into());}
         ComfyUi::validate_graph(&graph)?;
         Ok(graph)
     }
 
     fn check_inventory(&self, inventory: &Value) -> Result<(), String> {
-        validate_inventory(&self.graph, inventory)?;
+        // The placeholder is accepted only at the registered asset binding.
+        // At execution, the actual staged filename must be in live inventory.
+        let placeholders=self.operation.fields.iter().filter(|f|matches!(&f.control,Control::Assets{..}))
+            .map(|f|{let b=&self.bindings[&f.id];(b.node.clone(),b.input.clone())}).collect::<BTreeSet<_>>();
+        validate_inventory_inner(&self.graph, inventory,&placeholders)?;
         // Every selectable option must exist in the current inventory, not
         // just the fixed default from the graph.
         for field in &self.operation.fields {
@@ -117,6 +132,7 @@ impl Workflow {
                 Control::Integer { min, max } => check_bounds(spec, "INT", *min as f64, *max as f64)?,
                 Control::Number { min, max } => check_bounds(spec, "FLOAT", *min, *max)?,
                 Control::Text { .. } if spec.get(0).and_then(Value::as_str) == Some("STRING") => {},
+                Control::Assets { .. } if class=="LoadImage"&&binding.input=="image"&&spec.get(0).is_some_and(Value::is_array) => {},
                 _ => return Err(format!("Incompatible live workflow field: {}", field.id)),
             }
         }
@@ -140,10 +156,11 @@ fn check_bounds(spec: &Value, kind: &str, min: f64, max: f64) -> Result<(), Stri
     Ok(())
 }
 
-pub(super) fn validate_inventory(graph: &Value, inventory: &Value) -> Result<(), String> {
+pub(super) fn validate_inventory(graph: &Value, inventory: &Value) -> Result<(), String> {validate_inventory_inner(graph,inventory,&BTreeSet::new())}
+fn validate_inventory_inner(graph:&Value,inventory:&Value,placeholders:&BTreeSet<(String,String)>)->Result<(),String>{
     ComfyUi::validate_graph(graph)?;
     let nodes = graph.as_object().ok_or("Missing graph nodes")?;
-    for node in nodes.values() {
+    for (node_id,node) in nodes {
         let class = node["class_type"].as_str().ok_or("Missing node class")?;
         let definition = inventory.get(class).ok_or_else(|| format!("ComfyUI node unavailable: {class}"))?;
         let inputs = node["inputs"].as_object().ok_or("Missing node inputs")?;
@@ -154,6 +171,7 @@ pub(super) fn validate_inventory(graph: &Value, inventory: &Value) -> Result<(),
         }
         for (name, value) in inputs {
             let spec = input_spec(inventory, class, name)?;
+            if placeholders.contains(&(node_id.clone(),name.clone()))&&class=="LoadImage"&&name=="image"&&value.as_str()==Some(REFERENCE_PLACEHOLDER){continue;}
             if let Some(choices) = spec.get(0).and_then(Value::as_array) {
                 if !value.is_array() && !choices.contains(value) {
                     return Err(format!("Unavailable ComfyUI model or option: {class}.{name}"));
@@ -209,7 +227,7 @@ impl Store {
         let catalog=self.catalog()?;
         let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         Ok(serde_json::json!({"catalog":catalog,"inventory_status":if inventory.is_some(){"last_observed"}else{"unknown"},
-            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1"}))
+            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1","generation_references":true}))
     }
 
     pub(super) fn validate_client(&self, graph:&Value)->Result<super::client_workflows::Checked,String>{
@@ -272,6 +290,11 @@ impl Store {
         let workflow = registry.workflows.iter().find(|w| w.operation.id == id && w.operation.revision == revision)
             .ok_or("Registered workflow revision unavailable")?;
         workflow.bind(values)
+    }
+    pub(super) fn prepare_references(&self,id:&str,revision:&str,values:&Map<String,Value>,references:&BTreeSet<String>)->Result<Value,String>{
+        let registry=self.load()?;
+        let workflow=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?;
+        workflow.bind_references(values,references)
     }
 }
 
@@ -381,6 +404,31 @@ mod tests {
         assert!(store.catalog().unwrap().tabs.is_empty());
     }
 
+    #[test]
+    fn reference_binding_accepts_only_admitted_digest_and_live_staged_filename(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("workflows.json"));
+        let w:Workflow=serde_json::from_str(include_str!("../../fixtures/comfyui-reference-workflow.json")).unwrap();
+        let mut inv=inventory();
+        inv["LoadImage"]=json!({"input":{"required":{"image":[[]]}}});
+        inv["VAEEncode"]=json!({"input":{"required":{"pixels":["IMAGE"],"vae":["VAE"]}}});
+        store.register(w.clone(),None,&inv).unwrap();
+        let cat=store.catalog().unwrap();let op=&cat.tabs[0].operations[0];
+        let id="a".repeat(64);let values=json!({"prompt":"forest guardian","reference":[id]});
+        let ids=BTreeSet::from([id.clone()]);
+        assert!(store.prepare(&op.id,&op.revision,values.as_object().unwrap()).is_err());
+        let graph=store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&ids).unwrap();
+        assert_eq!(graph["4"]["inputs"]["image"],format!("{id}.png"));
+        assert!(validate_inventory(&graph,&inv).is_err());
+        inv["LoadImage"]["input"]["required"]["image"]=json!([[format!("{id}.png")]]);
+        validate_inventory(&graph,&inv).unwrap();
+        let wrong=json!({"prompt":"x","reference":["other.png"]});
+        assert!(store.prepare_references(&op.id,&op.revision,wrong.as_object().unwrap(),&ids).is_err());
+        let extra=BTreeSet::from([id,"b".repeat(64)]);
+        assert!(store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&extra).is_err());
+        let mut unsafe_workflow=w;unsafe_workflow.graph["4"]["inputs"]["image"]=json!("../private.png");
+        assert!(store.register(unsafe_workflow,Some(op.revision.clone()),&inv).is_err());
+    }
     #[test]
     fn registration_rejects_unavailable_model_and_unreviewed_mutable_inputs() {
         let dir = tempfile::tempdir().unwrap();
