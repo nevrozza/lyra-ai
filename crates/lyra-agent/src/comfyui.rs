@@ -218,8 +218,6 @@ impl ComfyUi {
         self.state(id)
     }
 
-    #[cfg(test)]
-    pub fn images(&self, id: &PromptId) -> Result<Vec<ImageOutput>, String> {self.saved_outputs(id,None,"images","image/png")}
     pub(crate) fn saved_outputs(&self,id:&PromptId,node:Option<&str>,key:&str,media_type:&str)->Result<Vec<ImageOutput>,String>{
         let history = self.history(id)?;
         let entry = history.get(id.as_str()).ok_or("ComfyUI job has no history")?;
@@ -229,7 +227,7 @@ impl ComfyUi {
         let outputs = entry["outputs"].as_object().ok_or("Missing ComfyUI outputs")?;
         let mut images = Vec::new();
         for (node_id,output) in outputs {
-            if node.is_some_and(|id|id!=node_id){continue;}
+            if node.is_some_and(|id|id!=node_id.as_str()){continue;}
             if let Some(items) = output.get(key) {
                 for item in items.as_array().ok_or("Invalid ComfyUI image list")? {
                     // Preview files are not durable outputs.
@@ -327,6 +325,20 @@ mod tests {
         let id = client.submit_approved(json!({"1":{"class_type":"SaveImage","inputs":{}}})).unwrap();
         assert_eq!(id.as_str(), ID);
         assert_eq!(client.state(&id).unwrap(), JobState::Succeeded);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn declarative_history_selects_only_the_declared_node_and_list(){
+        let entry=json!({(ID):{"status":{"status_str":"success","completed":true},"outputs":{
+            "1":{"custom":[{"filename":"unrelated.png","subfolder":"","type":"output"}]},
+            "7":{"custom":[{"filename":"chosen.png","subfolder":"a","type":"output"},{"filename":"preview.png","subfolder":"","type":"temp"}],"images":[{"filename":"other.png","subfolder":"","type":"output"}]}
+        }}}).to_string();
+        let (client,worker)=mock(vec![("GET /history/",entry.clone()),("GET /history/",entry)]);
+        let id=PromptId::parse(ID).unwrap();
+        let outputs=client.saved_outputs(&id,Some("7"),"custom","image/png").unwrap();
+        assert_eq!(outputs.len(),1);assert_eq!(outputs[0].filename(),"chosen.png");
+        assert!(client.saved_outputs(&id,Some("7"),"custom",lyra_protocol::generation::GLB_MEDIA_TYPE).is_err());
         worker.join().unwrap();
     }
 
