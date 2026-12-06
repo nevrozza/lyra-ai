@@ -2061,6 +2061,12 @@ impl CombinedFixtureJobSession{
         }
         self.lease.restore_after_job_empty()
     }
+    fn restore_preserving_known_outputs_after_empty(&self,paths:&[std::path::PathBuf])->io::Result<()>{
+        if self.child.active_processes()?!=0{
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot finalize new outputs while job is active"))
+        }
+        self.lease.restore_preserving_known_fixture_outputs(paths)
+    }
 }
 #[test]
 #[ignore="fixed live combined-permission AppContainer child"]
@@ -2094,7 +2100,17 @@ fn windows_combined_fixture_job_child(){
         fs::write(roots[0].join("created.txt"),b"new fixture content").unwrap();
         fs::create_dir(roots[1].join("created-dir")).unwrap();
     }else{
-        assert_eq!(mode,"revoked");
+        assert!(mode=="revoked"||mode=="revoked-with-outputs");
+        if mode=="revoked-with-outputs"{
+            let created=roots[0].join("created.txt");
+            let directory=roots[1].join("created-dir");
+            assert_eq!(fs::read(&created).unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::write(&created,b"unexpected").unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+            assert!(fs::remove_file(&created).is_err(),"revoked new output delete succeeded");
+            assert!(fs::read_dir(&directory).is_err(),"revoked new directory list succeeded");
+            assert!(fs::write(directory.join("unexpected.txt"),b"unexpected").is_err(),"revoked new directory write succeeded");
+            assert!(fs::remove_dir(&directory).is_err(),"revoked new directory delete succeeded");
+        }
         for root in &roots{
             assert!(fs::read_dir(root).is_err(),"revoked directory listing succeeded");
             assert!(fs::read(root.join("nested/allowed.txt")).is_err(),"revoked file read succeeded");
@@ -2152,12 +2168,12 @@ fn windows_appcontainer_foundation_combined_job_lease(){
         ("LYRA_COMBINED_JOB_OUTSIDE",outside.as_os_str()),("LYRA_COMBINED_JOB_JOURNAL",journal.as_os_str()),
         ("LYRA_COMBINED_JOB_MODE",OsStr::new(mode)),
     ]).unwrap();
-    let revoked=||{
-        let mut child=launch(&profile,&exe,OsStr::new(&line),&runner,&env("revoked")).unwrap();
+    let revoked=|mode:&str|{
+        let mut child=launch(&profile,&exe,OsStr::new(&line),&runner,&env(mode)).unwrap();
         assert_eq!(child.wait(30000).unwrap(),42);
         assert_eq!(child.stop_and_wait(Duration::from_secs(5)).unwrap(),42);
     };
-    revoked();
+    revoked("revoked");
     let (host,stdio)=pipes().unwrap();
     let HostStdio{mut input,mut output,mut error}=host;
     let mut session=CombinedFixtureJobSession::start(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap();
@@ -2166,6 +2182,8 @@ fn windows_appcontainer_foundation_combined_job_lease(){
     let err=session.restore_after_empty().unwrap_err();
     assert!(err.to_string().contains("while job is active"),"{err}");
     assert_eq!(fs::read(&journal).unwrap(),before);
+    let err=session.restore_preserving_known_outputs_after_empty(&[]).unwrap_err();
+    assert!(err.to_string().contains("while job is active"),"{err}");
     input.write_all(b"run\n").unwrap();
     drop(input);
     let out=std::thread::spawn(move||{let mut buf=Vec::new();output.read_to_end(&mut buf).unwrap();buf});
@@ -2183,17 +2201,30 @@ fn windows_appcontainer_foundation_combined_job_lease(){
     assert_eq!(err.kind(),io::ErrorKind::PermissionDenied);
     assert_eq!(fs::read(&journal).unwrap(),before);
     assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
-    // Test harness only: manually remove disposable outputs to restore
-    // the original manifest. A real project must retain its new outputs;
-    // that recovery path is deliberately not implemented here.
-    assert_eq!(fs::read(first.join("created.txt")).unwrap(),b"new fixture content");
-    assert!(second.join("created-dir").is_dir());
-    fs::remove_file(first.join("created.txt")).unwrap();
-    fs::remove_dir(second.join("created-dir")).unwrap();
-    session.restore_after_empty().unwrap();
+    // Preserve the actual new outputs, not copies or replacement files.
+    let created=first.join("created.txt").canonicalize().unwrap();
+    let directory=second.join("created-dir").canonicalize().unwrap();
+    assert_eq!(fs::read(&created).unwrap(),b"new fixture content");
+    assert!(directory.is_dir());
+    // An unlisted extra entry must prevent even the output finalizer from
+    // changing permissions. The original journal stays intact.
+    let extra=first.join("unlisted.txt");
+    fs::write(&extra,b"external").unwrap();
+    assert!(session.restore_preserving_known_outputs_after_empty(&[created.clone(),directory.clone()]).is_err());
+    assert_eq!(fs::read(&journal).unwrap(),before);
+    assert!(!state.join("new-outputs.json").exists());
+    assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+    fs::remove_file(extra).unwrap(); // unrelated disposable conflict fixture only
+    session.restore_preserving_known_outputs_after_empty(&[created.clone(),directory.clone()]).unwrap();
     assert!(!journal.exists());
+    assert!(!state.join("new-outputs.json").exists());
     assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),baseline);
-    revoked();
+    assert_eq!(recovery::fixture_combined_object_snapshot(&created).unwrap().1,recovery::fixture_combined_object_snapshot(&first).unwrap().1);
+    assert_eq!(recovery::fixture_combined_object_snapshot(&directory).unwrap().1,recovery::fixture_combined_object_snapshot(&second).unwrap().1);
+    revoked("revoked-with-outputs");
+    assert_eq!(fs::read(&created).unwrap(),b"new fixture content");
+    assert!(directory.is_dir());
+    assert!(fs::read_dir(&directory).unwrap().next().is_none());
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     for (i,root) in roots.iter().enumerate(){
         assert_eq!(fs::read(root.join("nested/allowed.txt")).unwrap(),format!("modified {i}").as_bytes());
