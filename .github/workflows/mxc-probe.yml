@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'tools/mxc-probe/**'
+      - 'desktop/windows/Build-Client.ps1'
       - '.github/workflows/mxc-probe.yml'
   workflow_dispatch:
     inputs:
@@ -21,14 +22,23 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - name: Compile isolated pinned SDK probe
-        run: cargo +stable build --manifest-path tools/mxc-probe/Cargo.toml
+      - name: Compile isolated pinned SDK probe and launcher
+        run: cargo +stable build --release --bins --manifest-path tools/mxc-probe/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Upload diagnostics and candidate launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyra-mxc-windows-x64
+          path: |
+            tools/mxc-probe/target/x86_64-pc-windows-msvc/release/lyra-mxc-probe.exe
+            tools/mxc-probe/target/x86_64-pc-windows-msvc/release/lyra-mxc-runner.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Exercise native PSEC (never an ACL fallback)
         shell: pwsh
         env:
           REQUIRE_NATIVE: ${{ inputs.require_native }}
         run: |
-          & ./tools/mxc-probe/target/debug/lyra-mxc-probe.exe
+          & ./tools/mxc-probe/target/x86_64-pc-windows-msvc/release/lyra-mxc-probe.exe
           $code = $LASTEXITCODE
           if ($code -eq 78) {
             '### Native PSEC not available; runtime boundary NOT verified' >> $env:GITHUB_STEP_SUMMARY
