@@ -1457,18 +1457,23 @@ impl CombinedTreeFixtureLease{
     // Capture all original regular-file identities before launching the job.
     // No model-supplied output paths or deletion claims are trusted.
     pub(super) fn acquire_automatic_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
-        Self::acquire_automatic_fixture_mode(roots,journal,sid,false,false)
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,false,false,false)
     }
     pub(super) fn acquire_directory_mutation_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
-        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,false)
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,false,false)
     }
     // Experimental: use ID-opened, non-inheritable metadata witnesses for
     // regular files. Do not retain path-opened handles beneath movable
     // directories. The existing proven modes are unchanged.
     pub(super) fn acquire_file_id_witness_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
-        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,true)
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,true,false)
     }
-    fn acquire_automatic_fixture_mode(roots:&[PathBuf],journal:&Path,sid:&str,directory_mutations:bool,id_witnesses:bool)->io::Result<Self>{
+    // Recursive deletion experiment: retain ID-opened witnesses for
+    // every original non-root object, including nonempty directories.
+    pub(super) fn acquire_recursive_mutation_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,true,true,true)
+    }
+    fn acquire_automatic_fixture_mode(roots:&[PathBuf],journal:&Path,sid:&str,directory_mutations:bool,id_witnesses:bool,id_directory_witnesses:bool)->io::Result<Self>{
         let lock=JournalLock::acquire(journal)?;
         grant_combined_tree_fixture_with_directory_rename(roots,&lock,sid,true,true,directory_mutations,|_|{})?;
         let mut lease=Self{lock,roots:roots.to_vec(),witnesses:None};
@@ -1478,10 +1483,10 @@ impl CombinedTreeFixtureLease{
         let mut witnesses=Vec::new();
         for entry in &r.entries{
             if let CombinedTreeFixtureEntry::Granted{path,directory,grant}=entry{
-                if id_witnesses&&!*directory{
+                if id_witnesses&&(!*directory||(id_directory_witnesses&&!roots.contains(path))){
                     let root=roots.iter().find(|root|path.starts_with(root))
                         .ok_or_else(||denied("Missing original witness root"))?;
-                    let witness=FixtureDeletionWitness::capture_by_id(path,root,&grant.identity)?;
+                    let witness=FixtureDeletionWitness::capture_by_id(path,root,&grant.identity,*directory)?;
                     witnesses.push(witness);
                     continue
                 }
@@ -1749,7 +1754,7 @@ impl FixtureDeletionWitness{
     // Open by the captured file ID while the manifest is pinned and
     // compare the entire original identity before releasing any pins.
     // No volume-wide enumeration, elevation, or inherited host handles.
-    fn capture_by_id(path:&Path,root:&Path,expected:&Identity)->io::Result<Self>{
+    fn capture_by_id(path:&Path,root:&Path,expected:&Identity,directory:bool)->io::Result<Self>{
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,
             Storage::FileSystem::{OpenFileById,FILE_ID_DESCRIPTOR,FileIdType}};
@@ -1765,9 +1770,9 @@ impl FixtureDeletionWitness{
             FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS)};
         if handle==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error())}
         let file=unsafe{File::from_raw_handle(handle)};
-        let identity=object_identity(&file,false)?;
-        if &identity!=expected{return Err(denied("ID-open witness did not match original file"))}
-        let witness=Self{path:path.to_path_buf(),identity,file,directory:false};
+        let identity=object_identity(&file,directory)?;
+        if &identity!=expected{return Err(denied("ID-open witness did not match original object"))}
+        let witness=Self{path:path.to_path_buf(),identity,file,directory};
         if witness.link_count()?!=1{return Err(denied("Expected one link for ID-opened witness"))}
         Ok(witness)
     }
