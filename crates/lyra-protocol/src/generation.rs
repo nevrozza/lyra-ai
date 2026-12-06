@@ -69,7 +69,7 @@ pub fn valid_glb_reader(mut reader:impl std::io::Read+std::io::Seek,len:u64)->bo
     let mut bin=[0;8];
     if reader.read_exact(&mut bin).is_err(){return false;}
     let bin_len=u64::from(u32::from_le_bytes(bin[..4].try_into().unwrap()));
-    bin_len%4==0&&&bin[4..]==b"BIN\0"&&end.checked_add(8+bin_len)==Some(len)
+    bin_len%4==0&& &bin[4..]==b"BIN\0"&&end.checked_add(8+bin_len)==Some(len)
 }
 #[cfg(test)]
 mod glb_tests{
