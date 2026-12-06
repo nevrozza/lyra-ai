@@ -731,7 +731,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, _proxy_port:Option<u16>, _socket_dir:Option<&Path>) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
-    // mount namespace with only the exact authorized project mounted at /workspace.
+    // mount namespace with the exact authorized project at its real host path.
     // A private PID namespace contains descendants, and a private network
     // namespace has no access to the host network.
     let routed=internet||lan.is_some();
@@ -764,16 +764,21 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     for path in ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/localtime", "/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/nsswitch.conf"] {
         if Path::new(path).is_file()||Path::new(path).is_dir() { command.args(["--ro-bind", path, path]); }
     }
-    command.arg(if project_writable{"--bind"}else{"--ro-bind"}).arg(workspace).arg("/workspace");
-    for root in roots {
-        let relative = root.strip_prefix(workspace).map_err(|_| denied("Output root escaped workspace"))?;
-        command.arg("--bind").arg(root).arg(Path::new("/workspace").join(relative));
-    }
-    if !extra.is_empty(){
-        command.args(["--dir","/workspaces"]);
-        for (id,root,_) in extra{
-            command.arg(if project_writable{"--bind"}else{"--ro-bind"}).arg(root).arg(Path::new("/workspaces").join(id));
+    // Keep absolute build paths identical to host builds. Never mount a
+    // project over a platform or synthetic runtime mount (including ancestors).
+    for root in std::iter::once(workspace).chain(extra.iter().map(|(_,root,_)|root.as_path())){
+        for reserved in ["/usr","/bin","/sbin","/lib","/lib64","/etc","/proc","/dev","/scratch"]{
+            if root.starts_with(reserved)||Path::new(reserved).starts_with(root){
+                return Err(denied("Project overlaps a reserved Linux sandbox mount"));
+            }
         }
+        // /tmp itself is synthetic; a dedicated child of /tmp is supported.
+        if Path::new("/tmp").starts_with(root){return Err(denied("Project overlaps sandbox temporary root"));}
+        command.arg(if project_writable{"--bind"}else{"--ro-bind"}).arg(root).arg(root);
+    }
+    for root in roots {
+        root.strip_prefix(workspace).map_err(|_| denied("Output root escaped workspace"))?;
+        command.arg("--bind").arg(root).arg(root);
     }
     command.arg("--bind").arg(scratch).arg("/scratch")
         // The synthetic namespace root is initially a writable tmpfs.
@@ -781,7 +786,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
         // leaves the explicit project and scratch bind mounts unchanged.
         .args(["--remount-ro", "/", "--setenv", "HOME", "/scratch", "--setenv", "TMPDIR", "/scratch",
             "--setenv", "TMP", "/scratch", "--setenv", "TEMP", "/scratch",
-            "--chdir", "/workspace", "--"]);
+            "--chdir"]).arg(workspace).arg("--");
     if let Some(publication)=publication{
         command.args(["/usr/bin/python3","-I","-S","-c",include_str!("terminal_port_relay.py")]).arg(publication.port.to_string()).arg(script);
     }else{command.args(["/bin/sh","-c",script]);}

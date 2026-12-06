@@ -638,7 +638,7 @@ else:
         let id="a".repeat(32);
         let identity=crate::remote_fs::Root::capture(&extra).unwrap().identity().unwrap();
         let grants=vec![(id.clone(),extra.clone(),identity)];
-        let path=if cfg!(target_os="linux"){format!("/workspaces/{id}")}else{extra.to_string_lossy().into_owned()};
+        let path=extra.to_string_lossy().into_owned();
         let quote=|p:&str|format!("'{}'",p.replace('\'',"'\\''"));
         let quoted=quote(&path);
         fs::write(extra.join("source"),b"second").unwrap();
@@ -646,7 +646,10 @@ else:
         fs::write(&private,b"untouched").unwrap();
         let private=quote(&private.to_string_lossy());
         let policy=sandbox::Policy::project(&primary).unwrap().with_additional_projects(&primary,grants.clone()).unwrap();
-        let script=format!("set -e; test \"$(cat {quoted}/source)\" = second; mkdir -p {quoted}/nested; cp {quoted}/source result; printf both > {quoted}/nested/result; if (printf no > {private}) 2>/dev/null; then exit 91; fi");
+        // A host build artifact can embed the canonical project path. Both
+        // the host and sandbox must see that same path and file.
+        fs::write(primary.join("host-build-path"),primary.to_string_lossy().as_bytes()).unwrap();
+        let script=format!("set -e; test \"$(pwd -P)\" = \"$(cat host-build-path)\"; test \"$(cat {quoted}/source)\" = second; mkdir -p {quoted}/nested; cp {quoted}/source result; printf both > {quoted}/nested/result; if (printf no > {private}) 2>/dev/null; then exit 91; fi");
         let run=runtime.start_native(&script,&policy,Duration::from_secs(10),false).unwrap().id;
         assert_eq!(finished(&runtime,run).await.exit_code,Some(0));
         assert_eq!(fs::read(primary.join("result")).unwrap(),b"second");
