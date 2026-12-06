@@ -276,8 +276,33 @@ orchestrator share this role-level policy; there is no separate per-agent
 principal binding yet. The orchestrator must explicitly claim, inspect
 actual candidate pixels through existing image tools, and submit. No
 automatic wakeup of Codex or Lyra worker selection is implemented here.
-Lyra proposals are inert and cannot be enabled. Manual takeovers remain
+Plan proposals remain inert; the owner may now enable Lyra mode. Manual takeovers remain
 available even when a claim is pending.
+
+## Lyra automatic Vision gates
+
+The owner can assign Lyra mode per pending Select/Review and arm auto
+advance. The Client supervisor chooses a currently authorized model from
+the exact owner-enabled Vision list, preferring local Compute over API
+and verified WebUI models. A busy eligible local model does not trigger
+cloud fallback; absent eligible local models, authorized external
+providers may receive the candidate images. Selection within the preferred
+class is deterministic, not a quality benchmark. The chosen node/model is
+recorded in the decision journal and shown in the card.
+
+The isolated inference receives bounded preview pixels (all candidates,
+at most 16, shared inline byte budget) and the pipeline/step labels.
+It receives no tools, project files or agent history. Compute uses its
+negotiated inference plan and pinned link; API/WebUI use the existing
+reservations. Strict completed JSON is parsed as a typed gate decision,
+then checked by the kernel against the exact current revision, attempt
+and candidate set. Errors disarm auto advance; no random selection,
+fallback approval or automatic retry. Takeover, pause, permission changes,
+restart and timeout revoke or stop the inference and prevent late apply.
+The supervisor currently handles one Lyra gate at a time; a provider
+may take time to confirm stop. Actual Vision quality/compatibility still
+needs runtime testing. No Agent/Edit stage dispatch or auto wakeup of
+external orchestrators is added.
 
 ## Inline chat widgets
 

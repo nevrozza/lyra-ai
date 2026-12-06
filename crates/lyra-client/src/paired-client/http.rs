@@ -1002,7 +1002,18 @@ pub(super) async fn run_generation_pipelines(state:Shared)->std::io::Result<()>{
             Ok(v)=>v,
             Err(error)=>{eprintln!("Pipeline scheduler: {}",error.kind());state.generation_jobs.pipeline_auto_halt();tokio::time::sleep(Duration::from_secs(5)).await;continue;}
         };
-        let Some((scope,revision,step,actor))=candidate else{continue;};
+        let Some((scope,revision,step,actor))=candidate else{
+            match state.generation_jobs.pipeline_lyra_next(){
+                Ok(Some((scope,revision,step)))=>{
+                    if let Err(error)=orchestrator::run_lyra_gate(&state,scope,revision,step).await{
+                        eprintln!("Lyra Vision gate: {error}");
+                    }
+                },
+                Ok(None)=>{},
+                Err(error)=>{eprintln!("Lyra decision scheduler: {}",error.kind());state.generation_jobs.pipeline_auto_halt();}
+            }
+            continue;
+        };
         let result=pipeline_action_as(&state,PipelineAction::Advance{
             project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),run_id:scope.job_id.clone(),revision,step,
         },actor).await;
