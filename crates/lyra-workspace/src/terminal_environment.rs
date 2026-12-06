@@ -48,6 +48,25 @@ fn allowed(key:&str)->bool{
         "INCLUDE"|"LIB"|"LIBPATH"|"SDKROOT")
 }
 
+// Unknown tools can use their own environment variables without adding
+// a language-specific adapter. Only forward absolute directory values
+// already reachable under the resolved filesystem policy. The variable
+// must never create a new read or write grant.
+fn additional_path_variable(key:&str,value:&str,projects:&[&Path],read:&[PathBuf],write:&[PathBuf])->bool{
+    let upper=key.to_ascii_uppercase();
+    if upper.len()>128 || !upper.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')
+        || ["LYRA_","CODEX_","OPENAI_","SSH_","GIT_","LD_","DYLD_","BASH_","ENV_"].iter().any(|p|upper.starts_with(p))
+        || ["KEY","SECRET","TOKEN","PASSWORD","CREDENTIAL","AUTH","COOKIE","PROXY","SESSION"].iter().any(|p|upper.contains(p))
+        || !["_HOME","_ROOT","_DIR","_PATH","_CACHE","_CACHE_HOME"].iter().any(|p|upper.ends_with(p))
+        || value.contains('\0'){
+        return false
+    }
+    let Some(path)=existing(Path::new(value))else{return false};
+    let path=crate::path_key(&path);
+    projects.iter().copied().chain(read.iter().map(PathBuf::as_path)).chain(write.iter().map(PathBuf::as_path))
+        .any(|root|path.starts_with(crate::path_key(root)))
+}
+
 fn safe_root(path:&Path,protected:&[PathBuf],broad:&[PathBuf])->bool{
     !protected.iter().any(|p|overlap(p,path)) &&
     !broad.iter().any(|p|crate::path_key(p).starts_with(crate::path_key(path)))
@@ -89,7 +108,7 @@ pub(crate) fn capture(data:&Path,projects:&[&Path],writable_project:bool)->Envir
         }).collect::<BTreeMap<_,_>>();
     let home=host_dir(if cfg!(windows){"USERPROFILE"}else{"HOME"});
     let mut protected=projects.iter().map(|p|p.to_path_buf()).collect::<Vec<_>>();
-    protected.push(data.to_path_buf());
+    protected.push(data.canonicalize().unwrap_or_else(|_|data.to_path_buf()));
     let compute=crate::data_paths::agent_data_directory();
     protected.push(compute.canonicalize().unwrap_or(compute));
     if let Ok(exe)=std::env::current_exe().and_then(|p|p.canonicalize()){
@@ -201,6 +220,16 @@ pub(crate) fn capture(data:&Path,projects:&[&Path],writable_project:bool)->Envir
     }
     #[cfg(windows)]
     vars.entry("PATHEXT".into()).or_insert_with(||".COM;.EXE;.BAT;.CMD".into());
+    // Retain already granted directory-valued custom tool settings, including
+    // owner-authorized additional roots. Do not mount arbitrary *_HOME paths.
+    // Keep the existing transport bound and preserve Unix variable spelling.
+    for (key,value) in std::env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?))){
+        if vars.len()>=128{break}
+        if allowed(&key.to_ascii_uppercase()) || vars.keys().any(|k|k.eq_ignore_ascii_case(&key)){continue}
+        if additional_path_variable(&key,&value,projects,&read,&write){
+            vars.insert(key,value);
+        }
+    }
     Environment{vars:vars.into_iter().collect(),read,write}
 }
 
@@ -231,6 +260,33 @@ mod tests{
         assert!(read.is_empty());
         assert_eq!(write,vec![cache.canonicalize().unwrap()]);
     }
+    #[test]
+    fn custom_tool_paths_follow_existing_grants_without_creating_new_ones(){
+        let t=tempfile::tempdir().unwrap();
+        let project=t.path().join("project");
+        let tools=t.path().join("tools");
+        let cache=t.path().join("cache");
+        let outside=t.path().join("outside");
+        for p in [&project,&tools,&cache,&outside]{std::fs::create_dir_all(p).unwrap();}
+        let project=project.canonicalize().unwrap();
+        let tools=tools.canonicalize().unwrap();
+        let cache=cache.canonicalize().unwrap();
+        let outside=outside.canonicalize().unwrap();
+        let projects=[project.as_path()];
+        let read=[tools.clone()];
+        let write=[cache.clone()];
+        let permitted=|key:&str,path:&Path|additional_path_variable(key,path.to_str().unwrap(),&projects,&read,&write);
+        assert!(permitted("CUSTOM_SDK_ROOT",&tools));
+        assert!(permitted("CUSTOM_CACHE_HOME",&cache));
+        assert!(permitted("CUSTOM_BUILD_DIR",&project));
+        assert!(!permitted("CUSTOM_SDK_ROOT",&outside));
+        assert!(!permitted("CUSTOM_TOKEN_PATH",&tools));
+        assert!(!permitted("LYRA_PRIVATE_DIR",&project));
+        assert!(!permitted("LD_LIBRARY_PATH",&tools));
+        assert!(!additional_path_variable("CUSTOM_CACHE","relative",&projects,&read,&write));
+        assert!(!additional_path_variable("CUSTOM_CACHE",outside.to_str().unwrap(),&[],&[],&[]));
+    }
+
     #[test]
     fn root_grants_never_overlap_private_state_or_broad_profile(){
         let t=tempfile::tempdir().unwrap();
