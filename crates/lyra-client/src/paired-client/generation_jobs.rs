@@ -1685,7 +1685,7 @@ impl Store{
         // The legacy image route omitted the extension. It must not be used
         // to import arbitrary opaque formats. New callers must match the
         // immutable original's extension, never choose a new media type.
-        if extension.unwrap_or("png")!=expected_extension||!lyra_protocol::generation::valid_artifact_bytes(media,&bytes){
+        if (extension.is_none()&&original_file.is_some())||extension.unwrap_or("png")!=expected_extension||!lyra_protocol::generation::valid_artifact_bytes(media,&bytes){
             return Err(invalid("Replacement must match the original artifact format"));
         }
         let original_job=original.scope.job_id.clone();
@@ -1992,6 +1992,41 @@ mod pipeline_tests{
         assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
         let wrong=json!({"reference":["f".repeat(64)]});
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
+    }
+    #[test]
+    fn external_edit_replaces_one_opaque_artifact_in_mixed_receipt(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (plan,sources)=plan();
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let image=media_store::save_generated_image(dir.path(),&scope.project_id,b"\x89PNG\r\n\x1a\npreview").unwrap();
+        let file=media_store::save_generated_file(dir.path(),&scope.project_id,"application/x-motion","motion",b"old motion").unwrap();
+        let image_id=image.id().to_owned();let file_id=file.id().to_owned();let job="1".repeat(32);
+        let mut cat=catalog();cat.tabs[0].operations[0].output_media_types=vec!["image/png".into(),"application/x-motion".into()];
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![image_id.clone(),file_id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![file_id.clone()]}).unwrap();
+        record.append(PipelineEvent::Pause).unwrap();
+        let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()};
+        let receipt=Receipt{scope:child.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![image],file_assets:vec![file]};
+        {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
+        let changed=b"new motion";let encoded=STANDARD.encode(changed);
+        assert!(store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,None).is_err());
+        assert!(store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,Some("png")).is_err());
+        let row=store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,Some("motion")).unwrap();
+        let changed_id=format!("{:x}",Sha256::digest(changed));
+        assert_eq!(row["steps"][0]["images"],json!([image_id,changed_id]));
+        assert_eq!(row["steps"][1]["state"],"pending");
+        let preview=store.pipeline_generation_version(&scope,"concepts",1).unwrap();
+        assert_eq!(preview["assets"][0]["id"],image_id);assert_eq!(preview["files"][0]["id"],changed_id);
+        assert_eq!(preview["files"][0]["mime_type"],"application/x-motion");
+        assert_eq!(preview["files"][0]["extension"],"motion");
+        assert_eq!(store.read_file(&child,&file_id).unwrap(),b"old motion");
+        let new_scope=Scope{job_id:preview["job_id"].as_str().unwrap().into(),..child};
+        assert_eq!(store.read_file(&new_scope,&changed_id).unwrap(),changed);
+        drop(store);let store=Store::open(dir.path()).unwrap();
+        let restored=store.pipeline_decide(&scope,5,PipelineDecision::Restore{step:"concepts".into(),version:0}).unwrap();
+        assert_eq!(restored["steps"][0]["images"],json!([image_id,file_id]));
     }
     #[test]
     fn mixed_manifest_accepts_distinct_formats_and_rejects_conflicting_digest(){
