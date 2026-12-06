@@ -354,6 +354,9 @@ fn require_uptime_reset(saved:u64,current:u64)->io::Result<()>{
 struct Pinned{path:PathBuf,directory:bool,file:File,identity:Identity,acl:Acl,inheritance:u16}
 
 fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result<(Vec<PathBuf>,Vec<Pinned>)>{
+    collect_tree_excluding_fixture_outputs(roots,journal,allow_inherited,&[])
+}
+fn collect_tree_excluding_fixture_outputs(roots:&[PathBuf],journal:&Path,allow_inherited:bool,outputs:&[PathBuf])->io::Result<(Vec<PathBuf>,Vec<Pinned>)>{
     if roots.is_empty()||roots.len()>8{return Err(denied("Expected one to eight roots"))}
     let mut roots=roots.to_vec();roots.sort();
     let journal_parent=journal.parent().ok_or_else(||denied("Missing journal parent"))?.canonicalize()?;
@@ -399,7 +402,12 @@ fn collect_tree(roots:&[PathBuf],journal:&Path,allow_inherited:bool)->io::Result
                     if meta.file_attributes()&0x400!=0||(!meta.is_dir()&&!meta.is_file()){
                         return Err(denied("Tree contains reparse point or special object"))
                     }
-                    pending.push((entry.path(),meta.is_dir()));
+                    // Only the separate drained-job fixture finalizer can supply
+                    // these exact, already validated new paths. Never exclude
+                    // a reparse point or an arbitrary subtree.
+                    let child=entry.path();
+                    if outputs.iter().any(|output|*output==child){continue}
+                    pending.push((child,meta.is_dir()));
                 }
             }
         }
@@ -1071,7 +1079,10 @@ struct CombinedTreeFixturePins{
 }
 impl CombinedTreeFixturePins{
     fn open(roots:&[PathBuf],lock:&JournalLock,r:&CombinedTreeFixtureRecord)->io::Result<Self>{
-        let (actual,tree)=collect_tree(roots,&lock.path,false)?;
+        Self::open_excluding_fixture_outputs(roots,lock,r,&[])
+    }
+    fn open_excluding_fixture_outputs(roots:&[PathBuf],lock:&JournalLock,r:&CombinedTreeFixtureRecord,outputs:&[PathBuf])->io::Result<Self>{
+        let (actual,tree)=collect_tree_excluding_fixture_outputs(roots,&lock.path,false,outputs)?;
         if r.version!=2||r.roots!=actual||r.entries.len()!=tree.len(){
             return Err(denied("Combined recovery tree manifest changed"))
         }
@@ -1163,9 +1174,12 @@ fn grant_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,sid:&str,writa
     }
     Ok(())
 }
-fn recover_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,mut after_step:impl FnMut(usize))->io::Result<()>{
+fn recover_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,after_step:impl FnMut(usize))->io::Result<()>{
+    recover_combined_tree_excluding_fixture_outputs(roots,lock,&[],after_step)
+}
+fn recover_combined_tree_excluding_fixture_outputs(roots:&[PathBuf],lock:&JournalLock,outputs:&[PathBuf],mut after_step:impl FnMut(usize))->io::Result<()>{
     let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&lock.path)?).map_err(io::Error::other)?;
-    let pins=CombinedTreeFixturePins::open(roots,lock,&r)?;
+    let pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(roots,lock,&r,outputs)?;
     // Validate every object before changing any of them. A conflict at
     // the end of the manifest cannot cause a partial rollback at its start.
     let mut states=pins.states(&r)?;
@@ -1197,7 +1211,7 @@ fn recover_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,mut after_st
     // Re-enumerate to catch a changed manifest before deleting the journal.
     // This is not a lock against independent directory insertions.
     drop(pins);
-    let final_pins=CombinedTreeFixturePins::open(roots,lock,&r)?;
+    let final_pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(roots,lock,&r,outputs)?;
     final_pins.require(&r,&states)?;
     fs::remove_file(&lock.path)
 }
@@ -1379,4 +1393,113 @@ pub(super) fn fixture_combined_object_snapshot(path:&Path)->io::Result<(u16,Vec<
     let file=open_combined_object_fixture(&path,fs::metadata(&path)?.is_dir())?;
     let (acl,flags)=Acl::read_state(&file,false)?;
     Ok((flags,acl.0,read_label_fixture(&file)?.0))
+}
+
+
+// Deliberately limited to known newly created direct children of the
+// protected fixture roots: regular files or empty directories. These
+// objects have no original descriptor to restore. The fixture's declared
+// output policy is its original parent's explicit host-only DACL and
+// medium/no-write-up label. Never generalize that policy to real projects.
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewOutputFixtureEntry{
+    path:PathBuf,directory:bool,identity:Identity,
+    before:Acl,before_flags:u16,before_label:Option<Acl>,
+    desired:Acl,desired_label:Acl,
+}
+fn read_optional_label_fixture(file:&File)->io::Result<Option<Acl>>{
+    use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
+    let mut label=ptr::null_mut();
+    let mut sd=ptr::null_mut();
+    status(unsafe{GetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,LABEL_SECURITY_INFORMATION,
+        ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),&mut label,&mut sd)})?;
+    let _sd=Local(sd);
+    if label.is_null(){return Ok(None)}
+    Ok(Some(unsafe{Acl::capture(label)}?))
+}
+fn verify_output_fixture_identity(file:&File,e:&NewOutputFixtureEntry)->io::Result<()>{
+    if object_identity(file,e.directory)?!=e.identity{return Err(denied("New output identity changed"))}
+    if e.path.canonicalize()?!=e.path{return Err(denied("New output path changed"))}
+    if e.directory&&fs::read_dir(&e.path)?.next().is_some(){return Err(denied("Only empty new fixture directories supported"))}
+    Ok(())
+}
+fn verify_finalized_output_fixture(file:&File,e:&NewOutputFixtureEntry)->io::Result<()>{
+    verify_output_fixture_identity(file,e)?;
+    if Acl::read(file)?!=e.desired||read_label_fixture(file)?!=e.desired_label{
+        return Err(denied("New output permission finalization verification failed"))
+    }
+    Ok(())
+}
+impl CombinedTreeFixtureLease{
+    // Called only by the fixture session after job accounting reaches zero.
+    // The companion journal is diagnostic/write-ahead evidence on failure;
+    // a general crash-resume path for new outputs is NOT implemented here.
+    // No contents are removed, rewritten, copied or moved.
+    pub(super) fn restore_preserving_known_fixture_outputs(&self,paths:&[PathBuf])->io::Result<()>{
+        if paths.is_empty()||paths.len()>8{return Err(denied("Expected one to eight new fixture outputs"))}
+        let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&self.lock.path)?).map_err(io::Error::other)?;
+        if !r.writable_directories{return Err(denied("Expected writable directory fixture"))}
+        let mut entries:Vec<NewOutputFixtureEntry>=Vec::new();
+        let mut files=Vec::new();
+        let mut excluded=Vec::new();
+        for path in paths{
+            // Exact spelling is required; no aliases, original entries,
+            // nested output trees, or paths outside the registered roots.
+            if path.canonicalize()?!=*path||r.entries.iter().any(|e|crate::path_key(e.path())==crate::path_key(path))||
+                excluded.iter().any(|p:&PathBuf|crate::path_key(p)==crate::path_key(path)){
+                return Err(denied("Invalid or duplicate new output path"))
+            }
+            let parent=path.parent().ok_or_else(||denied("Missing output parent"))?;
+            if !self.roots.iter().any(|root|root.as_path()==parent){return Err(denied("Output is not a direct fixture-root child"))}
+            let desired=r.entries.iter().find_map(|e|match e{
+                CombinedTreeFixtureEntry::Granted{path,directory:true,grant} if path.as_path()==parent=>Some(grant.dacl_before.clone()),
+                _=>None,
+            }).ok_or_else(||denied("Missing original output parent policy"))?;
+            desired.directory_is_noninheriting()?;
+            let meta=fs::symlink_metadata(path)?;
+            let directory=meta.is_dir();
+            let file=open_combined_object_fixture(path,directory)?;
+            let (before,before_flags)=Acl::read_state(&file,true)?;
+            let e=NewOutputFixtureEntry{path:path.clone(),directory,identity:object_identity(&file,directory)?,
+                before,before_flags,before_label:read_optional_label_fixture(&file)?,
+                desired,desired_label:label_fixture_sddl("S:(ML;;NW;;;ME)")?};
+            verify_output_fixture_identity(&file,&e)?;
+            excluded.push(path.clone());
+            entries.push(e);
+            files.push(file);
+        }
+        // Confirm ALL original objects and all remaining paths before
+        // making any security changes to the new outputs.
+        let pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(&self.roots,&self.lock,&r,&excluded)?;
+        let states=pins.states(&r)?;
+        if states.iter().any(|s|*s!=2){return Err(denied("Expected fully granted original manifest"))}
+        let output_journal=self.lock.path.with_file_name("new-outputs.json");
+        let output_lock=JournalLock::acquire(&output_journal)?;
+        let encoded=serde_json::to_vec(&entries).map_err(io::Error::other)?;
+        if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized new output journal"))}
+        output_lock.publish(&encoded)?;
+        for (file,e) in files.iter().zip(&entries){
+            verify_output_fixture_identity(file,e)?;
+            if Acl::read_state(file,true)?!=(e.before.clone(),e.before_flags)||
+                read_optional_label_fixture(file)?!=e.before_label{
+                return Err(denied("New output descriptor changed before finalization"))
+            }
+            // The new object is a fixture-created output, not an original
+            // file whose inheritance may be silently altered. The protected
+            // target ACL is an explicit test policy, not a production default.
+            let mut acl=e.desired.aligned()?;
+            status(unsafe{SetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),ptr::null_mut(),acl.as_mut_ptr().cast(),ptr::null_mut())})?;
+            write_label_fixture(file,&e.desired_label)?;
+            verify_finalized_output_fixture(file,e)?;
+        }
+        pins.require(&r,&states)?;
+        drop(pins);
+        // Keep new output handles pinned while original grants are revoked.
+        recover_combined_tree_excluding_fixture_outputs(&self.roots,&self.lock,&excluded,|_|{})?;
+        for (file,e) in files.iter().zip(&entries){verify_finalized_output_fixture(file,e)?;}
+        fs::remove_file(&output_lock.path)
+    }
 }
