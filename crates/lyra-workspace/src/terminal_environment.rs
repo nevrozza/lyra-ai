@@ -52,13 +52,14 @@ fn safe_root(path:&Path,protected:&[PathBuf],broad:&[PathBuf])->bool{
 fn add(read:&mut Vec<PathBuf>,path:&Path,protected:&[PathBuf],broad:&[PathBuf]){
     if read.len()>=128{return}
     let Some(path)=existing(path)else{return};
-    if !safe_root(&path,protected,broad) || read.iter().any(|p|overlap(p,&path)){return}
+    if !safe_root(&path,protected,broad) || read.iter().any(|p|crate::path_key(&path).starts_with(crate::path_key(p))){return}
     #[cfg(target_os="linux")]
     {
         if ["/usr","/bin","/sbin","/lib","/lib64","/etc","/proc","/sys","/dev","/run","/scratch","/tmp"]
             .iter().any(|p|overlap(Path::new(p),&path)){return}
         if crate::sandbox::reject_nested_mounts(&path,&path).is_err(){return}
     }
+    read.retain(|p|!crate::path_key(p).starts_with(crate::path_key(&path)));
     read.push(path);
 }
 
