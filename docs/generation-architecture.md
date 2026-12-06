@@ -303,6 +303,28 @@ may take time to confirm stop. Actual Vision quality/compatibility still
 needs runtime testing. No Agent/Edit stage dispatch or auto wakeup of
 external orchestrators is added.
 
+## Read-only Agent stages
+
+Agent Inspect now supports PassThrough and Completion for existing image
+artifacts and text results. The owner arms automatic progression. Target
+Worker is routed by Client using the same isolated inference transport as
+Lyra gates (Vision required for image inputs, otherwise ordinary eligible
+models); target Orchestrator is claimed and completed through MCP. The
+external orchestrator's inspect scope is a task contract, not a new
+sandbox on its independently available tools. Worker receives no tools,
+project paths or chat history. Direct successful dependencies' summaries
+are bounded and included as context; output summaries are journaled and
+visible in the card. PassThrough forwards the original verified image IDs.
+No generated text binding into Generate yet; revise the prompt explicitly.
+
+Each attempt is persisted before dispatch, role and revision checked
+before completion, and never replayed on restart. Pause/disarm/owner
+cancellation revoke pending agent attempts and require explicit retry.
+Worker cancellation signals the inference reader; external claim
+revocation cannot stop unrelated external execution, but rejects results.
+Only Inspect is supported; Work, new artifact writes, editor dispatch,
+and automatic wakeup of an external orchestrator remain future work.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An
