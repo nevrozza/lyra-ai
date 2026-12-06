@@ -415,9 +415,11 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         let _=reply.send(super::paired_text::response(result));
                     }
                     Request::GenerationUploadCommit{project_id,chat_id,job_id}=>{
-                        let result=if !grants.permits(&project_id)||text_stream.is_some(){
+                        let identity=super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id};
+                        let result=if !grants.permits(&identity.project)||text_stream.is_some(){
+                            let _=generation.upload_abort(&identity);
                             Err("Project inference not granted or text stream still active".into())
-                        }else{generation.upload_commit(local.clone(),super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},&mut calls)};
+                        }else{generation.upload_commit(local.clone(),identity,&mut calls)};
                         let _=reply.send(super::paired_text::response(result));
                     }
                     Request::GenerationUploadAbort{project_id,chat_id,job_id}=>{
