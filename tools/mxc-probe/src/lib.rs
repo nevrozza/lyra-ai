@@ -34,6 +34,8 @@ pub struct LaunchSpec {
     #[serde(default)]
     pub read_roots: Vec<PathBuf>,
     #[serde(default)]
+    pub write_roots: Vec<PathBuf>,
+    #[serde(default)]
     pub private_roots: Vec<PathBuf>,
 }
 
@@ -159,7 +161,7 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
         spec.writable, spec.timeout_ms, spec.internet)?;
     let fs=request.filesystem.as_mut().ok_or("Missing filesystem policy")?;
     let env=request.environment.as_mut().ok_or("Missing workload environment")?;
-    if spec.read_roots.len()>128 || spec.environment.len()>128 || spec.private_roots.len()>8{
+    if spec.read_roots.len()>128 || spec.write_roots.len()>16 || spec.environment.len()>128 || spec.private_roots.len()>8{
         return Err("Oversized MXC environment policy".into());
     }
     let private=spec.private_roots.iter().map(|p|directory(p)).collect::<Result<Vec<_>>>()?;
@@ -175,6 +177,14 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
             return Err("Overlapping MXC read scope".into());
         }
         fs.readonly_paths.push(root);
+    }
+    if !spec.writable&&!spec.write_roots.is_empty(){return Err("Read-only command cannot share writable caches".into());}
+    for root in &spec.write_roots{
+        let root=directory(root)?;
+        if private.iter().any(|p|overlap(p,&root)) || fs.readonly_paths.iter().chain(&fs.readwrite_paths).any(|p|overlap(p,&root)){
+            return Err("Shared cache overlaps another MXC scope".into());
+        }
+        fs.readwrite_paths.push(root);
     }
     // PSEC applies explicit denied paths ahead of implicit package ACLs.
     // The existing command scratch is the one intentional writable child
@@ -214,7 +224,7 @@ mod environment_tests{
             writable:true,timeout_ms:2000,internet:false,
             environment:vec![("PATH".into(),path_string(&tools).unwrap()),("HOME".into(),path_string(t.path()).unwrap()),
                 ("LYRA_CLIENT_TOKEN".into(),"hidden".into()),("TEMP".into(),"bad".into())],
-            read_roots:vec![tools.clone()],private_roots:vec![data.clone()],
+            read_roots:vec![tools.clone()],write_roots:vec![],private_roots:vec![data.clone()],
         };
         let request=launch_request(&spec).unwrap();
         let fs=request.filesystem.unwrap();
