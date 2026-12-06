@@ -17,7 +17,7 @@ const MAX_BATCH:usize=64*1024*1024;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
 
-fn invalid(s:impl Into<String>)->io::Error{io::Error::other(s.into())}
+fn invalid(s:impl ToString)->io::Error{io::Error::other(s.to_string())}
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64}
 

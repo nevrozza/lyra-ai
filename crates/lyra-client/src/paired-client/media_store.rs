@@ -161,7 +161,7 @@ fn store_bytes(base:&Path,project:&str,declared:&str,bytes:&[u8])->io::Result<Im
     let target=directory.join(&id);
     match checked_file(&target){
         Ok(existing)=>{
-            if existing.len()!=bytes.len() as u64||fs::read(&target)?!=bytes{
+            if existing.len()!=bytes.len() as u64||fs::read(&target)?.as_slice()!=bytes{
                 return Err(invalid("Media asset collision or corruption"));
             }
             return Ok(asset)
