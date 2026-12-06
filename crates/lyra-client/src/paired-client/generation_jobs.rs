@@ -669,7 +669,7 @@ impl PipelineRecord{
             match event{
                 PipelineEvent::Begin{step,source,catalog,job_id}=>{
                     if !hex(job_id,32)||!ids.insert(job_id.clone())
-                        ||self.plan.steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))){
+                        ||self.plan.steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))||run.decision_ticket(&s.id).is_some()){
                         return Err(invalid("Invalid or overlapping pipeline attempt"));
                     }
                     let d=run.begin(step,source,catalog).map_err(invalid)?;
@@ -1324,6 +1324,69 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,22,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
+    }
+    #[test]
+    fn inspect_agents_pass_summaries_and_revoke_stale_attempts(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps=vec![
+            gp::Step{id:"draft".into(),label:"Draft a prompt".into(),after:vec![],action:gp::Action::Agent{
+                target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,instruction:"Draft a prompt".into(),from:vec![],output:gp::AgentOutput::Completion}},
+            gp::Step{id:"check".into(),label:"Check prompt".into(),after:vec!["draft".into()],action:gp::Action::Agent{
+                target:gp::AgentTarget::Orchestrator,access:gp::AgentAccess::Inspect,instruction:"Review the draft".into(),from:vec![],output:gp::AgentOutput::Completion}}
+        ];
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Manual).unwrap();
+        let worker=AgentWorker{node_id:"pc:test".into(),model:"text-model".into()};
+        assert!(store.pipeline_agent_begin(&scope,0,"draft".into(),Some(worker.clone())).is_err());
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert_eq!(store.pipeline_agent_next().unwrap(),Some((scope.clone(),1,"draft".into(),false)));
+        assert!(store.pipeline_agent_begin(&scope,1,"draft".into(),None).is_err());
+        let ticket=store.pipeline_agent_begin(&scope,1,"draft".into(),Some(worker)).unwrap();
+        let attempt=ticket["attempt"].as_u64().unwrap() as u32;
+        assert!(ticket["candidates"].as_array().unwrap().is_empty());
+        assert!(store.pipeline_agent_current(&scope,2,"draft",attempt,true));
+        assert!(store.pipeline_agent_finish(&scope,2,"draft".into(),attempt,AgentResult::Complete{summary:"wrong role".into()},false).is_err());
+        let row=store.pipeline_agent_finish(&scope,2,"draft".into(),attempt,AgentResult::Complete{summary:"A low-poly forest guardian".into()},true).unwrap();
+        assert_eq!(row["steps"][0]["agent_summary"],"A low-poly forest guardian");
+        assert_eq!(row["steps"][0]["agent_worker"]["model"],"text-model");
+        assert_eq!(row["steps"][1]["ready"],true);
+        assert!(store.pipeline_agent_next().unwrap().is_none());
+        let ticket=store.pipeline_agent_begin(&scope,3,"check".into(),None).unwrap();
+        assert_eq!(ticket["input_summaries"]["draft"],"A low-poly forest guardian");
+        let attempt=ticket["attempt"].as_u64().unwrap() as u32;
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["revision"],5);assert_eq!(rows[0]["auto"],false);
+        assert_eq!(rows[0]["steps"][1]["state"],"failed");
+        assert!(store.pipeline_agent_finish(&scope,5,"check".into(),attempt,AgentResult::Complete{summary:"stale".into()},false).is_err());
+        store.pipeline_decide(&scope,5,PipelineDecision::Pause).unwrap();
+        store.pipeline_decide(&scope,6,PipelineDecision::Retry{step:"check".into()}).unwrap();
+        store.pipeline_decide(&scope,7,PipelineDecision::Resume).unwrap();
+        store.pipeline_decide(&scope,8,PipelineDecision::Auto{enabled:true}).unwrap();
+        let ticket=store.pipeline_agent_begin(&scope,9,"check".into(),None).unwrap();
+        let next_attempt=ticket["attempt"].as_u64().unwrap() as u32;
+        assert_ne!(attempt,next_attempt);
+        store.pipeline_decide(&scope,10,PipelineDecision::AgentCancel{step:"check".into()}).unwrap();
+        assert!(store.pipeline_agent_finish(&scope,11,"check".into(),next_attempt,AgentResult::Complete{summary:"late".into()},false).is_err());
+        assert!(!store.pipeline_agent_current(&scope,11,"check",next_attempt,false));
+    }
+    #[test]
+    fn inspect_pass_through_keeps_original_artifacts_and_rejects_work(){
+        let (mut plan,sources)=plan();
+        plan.steps.insert(1,gp::Step{id:"inspect".into(),label:"Inspect".into(),after:vec![],action:gp::Action::Agent{
+            target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,instruction:"Inspect concept".into(),from:vec!["concepts".into()],output:gp::AgentOutput::PassThrough}});
+        if let gp::Action::Select{from,..}=&mut plan.steps[2].action{*from="inspect".into();}
+        let mut p=PipelineRecord{scope:scope(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:true,auto_error:None};
+        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec!["a".repeat(64)]}).unwrap();
+        p.append(PipelineEvent::AgentBegin{step:"inspect".into(),worker:Some(AgentWorker{node_id:"pc:test".into(),model:"vision".into()})}).unwrap();
+        p.append(PipelineEvent::AgentFinish{step:"inspect".into(),attempt:2,result:AgentResult::Complete{summary:"Valid concept".into()}}).unwrap();
+        let r=p.replay().unwrap();
+        assert_eq!(r.run.state("inspect"),Some(&gp::State::Succeeded(vec![gp::Artifact("a".repeat(64))])));
+        assert!(r.run.ready().contains(&gp::Ready::Select("choose".into())));
+        if let gp::Action::Agent{access,..}=&mut p.plan.steps[1].action{*access=gp::AgentAccess::Work;}
+        assert!(p.validate().is_err());
     }
     #[test]
     fn auto_waits_for_manual_gate_and_retry_keeps_independent_result(){

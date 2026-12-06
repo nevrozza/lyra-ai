@@ -1068,6 +1068,25 @@ mod tests{
             assert!(messages[1]["content"].as_array().unwrap().len()==2);
         }
     }
+    #[test]fn inspect_agent_accepts_only_completed_typed_text_and_can_route_text_models(){
+        let rows=json!([{"id":"pc:1","kind":"computer","execution_enabled":true,"project_ids":["p"],"models":["text"],"vision_models":[],"schedule":{"available_now":true}}]);
+        assert!(agent_targets(&rows,"p",true).is_empty());
+        assert_eq!(agent_targets(&rows,"p",false),vec![(true,true,"pc:1".into(),"text".into())]);
+        let mut out=Output::default();out.finish_reason=Some("stop".into());
+        out.text=r#"{"kind":"complete","summary":"draft"}"#.into();
+        assert!(matches!(parse_agent_output(&out),Ok(AgentResult::Complete{summary}) if summary=="draft"));
+        out.text=r#"{"kind":"complete","summary":"draft","extra":true}"#.into();assert!(parse_agent_output(&out).is_err());
+        out.text=r#"{"kind":"reject","feedback":"fix"}"#.into();assert!(matches!(parse_agent_output(&out),Ok(AgentResult::Reject{..})));
+        out.finish_reason=Some("length".into());assert!(parse_agent_output(&out).is_err());
+        let ticket=json!({"instruction":"Draft a prompt","input_summaries":{"prior":"result"}});
+        for protocol in [Protocol::Compatible,Protocol::Openai]{
+            let messages=inspect_messages(protocol,&ticket,&[]);
+            let (_,body)=api_stream::payload_with_tools(protocol,"text",&messages,Options::default(),&[]);
+            assert!(body.get("tools").is_none());
+            assert_eq!(messages[1]["content"].as_array().unwrap().len(),1);
+            assert!(messages[1]["content"][0]["text"].as_str().unwrap().contains("Draft a prompt"));
+        }
+    }
     #[test]fn scope_blocks_other_projects_and_host_setup(){
         assert!(scoped("create_chat_group",&json!({"client_project_id":"p"}),"p"));
         assert!(!scoped("create_chat_group",&json!({"client_project_id":"q"}),"p"));
