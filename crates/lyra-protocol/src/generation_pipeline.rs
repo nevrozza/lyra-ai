@@ -885,6 +885,38 @@ impl Run {
         Ok(())
     }
 
+    /// Restore an immutable historical generation result, including after a
+    /// failed retry or definition revision. This changes output, not the
+    /// current plan. The runner must verify the original artifact receipts.
+    /// No restoration of Work/Export effects or creative approvals.
+    pub fn restore_generation(&mut self,id:&str,version:usize)->Result<(),String>{
+        if !self.paused{return Err("Pause before restoring a result".into());}
+        let step=self.step(id)?;
+        if !matches!(&step.action,Action::Generate{..})||self.dispatched_work.contains(id){
+            return Err("Only generation results can be restored".into());
+        }
+        if !step.dependencies().iter().all(|dep|matches!(self.state(dep),Some(State::Succeeded(_)))){
+            return Err("Restore dependencies first".into());
+        }
+        let affected=self.affected(id);
+        if self.intervention.as_ref().is_some_and(|e|!affected.is_disjoint(&self.affected(&e.step)))
+            ||affected.iter().any(|s|matches!(self.state(s),Some(State::Running{..}))){
+            return Err("Wait for affected jobs or interventions before restoring".into());
+        }
+        let saved=self.versions(id).get(version).ok_or("Unknown generation result version")?.clone();
+        if !valid_artifacts(&saved.artifacts)||!matches!(saved.origin,ResultOrigin::Generated|ResultOrigin::Restored{..}){
+            return Err("Version is not a restorable generation result".into());
+        }
+        if self.state(id)==Some(&State::Succeeded(saved.artifacts.clone())){return Err("Result is already active".into());}
+        self.publish(id,saved.artifacts,ResultOrigin::Restored{version})?;
+        // A restored image was produced with the historical definition, not
+        // the currently edited prompt. Preserve that provenance.
+        if let Some(last)=self.versions.get_mut(id).and_then(|v|v.last_mut()){last.definition_revision=saved.definition_revision;}
+        self.decisions.remove(id);
+        for step in affected{if step!=id{self.invalidate(step);}}
+        Ok(())
+    }
+
     /// An explicit retry invalidates only this step and transitive dependents.
     /// No in-flight attempt or active edit may be discarded. Successful result
     /// versions remain in history; the runner persists them and never deletes files.

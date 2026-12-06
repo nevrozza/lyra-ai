@@ -6,9 +6,11 @@ import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 
 type Candidate={job_id:string;asset:WorkImageAsset};
+type GenerationVersion={index:number;job_id:string;definition_revision:string;restored_from:number|null;active:boolean};
+type VersionPreview={job_id:string;submission:unknown;assets:WorkImageAsset[]};
 type ExportRoot={id:string;root:string;identity:string};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
-type Step={export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Step={export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -20,6 +22,8 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
+ const [history,setHistory]=useState<{step:string;version:number}|null>(null);
+ const historical=useQuery({queryKey:['pipeline-generation-version',scope.project_id,scope.chat_id,scope.run_id,history?.step,history?.version],queryFn:({signal})=>clientRequest<VersionPreview>('/local/generation-pipeline',{...scope,action:'generation_version',step:history?.step,version:history?.version},signal),enabled:!!history,retry:false});
  const [exportForm,setExportForm]=useState<Record<string,{root:string;path:string}>>({});
  const roots=useQuery({queryKey:['pipeline-export-roots',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<ExportRoot[]>('/local/generation-pipeline',{action:'export_roots',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.kind==='export'),retry:false});
  const [workTarget,setWorkTarget]=useState<Record<string,string>>({});
@@ -85,7 +89,28 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='summary').map(([field,b])=>{const source=run.steps.find(s=>s.id===b.from);return <details className="generation-details" key={field}><summary>{field} ← {source?.label??b.from}</summary>{source?.state==='succeeded'&&source.agent_summary?<p style={{whiteSpace:'pre-wrap'}}>{source.agent_summary}</p>:<p className="secondary">Ожидает актуального результата агента.</p>}</details>;})}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='artifacts').map(([field,b])=><p key={field} className="secondary">{field} ← изображение этапа {run.steps.find(s=>s.id===b.from)?.label??b.from} · PNG</p>)}
    {step.job_id&&<small className="secondary">Результат в карточке генерации · {step.job_id.slice(0,8)}</small>}
-   {step.previous_jobs&&step.previous_jobs.length>0&&<details className="generation-details"><summary>История запусков ({step.previous_jobs.length})</summary>{step.previous_jobs.map(id=><p key={id} className="secondary">{id.slice(0,8)}{id===step.job_id?' · последний запуск':' · прежний запуск'}</p>)}<p className="secondary">Изображения сохранены в карточках генерации этого чата.</p></details>}
+   {step.previous_jobs&&step.previous_jobs.length>0&&<details className="generation-details"><summary>История запусков ({step.previous_jobs.length})</summary>{step.previous_jobs.map(id=><p key={id} className="secondary">{id.slice(0,8)}{id===step.job_id?' · текущая ссылка':' · прежний запуск'}</p>)}<p className="secondary">Изображения сохранены в карточках генерации этого чата.</p></details>}
+   {step.generation_versions&&step.generation_versions.length>0&&<div className="generation-details">
+    <strong>Версии результата ({step.generation_versions.length})</strong>
+    <div className="generation-fields">
+     <select aria-label="Версия результата" value={history?.step===step.id?String(history.version):''} onChange={e=>setHistory(e.target.value===''?null:{step:step.id,version:Number(e.target.value)})}>
+      <option value="">Посмотреть версию</option>
+      {[...step.generation_versions].reverse().map(v=><option key={v.index} value={v.index}>Версия {v.index+1}{v.active?' · текущая':''}{v.restored_from!==null?' · восстановлена из '+(v.restored_from+1):''} · {v.job_id.slice(0,8)}</option>)}
+     </select>
+     {history?.step===step.id&&<>
+      {historical.isFetching&&<small className="secondary">Загрузка версии…</small>}
+      {historical.isError&&<p className="secondary">{err(historical.error)}</p>}
+      {historical.data&&<>
+       <WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:historical.data.job_id}} assets={historical.data.assets}/>
+       <details className="generation-details"><summary>Параметры исходной генерации</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(historical.data.submission,null,2)}</pre></details>
+       <small className="secondary">Ревизия определения: {step.generation_versions.find(v=>v.index===history.version)?.definition_revision}</small>
+       {!readOnly&&!step.generation_versions.find(v=>v.index===history.version)?.active&&<>
+        {!run.paused?<p className="secondary">Поставь пайплайн на паузу, чтобы восстановить версию.</p>:<button type="button" className="unload" disabled={pending||run.running} onClick={()=>{if(window.confirm('Восстановить этот результат без генерации? Текущие параметры workflow останутся прежними. Зависимые результаты станут неактуальны; изменения файлов не отменяются.'))void act({action:'decide',decision:{kind:'restore',step:step.id,version:history.version}});}}>Восстановить версию {history.version+1}</button>}
+       </>}
+      </>}
+     </>}
+    </div>
+   </div>}
    {!readOnly&&run.paused&&(step.kind==='generate'||step.kind==='agent')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:JSON.parse(JSON.stringify(step.action))})}>Изменить параметры</button>}
    {!readOnly&&run.paused&&['succeeded','failed','cancelled','changes_requested'].includes(step.state)&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап? Зависимые результаты станут неактуальны, прежние изображения сохранятся. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'retry',step:step.id}});}}>Повторить этап</button>}
    {edit?.step===step.id&&run.paused&&!readOnly&&<div className="generation-fields">

@@ -415,6 +415,24 @@ Retry/revision of an upstream result never deletes project files and
 requires explicit owner replay authorization before another export.
 No automatic export, arbitrary binary formats, or batch publication.
 
+## Restore immutable generation versions
+
+A paused run can restore any retained successful Generate version even
+after a failed retry or definition revision, provided current dependencies
+are successful and no affected work/intervention is active. The owner
+previews original images and exact submitted values in the card and
+explicitly selects a version. The Client resolves the same run's original
+successful receipt and verifies manifest membership, original bytes and
+SHA256 under the current journal revision. No provider dispatch. The
+journal appends a Restore event, points the current generation output to
+the original child receipt, and retains the historical definition revision.
+A restore creates a new history entry and invalidates only descendants.
+Current plan parameters are unchanged; subsequent retry uses the current
+definition. Work/Export descendants require explicit replay authorization
+and no project files are reverted. Selection/review decisions and Agent
+results are not independently restorable in this version. Old previews
+are fetched on demand rather than duplicating their assets in every poll.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

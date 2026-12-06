@@ -576,6 +576,7 @@ enum PipelineEvent{
     Approve{step:String},
     Reject{step:String,feedback:String},
     Retry{step:String},
+    Restore{step:String,version:usize},
     Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
     AutoChanged,
     DecisionMode{step:String,mode:gp::DecisionMode},
@@ -645,6 +646,7 @@ struct PipelineRecord{
 struct Replay{
     run:gp::Run,
     jobs:BTreeMap<String,(String,u32)>,
+    generation_versions:BTreeMap<String,Vec<String>>,
     work:BTreeMap<String,(String,u32,AgentWorker)>,
     exports:BTreeMap<String,(u32,String,String,String,String)>,
 }
@@ -683,6 +685,7 @@ impl PipelineRecord{
         self.validate()?;
         let mut run=gp::Run::new(self.plan.clone()).map_err(invalid)?;
         let mut jobs=BTreeMap::<String,(String,u32)>::new();
+        let mut generation_versions=BTreeMap::<String,Vec<String>>::new();
         let mut ids=BTreeSet::new();
         let mut work=BTreeMap::new();
         let mut exports=BTreeMap::new();
@@ -696,7 +699,12 @@ impl PipelineRecord{
                     let d=run.begin(step,source,catalog).map_err(invalid)?;
                     jobs.insert(step.clone(),(job_id.clone(),d.attempt));
                 }
-                PipelineEvent::Complete{step,attempt,images}=>run.complete(step,*attempt,images.iter().cloned().map(gp::Artifact).collect()).map_err(invalid)?,
+                PipelineEvent::Complete{step,attempt,images}=>{
+                    let (job,a)=jobs.get(step).ok_or_else(||invalid("Missing generation attempt"))?;
+                    if a!=attempt{return Err(invalid("Stale generation attempt"));}
+                    run.complete(step,*attempt,images.iter().cloned().map(gp::Artifact).collect()).map_err(invalid)?;
+                    generation_versions.entry(step.clone()).or_default().push(job.clone());
+                },
                 PipelineEvent::Fail{step,attempt,error}=>run.fail(step,*attempt,error.clone()).map_err(invalid)?,
                 PipelineEvent::Cancelled{step,attempt}=>{
                     run.request_cancel(step,*attempt).map_err(invalid)?;
@@ -708,6 +716,15 @@ impl PipelineRecord{
                 PipelineEvent::Retry{step}=>{
                     if !run.paused(){return Err(invalid("Pause before retrying a step"));}
                     run.retry(step).map_err(invalid)?;
+                }
+                PipelineEvent::Restore{step,version}=>{
+                    let job=generation_versions.get(step).and_then(|v|v.get(*version)).ok_or_else(||invalid("Missing historical generation receipt"))?.clone();
+                    run.restore_generation(step,*version).map_err(invalid)?;
+                    generation_versions.entry(step.clone()).or_default().push(job.clone());
+                    // Restored results are not a new job. Set the current
+                    // output pointer to the original receipt, not the last
+                    // attempted (possibly failed) generation.
+                    jobs.insert(step.clone(),(job,0));
                 }
                 PipelineEvent::Revise{step,expected_revision,new_revision,action}=>{
                     self.validate_action(action)?;
@@ -790,7 +807,7 @@ impl PipelineRecord{
                 PipelineEvent::Resume=>run.resume().map_err(invalid)?,
             }
         }
-        Ok(Replay{run,jobs,work,exports})
+        Ok(Replay{run,jobs,generation_versions,work,exports})
     }
     fn reset_agents(run:&mut gp::Run)->io::Result<()>{
         let running=run.plan().steps.iter().filter_map(|s|match (&s.action,run.state(&s.id)){
@@ -890,6 +907,12 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "generation_versions":replay.generation_versions.get(&s.id).map(|jobs|jobs.iter().enumerate().filter_map(|(index,job)|{
+                    let v=replay.run.versions(&s.id).get(index)?;
+                    Some(json!({"index":index,"job_id":job,"definition_revision":v.definition_revision,
+                        "restored_from":match &v.origin{gp::ResultOrigin::Restored{version}=>Some(*version),_=>None},
+                        "active":state=="succeeded"&&index+1==jobs.len()}))
+                }).collect::<Vec<_>>()).unwrap_or_default(),
                 "export_target":if state=="running"||state=="succeeded"||state=="failed"{replay.exports.get(&s.id).map(|(_,root,path,_,image)|json!({"root_id":root,"path":path,"image_id":image}))}else{None},
                 "work_request":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(id,_,_)|id)}else{None},
                 "work_worker":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(_,_,w)|w)}else{None},
@@ -930,6 +953,7 @@ pub(super) enum PipelineDecision{
     Approve{step:String},
     Reject{step:String,feedback:String},
     Retry{step:String},
+    Restore{step:String,version:usize},
     Revise{step:String,action:gp::Action},
     Auto{enabled:bool},
     Mode{step:String,mode:gp::DecisionMode},
@@ -1374,6 +1398,36 @@ impl Store{
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
         record.view(&live.saved.receipts)
     }
+    fn historical_generation<'a>(live:&'a Live,record:&PipelineRecord,step:&str,version:usize)->io::Result<(&'a Receipt,Vec<String>)>{
+        let r=record.replay()?;
+        let job=r.generation_versions.get(step).and_then(|v|v.get(version)).ok_or_else(||invalid("Unknown generation result version"))?;
+        let result=r.run.versions(step).get(version).ok_or_else(||invalid("Missing generation history"))?;
+        let receipt=live.saved.receipts.get(job).filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded)
+            .ok_or_else(||invalid("Original generation receipt unavailable"))?;
+        let ids=result.artifacts.iter().map(|a|a.0.clone()).collect::<Vec<_>>();
+        let mut seen=BTreeSet::new();
+        let actual=receipt.image_assets.iter().map(|a|a.id().to_owned()).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
+        if ids.is_empty()||ids!=actual{return Err(invalid("Historical image manifest mismatch"));}
+        Ok((receipt,ids))
+    }
+    pub(super) fn pipeline_generation_version(&self,scope:&Scope,step:&str,version:usize)->io::Result<Value>{
+        let live=self.lock()?;
+        let record=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope).ok_or_else(||invalid("Unknown pipeline"))?;
+        let (receipt,ids)=Self::historical_generation(&live,record,step,version)?;
+        Ok(json!({"job_id":receipt.scope.job_id,"submission":receipt.submission,"assets":receipt.image_assets.iter().filter(|a|ids.iter().any(|id|id==a.id())).collect::<Vec<_>>() }))
+    }
+    fn verify_restore(&self,live:&Live,record:&PipelineRecord,step:&str,version:usize)->io::Result<()>{
+        // Fail before reading bytes if the state or version is invalid.
+        record.replay()?.run.restore_generation(step,version).map_err(invalid)?;
+        let (_,ids)=Self::historical_generation(live,record,step,version)?;
+        let mut total=0usize;
+        for id in ids{
+            let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,&id)?;
+            total=total.checked_add(bytes.len()).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Historical image budget exceeded"))?;
+            if mime!="image/png"||bytes.len()>MAX_IMAGE||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Historical original image is invalid"));}
+        }
+        Ok(())
+    }
     pub(super) fn pipeline_decide(&self,scope:&Scope,revision:usize,decision:PipelineDecision)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
@@ -1385,6 +1439,10 @@ impl Store{
                 PipelineEvent::Reject{step,feedback}
             },
             PipelineDecision::Retry{step}=>PipelineEvent::Retry{step},
+            PipelineDecision::Restore{step,version}=>{
+                self.verify_restore(&live,&record,&step,version)?;
+                PipelineEvent::Restore{step,version}
+            },
             PipelineDecision::Revise{step,action}=>{
                 record.validate_action(&action)?;
                 let expected_revision=record.replay()?.run.plan().revision.clone();
