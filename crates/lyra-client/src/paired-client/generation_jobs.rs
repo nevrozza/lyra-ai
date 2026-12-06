@@ -570,6 +570,9 @@ enum PipelineEvent{
     DecisionBegin{step:String},
     DecisionApply{step:String,attempt:u32,decision:GateDecision},
     DecisionCancel{step:String,attempt:u32},
+    LyraBegin{step:String,node:String,model:String},
+    LyraApply{step:String,attempt:u32,decision:GateDecision},
+    LyraFailed{step:String,attempt:u32},
     RevokeDecisions,
     Pause,
     Resume,
@@ -578,14 +581,16 @@ enum PipelineEvent{
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub(super) enum GateDecision{
     Select{images:Vec<String>},
-    Approve,
+    // Empty struct variant, not unit: Serde rejects extra keys with
+    // deny_unknown_fields rather than silently discarding them.
+    Approve{},
     Reject{feedback:String},
 }
 impl GateDecision{
     fn kernel(&self)->gp::Decision{
         match self{
             Self::Select{images}=>gp::Decision::Select(images.iter().cloned().map(gp::Artifact).collect()),
-            Self::Approve=>gp::Decision::Approve,
+            Self::Approve{}=>gp::Decision::Approve,
             Self::Reject{feedback}=>gp::Decision::RequestChanges(feedback.clone()),
         }
     }
@@ -627,7 +632,7 @@ impl PipelineRecord{
             }
         }
         // Suggested plan modes are inert. Only an owner transition enables
-        // an actual controller. Lyra worker routing is not available yet.
+        // an actual controller.
         Ok(())
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
@@ -670,12 +675,17 @@ impl PipelineRecord{
                 }
                 PipelineEvent::AutoChanged=>{},
                 PipelineEvent::DecisionMode{step,mode}=>{
-                    if *mode==gp::DecisionMode::Lyra{return Err(invalid("Lyra decision routing is not connected"));}
                     run.set_decision_mode(step,*mode).map_err(invalid)?;
                 }
                 PipelineEvent::DecisionBegin{step}=>{run.begin_decision(step,gp::DecisionMode::Orchestrator).map_err(invalid)?;},
                 PipelineEvent::DecisionApply{step,attempt,decision}=>run.decide(step,*attempt,gp::DecisionMode::Orchestrator,decision.kernel()).map_err(invalid)?,
                 PipelineEvent::DecisionCancel{step,attempt}=>run.cancel_decision(step,*attempt,gp::DecisionMode::Orchestrator).map_err(invalid)?,
+                PipelineEvent::LyraBegin{step,node,model}=>{
+                    if node.is_empty()||node.len()>256||model.is_empty()||model.len()>512{return Err(invalid("Invalid Vision target"));}
+                    run.begin_decision(step,gp::DecisionMode::Lyra).map_err(invalid)?;
+                },
+                PipelineEvent::LyraApply{step,attempt,decision}=>run.decide(step,*attempt,gp::DecisionMode::Lyra,decision.kernel()).map_err(invalid)?,
+                PipelineEvent::LyraFailed{step,attempt}=>run.cancel_decision(step,*attempt,gp::DecisionMode::Lyra).map_err(invalid)?,
                 PipelineEvent::RevokeDecisions=>run.revoke_decisions(),
                 PipelineEvent::Pause=>run.pause(),
                 PipelineEvent::Resume=>run.resume().map_err(invalid)?,
@@ -770,6 +780,13 @@ impl PipelineRecord{
                 "decision_mode":replay.run.decision_mode(&s.id),
                 "proposed_mode":replay.run.proposed_decision_mode(&s.id),
                 "decision_attempt":replay.run.decision_ticket(&s.id).map(|t|t.attempt),
+                "decision_worker":if replay.run.decision_ticket(&s.id).is_some_and(|t|t.mode==gp::DecisionMode::Lyra)
+                    ||(state=="succeeded"&&replay.run.versions(&s.id).last().is_some_and(|v|matches!(&v.origin,gp::ResultOrigin::AutoSelected(gp::DecisionMode::Lyra)|gp::ResultOrigin::AutoApproved(gp::DecisionMode::Lyra)))){
+                    self.events.iter().rev().find_map(|e|match e{
+                        PipelineEvent::LyraBegin{step,node,model} if step==&s.id=>Some(json!({"node_id":node,"model":model})),
+                        _=>None,
+                    })
+                }else{None},
                 "decision_origin":if state=="succeeded"{replay.run.versions(&s.id).last().and_then(|v|match &v.origin{
                     gp::ResultOrigin::AutoSelected(mode)|gp::ResultOrigin::AutoApproved(mode)=>Some(*mode),
                     gp::ResultOrigin::Selected|gp::ResultOrigin::Approved=>Some(gp::DecisionMode::Manual),
@@ -914,10 +931,21 @@ impl Store{
     /// owner explicitly delegated. A claim binds the precise input artifact
     /// set and attempt to this persisted run; it is not a permission grant.
     pub(super) fn pipeline_decision_begin(&self,scope:&Scope,revision:usize,step:String)->io::Result<Value>{
+        self.pipeline_claim(scope,revision,step,None)
+    }
+    pub(super) fn pipeline_lyra_begin(&self,scope:&Scope,revision:usize,step:String,node:String,model:String)->io::Result<Value>{
+        self.pipeline_claim(scope,revision,step,Some((node,model)))
+    }
+    fn pipeline_claim(&self,scope:&Scope,revision:usize,step:String,worker:Option<(String,String)>)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
-        record.append(PipelineEvent::DecisionBegin{step:step.clone()})?;
+        if record.events.len()>=MAX_PIPELINE_EVENTS-2{return Err(invalid("Not enough journal capacity for decision"));}
+        let event=if let Some((node,model))=worker{
+            if !record.auto{return Err(invalid("Enable automatic progression first"));}
+            PipelineEvent::LyraBegin{step:step.clone(),node,model}
+        }else{PipelineEvent::DecisionBegin{step:step.clone()}};
+        record.append(event)?;
         let replay=record.replay()?;
         let ticket=replay.run.decision_ticket(&step).ok_or_else(||invalid("Decision ticket unavailable"))?;
         let view=record.view(&live.saved.receipts)?;
@@ -931,6 +959,48 @@ impl Store{
             "label":row["label"],"pipeline_label":record.plan.label});
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record);self.update(&mut live,next)?;
         Ok(reply)
+    }
+    /// Only the Client supervisor calls this. No RPC may impersonate Lyra.
+    pub(super) fn pipeline_lyra_next(&self)->io::Result<Option<(Scope,usize,String)>>{
+        let live=self.lock()?;
+        if live.closing{return Ok(None);}
+        let mut records=live.saved.pipelines.values().filter(|p|p.auto).collect::<Vec<_>>();
+        records.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
+        for p in records{
+            let r=p.replay()?;
+            if r.run.paused()||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!(r.run.state(&s.id),
+                Some(gp::State::Running{..}|gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){continue;}
+            for ready in r.run.ready(){
+                let step=match ready{gp::Ready::Select(s)|gp::Ready::Review(s)=>s,_=>continue};
+                if r.run.decision_mode(&step)==Some(gp::DecisionMode::Lyra){return Ok(Some((p.scope.clone(),p.events.len(),step)));}
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn pipeline_lyra_current(&self,scope:&Scope,revision:usize,step:&str,attempt:u32)->bool{
+        self.lock().is_ok_and(|live|!live.closing&&Self::pipeline_record(&live,scope,revision).is_ok_and(|p|
+            p.auto&&p.replay().is_ok_and(|r|r.run.decision_ticket(step).is_some_and(|t|t.mode==gp::DecisionMode::Lyra&&t.attempt==attempt))))
+    }
+    pub(super) fn pipeline_lyra_finish(&self,scope:&Scope,revision:usize,step:String,attempt:u32,decision:GateDecision)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut p=Self::pipeline_record(&live,scope,revision)?.clone();
+        if !p.auto{return Err(invalid("Automatic progression was disabled"));}
+        if matches!(&decision,GateDecision::Reject{..}){p.auto=false;p.auto_error=None;}
+        p.append(PipelineEvent::LyraApply{step,attempt,decision})?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p.clone());self.update(&mut live,next)?;
+        p.view(&live.saved.receipts)
+    }
+    pub(super) fn pipeline_lyra_failed(&self,scope:&Scope,step:&str,attempt:u32)->io::Result<()>{
+        let mut live=self.lock()?;
+        let Some(old)=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope) else{return Ok(());};
+        // A takeover/pause already revoked the claim. Do not disturb its
+        // new controller or any subsequent attempt.
+        if !old.replay()?.run.decision_ticket(step).is_some_and(|t|t.mode==gp::DecisionMode::Lyra&&t.attempt==attempt){return Ok(());}
+        let mut p=old.clone();
+        p.auto=false;p.auto_error=Some("Lyra Vision decision stopped or failed. Inspect the selected model and enable automatic progression again, or take manual control.".into());
+        p.append(PipelineEvent::LyraFailed{step:step.into(),attempt})?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
     }
     pub(super) fn pipeline_decision_finish(&self,scope:&Scope,revision:usize,step:String,attempt:u32,decision:Option<GateDecision>)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
@@ -976,7 +1046,6 @@ impl Store{
                 PipelineEvent::AutoChanged
             },
             PipelineDecision::Mode{step,mode}=>{
-                if mode==gp::DecisionMode::Lyra{return Err(invalid("Lyra decision routing is not connected"));}
                 PipelineEvent::DecisionMode{step,mode}
             },
             PipelineDecision::Pause=>PipelineEvent::Pause,
@@ -1065,22 +1134,42 @@ mod pipeline_tests{
         let row=store.pipeline_decision_finish(&scope,9,"choose".into(),third,Some(GateDecision::Select{images:vec![selected_hash]})).unwrap();
         assert_eq!(row["steps"][1]["decision_origin"],"orchestrator");
         assert_eq!(row["steps"][2]["ready"],true);
-        store.pipeline_decide(&scope,10,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Orchestrator}).unwrap();
-        let ticket=store.pipeline_decision_begin(&scope,11,"review".into()).unwrap();
-        let row=store.pipeline_decision_finish(&scope,12,"review".into(),ticket["attempt"].as_u64().unwrap() as u32,Some(GateDecision::Approve)).unwrap();
-        assert_eq!(row["steps"][2]["decision_origin"],"orchestrator");
+        store.pipeline_decide(&scope,10,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Lyra}).unwrap();
+        assert!(store.pipeline_lyra_begin(&scope,11,"review".into(),"pc:test".into(),"vision".into()).is_err());
+        store.pipeline_decide(&scope,11,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert_eq!(store.pipeline_lyra_next().unwrap(),Some((scope.clone(),12,"review".into())));
+        assert!(store.pipeline_decision_begin(&scope,12,"review".into()).is_err());
+        let ticket=store.pipeline_lyra_begin(&scope,12,"review".into(),"pc:test".into(),"vision".into()).unwrap();
+        let attempt=ticket["attempt"].as_u64().unwrap() as u32;
+        assert!(store.pipeline_lyra_current(&scope,13,"review",attempt));
+        assert!(store.pipeline_decision_finish(&scope,13,"review".into(),attempt,Some(GateDecision::Approve{})).is_err());
+        store.pipeline_decide(&scope,13,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Manual}).unwrap();
+        assert!(!store.pipeline_lyra_current(&scope,13,"review",attempt));
+        assert!(store.pipeline_lyra_finish(&scope,14,"review".into(),attempt,GateDecision::Approve{}).is_err());
+        store.pipeline_lyra_failed(&scope,"review",attempt).unwrap();
+        store.pipeline_decide(&scope,14,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Lyra}).unwrap();
+        let ticket=store.pipeline_lyra_begin(&scope,15,"review".into(),"pc:test".into(),"vision".into()).unwrap();
+        let attempt=ticket["attempt"].as_u64().unwrap() as u32;
+        store.pipeline_lyra_failed(&scope,"review",attempt).unwrap();
+        assert!(store.pipeline_lyra_next().unwrap().is_none());
+        assert_eq!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0]["auto"],false);
+        store.pipeline_decide(&scope,17,PipelineDecision::Auto{enabled:true}).unwrap();
+        let ticket=store.pipeline_lyra_begin(&scope,18,"review".into(),"pc:test".into(),"vision".into()).unwrap();
+        let row=store.pipeline_lyra_finish(&scope,19,"review".into(),ticket["attempt"].as_u64().unwrap() as u32,GateDecision::Approve{}).unwrap();
+        assert_eq!(row["steps"][2]["decision_origin"],"lyra");
+        assert_eq!(row["steps"][2]["decision_worker"]["model"],"vision");
         assert_eq!(row["done"],true);
-        let row=store.pipeline_decide(&scope,13,PipelineDecision::Pause).unwrap();
+        let row=store.pipeline_decide(&scope,20,PipelineDecision::Pause).unwrap();
         assert_eq!(row["paused"],true);
         let mut action=self::plan().0.steps[0].action.clone();
         if let gp::Action::Generate{inputs,..}=&mut action{inputs.insert("prompt".into(),gp::Binding::Literal{value:json!("new prompt")});}
-        let row=store.pipeline_decide(&scope,14,PipelineDecision::Revise{step:"concepts".into(),action}).unwrap();
+        let row=store.pipeline_decide(&scope,21,PipelineDecision::Revise{step:"concepts".into(),action}).unwrap();
         assert_eq!(row["steps"][0]["state"],"pending");
         assert_eq!(row["steps"][1]["state"],"pending");
         assert_eq!(row["steps"][0]["result_versions"],1);
         assert_eq!(row["steps"][0]["previous_jobs"].as_array().unwrap().len(),1);
         assert_eq!(store.list(&scope.project_id,&scope.chat_id).unwrap()[0]["state"],"succeeded");
-        let row=store.pipeline_decide(&scope,15,PipelineDecision::Resume).unwrap();
+        let row=store.pipeline_decide(&scope,22,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
     }
