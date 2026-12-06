@@ -138,11 +138,46 @@ pub(super) struct StagedReferences{
 }
 impl StagedReferences{
     pub(super) fn is_empty(&self)->bool{self.formats.is_empty()}
+    pub(super) fn sizes(&self)->Result<Vec<usize>,String>{
+        if self.is_empty(){return Ok(vec![]);}
+        let dir=self.directory.as_ref().ok_or("Missing staged reference directory")?;
+        self.formats.iter().map(|(id,format)|{
+            let len=std::fs::metadata(dir.path().join(format!("{id}.{}",format.extension))).map_err(|e|e.to_string())?.len();
+            usize::try_from(len).map_err(|_|"Invalid staged file length".to_owned())
+        }).collect()
+    }
 }
 /// A directory is owned by exactly one upload or managed process, and
 /// disappears on cancellation, failure or release of the process.
 pub(super) fn reference_directory()->Result<tempfile::TempDir,String>{
     tempfile::Builder::new().prefix("lyra-generation-").tempdir().map_err(|e|e.to_string())
+}
+#[cfg(unix)]
+fn available_reference_space(path:&std::path::Path)->std::io::Result<u64>{
+    use std::{ffi::CString,os::unix::ffi::OsStrExt,mem::MaybeUninit};
+    let path=CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    let mut stat=MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe{libc::statvfs(path.as_ptr(),stat.as_mut_ptr())}!=0{return Err(std::io::Error::last_os_error());}
+    let stat=unsafe{stat.assume_init()};
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+#[cfg(windows)]
+fn available_reference_space(path:&std::path::Path)->std::io::Result<u64>{
+    use std::os::windows::ffi::OsStrExt;
+    let path:Vec<u16>=path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut available=0u64;
+    let ok=unsafe{windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(),&mut available,std::ptr::null_mut(),std::ptr::null_mut())};
+    if ok==0{return Err(std::io::Error::last_os_error());}
+    Ok(available)
+}
+#[cfg(not(any(unix,windows)))]
+fn available_reference_space(_path:&std::path::Path)->std::io::Result<u64>{
+    Err(std::io::Error::other("Reference disk space check unavailable"))
+}
+pub(super) fn check_reference_disk_space(path:&std::path::Path,bytes:usize)->Result<(),String>{
+    let available=available_reference_space(path).map_err(|e|format!("Cannot check reference staging disk space: {e}"))?;
+    if available<bytes as u64{return Err("Not enough free disk space for generation inputs".into());}
+    Ok(())
 }
 pub(super) fn reference_file(directory:&std::path::Path,id:&str,format:&ReferenceFormat)->Result<File,String>{
     if id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||!format.valid(){
@@ -238,6 +273,7 @@ pub(super) fn spawn_registered_images(
 pub(super) fn decode_references(items:Vec<GenerationReference>)->Result<StagedReferences,String>{
     if !valid_generation_references(&items){return Err("Invalid reference manifest".into());}
     let directory=reference_directory()?;
+    check_reference_disk_space(directory.path(),items.iter().map(|r|r.data.len()/4*3).sum())?;
     let mut total=0usize;let mut formats=BTreeMap::new();
     for item in items{
         let format=item.effective_format();
