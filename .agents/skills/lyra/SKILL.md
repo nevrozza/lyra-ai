@@ -174,3 +174,5 @@ Registered workflow declarations on Compute may use an explicit output node/hist
 Generic generation files: registered Compute output declarations can specify an arbitrary valid MIME type and exact extension; unknown types are opaque, not executable or Vision inputs. Use the actual returned artifact type/extension for owner export. Never invent file paths or treat a custom output declaration as a permission grant.
 
 Artifact bindings can now pass a typed file between registered stages (one per input field, up to four files / 8 MiB total). Match the destination's declared media_types exactly. No paths or extensions from user prompts are admitted; the immutable artifact manifest determines the staged name.
+
+Multiple generated outputs: inspect the advertised output_media_types. A registered Compute workflow may declare multiple required output slots; choose only compatible artifacts using Select before passing them to a destination. Owner-reviewed input bindings can explicitly accept a JSON-encoded list of staged filenames (up to 4 files within 8 MiB); do not invent paths or assume a custom loader accepts lists.
