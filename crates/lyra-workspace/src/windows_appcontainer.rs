@@ -2091,6 +2091,18 @@ impl CombinedFixtureJobSession{
         }
         self.lease.restore_mixed_fixture_after_job_empty(paths,deleted)
     }
+    fn start_automatic_fixture(profile:&Profile,exe:&Path,line:&OsStr,cwd:&Path,env:&[u16],stdio:ChildStdio,
+        roots:&[std::path::PathBuf],journal:&Path)->io::Result<Self>{
+        let lease=crate::windows_acl_recovery::CombinedTreeFixtureLease::acquire_automatic_fixture(roots,journal,&profile.sid_string()?)?;
+        let child=launch_scoped(profile,exe,line,cwd,env,Some(stdio))?;
+        Ok(Self{child,lease})
+    }
+    fn restore_automatic_after_empty(&self)->io::Result<()>{
+        if self.child.active_processes()?!=0{
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Cannot discover changes while job is active"))
+        }
+        self.lease.restore_automatic_fixture_after_job_empty()
+    }
 }
 #[test]
 #[ignore="fixed live combined-permission AppContainer child"]
@@ -2383,17 +2395,25 @@ fn windows_combined_relocation_child(){
 }
 #[test]
 fn windows_appcontainer_foundation_combined_relocated_files(){
-    combined_relocation_fixture(false,false);
+    combined_relocation_fixture(false,false,false);
 }
 #[test]
 fn windows_appcontainer_foundation_combined_confirmed_deletion(){
-    combined_relocation_fixture(true,false);
+    combined_relocation_fixture(true,false,false);
 }
 #[test]
 fn windows_appcontainer_foundation_combined_mixed_mutations(){
-    combined_relocation_fixture(true,true);
+    combined_relocation_fixture(true,true,false);
 }
-fn combined_relocation_fixture(delete_file:bool,mixed:bool){
+#[test]
+fn windows_appcontainer_foundation_automatic_mixed_mutations(){
+    combined_relocation_fixture(true,true,true);
+}
+#[test]
+fn windows_appcontainer_foundation_automatic_deletion_and_move(){
+    combined_relocation_fixture(true,false,true);
+}
+fn combined_relocation_fixture(delete_file:bool,mixed:bool,automatic:bool){
     use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
     use crate::windows_acl_recovery as recovery;
     let temp=tempfile::Builder::new().prefix("lyra-ac-relocation-").tempdir().unwrap();
@@ -2443,9 +2463,19 @@ fn combined_relocation_fixture(delete_file:bool,mixed:bool){
     ]).unwrap();
     let (host,stdio)=pipes().unwrap();
     let HostStdio{mut input,mut output,mut error}=host;
-    let mut session=CombinedFixtureJobSession::start_relocation_fixture(&profile,&exe,OsStr::new(&line),&runner,&env(if mixed{"granted-mixed"}else if delete_file{"granted-delete"}else{"granted"}),stdio,&roots,&journal).unwrap();
+    let workload_env=env(if mixed{"granted-mixed"}else if delete_file{"granted-delete"}else{"granted"});
+    let mut session=if automatic{
+        CombinedFixtureJobSession::start_automatic_fixture(&profile,&exe,OsStr::new(&line),&runner,&workload_env,stdio,&roots,&journal).unwrap()
+    }else{
+        CombinedFixtureJobSession::start_relocation_fixture(&profile,&exe,OsStr::new(&line),&runner,&workload_env,stdio,&roots,&journal).unwrap()
+    };
     assert!(session.child.active_processes().unwrap()>0);
     let record=fs::read(&journal).unwrap();
+    if automatic{
+        let err=session.restore_automatic_after_empty().unwrap_err();
+        assert!(err.to_string().contains("while job is active"));
+        assert_eq!(fs::read(&journal).unwrap(),record);
+    }
     let err=session.restore_relocated_after_empty().unwrap_err();
     assert!(err.to_string().contains("while job is active"));
     assert_eq!(fs::read(&journal).unwrap(),record);
@@ -2475,7 +2505,42 @@ fn combined_relocation_fixture(delete_file:bool,mixed:bool){
     let granted:Vec<_>=final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect();
     // Strict unchanged-path recovery must still fail closed.
     assert!(session.restore_after_empty().is_err());
-    if delete_file{
+    if automatic{
+        assert!(!deleted.exists());
+        // A missing object that still has a link outside the roots is
+        // not a deletion. Automatic discovery must fail without mutation.
+        let absent=temp.path().join("temporarily-moved.txt");
+        fs::rename(&moved,&absent).unwrap();
+        let err=session.restore_automatic_after_empty().unwrap_err();
+        assert!(err.to_string().contains("still has"),"{err}");
+        assert_eq!(fs::read(&journal).unwrap(),record);
+        assert!(!state.join("new-outputs.json").exists());
+        fs::rename(&absent,&moved).unwrap();
+        // Reusing the deleted original path is also a conflict.
+        fs::write(&deleted,b"replacement").unwrap();
+        recovery::fixture_prepare_combined_object(&deleted,user).unwrap();
+        assert!(session.restore_automatic_after_empty().is_err());
+        assert_eq!(fs::read(&journal).unwrap(),record);
+        assert_eq!(fs::read(&deleted).unwrap(),b"replacement");
+        fs::remove_file(&deleted).unwrap(); // disposable conflict fixture only
+        assert_eq!(final_objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
+        // No path list or deletion witness is passed by the caller.
+        session.restore_automatic_after_empty().unwrap();
+        assert!(!state.join("new-outputs.json").exists());
+        assert!(!deleted.exists());
+        if mixed{
+            let expected=recovery::fixture_combined_object_snapshot(&first.join("nested")).unwrap();
+            for p in [first.join("nested/build"),first.join("nested/build/nested"),first.join("nested/build/nested/result.txt")]{
+                let actual=recovery::fixture_combined_object_snapshot(&p).unwrap();
+                assert_eq!(actual.1,expected.1);
+                assert_eq!(actual.2,expected.2);
+            }
+            let expected=recovery::fixture_combined_object_snapshot(&second.join("nested")).unwrap();
+            let actual=recovery::fixture_combined_object_snapshot(&second.join("nested/generated.txt")).unwrap();
+            assert_eq!(actual.1,expected.1);
+            assert_eq!(actual.2,expected.2);
+        }
+    }else if delete_file{
         assert_eq!(fs::symlink_metadata(&deleted).unwrap_err().kind(),io::ErrorKind::NotFound);
         assert!(session.restore_relocated_after_empty().is_err());
         let err=session.restore_deleted_after_empty(moved_witness.as_ref().unwrap()).unwrap_err();
