@@ -22,7 +22,7 @@ import {confirmAction} from '../components/confirm';
 import {modelLabel,thinkingModeLabel} from '../state/model-label';
 import type {Status} from './types';
 import {projectTargets,externalTargetReasons} from './project-targets';
-import {CreateProjectDialog,ProjectSettingsDialog} from './Projects';
+import {CreateProjectDialog,ProjectSettingsDialog,McpChatApprovals} from './Projects';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset,ImageScope} from '../api/types';
 import {WorkAttachmentDraft} from './WorkAttachmentDraft';
@@ -49,7 +49,7 @@ function TreeStatus({chats,expanded=false}:{chats:ChatRow[];expanded?:boolean}){
  const status=projectTreeState(chats.map(c=>c.status??''),expanded);
  return <TreeStatusIcon status={status}/>;
 }
-export function LocalProjectChats({status,visible,compact}:{status?:Status;visible:boolean;compact:boolean}){
+export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{status?:Status;visible:boolean;compact:boolean;onInlineApprovals:(ids:string[])=>void}){
  const [adding,setAdding]=useState(false),[settings,setSettings]=useState<string>();
  const [contextGroup,setContextGroup]=useState<{project:string;id:string;name:string;readOnly:boolean}>();
  const [archiveView,setArchiveView]=useState(()=>stored('archive',false)),[archiveError,setArchiveError]=useState('');
@@ -95,6 +95,11 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
  const resize=(width:number)=>{const next=Math.round(Math.max(180,Math.min(420,width)));setSidebarWidth(next);store('width',next);};
  const chat=data?.chats.find(c=>c.id===chatId);
  const turns=data?.turns??[];
+ const inlineApprovals=visible&&!archiveView&&!query.isError&&chat&&data?.chat_id===chatId
+  ?(status?.approvals??[]).filter(a=>a.backend==='mcp'&&a.project_id===id&&!!a.task_id&&turns.some(t=>t.mode==='work'&&t.task_id===a.task_id&&(t.status==='running'||t.status==='stopping')))
+  :[];
+ const inlineApprovalKey=JSON.stringify(inlineApprovals.map(a=>a.id));
+ useEffect(()=>{onInlineApprovals(JSON.parse(inlineApprovalKey));return()=>onInlineApprovals([]);},[inlineApprovalKey,onInlineApprovals]);
  const groups=data?.groups??[];
  const group=groups.find(g=>g.id===chat?.group_id);
  const groupBusy=!!group&&!!data?.chats.some(c=>c.group_id===group.id&&['queued','running','stopping','unknown','attention'].includes(c.status??''));
@@ -331,6 +336,7 @@ export function LocalProjectChats({status,visible,compact}:{status?:Status;visib
         {blocks.map(block=>block.kind==='activity'?<Activity key={block.key} id={t.request_id+':'+block.key} entries={block.entries} working={live} labels={labelsForModel} liveTools={timeline.liveTools}/>:<HistoryMessage key={block.key} id={t.request_id+':'+block.key} message={block.message} labels={labelsForModel} liveTool={block.message.tool?timeline.liveTools[block.message.tool.id]:undefined}/>)}
         {live?<LiveChatView part="content" activeId={t.request_id} active={{model:t.model,phase:t.progress?.phase??t.phase??(t.progress?.text||t.progress?.reasoning||t.text||t.reasoning?'generating':''),thinking:ordered?undefined:t.progress?.reasoning||t.reasoning,live_text:ordered?undefined:t.progress?.text||(t.summary_pending?undefined:t.text)||undefined,live_tools:liveTools}} location="Lyra Client" labels={labelsForModel} providerLabel={n?.kind==='api'||n?.kind==='webui'?n.name:undefined} metadataOnly={!traces.length} onUpdate={()=>{}}/>:
          (showReportFallback||(!ordered&&!!t.reasoning))&&<HistoryMessage id={t.request_id+':assistant'} message={{role:'assistant',text:reportText,thinking:t.reasoning,model:t.model}} labels={labelsForModel}/>}
+        {live&&t.task_id&&<McpChatApprovals status={status} requests={inlineApprovals.filter(a=>a.task_id===t.task_id)}/>}
         {!live&&(t.ui_partial_text||t.ui_partial_reasoning)&&<HistoryMessage id={t.request_id+':interrupted-output'} message={{role:'assistant',text:t.ui_partial_text??'',thinking:t.ui_partial_reasoning,model:t.model}} labels={labelsForModel}/>}
         {t.history_error&&<p className="settings-feedback" data-error="true">Не удалось сохранить или прочитать историю выполнения: {t.history_error}</p>}
         {(!live||t.summary_pending)&&(usage||t.duration_ms!=null)&&<MessageUsage message={{role:'assistant',text:'',usage}} durationMs={t.duration_ms??undefined}/>}

@@ -352,7 +352,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  </Dialog>;
 }
 function visibleCommand(value:string){return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,char=>char==='\n'?char:'\\u{'+char.codePointAt(0)!.toString(16)+'}');}
-export function ClientApprovals({status,visible,compact=false}:{status?:Status;visible:boolean;compact?:boolean}){
+function useApprovalDecision(status?:Status){
   const query=useStatus();
   const action=useClientAction('approval');
   const [checking,setChecking]=useState(false);
@@ -370,6 +370,28 @@ export function ClientApprovals({status,visible,compact=false}:{status?:Status;v
       else await action.perform('/local/approvals/'+id+(stop?'/stop':''),stop?{}:allow?'allow':'deny');
     }finally{setChecking(false);}
   }
+  return {disabled,decide,notice,error:action.error};
+}
+export function McpChatApprovals({status,requests}:{status?:Status;requests:CommandApproval[]}){
+ const {disabled,decide,notice,error}=useApprovalDecision(status);
+ if(!requests.length)return null;
+ return <div className="client-chat-mcp-approvals react-editor-body">
+  {requests.map(request=>{
+   let heading='Вызов MCP';
+   try{const parsed=JSON.parse(request.command);if(typeof parsed.server==='string'&&typeof parsed.tool==='string')heading='MCP · '+visibleCommand(parsed.server)+' · '+visibleCommand(parsed.tool);}catch{/* Show exact invocation below. */}
+   return <div key={request.id} className="client-item react-editor-body client-chat-mcp-approval">
+    <strong>{heading}</strong>
+    <span className="secondary">{request.running?'Выполняется':request.approval_stage==='orchestrator'?'Ожидает решения оркестратора':'Требуется подтверждение'}</span>
+    <details><summary>Параметры вызова</summary><pre className="react-message-text">{visibleCommand(request.command)}</pre></details>
+    <p className="secondary">Инструмент может менять данные вне песочницы проекта. Аргументы передаются MCP-серверу, результат — модели. Остановка не отменяет выполненные действия.</p>
+    <div className="react-composer-actions">{request.running?<button disabled={disabled||request.stopping} onClick={()=>void decide('command',request,false,true)}>Остановить</button>:<><button className="unload" disabled={disabled} onClick={()=>void decide('command',request,false)}>Отклонить</button><button disabled={disabled} onClick={()=>void decide('command',request,true)}>{request.approval_stage==='orchestrator'?'Разрешить вручную':'Разрешить'}</button></>}</div>
+   </div>;
+  })}
+  {(notice||error)&&<p className="settings-feedback" data-error="true" role="alert">{notice||error}</p>}
+ </div>;
+}
+export function ClientApprovals({status,visible,compact=false}:{status?:Status;visible:boolean;compact?:boolean}){
+  const {disabled,decide,notice,error}=useApprovalDecision(status);
   if(!visible)return null;
   return <section className="panel"><header className="panel-header"><h2>{compact?'Разрешения':'Подтверждения на ноутбуке'}</h2><span className="secondary">{status?(status.project_approvals.length+status.approvals.filter(a=>!a.running).length)+' ожидают':'—'}</span></header><div className="panel-body react-editor-body">
     {!!status?.project_approvals.length&&<strong>Доступ к проектам</strong>}
@@ -377,6 +399,6 @@ export function ClientApprovals({status,visible,compact=false}:{status?:Status;v
     {!!status?.approvals.length&&<strong>Команды и вызовы MCP на этом устройстве</strong>}
     {status?.approvals.map(request=><div key={request.id} className="client-item"><strong>{request.backend==='mcp'?'MCP · ':''}{request.running?'Выполняется':request.approval_stage==='orchestrator'?'Ожидает решения оркестратора':'Требуется подтверждение пользователя'}</strong><code>{request.workspace}</code>{request.additional_project_roots?.map(root=><code key={root}>{root}</code>)}{request.backend==='mcp'&&<p className="secondary">Внешний инструмент может менять данные вне песочницы проекта. Аргументы передаются серверу, результат — выбранной модели. Остановка не отменяет уже выполненные действия.</p>}{request.backend!=='mcp'&&request.timeout_secs!=null&&<p className="secondary">Терминал · {[request.network_access?'сеть (интернет, LAN, localhost)':request.internet?'интернет (прежний ограниченный режим)':null,request.lan?'LAN '+request.lan:null,request.isolated_network?'изолированная сеть':null].filter(Boolean).join(' + ')||'офлайн'} · {request.workspace_writable?'запись и удаление во всех разрешённых папках проекта':'только чтение проекта'} · до {request.timeout_secs} сек.{request.stdin_allowed?' · Разрешение также даёт модели возможность отправлять произвольный stdin этому процессу.':' · Без интерактивного ввода.'}</p>}{request.network_access&&<p className="settings-feedback">Команда получит полный сетевой доступ, сможет обращаться к локальным сервисам, передавать данные и принимать подключения. Файловые права не расширяются.</p>}{request.internet&&!request.network_access&&<p className="settings-feedback">Команда использует прежнее ограниченное сетевое разрешение.</p>}{request.lan&&<p className="settings-feedback">Команда сможет обмениваться данными проекта с {request.lan}. Разрешай только доверенное устройство и сервис; порт не подтверждает личность сервера.</p>}{request.publication&&<p className="settings-feedback">Публикация TCP-порта {request.publication.port} на {request.publication.address} (свободный внешний порт). {request.publication.address==='127.0.0.1'?'Только на этом Client.':'Доступно другим устройствам, которые могут подключиться к этому интерфейсу; отдельной авторизации нет.'} Разрешай только доверенное приложение. Порт закроется вместе с командой.</p>}<pre className="react-message-text">{visibleCommand(request.command)}</pre><div className="react-composer-actions">{request.running?<button disabled={disabled||request.stopping} onClick={()=>void decide('command',request,false,true)}>Остановить</button>:<><button disabled={disabled} onClick={()=>void decide('command',request,true)}>{request.approval_stage==='orchestrator'?'Разрешить вручную':'Разрешить'}</button><button className="unload" disabled={disabled} onClick={()=>void decide('command',request,false)}>Отклонить</button></>}</div></div>)}
     {status?.approval_error&&<p className="settings-feedback" data-error="true">{status.approval_error}</p>}
-    {(notice||action.error)&&<p className="settings-feedback" data-error="true">{notice||action.error}</p>}
+    {(notice||error)&&<p className="settings-feedback" data-error="true">{notice||error}</p>}
   </div></section>;
 }
