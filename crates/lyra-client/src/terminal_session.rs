@@ -170,6 +170,7 @@ async fn serve(
                             let policy=if workspace_writable{crate::sandbox::Policy::project(&root)?}else{crate::sandbox::Policy::default()};
                             let additional=extras.iter().map(|(id,path,guard)|Ok((id.clone(),path.clone(),guard.identity()?))).collect::<io::Result<Vec<_>>>()?;
                             let policy=policy.with_additional_projects(&root,additional)?;
+                            let policy=if workspace_writable&&crate::agent_settings::current().is_ok_and(|settings|settings.shared_caches_enabled()){policy.with_shared_caches()?}else{policy};
                             let policy=if isolated_network{policy.isolated_network()?}else{policy};
                             let policy=if let Some(publication)=publication{policy.publish(publication)?}else{policy};
                             let policy=if internet{policy.internet()?}else{policy};
