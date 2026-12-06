@@ -81,7 +81,7 @@ fn promote_cache(read:&mut Vec<PathBuf>,write:&mut Vec<PathBuf>,candidate:&Path)
     write.push(read.remove(index));
 }
 
-pub(crate) fn capture(data:&Path,projects:&[&Path],shared_caches:bool)->Environment{
+pub(crate) fn capture(data:&Path,projects:&[&Path],writable_project:bool)->Environment{
     let mut vars=std::env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?)))
         .filter_map(|(k,v)|{
             let k=k.to_ascii_uppercase();
@@ -150,8 +150,8 @@ pub(crate) fn capture(data:&Path,projects:&[&Path],shared_caches:bool)->Environm
         for p in [cargo.join("bin"),rustup].iter().chain(caches.iter()){
             add(&mut read,p,&protected,&broad);
         }
-        if shared_caches{
-            // The switch is for existing dependency stores, not SDKs, config,
+        if writable_project{
+            // The existing project write grant covers eligible dependency stores, not SDKs, config,
             // arbitrary environment-variable destinations or credential files.
             for p in caches{
                 let Some(canonical)=existing(&p)else{continue};
