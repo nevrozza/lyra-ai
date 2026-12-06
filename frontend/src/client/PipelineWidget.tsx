@@ -29,7 +29,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  return <section className="generation-widget"><header className="generation-header"><div><strong>Пайплайн · {run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'} · {run.steps.filter(s=>s.state==='succeeded').length}/{run.steps.length} этапов</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':'Ожидает действия'}</span></header>
  <div className="generation-body">
  {run.auto_error&&<p className="secondary">{run.auto_error}</p>}
- {!readOnly&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||run.done} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка остаются ручными</small></div>}
+ {!readOnly&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка остаются ручными</small></div>}
  {run.steps.map((step,i)=>{
   const selected=(selection[step.id]??[]).filter(id=>step.candidates.some(c=>c.asset.id===id));
   return <section className="generation-details" key={step.id}><div className="generation-source-status"><strong>{i+1}. {step.label}</strong><small className="secondary">{labels[step.state]??step.state}</small></div>

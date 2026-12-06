@@ -787,7 +787,7 @@ impl Store{
     /// Existing local active slots are checked before selecting a candidate.
     pub(super) fn pipeline_auto_next(&self)->io::Result<Option<(Scope,usize,String,Actor)>>{
         let mut live=self.lock()?;
-        if live.closing{return Ok(None);}
+        if live.closing||!live.saved.pipelines.values().any(|p|p.auto){return Ok(None);}
         let mut next=live.saved.clone();
         let mut changed=false;
         for p in next.pipelines.values_mut().filter(|p|p.auto){changed|=p.reconcile(&next.receipts)?;}
@@ -811,6 +811,9 @@ impl Store{
             }
         }
         Ok(None)
+    }
+    pub(super) fn pipeline_auto_halt(&self){
+        if let Ok(mut live)=self.lock(){for p in live.saved.pipelines.values_mut(){if p.auto{p.auto=false;p.auto_error=Some("Automatic progression stopped because durable storage could not be updated".into());}}}
     }
     pub(super) fn pipeline_auto_error(&self,scope:&Scope,revision:usize)->io::Result<()>{
         let mut live=self.lock()?;
@@ -972,6 +975,34 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,6,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
+    }
+    #[test]
+    fn auto_waits_for_manual_gate_and_retry_keeps_independent_result(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        let mut independent=plan.steps[0].clone();independent.id="independent".into();
+        plan.steps.insert(1,independent);
+        let mut p=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:true,auto_error:None};
+        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec!["a".repeat(64)]}).unwrap();
+        {
+            let mut live=store.lock().unwrap();let mut next=live.saved.clone();
+            next.pipelines.insert(scope.job_id.clone(),p.clone());store.update(&mut live,next).unwrap();
+        }
+        // Independent Generate is ready, but the human selection takes priority.
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        p.append(PipelineEvent::Begin{step:"independent".into(),source:"images".into(),catalog:catalog(),job_id:"2".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Complete{step:"independent".into(),attempt:2,images:vec!["b".repeat(64)]}).unwrap();
+        p.append(PipelineEvent::Select{step:"choose".into(),images:vec!["a".repeat(64)]}).unwrap();
+        p.append(PipelineEvent::Approve{step:"review".into()}).unwrap();
+        p.append(PipelineEvent::Pause).unwrap();
+        p.append(PipelineEvent::Retry{step:"concepts".into()}).unwrap();
+        let r=p.replay().unwrap();
+        assert_eq!(r.run.state("concepts"),Some(&gp::State::Pending));
+        assert_eq!(r.run.state("choose"),Some(&gp::State::Pending));
+        assert_eq!(r.run.state("review"),Some(&gp::State::Pending));
+        assert_eq!(r.run.state("independent"),Some(&gp::State::Succeeded(vec![gp::Artifact("b".repeat(64))])));
+        assert_eq!(r.run.versions("concepts").len(),1);
     }
     #[test]
     fn rejects_unsupported_automatic_gates_and_preserves_pause(){

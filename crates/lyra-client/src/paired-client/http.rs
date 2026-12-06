@@ -979,7 +979,7 @@ pub(super) async fn run_generation_pipelines(state:Shared)->std::io::Result<()>{
         tokio::time::sleep(Duration::from_millis(750)).await;
         let candidate=match state.generation_jobs.pipeline_auto_next(){
             Ok(v)=>v,
-            Err(error)=>{eprintln!("Pipeline scheduler: {}",error.kind());tokio::time::sleep(Duration::from_secs(5)).await;continue;}
+            Err(error)=>{eprintln!("Pipeline scheduler: {}",error.kind());state.generation_jobs.pipeline_auto_halt();tokio::time::sleep(Duration::from_secs(5)).await;continue;}
         };
         let Some((scope,revision,step,actor))=candidate else{continue;};
         let result=pipeline_action_as(&state,PipelineAction::Advance{
@@ -989,9 +989,9 @@ pub(super) async fn run_generation_pipelines(state:Shared)->std::io::Result<()>{
             eprintln!("Automatic pipeline advance rejected: {error}");
             if let Err(error)=state.generation_jobs.pipeline_auto_error(&scope,revision){
                 eprintln!("Pipeline scheduler could not persist stop: {error}");
-                // Fail closed rather than repeatedly attempting a dispatch
-                // when durable storage itself has failed.
-                return Err(error);
+                // Disarm in memory rather than exiting the entire Client.
+                // Startup also disarms automation, even if this write failed.
+                state.generation_jobs.pipeline_auto_halt();
             }
         }
     }
