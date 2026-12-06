@@ -82,15 +82,15 @@ pub const GENERATION_REFERENCE_MAX_BYTES:usize=8*1024*1024;
 pub const GENERATION_REFERENCE_MAX_COUNT:usize=4;
 /// Separate chunk-upload safety ceilings, independent of JSON frame size.
 pub const GENERATION_UPLOAD_MAX_COUNT:usize=64;
-pub const GENERATION_UPLOAD_MAX_FILE:usize=32*1024*1024;
-pub const GENERATION_UPLOAD_MAX_BYTES:usize=64*1024*1024;
+pub const GENERATION_UPLOAD_MAX_FILE:usize=crate::generation::ARTIFACT_MAX_FILE;
+pub const GENERATION_UPLOAD_MAX_BYTES:usize=crate::generation::ARTIFACT_MAX_BATCH;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceManifest{pub id:String,pub format:ReferenceFormat,pub byte_size:usize}
 pub fn valid_reference_upload(items:&[ReferenceManifest])->bool{
     !items.is_empty()&&items.len()<=GENERATION_UPLOAD_MAX_COUNT
         &&items.iter().map(|r|&r.id).collect::<std::collections::BTreeSet<_>>().len()==items.len()
-        &&items.iter().all(|r|r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&r.format.valid()&&(1..=GENERATION_UPLOAD_MAX_FILE).contains(&r.byte_size))
+        &&items.iter().all(|r|r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&r.format.valid()&&crate::generation::artifact_size_valid(&r.format.media_type,r.byte_size))
         &&items.iter().map(|r|r.byte_size).try_fold(0usize,usize::checked_add).is_some_and(|n|n<=GENERATION_UPLOAD_MAX_BYTES)
 }
 #[cfg(test)]
@@ -98,7 +98,7 @@ pub fn valid_reference_upload(items:&[ReferenceManifest])->bool{
 fn chunk_upload_manifest_is_not_limited_by_legacy_inline_size(){
     let format=ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()};
     let make=|i:usize,size:usize|ReferenceManifest{id:format!("{i:064x}"),format:format.clone(),byte_size:size};
-    let mut items=(0..8).map(|i|make(i,8*1024*1024)).collect::<Vec<_>>();
+    let mut items=(0..2).map(|i|make(i,GENERATION_UPLOAD_MAX_FILE)).collect::<Vec<_>>();
     assert!(valid_reference_upload(&items));
     items.push(make(8,1));assert!(!valid_reference_upload(&items));
     assert!(!valid_reference_upload(&[make(0,GENERATION_UPLOAD_MAX_FILE+1)]));
@@ -272,7 +272,7 @@ impl Request {
                 |Self::GenerationRelease{project_id,chat_id,job_id})=>text_id(project_id)&&text_id(chat_id)&&text_id(job_id),
             (Role::Client, Self::GenerationRead{project_id,chat_id,job_id,artifact,offset})=>
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&*artifact<64
-                    &&*offset<32*1024*1024&&*offset%(GENERATION_CHUNK_BYTES as u64)==0,
+                    &&*offset<crate::generation::ARTIFACT_MAX_FILE as u64&&*offset%(GENERATION_CHUNK_BYTES as u64)==0,
             (Role::Client, Self::TextPoll{stream_id}|Self::TextStop{stream_id})=>text_id(stream_id),
             _ => false,
         }

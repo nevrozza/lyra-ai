@@ -11,7 +11,8 @@ use super::{App, inference_admission, providers::Provider};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const JOB_TIMEOUT: Duration = Duration::from_secs(1800);
-const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(test)]
+const TEST_OUTPUT_LIMITS:(usize,usize)=(32*1024*1024,64*1024*1024);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all="snake_case")]
@@ -82,16 +83,17 @@ fn release_text_models(app: &App) -> Result<(), String> {
 
 #[cfg(test)]
 fn execute_images(client:&ComfyUi,graph:Value,cancelled:impl FnMut()->bool,progress:impl FnMut(Progress),deadline:Instant)->Result<Outcome,String>{
-    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],cancelled,progress,deadline)
+    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],TEST_OUTPUT_LIMITS,cancelled,progress,deadline)
 }
 fn execute_outputs(
-    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], mut cancelled: impl FnMut() -> bool,
+    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], limits:(usize,usize), mut cancelled: impl FnMut() -> bool,
     mut progress: impl FnMut(Progress), deadline: Instant,
 ) -> Result<Outcome, String> {
+    let (max_file,max_total)=limits;
     if cancelled() { return Ok(Outcome::Cancelled); }
     // Fail before dispatch if the system temporary volume cannot hold the
     // maximum staged result. This is a preflight, not a disk reservation.
-    check_reference_disk_space(&std::env::temp_dir(),MAX_OUTPUT_BYTES)?;
+    check_reference_disk_space(&std::env::temp_dir(),max_total)?;
     let id = client.submit_approved(graph)?;
     let mut unknown_since = None;
     loop {
@@ -115,7 +117,7 @@ fn execute_outputs(
     progress(Progress::Downloading);
     // Outputs use anonymous files on the system temporary volume.
     // Free space is a preflight check, not an atomic disk reservation.
-    check_reference_disk_space(&std::env::temp_dir(),MAX_OUTPUT_BYTES)?;
+    check_reference_disk_space(&std::env::temp_dir(),max_total)?;
     let mut images = Vec::new();
     let mut bytes = 0usize;
     for output_spec in output_specs{
@@ -126,12 +128,12 @@ fn execute_outputs(
         if images.len()+outputs.len()>64{return Err("Too many generated artifacts".into());}
         for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
-        let result=client.download_artifact(&output,&output_spec.media_type,MAX_OUTPUT_BYTES-bytes,||cancelled()||Instant::now()>=deadline);
+        let result=client.download_artifact(&output,&output_spec.media_type,(max_total-bytes).min(max_file),||cancelled()||Instant::now()>=deadline);
         if cancelled(){return Ok(Outcome::Cancelled);}
         if Instant::now()>=deadline{return Err("Generation deadline exceeded while retrieving outputs".into());}
         let image=result?;
         if image.media_type != output_spec.media_type { return Err("Registered workflow returned an unexpected media type".into()); }
-        bytes=bytes.checked_add(image.byte_size).filter(|n|*n<=MAX_OUTPUT_BYTES).ok_or("Output batch exceeds staging limit")?;
+        bytes=bytes.checked_add(image.byte_size).filter(|n|*n<=max_total).ok_or("Output batch exceeds staging limit")?;
         images.push(GeneratedImage{filename:output.filename().into(),media_type:image.media_type,file:image.file,byte_size:image.byte_size,sha256:image.sha256});
         }
     }
@@ -233,7 +235,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             super::generation_workflows::validate_inventory(&graph,&inventory)?;
             graph
         };
-        execute_outputs(&client, graph, &output_specs, || stopped(app, cancel),
+        execute_outputs(&client, graph, &output_specs, app.comfyui_service.output_limits()?, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
     progress.send_replace(Progress::ReleasingGenerator);
@@ -299,7 +301,7 @@ pub(super) fn decode_references(items:Vec<GenerationReference>)->Result<StagedRe
 /// Re-read private staged files in bounded blocks, verifying actual bytes
 /// rather than trusting client-provided hashes or chunk metadata.
 pub(super) fn verified_reference_file(id:&str,format:&ReferenceFormat,len:usize,file:&mut File)->Result<(),String>{
-    if !format.valid()||len==0||len>lyra_protocol::client_link::GENERATION_UPLOAD_MAX_FILE||file.metadata().map_err(|e|e.to_string())?.len()!=len as u64{
+    if !format.valid()||!lyra_protocol::generation::artifact_size_valid(&format.media_type,len)||file.metadata().map_err(|e|e.to_string())?.len()!=len as u64{
         return Err("Invalid reference format or length".into());
     }
     if format.media_type=="image/png"{
@@ -487,7 +489,7 @@ mod tests {
         ]);
         let specs=vec![OutputSpec{media_type:"image/png".into(),node:Some("1".into()),history_key:"images".into(),registered:None,extension:"png".into()},
             OutputSpec{media_type:"application/x-motion".into(),node:Some("1".into()),history_key:"motions".into(),registered:None,extension:"motion".into()}];
-        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
+        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,TEST_OUTPUT_LIMITS,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
         assert_eq!(files.len(),2);
         let mut actual=Vec::new();(&files[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,png);
         actual.clear();(&files[1].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,motion);

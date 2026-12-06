@@ -7,6 +7,17 @@ use serde_json::{Map, Value};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const GLB_MEDIA_TYPE:&str="model/gltf-binary";
+/// Wire-independent ceilings for disk-backed generation artifacts.
+pub const ARTIFACT_MAX_FILE:usize=256*1024*1024;
+pub const ARTIFACT_MAX_BATCH:usize=512*1024*1024;
+/// Preview/inline PNG consumers still allocate decoded images in memory.
+pub const ARTIFACT_MAX_PREVIEW:usize=32*1024*1024;
+pub fn artifact_file_limit(media:&str)->usize{
+    if media=="image/png"{ARTIFACT_MAX_PREVIEW}else{ARTIFACT_MAX_FILE}
+}
+pub fn artifact_size_valid(media:&str,size:usize)->bool{
+    artifact_media_type(media)&&(1..=artifact_file_limit(media)).contains(&size)
+}
 /// Metadata is an opaque declaration, never an executable handler or URL.
 pub fn artifact_media_type(value:&str)->bool{
     let token=|s:&str|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"!#$&^_.+-".contains(&b));
@@ -29,7 +40,7 @@ pub fn artifact_format(media:&str,ext:&str)->bool{
 /// Unrecognized formats are inert bytes. Never render, execute or fetch
 /// external resources based on a declared media type.
 pub fn valid_artifact_bytes(media:&str,bytes:&[u8])->bool{
-    artifact_media_type(media)&&!bytes.is_empty()&&bytes.len()<=32*1024*1024&&match media{
+    artifact_size_valid(media,bytes.len())&&match media{
         "image/png"=>bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         GLB_MEDIA_TYPE=>valid_glb(bytes),
         _=>true,
@@ -43,7 +54,7 @@ pub fn valid_glb(bytes:&[u8])->bool{
 /// Read only bounded metadata, not the potentially large binary mesh chunk.
 pub fn valid_glb_reader(mut reader:impl std::io::Read+std::io::Seek,len:u64)->bool{
     use std::io::SeekFrom;
-    if !(20..=32*1024*1024).contains(&len){return false;}
+    if !(20..=ARTIFACT_MAX_FILE as u64).contains(&len){return false;}
     if reader.seek(SeekFrom::Start(0)).is_err(){return false;}
     let mut header=[0u8;20];
     if reader.read_exact(&mut header).is_err(){return false;}
