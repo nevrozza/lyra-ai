@@ -77,6 +77,16 @@ export function toolSuccess(tool:ToolTrace,output:string|undefined){
 
 const actionLabels:Record<string,string>={read:'Чтение файла',read_image_quality:'Качество изображения',list_work_images:'Изображения чата',write:'Запись файла',edit:'Изменение файла',ls:'Просмотр папки',mkdir:'Создание папки',delete:'Удаление',prepare_write:'Подготовка изменений',grep:'Поиск по содержимому',find:'Поиск файлов',load_skill:'Чтение скилла',search_skills:'Поиск скиллов',copy_skill_resource:'Копирование ресурса',run_sandboxed_check:'Проверка проекта',run_sandboxed_build:'Сборка проекта',terminal_exec:'Терминал',terminal_poll:'Статус терминала',terminal_read:'Чтение вывода',terminal_stdin:'Ввод в терминал',terminal_stop:'Остановка команды',terminal_list:'Сессии терминала',terminal_forget:'Очистка сессии',run_command:'Выполнение команды',start_background_command:'Фоновая команда',bash:'Выполнение команды',call_mcp_tool:'Вызов MCP',list_mcp_tools:'Просмотр MCP',mcp_diagnostics:'Доступность MCP',read_group_context:'Чтение контекста группы',update_group_context:'Обновление контекста группы',finish_task:'Завершение задачи',codemode:'Пакет действий'};
 export function actionLabel(name:string){return actionLabels[name]??'Действие · '+name;}
+/** Compact identity for collapsed groups and status lines. Never inspect MCP payloads. */
+export function actionIdentity(tool:{name:string;target?:string}){
+ return tool.name==='call_mcp_tool'&&tool.target?'MCP · '+tool.target:actionLabel(tool.name);
+}
+export function actionSummary(tools:{name:string;target?:string}[],limit=2){
+ const labels=[...new Set(tools.map(actionIdentity))];
+ const shown=limit>0?labels.slice(-limit):[];
+ return [...shown,...(labels.length>shown.length?['ещё '+(labels.length-shown.length)]:[])].join(' · ');
+}
+
 
 // Do not substitute argument generation or total round latency for tool execution.
 export function toolExecutionDuration(ms:number|null|undefined):string|undefined {
