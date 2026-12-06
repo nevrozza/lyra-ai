@@ -5,7 +5,7 @@ import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 import type {Status} from './types';
-import {nodeOptions} from './GenerationWidget';
+import {generationSources} from './GenerationWidget';
 
 type TemplatePlan={label:string;steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string}}[]};
 type TemplateFile={schema_version:1;plan:TemplatePlan};
@@ -26,7 +26,7 @@ type GenerationVersion={index:number;job_id:string;definition_revision:string;re
 type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;assets:WorkImageAsset[]};
 type ExportRoot={id:string;root:string;identity:string};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
-type Step={export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Step={source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -170,7 +170,8 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
     {edit.revision!==run.revision&&<p className="secondary">Пайплайн изменился. Открой редактирование заново.</p>}
     <div className="generation-actions"><button type="button" className="unload" onClick={()=>setEdit(null)}>Закрыть</button><button type="button" disabled={pending||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'revise',step:step.id,action:edit.action}})}>Сохранить параметры</button></div>
    </div>}
-   {step.ready&&!run.paused&&!readOnly&&step.kind==='generate'&&!run.running&&!run.auto&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'advance',step:step.id})}>Запустить этап</button></div>}
+   {step.kind==='generate'&&step.source_node?.startsWith('api:')&&<p className="secondary">Внешний API · отправка промпта провайдеру, возможна оплата. Автопродвижение не запускает этот этап.</p>}
+   {step.ready&&!run.paused&&!readOnly&&step.kind==='generate'&&!run.running&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':'Запустить этап'}</button></div>}
    {(step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&<div className="generation-fields">
     {step.candidates.map(c=><div key={c.asset.id}>
      <WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>
@@ -189,7 +190,7 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
  const [raw,setRaw]=useState(''),[pending,setPending]=useState(false),[error,setError]=useState(''),[id,setId]=useState<string>();
  const [selected,setSelected]=useState(''),[notice,setNotice]=useState(''),[libraryBusy,setLibraryBusy]=useState(false);
  const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
- const nodes=nodeOptions(status,project);
+ const nodes=generationSources(status,project);
  let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
  try{const value=JSON.parse(raw);if(typeof value?.plan?.label==='string'&&Array.isArray(value.plan.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&Object.values(value.sources).every(v=>typeof v==='string')&&value.plan.steps.every((s:unknown)=>{
   if(typeof s!=='object'||s===null)return false;
@@ -197,6 +198,22 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
   return typeof row.label==='string'&&typeof row.action?.kind==='string'&&(row.action.source===undefined||typeof row.action.source==='string')&&(row.action.operation===undefined||typeof row.action.operation==='string');
  }))parsed={...value,sources:Object.assign(Object.create(null),value.sources)};}catch{/* raw draft remains editable */}
  const sources=templateSources(parsed?.plan);
+ async function configureCloud(stepId:string,source:string){
+  const node=parsed?.sources[source];if(!parsed||!node||frozen)return;
+  setLibraryBusy(true);setError('');
+  try{
+   const reply=await clientRequest<{catalog:{tabs:{operations:{id:string;revision:string;fields:{id:string;control:{choices?:{value:string}[]}}[]}[]}[]}}>('/local/generation',{action:'capabilities',project_id:project,chat_id:chat,node_id:node});
+   const op=reply.catalog.tabs.flatMap(t=>t.operations).find(o=>o.id==='api.image.generate');
+   const model=op?.fields.find(f=>f.id==='model')?.control.choices?.[0]?.value;
+   if(!op||!model)throw new Error('В API нет доступных GPT Image моделей.');
+   const plan=JSON.parse(JSON.stringify(parsed.plan));
+   const step=plan.steps.find((s:{id:string})=>s.id===stepId);
+   if(!step)throw new Error('Этап не найден.');
+   const prompt=step.action.inputs?.prompt??{kind:'literal',value:''};
+   step.action={kind:'generate',source,operation:op.id,revision:op.revision,inputs:{model:{kind:'literal',value:model},prompt,size:{kind:'literal',value:'1024x1024'},quality:{kind:'literal',value:'medium'}}};
+   setRaw(JSON.stringify({plan,sources:parsed.sources},null,2));setNotice('Настроен GPT Image. Проверь модель и промпт в JSON перед созданием.');
+  }catch(e){setError(err(e));}finally{setLibraryBusy(false);}
+ }
  const frozen=pending||libraryBusy||!!id;
  const missing=!!parsed&&sources.some(source=>!parsed!.sources[source]);
  function useTemplate(template:TemplateFile){
@@ -244,7 +261,8 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
    {notice&&<p className="secondary" role="status">{notice}</p>}
   </div></div>
   {parsed&&<div className="generation-details"><strong>{parsed.plan.label}</strong>{parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
-   {sources.map(source=><label key={source} className="generation-field">Compute · {source}<select value={parsed!.sources[source]??''} disabled={frozen} onChange={e=>setRaw(JSON.stringify({...parsed,sources:{...parsed!.sources,[source]:e.target.value}},null,2))}><option value="">Выбери Compute</option>{parsed!.sources[source]&&!nodes.some(n=>n.id===parsed!.sources[source])&&<option value={parsed!.sources[source]}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
+   {sources.map(source=><label key={source} className="generation-field">Источник · {source}<select value={parsed!.sources[source]??''} disabled={frozen} onChange={e=>setRaw(JSON.stringify({...parsed,sources:{...parsed!.sources,[source]:e.target.value}},null,2))}><option value="">Выбери Compute или API</option>{parsed!.sources[source]&&!nodes.some(n=>n.id===parsed!.sources[source])&&<option value={parsed!.sources[source]}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
+   {parsed.plan.steps.filter(s=>s.action.kind==='generate'&&s.action.source&&parsed!.sources[s.action.source]?.startsWith('api:')).map(s=><button type="button" key={s.id} className="unload" disabled={frozen} onClick={()=>{if(window.confirm('Настроить этап '+s.label+' для GPT Image? Параметры прежнего workflow будут заменены; промпт сохранится.'))void configureCloud(s.id,s.action.source!);}}>Настроить API · {s.label}</button>)}
    {missing&&<p className="secondary">Назначь источники генерации. Совместимость workflow проверяется при запуске этапа.</p>}
   </div>}
   <label className="generation-field">План и источники (JSON)<textarea rows={8} spellCheck={false} value={raw} disabled={frozen} onChange={e=>setRaw(e.target.value)} placeholder={'{"plan": {...}, "sources": {"images": "pc:..."}}'}/></label>

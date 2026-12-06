@@ -18,6 +18,68 @@ const MAX_EXPORT:usize=32*1024*1024;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
 
+const CLOUD_OPERATION:&str="api.image.generate";
+fn cloud_revision()->String{format!("{:x}",Sha256::digest(b"lyra:gpt-image-png-v1"))}
+enum Transport{
+    Compute(Handle),
+    Cloud(super::api_catalog::Reservation,super::node_access::Admission),
+}
+fn cloud_model(id:&str)->bool{
+    (id.starts_with("gpt-image-")||id=="chatgpt-image-latest")&&id.len()<=256
+        &&id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))
+}
+pub(super) fn cloud_catalog(models:&[String])->io::Result<Catalog>{
+    let choices=models.iter().filter(|m|cloud_model(m)).take(256).map(|m|json!({"value":m,"label":m})).collect::<Vec<_>>();
+    let operations=if choices.is_empty(){vec![]}else{vec![json!({
+        "id":CLOUD_OPERATION,"revision":cloud_revision(),"label":"GPT Image · API",
+        "description":"External image generation. Sends the prompt to the selected provider; charges may apply.",
+        "fields":[
+            {"id":"model","label":"Model","required":true,"control":{"kind":"select","choices":choices}},
+            {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":32768,"multiline":true}},
+            {"id":"size","label":"Size","default":"1024x1024","control":{"kind":"select","choices":[{"value":"1024x1024","label":"1024 × 1024"},{"value":"1536x1024","label":"1536 × 1024"},{"value":"1024x1536","label":"1024 × 1536"}]}},
+            {"id":"quality","label":"Quality","default":"medium","control":{"kind":"select","choices":[{"value":"low","label":"Low"},{"value":"medium","label":"Medium"},{"value":"high","label":"High"}]}}
+        ],"output_media_types":["image/png"]
+    })]};
+    // An empty catalog is represented without tabs.
+    let tabs=if operations.is_empty(){vec![]}else{vec![json!({"id":"cloud","label":"External API","operations":operations})]};
+    let catalog:Catalog=serde_json::from_value(json!({"schema_version":SCHEMA_VERSION,"tabs":tabs})).map_err(invalid)?;
+    if !catalog.tabs.is_empty(){catalog.validate().map_err(invalid)?;}
+    Ok(catalog)
+}
+fn cloud_request(submission:&GenerationSubmission,models:&[String])->io::Result<Value>{
+    let GenerationSubmission::Registered{operation_id,revision,values}=submission else{return Err(invalid("Cloud generation requires the registered image operation"));};
+    let catalog=cloud_catalog(models)?;
+    let op=catalog.operation(operation_id,revision).ok_or_else(||invalid("Cloud operation or model unavailable; refresh API models"))?;
+    let fields=op.normalize_inputs(values).map_err(invalid)?;
+    Ok(json!({"model":fields["model"],"prompt":fields["prompt"],"size":fields["size"],"quality":fields["quality"],"n":1,"output_format":"png"}))
+}
+fn cloud_response(body:&[u8])->io::Result<Vec<u8>>{
+    let response:Value=serde_json::from_slice(body).map_err(|_|invalid("Invalid cloud image response"))?;
+    let rows=response["data"].as_array().filter(|a|a.len()==1).ok_or_else(||invalid("Expected one cloud image"))?;
+    let encoded=rows[0]["b64_json"].as_str().filter(|s|s.len()<=MAX_IMAGE.div_ceil(3)*4).ok_or_else(||invalid("Provider must return inline PNG, not a URL"))?;
+    let bytes=STANDARD.decode(encoded).map_err(|_|invalid("Invalid cloud image encoding"))?;
+    if bytes.len()>MAX_IMAGE||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){return Err(invalid("Invalid cloud PNG or size"));}
+    Ok(bytes)
+}
+fn cloud_call(profile:&super::api_catalog::Profile,body:Value)->io::Result<Vec<u8>>{
+    // Endpoint is from an owner-configured, validated API profile, never a plan.
+    // Do not follow redirects, environment proxies, or provider image URLs.
+    let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
+        .timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(300)).build();
+    let mut request=agent.post(&format!("{}/images/generations",profile.base_url)).set("Accept","application/json");
+    if !profile.api_key.is_empty(){request=request.set("Authorization",&format!("Bearer {}",profile.api_key));}
+    let response=match request.send_json(body){
+        Ok(r) if r.status()==200=>r,
+        Ok(r)=>return Err(invalid(format!("Image provider returned HTTP {}",r.status()))),
+        Err(ureq::Error::Status(code,_))=>return Err(invalid(format!("Image provider returned HTTP {code}"))),
+        Err(_)=>return Err(invalid("Cloud image request failed or timed out; provider outcome unknown")),
+    };
+    let limit=(MAX_IMAGE.div_ceil(3)*4+1024*1024) as u64;
+    let mut bytes=Vec::new();response.into_reader().take(limit+1).read_to_end(&mut bytes).map_err(|_|invalid("Cannot read cloud image response"))?;
+    if bytes.len() as u64>limit{return Err(invalid("Cloud image response too large"));}
+    cloud_response(&bytes)
+}
+
 fn invalid(s:impl ToString)->io::Error{io::Error::other(s.to_string())}
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 pub(super) fn valid_export_path(path:&str)->bool{
@@ -304,10 +366,21 @@ impl Store{
         self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None)
     }
     pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>)->io::Result<Value>{
-        self.start_inner(scope,node_id,submission,handle,after_sequence,actor,expected,None,vec![])
+        self.start_inner(scope,node_id,submission,Transport::Compute(handle),after_sequence,actor,expected,None,vec![])
     }
-    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<GenerationReference>)->io::Result<Value>{
+    pub(super) fn start_cloud(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission,anchor:u64)->io::Result<Value>{
+        self.start_inner(scope,node_id,submission,Transport::Cloud(reservation,admission),anchor,Actor::Manual,None,None,vec![])
+    }
+    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,transport:Transport,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<GenerationReference>)->io::Result<Value>{
         if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation identity or definition"));}
+        let cloud_body=match &transport{
+            Transport::Cloud(reservation,admission)=>{
+                if actor!=Actor::Manual||!references.is_empty()||reservation.profile.node_id()!=node_id{return Err(invalid("Cloud generation requires explicit owner launch and text inputs"));}
+                admission.check()?;
+                Some(cloud_request(&submission,&reservation.models)?)
+            },
+            Transport::Compute(_)=>None,
+        };
         let definition=serde_json::to_value(&submission).map_err(invalid)?;
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
@@ -346,12 +419,30 @@ impl Store{
         let (stop,rx)=watch::channel(false);live.active.insert(scope.job_id.clone(),stop);
         let store=self.clone();
         tokio::spawn(async move{
-            let result=run(&store,&scope,submission,&handle,rx,references).await;
-            if let Err(error)=result{
-                // Closing this exact connection requests remote cleanup;
-                // it does not assert that the original job was cancelled.
-                handle.close();
-                let _=store.finish(&scope,State::Unknown,"uncertain",Some(error.to_string()),vec![]);
+            match transport{
+                Transport::Compute(handle)=>{
+                    if let Err(error)=run(&store,&scope,submission,&handle,rx,references).await{
+                        handle.close();
+                        let _=store.finish(&scope,State::Unknown,"uncertain",Some(error.to_string()),vec![]);
+                    }
+                },
+                Transport::Cloud(reservation,admission)=>{
+                    let worker=store.clone();let child=scope.clone();
+                    let result=tokio::task::spawn_blocking(move||{
+                        // Cancellation before dispatch is real. After dispatch,
+                        // preserve a returned result; the provider may bill it.
+                        if *rx.borrow(){return worker.finish(&child,State::Cancelled,"cancelled",None,vec![]);}
+                        if admission.check().is_err(){return worker.finish(&child,State::Failed,"rejected",Some("Project access revoked before cloud dispatch".into()),vec![]);}
+                        worker.phase(&child,"cloud_request")?;
+                        if *rx.borrow(){return worker.finish(&child,State::Cancelled,"cancelled",None,vec![]);}
+                        admission.check()?;
+                        let bytes=cloud_call(&reservation.profile,cloud_body.ok_or_else(||invalid("Missing cloud body"))?)?;
+                        let asset=media_store::save_generated_image(&worker.base,&child.project_id,&bytes)?;
+                        worker.finish(&child,State::Succeeded,"completed",None,vec![asset])
+                    }).await;
+                    let failure=match result{Ok(Ok(()))=>None,Ok(Err(e))=>Some(e.to_string()),Err(_)=>Some("Cloud worker interrupted; provider outcome unknown".into())};
+                    if let Some(error)=failure{let _=store.finish(&scope,State::Unknown,"uncertain",Some(error),vec![]);}
+                }
             }
             if let Ok(mut live)=store.lock(){live.active.remove(&scope.job_id);}
         });
@@ -946,7 +1037,7 @@ impl PipelineRecord{
                 _=>None,
             }).collect::<Vec<_>>();
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
-                "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
+                "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
                 "generation_versions":replay.generation_versions.get(&s.id).map(|jobs|jobs.iter().enumerate().filter_map(|(index,job)|{
                     let v=replay.run.versions(&s.id).get(index)?;
@@ -1106,6 +1197,8 @@ impl Store{
             for step in ready{
                 let gp::Ready::Generate(step)=step else{continue;};
                 let (_,node)=p.ready_source(&step)?;
+                // Paid external generation never runs from auto advance.
+                if node.starts_with("api:"){continue;}
                 if live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node)){continue;}
                 return Ok(Some((p.scope.clone(),p.events.len(),step,p.actor)));
             }
@@ -1160,6 +1253,13 @@ impl Store{
         Ok(result.into_values().collect())
     }
     pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
+        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle))
+    }
+    pub(super) fn pipeline_start_cloud(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,node:&str,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission)->io::Result<Value>{
+        let catalog=cloud_catalog(&reservation.models)?;
+        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission))
+    }
+    fn pipeline_start_with(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,transport:Transport)->io::Result<Value>{
         let (mut record,source)={
             let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
             let record=Self::pipeline_record(&live,scope,revision)?;
@@ -1184,7 +1284,7 @@ impl Store{
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
         let submission=GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs};
         let anchor=record.after_sequence;
-        self.start_inner(child,node.into(),submission,handle,anchor,actor,None,Some((revision,record)),references)?;
+        self.start_inner(child,node.into(),submission,transport,anchor,actor,None,Some((revision,record)),references)?;
         let live=self.lock()?;
         live.saved.pipelines.get(&scope.job_id).ok_or_else(||invalid("Pipeline disappeared"))?.view(&live.saved.receipts)
     }
@@ -1633,6 +1733,29 @@ mod pipeline_tests{
                 {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":8192,"multiline":true}}
             ],"output_media_types":["image/png"]}
         ]}]})).unwrap()
+    }
+    #[test]
+    fn cloud_image_contract_rejects_untrusted_inputs_and_urls(){
+        let models=vec!["gpt-image-1".into(),"text-model".into()];
+        let catalog=cloud_catalog(&models).unwrap();catalog.validate().unwrap();
+        let mut submission=GenerationSubmission::Registered{operation_id:CLOUD_OPERATION.into(),revision:cloud_revision(),values:serde_json::from_value(json!({"model":"gpt-image-1","prompt":"sprite"})).unwrap()};
+        let body=cloud_request(&submission,&models).unwrap();
+        assert_eq!(body["n"],1);assert_eq!(body["output_format"],"png");assert_eq!(body["quality"],"medium");
+        if let GenerationSubmission::Registered{values,..}=&mut submission{values.insert("url".into(),json!("https://example.com"));}
+        assert!(cloud_request(&submission,&models).is_err());
+        let bytes=b"\x89PNG\r\n\x1a\nmock";
+        let result=serde_json::to_vec(&json!({"data":[{"b64_json":STANDARD.encode(bytes)}]})).unwrap();
+        assert_eq!(cloud_response(&result).unwrap(),bytes);
+        assert!(cloud_response(br#"{"data":[{"url":"https://example.com"}]}"#).is_err());
+        assert!(cloud_response(br#"{"data":[{"b64_json":"aGVsbG8="}]}"#).is_err());
+    }
+    #[test]
+    fn cloud_pipeline_never_auto_dispatches(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (plan,_)=plan();
+        store.pipeline_create(scope.clone(),plan,BTreeMap::from([("images".into(),format!("api:{}", "a".repeat(32)))]),0,Actor::Manual).unwrap();
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert!(store.pipeline_auto_next().unwrap().is_none());
     }
     #[test]
     fn portable_library_snapshots_current_plan_without_execution_state(){
