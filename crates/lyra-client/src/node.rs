@@ -239,7 +239,7 @@ impl<'a> Workspace<'a> {
         }
         match request["tool"].as_str() {
             Some("hello") => {
-                let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "client_mcp"];
+                let mut capabilities = vec!["read", "write", "edit", "mkdir", "delete", "ls", "instructions", "status", "set_session_mode", "prepare_write", "load_skill", "search_skills", "client_mcp"];
                 capabilities.retain(|name|self.permits(name));
                 if !self.permits("call_mcp_tool"){capabilities.retain(|name|*name!="client_mcp");}
                 if self.native_backend.is_some() { capabilities.extend(["run_sandboxed_check","terminal_exec","terminal_poll","terminal_read","terminal_list","terminal_stdin","terminal_stop","terminal_forget"]); }
@@ -288,7 +288,8 @@ impl<'a> Workspace<'a> {
                 };
                 if self.agent_context.is_none(){
                     let settings=super::agent_settings::current()?;
-                    self.agent_context=Some(settings.context(role)?);
+                    let query=request["query"].as_str().unwrap_or_default();
+                    self.agent_context=Some(settings.context(role,query)?);
                     // Invalid or unavailable MCP configuration must not grant a
                     // capability, nor prevent unrelated guarded file work.
                     if !review{self.mcp_run=settings.mcp_runtime.snapshot(settings.mcp_store()).ok();}
@@ -297,6 +298,7 @@ impl<'a> Workspace<'a> {
                 let text=Self::project_instructions(&self.root_guard)?;
                 Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog,"mcp_available":self.mcp_available()}))
             }
+            Some("search_skills")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before searching skills"))?.search(request),
             Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
             Some("list_mcp_tools")=>{
                 if !self.mcp_available(){return Err(invalid("Client MCP is not available in this Work session"))}
