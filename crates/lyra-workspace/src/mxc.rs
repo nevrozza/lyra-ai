@@ -31,10 +31,10 @@ fn system_root() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn probe(path: &Path) -> io::Result<bool> {
+fn probe(path: &Path, flag: &str) -> io::Result<bool> {
     let system = system_root()?;
     let mut child = std::process::Command::new(path)
-        .arg("--probe").current_dir(path.parent().ok_or_else(|| denied("Missing launcher directory"))?)
+        .arg(flag).current_dir(path.parent().ok_or_else(|| denied("Missing launcher directory"))?)
         .env_clear().env("SystemRoot", &system).env("WINDIR", &system)
         .env("PATH", system.join("System32"))
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -56,7 +56,14 @@ fn probe(path: &Path) -> io::Result<bool> {
 pub(crate) fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     let Ok(path) = runner() else { return false };
-    *AVAILABLE.get_or_init(|| probe(&path).unwrap_or(false))
+    *AVAILABLE.get_or_init(|| probe(&path, "--probe").unwrap_or(false))
+}
+
+pub(crate) fn internet_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    if !available() { return false; }
+    let Ok(path) = runner() else { return false };
+    *AVAILABLE.get_or_init(|| probe(&path, "--probe-internet").unwrap_or(false))
 }
 
 #[derive(serde::Serialize)]
@@ -66,6 +73,7 @@ struct LaunchSpec<'a> {
     script: &'a str,
     writable: bool,
     timeout_ms: u32,
+    internet: bool,
 }
 
 pub(crate) fn command() -> io::Result<tokio::process::Command> {
@@ -77,7 +85,8 @@ pub(crate) fn command() -> io::Result<tokio::process::Command> {
 
 pub(crate) fn configure(command: &mut tokio::process::Command, data: &Path, workspace: &Path,
                         extra: &[(String, PathBuf, String)], scratch: &Path, script: &str,
-                        writable: bool) -> io::Result<()> {
+                        writable: bool, internet: bool) -> io::Result<()> {
+    if internet && !internet_available() { return Err(denied("MXC filtered internet unavailable")); }
     // Rebuild only the small typed request after prepare's env_clear.
     let path = runner()?;
     let system = system_root()?;
@@ -89,7 +98,7 @@ pub(crate) fn configure(command: &mut tokio::process::Command, data: &Path, work
             return Err(denied("MXC project overlaps trusted installation or private state"));
         }
     }
-    let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000 })
+    let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000, internet })
         .map_err(io::Error::other)?;
     if encoded.encode_utf16().count() > 30_000 { return Err(denied("MXC request exceeds Windows environment limit")); }
     command.current_dir(install).env_clear()
