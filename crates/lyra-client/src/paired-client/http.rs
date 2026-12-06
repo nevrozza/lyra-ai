@@ -1523,9 +1523,9 @@ fn public_message_exports_only_valid_settled_image_manifests(){
 }
 #[test]
 fn public_message_does_not_export_human_report(){
-    let public=public_message(json!({"request_id":"r","text":"confirmed receipt","ui_summary":{"text":"human only"},"summary_pending":true,"progress":{"text":"draft report"},"ui_tools":[{"body":"report"}]}),8000);
+    let public=public_message(json!({"request_id":"r","text":"confirmed receipt","ui_summary":{"text":"human only"},"summary_pending":true,"progress":{"text":"draft report"},"ui_tools":[{"body":"report"}],"approval_receipts":[{"id":"private decision"}]}),8000);
     assert_eq!(public["text"],"confirmed receipt");
-    for key in ["ui_summary","summary_pending","progress","ui_tools"]{assert!(public.get(key).is_none());}
+    for key in ["ui_summary","summary_pending","progress","ui_tools","approval_receipts"]{assert!(public.get(key).is_none());}
 }
 #[test]
 fn report_pending_blocks_only_a_new_message_in_that_conversation(){
