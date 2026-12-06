@@ -638,7 +638,7 @@ else:
         let id="a".repeat(32);
         let identity=crate::remote_fs::Root::capture(&extra).unwrap().identity().unwrap();
         let grants=vec![(id.clone(),extra.clone(),identity)];
-        let path=if cfg!(target_os="linux"){format!("/workspaces/{id}")}else{extra.to_string_lossy().into_owned()};
+        let path=extra.to_string_lossy().into_owned();
         let quote=|p:&str|format!("'{}'",p.replace('\'',"'\\''"));
         let quoted=quote(&path);
         fs::write(extra.join("source"),b"second").unwrap();
