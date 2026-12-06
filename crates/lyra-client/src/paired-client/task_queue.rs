@@ -1532,6 +1532,11 @@ mod tests{
             ui_tools:vec![json!({"kind":"tool","phase":"returned","terminal":{"archive_id":"old","archive_task":old_task,"approval_id":"old","stdout_tail":"retained"}})],
             ..WorkHistory::default()
         }).unwrap();
+        let approval=json!({"id":"a".repeat(32),"actor":"owner","decision":"allow","server":"godot","tool":"get_scene_tree","recorded_at":1});
+        assert!(q.record_approval_receipt(&target,&old_task,approval.clone()).is_err());
+        q.record_approval_receipt(&source,&old_task,approval.clone()).unwrap();
+        q.record_approval_receipt(&source,&old_task,approval.clone()).unwrap();
+        assert_eq!(q.read_chat(&source,Some(&old_chat)).unwrap()["turns"][0]["approval_receipts"],json!([approval.clone()]));
         let portable=q.export_portable(&source).unwrap();
         let portable:PortableWork=serde_json::from_slice(&serde_json::to_vec(&portable).unwrap()).unwrap();
         let ids=portable.chat_names().enumerate().map(|(i,(id,_))|(id.to_owned(),format!("{:032x}",i+1))).collect::<BTreeMap<_,_>>();
@@ -1550,10 +1555,12 @@ mod tests{
         assert_ne!(view["turns"][0]["task_id"],old_task);
         assert!(view["turns"][0]["ui_tools"][0]["terminal"]["archive_id"].is_null());
         assert_eq!(view["turns"][0]["ui_tools"][0]["terminal"]["stdout_tail"],"retained");
+        assert_eq!(view["turns"][0]["approval_receipts"],json!([approval.clone()]));
         assert!(dest.data.lock().unwrap().batches.iter().flat_map(|b|&b.tasks).all(|t|t.phase==Phase::Completed));
         drop(dest);
         let reopened=Queue::open(target_dir.path()).unwrap();
         assert_eq!(reopened.read_chat(&target,Some(&new_chat)).unwrap()["turns"][0]["text"],"confirmed answer");
+        assert_eq!(reopened.read_chat(&target,Some(&new_chat)).unwrap()["turns"][0]["approval_receipts"],json!([approval]));
     }
     #[test]fn thinking_override_is_persisted_and_only_for_compute(){
         let mut batch=input();
