@@ -132,7 +132,7 @@ impl Store{
         for p in saved.pipelines.values_mut(){
             if p.auto{p.auto=false;p.auto_error=Some("Client restarted; enable auto advance again".into());changed=true;}
             let r=p.replay()?;
-            if r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!((&s.action,r.run.state(&s.id)),(gp::Action::Agent{..},Some(gp::State::Running{..})))){
+            if r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!((&s.action,r.run.state(&s.id)),(gp::Action::Agent{access:gp::AgentAccess::Inspect,..},Some(gp::State::Running{..})))){
                 // Reserve one journal entry for this reset, even at the
                 // normal transition limit. Old attempts can never be reused.
                 p.events.push(PipelineEvent::RevokeDecisions);
@@ -578,6 +578,10 @@ enum PipelineEvent{
     LyraApply{step:String,attempt:u32,decision:GateDecision},
     LyraFailed{step:String,attempt:u32},
     AgentBegin{step:String,worker:Option<AgentWorker>},
+    WorkBegin{step:String,worker:AgentWorker,request_id:String},
+    WorkFinish{step:String,attempt:u32,summary:String},
+    WorkFailed{step:String,attempt:u32},
+    WorkReplay{step:String},
     AgentFinish{step:String,attempt:u32,result:AgentResult},
     AgentFailed{step:String,attempt:u32},
     AgentReset,
@@ -630,6 +634,7 @@ struct PipelineRecord{
 struct Replay{
     run:gp::Run,
     jobs:BTreeMap<String,(String,u32)>,
+    work:BTreeMap<String,(String,u32,AgentWorker)>,
 }
 impl PipelineRecord{
     fn validate(&self)->io::Result<()>{
@@ -646,6 +651,7 @@ impl PipelineRecord{
                 gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>{},
                 gp::Action::Select{..}|gp::Action::Review{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
+                gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review and read-only Agent only")),
             }
         }
@@ -657,6 +663,7 @@ impl PipelineRecord{
         match action{
             gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
+            gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only registered generation and read-only Agent actions can be revised")),
         }
     }
@@ -665,6 +672,7 @@ impl PipelineRecord{
         let mut run=gp::Run::new(self.plan.clone()).map_err(invalid)?;
         let mut jobs=BTreeMap::<String,(String,u32)>::new();
         let mut ids=BTreeSet::new();
+        let mut work=BTreeMap::new();
         for event in &self.events{
             match event{
                 PipelineEvent::Begin{step,source,catalog,job_id}=>{
@@ -716,6 +724,23 @@ impl PipelineRecord{
                         _=>true,
                     }{return Err(invalid("Invalid read-only agent dispatch"));}
                 },
+                PipelineEvent::WorkBegin{step,worker,request_id}=>{
+                    if !request_id.strip_prefix("pipeline-work-").is_some_and(|id|hex(id,32))||!ids.insert(request_id.clone())
+                        ||worker.node_id.is_empty()||worker.node_id.len()>256||worker.model.is_empty()||worker.model.len()>512
+                        ||run.plan().steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))||run.decision_ticket(&s.id).is_some()){return Err(invalid("Invalid Work dispatch"));}
+                    let d=run.begin_agent(step).map_err(invalid)?;
+                    if d.target!=gp::AgentTarget::Worker||d.access!=gp::AgentAccess::Work||d.output==gp::AgentOutput::Artifacts{return Err(invalid("Not a supported Work step"));}
+                    work.insert(step.clone(),(request_id.clone(),d.attempt,worker.clone()));
+                }
+                PipelineEvent::WorkFinish{step,attempt,summary}=>{
+                    if !work.get(step).is_some_and(|(_,a,_)|a==attempt){return Err(invalid("Unknown Work attempt"));}
+                    run.complete_agent(step,*attempt,summary.clone(),vec![]).map_err(invalid)?;
+                }
+                PipelineEvent::WorkFailed{step,attempt}=>{
+                    if !work.get(step).is_some_and(|(_,a,_)|a==attempt){return Err(invalid("Unknown Work attempt"));}
+                    run.fail(step,*attempt,"Work did not complete successfully. Project effects are not rolled back; inspect before replay.".into()).map_err(invalid)?;
+                }
+                PipelineEvent::WorkReplay{step}=>run.authorize_replay(step).map_err(invalid)?,
                 PipelineEvent::AgentFinish{step,attempt,result}=>match result{
                     AgentResult::Complete{summary}=>run.complete_agent(step,*attempt,summary.clone(),vec![]).map_err(invalid)?,
                     AgentResult::Reject{feedback}=>run.agent_requests_changes(step,*attempt,feedback.clone()).map_err(invalid)?,
@@ -727,11 +752,11 @@ impl PipelineRecord{
                 PipelineEvent::Resume=>run.resume().map_err(invalid)?,
             }
         }
-        Ok(Replay{run,jobs})
+        Ok(Replay{run,jobs,work})
     }
     fn reset_agents(run:&mut gp::Run)->io::Result<()>{
         let running=run.plan().steps.iter().filter_map(|s|match (&s.action,run.state(&s.id)){
-            (gp::Action::Agent{..},Some(gp::State::Running{attempt}))=>Some((s.id.clone(),*attempt)),
+            (gp::Action::Agent{access:gp::AgentAccess::Inspect,..},Some(gp::State::Running{attempt}))=>Some((s.id.clone(),*attempt)),
             _=>None,
         }).collect::<Vec<_>>();
         for (step,attempt) in running{run.fail(&step,attempt,"Agent attempt interrupted; retry explicitly".into()).map_err(invalid)?;}
@@ -826,6 +851,8 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "work_request":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(id,_,_)|id)}else{None},
+                "work_worker":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(_,_,w)|w)}else{None},
                 "agent_summary":if state=="succeeded"{replay.run.versions(&s.id).last().and_then(|v|v.summary.as_ref())}else{None},
                 "agent_attempt":if kind=="agent"{match replay.run.state(&s.id){Some(gp::State::Running{attempt})=>Some(*attempt),_=>None}}else{None},
                 "agent_worker":if kind=="agent"&&(state=="running"||state=="succeeded"){self.events.iter().rev().find_map(|e|match e{
@@ -867,6 +894,7 @@ pub(super) enum PipelineDecision{
     Auto{enabled:bool},
     Mode{step:String,mode:gp::DecisionMode},
     AgentCancel{step:String},
+    WorkReplay{step:String},
     Pause,
     Resume,
 }
@@ -1044,6 +1072,79 @@ impl Store{
         Ok(reply)
     }
     /// Only the Client supervisor calls this. No RPC may impersonate Lyra.
+
+    // The owner route keeps CONVERSATION_ADMISSION across journal commit and
+    // queue enqueue. Reconciliation uses that same lock; missing jobs are
+    // never submitted again.
+    pub(super) fn pipeline_work_prepare(&self,scope:&Scope,revision:usize,step:&str)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let p=Self::pipeline_record(&live,scope,revision)?;
+        if p.events.len()>=MAX_PIPELINE_EVENTS-2{return Err(invalid("Not enough journal capacity for Work"));}
+        let before=p.replay()?;
+        if before.run.plan().steps.iter().any(|s|matches!(before.run.state(&s.id),Some(gp::State::Running{..}))||before.run.decision_ticket(&s.id).is_some()){return Err(invalid("Wait for the active stage"));}
+        let d=p.replay()?.run.begin_agent(step).map_err(invalid)?;
+        if d.target!=gp::AgentTarget::Worker||d.access!=gp::AgentAccess::Work||d.output==gp::AgentOutput::Artifacts{return Err(invalid("Not a supported Work stage"));}
+        let view=p.view(&live.saved.receipts)?;
+        let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing Work step"))?;
+        let candidates=row["candidates"].as_array().ok_or_else(||invalid("Missing Work input manifest"))?;
+        let required=d.inputs.values().flatten().map(|a|&a.0).collect::<BTreeSet<_>>();
+        if candidates.len()!=required.len()||required.iter().any(|id|!candidates.iter().any(|c|c["asset"]["id"]==id.as_str())){return Err(invalid("Work input artifacts unavailable"));}
+        let def=before.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Missing Work definition"))?;
+        let mut summaries=BTreeMap::new();let mut budget=8*1024usize;
+        for id in def.after.iter().chain(d.inputs.keys()).collect::<BTreeSet<_>>(){
+            if !matches!(before.run.state(id),Some(gp::State::Succeeded(_))){continue;}
+            if let Some(summary)=before.run.versions(id).last().and_then(|v|v.summary.as_ref()){
+                budget=budget.checked_sub(summary.len()).ok_or_else(||invalid("Work dependency summary budget exceeded"))?;
+                summaries.insert(id.clone(),summary.clone());
+            }
+        }
+        Ok(json!({"instruction":d.instruction,"candidates":candidates,"input_summaries":summaries,"label":row["label"]}))
+    }
+    pub(super) fn pipeline_work_begin(&self,scope:&Scope,revision:usize,step:String,worker:AgentWorker,request_id:String)->io::Result<()>{
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut p=Self::pipeline_record(&live,scope,revision)?.clone();
+        if p.events.len()>=MAX_PIPELINE_EVENTS-2{return Err(invalid("Not enough journal capacity for Work"));}
+        p.append(PipelineEvent::WorkBegin{step,worker,request_id})?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
+    }
+    pub(super) fn pipeline_work_active(&self)->io::Result<Vec<(Scope,String,u32,String,AgentWorker)>>{
+        let live=self.lock()?;let mut result=Vec::new();
+        for p in live.saved.pipelines.values(){
+            let r=p.replay()?;
+            for (step,(request,attempt,worker)) in r.work{
+                if r.run.state(&step)==Some(&gp::State::Running{attempt}){result.push((p.scope.clone(),step,attempt,request,worker));}
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn pipeline_work_settle(&self,scope:&Scope,step:&str,attempt:u32,request:&str,receipt:Option<&Value>)->io::Result<()>{
+        let mut live=self.lock()?;
+        let Some(old)=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope) else{return Ok(());};
+        let r=old.replay()?;
+        if r.run.state(step)!=Some(&gp::State::Running{attempt})||!r.work.get(step).is_some_and(|(id,a,_)|id==request&&*a==attempt){return Ok(());}
+        let mut p=old.clone();
+        let event=match receipt.and_then(|v|v["status"].as_str()){
+            Some("queued"|"running"|"stopping"|"attention"|"unknown")=>return Ok(()),
+            Some("completed")=>{
+                let text=receipt.and_then(|v|v["text"].as_str()).unwrap_or("");
+                let sanitized=text.chars().filter(|c|!c.is_control()||*c=='\n'||*c=='\t').collect::<String>();
+                let summary=sanitized[..sanitized.floor_char_boundary(sanitized.len().min(4096))].trim().to_owned();
+                if summary.is_empty(){PipelineEvent::WorkFailed{step:step.into(),attempt}}else{PipelineEvent::WorkFinish{step:step.into(),attempt,summary}}
+            }
+            _=>PipelineEvent::WorkFailed{step:step.into(),attempt},
+        };
+        if matches!(&event,PipelineEvent::WorkFailed{..}){p.auto=false;p.auto_error=Some("Work stopped or its receipt is missing. Inspect project effects before repeating.".into());}
+        p.append(event)?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
+    }
+    pub(super) fn pipeline_work_cancel_target(&self,scope:&Scope,revision:usize,step:&str)->io::Result<String>{
+        let live=self.lock()?;let p=Self::pipeline_record(&live,scope,revision)?;let r=p.replay()?;
+        let (request,attempt,_)=r.work.get(step).ok_or_else(||invalid("Unknown Work step"))?;
+        if r.run.state(step)!=Some(&gp::State::Running{attempt:*attempt}){return Err(invalid("Work is not running"));}
+        Ok(request.clone())
+    }
     pub(super) fn pipeline_agent_next(&self)->io::Result<Option<(Scope,usize,String,bool)>>{
         let live=self.lock()?;
         if live.closing{return Ok(None);}
@@ -1057,7 +1158,7 @@ impl Store{
             for ready in r.run.ready(){
                 let gp::Ready::Agent(step)=ready else{continue};
                 let Some(s)=r.run.plan().steps.iter().find(|s|s.id==step) else{continue};
-                if let gp::Action::Agent{target:gp::AgentTarget::Worker,from,..}=&s.action{
+                if let gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,from,..}=&s.action{
                     return Ok(Some((p.scope.clone(),p.events.len(),step,!from.is_empty())));
                 }
             }
@@ -1073,6 +1174,7 @@ impl Store{
         let before=p.replay()?;
         let def=before.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown agent step"))?;
         let dispatch=p.replay()?.run.begin_agent(&step).map_err(invalid)?;
+        if dispatch.access!=gp::AgentAccess::Inspect{return Err(invalid("Work requires explicit owner dispatch"));}
         // Exact candidate membership, not arbitrary IDs or paths.
         let view=p.view(&live.saved.receipts)?;
         let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing agent step"))?;
@@ -1105,7 +1207,7 @@ impl Store{
             p.auto&&p.replay().is_ok_and(|r|{
                 let target=if worker{gp::AgentTarget::Worker}else{gp::AgentTarget::Orchestrator};
                 !r.run.paused()&&r.run.state(step)==Some(&gp::State::Running{attempt})&&r.run.plan().steps.iter().any(|s|
-                    s.id==step&&matches!(&s.action,gp::Action::Agent{target:t,..} if *t==target))
+                    s.id==step&&matches!(&s.action,gp::Action::Agent{target:t,access:gp::AgentAccess::Inspect,..} if *t==target))
             })))
     }
     pub(super) fn pipeline_agent_finish(&self,scope:&Scope,revision:usize,step:String,attempt:u32,result:AgentResult,worker:bool)->io::Result<Value>{
@@ -1114,7 +1216,7 @@ impl Store{
         let mut p=Self::pipeline_record(&live,scope,revision)?.clone();
         let r=p.replay()?;
         let target=if worker{gp::AgentTarget::Worker}else{gp::AgentTarget::Orchestrator};
-        if !p.auto||r.run.paused()||r.run.state(&step)!=Some(&gp::State::Running{attempt})||!r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Agent{target:t,..} if *t==target)){
+        if !p.auto||r.run.paused()||r.run.state(&step)!=Some(&gp::State::Running{attempt})||!r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Agent{target:t,access:gp::AgentAccess::Inspect,..} if *t==target)){
             return Err(invalid("Agent attempt revoked or not controlled by this role"));
         }
         if matches!(&result,AgentResult::Reject{..}){p.auto=false;p.auto_error=None;}
@@ -1126,7 +1228,7 @@ impl Store{
         let mut live=self.lock()?;
         let Some(old)=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope) else{return Ok(());};
         let r=old.replay()?;
-        if r.run.state(step)!=Some(&gp::State::Running{attempt})||!r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Agent{target:gp::AgentTarget::Worker,..})){return Ok(());}
+        if r.run.state(step)!=Some(&gp::State::Running{attempt})||!r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,..})){return Ok(());}
         let mut p=old.clone();p.auto=false;p.auto_error=Some("Read-only agent failed; inspect the step and retry explicitly".into());
         p.append(PipelineEvent::AgentFailed{step:step.into(),attempt})?;
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
@@ -1220,10 +1322,14 @@ impl Store{
             },
             PipelineDecision::AgentCancel{step}=>{
                 let r=record.replay()?;
-                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Agent{..})){return Err(invalid("Not an agent step"));}
+                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Agent{access:gp::AgentAccess::Inspect,..})){return Err(invalid("Use Work queue cancellation"));}
                 let Some(gp::State::Running{attempt})=r.run.state(&step) else{return Err(invalid("Agent is not running"));};
                 record.auto=false;record.auto_error=None;
                 PipelineEvent::AgentFailed{step,attempt:*attempt}
+            },
+            PipelineDecision::WorkReplay{step}=>{
+                if !record.replay()?.run.paused(){return Err(invalid("Pause before authorizing a repeat of project Work"));}
+                PipelineEvent::WorkReplay{step}
             },
             PipelineDecision::Pause=>PipelineEvent::Pause,
             PipelineDecision::Resume=>PipelineEvent::Resume,
@@ -1477,7 +1583,7 @@ mod pipeline_tests{
         let r=p.replay().unwrap();
         assert_eq!(r.run.state("inspect"),Some(&gp::State::Succeeded(vec![gp::Artifact("a".repeat(64))])));
         assert!(r.run.ready().contains(&gp::Ready::Select("choose".into())));
-        if let gp::Action::Agent{access,..}=&mut p.plan.steps[1].action{*access=gp::AgentAccess::Work;}
+        if let gp::Action::Agent{access,target,..}=&mut p.plan.steps[1].action{*access=gp::AgentAccess::Work;*target=gp::AgentTarget::Orchestrator;}
         assert!(p.validate().is_err());
     }
     #[test]

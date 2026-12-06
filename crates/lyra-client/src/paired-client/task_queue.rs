@@ -1004,15 +1004,31 @@ impl Queue {
     }
     pub(super) fn send_chat_with_images(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>)->io::Result<Value>{
         let attachments=crate::pi_runner::media_store::attachment_manifest(images)?;
-        self.send_chat_with_manifest(input,authorized,context,role,attachments,images,media_base)
+        self.send_chat_with_manifest(input,authorized,context,role,attachments,images,media_base,false)
     }
     /// Called only by the orchestrator admission path after resolving exact
     /// same-project source message references. No new bytes are uploaded.
     pub(super) fn send_chat_with_image_refs(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>)->io::Result<Value>{
         crate::pi_runner::media_store::validate_delegated_images(&attachments)?;
-        self.send_chat_with_manifest(input,authorized,context,role,attachments,&[],None)
+        self.send_chat_with_manifest(input,authorized,context,role,attachments,&[],None,false)
     }
-    fn send_chat_with_manifest(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>)->io::Result<Value>{
+    pub(super) fn send_pipeline_work(&self,input:ChatSend,authorized:Result<(),String>,context:super::http::ConversationContext,attachments:Vec<crate::pi_runner::media_store::ImageAsset>)->io::Result<Value>{
+        crate::pi_runner::media_store::validate_delegated_images(&attachments)?;
+        self.send_chat_with_manifest(input,authorized,Some(context),"implement",attachments,&[],None,true)
+    }
+    pub(super) fn pipeline_work_receipt(&self,project:&str,chat:&str,request:&str,node:&str,model:&str)->io::Result<Option<Value>>{
+        if !request.starts_with("pipeline-work-"){return Err(invalid("Invalid pipeline Work message identity"));}
+        let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
+        let Some(c)=d.chats.iter().find(|c|c.project==project&&c.id==chat) else{return Ok(None);};
+        let Some(turn)=c.turns.iter().find(|t|t.request_id==request) else{return Ok(None);};
+        let batch=turn_batch(&d,c,turn)?;
+        let assignment=&batch.input.tasks[turn.task_index];
+        let task=&batch.tasks[turn.task_index];
+        if assignment.node_id!=node||assignment.model!=model||assignment.role.as_deref()!=Some("implement"){return Err(invalid("Pipeline Work queue receipt mismatch"));}
+        Ok(Some(json!({"status":task.phase,"text":handoff(batch,turn.task_index)})))
+    }
+    fn send_chat_with_manifest(&self,input:ChatSend,authorized:Result<(),String>,context:Option<super::http::ConversationContext>,role:&str,attachments:Vec<crate::pi_runner::media_store::ImageAsset>,images:&[crate::pi_runner::media_store::UserImage],media_base:Option<&Path>,pipeline_work:bool)->io::Result<Value>{
+        if input.request_id.starts_with("pipeline-work-")!=pipeline_work{return Err(invalid("Reserved pipeline Work request identity"));}
         use crate::pi_runner::media_store;
         if attachments.len()>media_store::MAX_ATTACHMENTS{return Err(invalid("Too many Work image references"))}
         let thinking=input.thinking.clone();

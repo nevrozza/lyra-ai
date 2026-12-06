@@ -368,6 +368,30 @@ creation is via plan JSON or MCP, not a general image upload picker.
 Unregistered graphs and standalone manual generation with references
 are not supported in this slice. No 3D or animation transport yet.
 
+## Owner-confirmed Work stages
+
+Agent target Worker, access Work supports Completion and PassThrough.
+Each dispatch is an explicit local-owner action with exact node/model
+selection; ordinary auto advance and MCP cannot launch Work. Existing
+project grants, Pi runtime, workspace locks, queue, approval policies and
+attachment validation are reused. The Work message appears in the same
+project chat and has a reserved request identity. Input PNGs are attached
+as existing visual references, not copied into the project as files.
+
+The journal records the attempt before enqueue under the shared
+conversation admission lock. A separate durable queue commit may fail:
+reconciliation checks the exact reserved message receipt and never
+re-enqueues a missing attempt. Successful Work uses only the completed
+queue handoff (bounded summary); unknown/attention waits for normal
+queue recovery. Failed/missing/cancelled Work blocks progression.
+Pause/disarm do not falsely mark active Work stopped; cancellation
+goes through the normal queue and completion is reconciled even while
+paused or after restart. Previously dispatched Work uses kernel
+ReplayRequired after invalidation, requiring explicit owner authorization
+and another explicit dispatch. Project edits are not rolled back.
+No new-artifact output, copying original generated assets into project
+paths, automatic Work dispatch or external orchestrator Work target yet.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An
