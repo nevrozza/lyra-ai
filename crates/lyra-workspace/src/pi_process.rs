@@ -234,7 +234,8 @@ async fn collect_diagnostics(mut stderr: tokio::process::ChildStderr) -> String 
  fn pi_diagnostic_category(tail: &str) -> &'static str {
      if tail.trim().is_empty() { return "empty"; }
      let lower = tail.to_ascii_lowercase();
-     if lower.contains("choice received after terminal marker") { "provider stream after terminal marker" }
+     if lower.contains("kstdiowantsmoredatacallback") { "Node worker stdio failure" }
+     else if lower.contains("choice received after terminal marker") { "provider stream after terminal marker" }
      else if lower.contains("heap out of memory") || lower.contains("allocation failed") { "memory allocation failure" }
      else if lower.contains("image") && (lower.contains("unsupported") || lower.contains("invalid") || lower.contains("not support")) { "image rejected" }
      else if lower.contains("context length") || lower.contains("context window") || lower.contains("context overflow") { "context limit" }
@@ -249,6 +250,7 @@ async fn collect_diagnostics(mut stderr: tokio::process::ChildStderr) -> String 
      #[test]
      fn protected_diagnostics_never_include_request_content() {
          assert_eq!(pi_diagnostic_category(""), "empty");
+         assert_eq!(pi_diagnostic_category("TypeError: Cannot read properties of null (reading 'Symbol(kStdioWantsMoreDataCallback)')"), "Node worker stdio failure");
          assert_eq!(pi_diagnostic_category("secret=abcd Choice received after terminal marker"), "provider stream after terminal marker");
          assert_eq!(pi_diagnostic_category("Invalid image data: secret"), "image rejected");
          assert_eq!(pi_diagnostic_category("secret request contents"), "nonempty (private)");

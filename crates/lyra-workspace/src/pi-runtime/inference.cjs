@@ -44,6 +44,18 @@ if (process.platform === "win32") {
     fs.realpath.native = realpath.native;
     require("node:module").syncBuiltinESMExports();
 }
+// Node workers inherit --require from the protected Pi CLI. They have
+// their own internal stdio forwarding; replacing process.stdin there can
+// crash the entire Node process (not just the worker). Only the main Pi
+// thread owns the host RPC channel. Keep the OS sandbox and refuse broker
+// access from workers; image processing needs neither network nor RPC.
+if (!require("node:worker_threads").isMainThread) {
+    globalThis.fetch = async () => {
+        throw new Error("Protected Pi worker has no inference broker");
+    };
+    return;
+}
+
 // Capture the original private RPC pipe before Pi loads. Pi RPC mode
 // takes over process.stdout.write and redirects ordinary extension output
 // to stderr. Broker frames are protocol records, not extension diagnostics;
