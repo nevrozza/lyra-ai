@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {partialString,savedPreview,livePreview,actionLabel,toolExecutionDuration} from '../src/state/tool-preview.ts';
+import {partialString,savedPreview,livePreview,actionLabel,actionIdentity,actionSummary,toolExecutionDuration} from '../src/state/tool-preview.ts';
 import {contextLabel,taskDetailLines} from '../src/state/task-details.ts';
 test('decodes partial file contents without interpreting JSON as commands',()=>{
  assert.equal(partialString('{"content":"line\\nnext','content'),'line\nnext');
@@ -40,4 +40,12 @@ test('tool execution time is compact and missing measurements are not invented',
  assert.equal(toolExecutionDuration(124),'124 мс');
  assert.equal(toolExecutionDuration(2400),'2,4 с');
  for(const value of [undefined,null,NaN,Infinity,-1])assert.equal(toolExecutionDuration(value),undefined);
+});
+
+test('MCP action identity stays visible in compact labels without arguments',()=>{
+ const tool={name:'call_mcp_tool',target:'godot · get_scene_tree'};
+ assert.equal(actionIdentity(tool),'MCP · godot · get_scene_tree');
+ assert.equal(actionIdentity({name:'call_mcp_tool'}),'Вызов MCP');
+ assert.equal(actionSummary([tool,tool]),'MCP · godot · get_scene_tree');
+ assert.equal(actionSummary([{name:'read'},tool,{name:'call_mcp_tool',target:'godot · get_node'}]),'MCP · godot · get_scene_tree · MCP · godot · get_node · ещё 1');
 });
