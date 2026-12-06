@@ -146,7 +146,7 @@ export function LauncherSettings(){
 }
 
 type ReferenceLimits={max_count:number;max_file_mib:number;max_total_mib:number};
-type ComfySettings={python:string|null;directory:string|null;allow_paired_generation:boolean;reference_limits:ReferenceLimits};
+type ComfySettings={python:string|null;directory:string|null;allow_paired_generation:boolean;reference_limits:ReferenceLimits;output_limits:Omit<ReferenceLimits,'max_count'>};
 type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string};
 export function ComfyUiSettings(){
   const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
@@ -155,7 +155,7 @@ export function ComfyUiSettings(){
   if(!ownerPage())return null;
   const view=query.data;
   const current=view&&{...view.settings,...draft};
-  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory||current.allow_paired_generation!==view.settings.allow_paired_generation||JSON.stringify(current.reference_limits)!==JSON.stringify(view.settings.reference_limits)));
+  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory||current.allow_paired_generation!==view.settings.allow_paired_generation||JSON.stringify(current.reference_limits)!==JSON.stringify(view.settings.reference_limits)||JSON.stringify(current.output_limits)!==JSON.stringify(view.settings.output_limits)));
   const active=!!view&&view.status!=='stopped';
   const disabled=!ownerReady()||query.isError||action.pending;
   const status=view?({stopped:'Остановлен',starting:'Запускается…',running:'API доступен',unavailable:'API недоступен',recovery_required:'Требуется остановка'}[view.status]):'—';
@@ -178,7 +178,13 @@ export function ComfyUiSettings(){
             {current.reference_limits&&<details className="strata-disclosure"><summary><span>Лимиты входных файлов</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
               <div className="react-editor-body">
                 {([['max_count','Файлов на запуск'],['max_file_mib','Один файл, МиБ'],['max_total_mib','Всего на запуск, МиБ']] as const).map(([field,label])=><label key={field}>{label}<input type="number" min={1} step={1} value={current.reference_limits[field]} disabled={disabled||active} onChange={e=>{const value=e.target.valueAsNumber;if(Number.isSafeInteger(value))setDraft(old=>({...old,reference_limits:{...current.reference_limits,[field]:value}}));}}/></label>)}
-                <p className="secondary">Compute сообщает действующие лимиты Client. Входные файлы временно сохраняются на диск; верхние пределы текущего протокола проверяются сервером.</p>
+                <p className="secondary">Compute сообщает действующие лимиты Client. Входные файлы временно сохраняются на диск. PNG для предпросмотра и старые inline-запросы имеют отдельные ограничения.</p>
+              </div>
+            </details>}
+            {current.output_limits&&<details className="strata-disclosure"><summary><span>Лимиты выходных файлов</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+              <div className="react-editor-body">
+                {([['max_file_mib','Один файл, МиБ'],['max_total_mib','Всего на запуск, МиБ']] as const).map(([field,label])=><label key={field}>{label}<input type="number" min={1} step={1} value={current.output_limits[field]} disabled={disabled||active} onChange={e=>{const value=e.target.valueAsNumber;if(Number.isSafeInteger(value))setDraft(old=>({...old,output_limits:{...current.output_limits,[field]:value}}));}}/></label>)}
+                <p className="secondary">Для крупных результатов обнови обе стороны Lyra. Лимиты хранилища Client действуют независимо.</p>
               </div>
             </details>}
             <p className="secondary">Используется установленный ComfyUI с его зависимостями. Lyra запускает его только локально, без открытия браузера. Установленные custom nodes выполняются с правами владельца.</p>
