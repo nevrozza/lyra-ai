@@ -30,13 +30,14 @@ fn detect(bin: &Path) -> Option<(PathBuf, bool)> {
     if java || rust || gradle { return Some((parent.to_owned(), java)); }
     let node = has("node.exe") && has("npm.cmd");
     let python = has("python.exe") && bin.join("Lib").is_dir();
+    if node || python { return Some((bin.to_owned(), false)); }
     let godot = has("godot.exe") || has("godot_console.exe") ||
         std::fs::read_dir(bin).ok().into_iter().flatten().take(128).filter_map(Result::ok)
             .any(|e| {
                 let name = e.file_name().to_string_lossy().to_ascii_lowercase();
                 e.file_type().is_ok_and(|t|t.is_file()) && name.starts_with("godot_v") && name.ends_with(".exe")
             });
-    if node || python || godot { Some((bin.to_owned(), false)) } else { None }
+    if godot { Some((bin.to_owned(), false)) } else { None }
 }
 
 fn add(out: &mut Vec<Toolchain>, hint: &Path, bases: &[PathBuf], explicit: &[PathBuf], protected: &[PathBuf]) {
