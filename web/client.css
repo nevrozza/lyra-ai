@@ -289,6 +289,13 @@
 .client-model-context-controls{display:flex;align-items:end;gap:7px;flex-wrap:wrap;}
 .client-model-context-controls label{display:grid;gap:4px;flex:0 1 160px;min-width:0;}
 .client-model-context-controls button{min-height:30px;padding:5px 10px;}
+.client-concurrency-setting{display:grid;gap:6px;min-width:0;}
+.client-concurrency-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;}
+.client-node-body .client-concurrency-row>label{display:flex;flex:1 1 200px;align-items:center;justify-content:space-between;gap:10px;min-width:0;}
+.client-node-body .client-concurrency-row select{flex:0 0 64px;width:64px;min-width:0;}
+.client-concurrency-row>button.unload{min-height:30px;padding:5px 10px;}
+.client-concurrency-status{white-space:nowrap;font-size:.76rem;}
+.client-concurrency-setting>.settings-feedback{margin:0;}
 
 /* The sidebar is a companion link, not a separate settings card. */
 .client-mcp-actions{column-gap:12px;row-gap:8px;}
