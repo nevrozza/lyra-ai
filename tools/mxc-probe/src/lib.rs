@@ -183,13 +183,47 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
     // Avoid inheriting tokens, user config, package-manager credentials or
     // mutable host caches. These command-local directories are disposable.
     for (name, relative) in [
-        ("CARGO_HOME","cargo"),("GRADLE_USER_HOME","gradle"),("NPM_CONFIG_CACHE","npm"),
+        ("CARGO_HOME","cargo"),("RUSTUP_HOME","rustup"),("GRADLE_USER_HOME","gradle"),("NPM_CONFIG_CACHE","npm"),
         ("PIP_CACHE_DIR","pip"),("APPDATA","appdata"),("LOCALAPPDATA","localappdata")
     ]{
         let dir=Path::new(&scratch).join(relative);
         std::fs::create_dir_all(&dir)?;
         environment.push((name.into(),path_string(&dir)?));
     }
+    environment.push(("PYTHONNOUSERSITE".into(),"1".into()));
     environment.push(("HOME".into(),scratch));
     Ok(request)
+}
+
+
+#[cfg(test)]
+mod toolchain_tests {
+    use super::*;
+    #[test]
+    fn tools_are_read_only_and_profile_is_redirected() {
+        let t=tempfile::tempdir().unwrap();
+        let project=t.path().join("project");
+        let scratch=t.path().join("scratch");
+        let sdk=t.path().join("jdk");
+        let bin=sdk.join("bin");
+        for p in [&project,&scratch,&bin]{std::fs::create_dir_all(p).unwrap();}
+        let mut spec=LaunchSpec {
+            roots:vec![project.clone()],scratch:scratch.clone(),script:"exit 0".into(),
+            writable:true,timeout_ms:2000,internet:false,
+            tools:vec![Toolchain{root:sdk.clone(),bin:bin.clone(),java:true}],
+        };
+        let request=launch_request(&spec).unwrap();
+        let fs=request.filesystem.unwrap();
+        let sdk_path=directory(&sdk).unwrap();
+        assert!(fs.readonly_paths.contains(&sdk_path));
+        assert!(!fs.readwrite_paths.contains(&sdk_path));
+        let env=request.environment.unwrap();
+        assert!(env.iter().any(|(k,v)|k=="JAVA_HOME"&&v==&sdk_path));
+        assert!(env.iter().any(|(k,v)|k=="PATH"&&v.split(';').any(|p|p==directory(&bin).unwrap())));
+        assert!(env.iter().any(|(k,v)|k=="USERPROFILE"&&v==&directory(&scratch).unwrap()));
+        assert_eq!(request.inherit_default_environment,Some(false));
+        // A toolchain grant must never overlap project or scratch.
+        spec.tools[0]=Toolchain{root:project.clone(),bin:project,java:false};
+        assert!(launch_request(&spec).is_err());
+    }
 }
