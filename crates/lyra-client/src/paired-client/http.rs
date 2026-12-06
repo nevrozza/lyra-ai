@@ -925,6 +925,7 @@ enum GenerationAction{
 #[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
 enum PipelineAction{
     List{project_id:String,chat_id:String},
+    GenerationVersion{project_id:String,chat_id:String,run_id:String,step:String,version:usize},
     Create{project_id:String,chat_id:String,run_id:String,plan:lyra_protocol::generation_pipeline::Plan,sources:std::collections::BTreeMap<String,String>},
     Advance{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     Decide{project_id:String,chat_id:String,run_id:String,revision:usize,decision:super::generation_jobs::PipelineDecision},
@@ -954,6 +955,11 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
         PipelineAction::List{project_id,chat_id}=>{
             conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?;
             state.generation_jobs.pipeline_list(&project_id,&chat_id).map_err(failed)
+        }
+        PipelineAction::GenerationVersion{project_id,chat_id,run_id,step,version}=>{
+            if actor!=Actor::Manual{return Err(failed("Historical version preview is owner-controlled"));}
+            conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?;
+            state.generation_jobs.pipeline_generation_version(&Scope{project_id,chat_id,job_id:run_id},&step,version).map_err(failed)
         }
         PipelineAction::Create{project_id,chat_id,run_id,plan,sources}=>{
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;

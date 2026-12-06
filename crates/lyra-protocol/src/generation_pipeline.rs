@@ -885,6 +885,38 @@ impl Run {
         Ok(())
     }
 
+    /// Restore an immutable historical generation result, including after a
+    /// failed retry or definition revision. This changes output, not the
+    /// current plan. The runner must verify the original artifact receipts.
+    /// No restoration of Work/Export effects or creative approvals.
+    pub fn restore_generation(&mut self,id:&str,version:usize)->Result<(),String>{
+        if !self.paused{return Err("Pause before restoring a result".into());}
+        let step=self.step(id)?;
+        if !matches!(&step.action,Action::Generate{..})||self.dispatched_work.contains(id){
+            return Err("Only generation results can be restored".into());
+        }
+        if !step.dependencies().iter().all(|dep|matches!(self.state(dep),Some(State::Succeeded(_)))){
+            return Err("Restore dependencies first".into());
+        }
+        let affected=self.affected(id);
+        if self.intervention.as_ref().is_some_and(|e|!affected.is_disjoint(&self.affected(&e.step)))
+            ||affected.iter().any(|s|matches!(self.state(s),Some(State::Running{..}))){
+            return Err("Wait for affected jobs or interventions before restoring".into());
+        }
+        let saved=self.versions(id).get(version).ok_or("Unknown generation result version")?.clone();
+        if !valid_artifacts(&saved.artifacts)||!matches!(saved.origin,ResultOrigin::Generated|ResultOrigin::Restored{..}){
+            return Err("Version is not a restorable generation result".into());
+        }
+        if self.state(id)==Some(&State::Succeeded(saved.artifacts.clone())){return Err("Result is already active".into());}
+        self.publish(id,saved.artifacts,ResultOrigin::Restored{version})?;
+        // A restored image was produced with the historical definition, not
+        // the currently edited prompt. Preserve that provenance.
+        if let Some(last)=self.versions.get_mut(id).and_then(|v|v.last_mut()){last.definition_revision=saved.definition_revision;}
+        self.decisions.remove(id);
+        for step in affected{if step!=id{self.invalidate(step);}}
+        Ok(())
+    }
+
     /// An explicit retry invalidates only this step and transitive dependents.
     /// No in-flight attempt or active edit may be discarded. Successful result
     /// versions remain in history; the runner persists them and never deletes files.
@@ -940,6 +972,48 @@ mod tests {
         crate::generation::Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
+
+    #[test]
+    fn generation_restore_keeps_definition_history_and_invalidates_only_descendants(){
+        let mut p=plan();p.steps.truncate(1);p.decision_modes.clear();
+        let source=p.steps[0].id.clone();
+        let mut independent=p.steps[0].clone();independent.id="other".into();
+        p.steps.push(independent);
+        p.steps.push(Step{id:"save".into(),label:"Save".into(),after:vec![],action:Action::Export{from:source.clone()}});
+        let cat=catalog();let mut run=Run::new(p).unwrap();
+        let d=run.begin(&source,"images",&cat).unwrap();
+        run.complete(&source,d.attempt,items(&["first"])).unwrap();
+        let d=run.begin("other","images",&cat).unwrap();
+        run.complete("other",d.attempt,items(&["independent"])).unwrap();
+        let (attempt,_)=run.begin_export("save").unwrap();
+        run.complete_export("save",attempt,"saved.png".into()).unwrap();
+        assert!(run.restore_generation(&source,0).is_err());
+        run.pause();
+        let mut changed=run.plan().steps[0].action.clone();
+        if let Action::Generate{inputs,..}=&mut changed{inputs.insert("prompt".into(),Binding::Literal{value:json!("New prompt")});}
+        run.revise_action(&source,"1","2",changed).unwrap();
+        assert_eq!(run.state("save"),Some(&State::ReplayRequired));
+        run.resume().unwrap();
+        let d=run.begin(&source,"images",&cat).unwrap();
+        assert_eq!(d.inputs["prompt"],"New prompt");
+        run.fail(&source,d.attempt,"Failed".into()).unwrap();
+        run.pause();
+        assert!(run.restore_generation(&source,99).is_err());
+        run.restore_generation(&source,0).unwrap();
+        assert_eq!(run.state(&source),Some(&State::Succeeded(items(&["first"]))));
+        assert_eq!(run.state("other"),Some(&State::Succeeded(items(&["independent"]))));
+        assert_eq!(run.state("save"),Some(&State::ReplayRequired));
+        assert_eq!(run.plan().revision,"2");
+        assert_eq!(run.versions(&source)[1].definition_revision,"1");
+        assert_eq!(run.versions(&source)[1].origin,ResultOrigin::Restored{version:0});
+        assert!(run.restore_generation(&source,0).is_err());
+        assert!(run.restore_generation("save",0).is_err());
+        run.retry(&source).unwrap();run.resume().unwrap();
+        let d=run.begin(&source,"images",&cat).unwrap();
+        assert_eq!(d.inputs["prompt"],"New prompt");
+        run.pause();
+        assert!(run.restore_generation(&source,0).is_err());
+    }
 
     #[test]
     fn export_requires_single_current_artifact_and_explicit_replay(){
