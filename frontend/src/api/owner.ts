@@ -1,6 +1,6 @@
 import { ApiError } from './read';
 import { useConnection } from '../state/connections';
-const reads=new Set(['/local/status','/local/launcher','/local/network-dashboard','/local/comfyui','/local/generation-workflows']);
+const reads=new Set(['/local/status','/local/launcher','/local/network-dashboard','/local/comfyui','/local/generation-workflows','/local/generation-capabilities']);
 const writes=new Set(['/local/remote-access','/local/pair','/local/pair/cancel','/local/revoke','/local/engine-control','/local/network-dashboard','/local/launcher','/local/comfyui','/local/generation-workflows']);
 export function ownerPage(){return window.location.hostname==='127.0.0.1';}
 export function ownerReady(){return ownerPage()&&!import.meta.env.DEV&&useConnection.getState().online;}

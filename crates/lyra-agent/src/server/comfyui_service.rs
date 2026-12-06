@@ -173,6 +173,10 @@ impl Service {
     }
 
     pub(super) fn start(&self, allowed: impl Fn() -> bool) -> Result<(), String> {
+        self.start_mode(false,allowed)
+    }
+
+    pub(super) fn start_mode(&self, restricted: bool, allowed: impl Fn() -> bool) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if !allowed() { return Err("Compute завершает работу.".into()); }
@@ -181,6 +185,7 @@ impl Service {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         let address = socket.local_addr().map_err(|e| e.to_string())?;
         let mut command = settings.command(address.port())?;
+        if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
         let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
         let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
         command.stdout(stdout).stderr(stderr);
@@ -255,7 +260,11 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
         let result = tokio::task::spawn_blocking(move || {
             if store.task.borrow().closed() { return Err("Compute завершает работу.".into()); }
             match change {
-                Change::Save { settings } => store.comfyui_service.save(settings),
+                Change::Save { settings } => {
+                    store.comfyui_service.save(settings)?;
+                    store.generation_workflows.clear_inventory();
+                    Ok(())
+                },
                 Change::Start => store.comfyui_service.start(|| !store.task.borrow().closed()),
                 Change::Stop => store.comfyui_service.stop(),
             }

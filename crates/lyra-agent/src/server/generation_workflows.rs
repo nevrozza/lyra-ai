@@ -1,6 +1,6 @@
 //! Local owner-approved workflow definitions. Remote callers receive only
 //! the generic catalog, never the executable graph or arbitrary bindings.
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::PathBuf, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::PathBuf, sync::{Arc, Mutex}};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use lyra_protocol::generation::{Catalog, Control, Operation, Tab, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
@@ -190,10 +190,33 @@ impl Registry {
 
 pub(super) struct Store {
     path: PathBuf,
+    inventory: Mutex<Option<super::client_workflows::Inventory>>,
 }
 
 impl Store {
-    pub(super) fn new(path: PathBuf) -> Self { Self { path } }
+    pub(super) fn new(path: PathBuf) -> Self { Self { path, inventory: Mutex::default() } }
+
+    pub(super) fn observe_inventory(&self, raw: &Value) -> Result<(), String> {
+        *self.inventory.lock().map_err(|e|e.to_string())? = Some(super::client_workflows::Inventory::observe(raw));
+        Ok(())
+    }
+
+    pub(super) fn clear_inventory(&self) {
+        if let Ok(mut inventory)=self.inventory.lock(){*inventory=None;}
+    }
+
+    pub(super) fn capabilities(&self) -> Result<Value,String> {
+        let catalog=self.catalog()?;
+        let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
+        Ok(serde_json::json!({"catalog":catalog,"inventory_status":if inventory.is_some(){"last_observed"}else{"unknown"},
+            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1"}))
+    }
+
+    pub(super) fn validate_client(&self, graph:&Value)->Result<super::client_workflows::Checked,String>{
+        let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
+        let inventory=inventory.as_ref().ok_or("Refresh ComfyUI inventory in Compute first")?;
+        super::client_workflows::validate(graph,inventory)
+    }
 
     fn load(&self) -> Result<Registry, String> {
         let file = match fs::File::open(&self.path) {
@@ -255,6 +278,7 @@ impl Store {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    RefreshInventory,
     Register { workflow: Workflow, expected_revision: Option<String> },
     Remove { id: String, revision: String },
 }
@@ -264,10 +288,16 @@ fn internal(error: impl std::fmt::Display) -> HttpError { (StatusCode::INTERNAL_
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new().route("/local/generation-workflows", get(read).post(change))
+        .route("/local/generation-capabilities", get(capabilities))
 }
 
 async fn read(State(app): State<Arc<App>>) -> Result<Json<Catalog>, HttpError> {
     tokio::task::spawn_blocking(move || app.generation_workflows.catalog())
+        .await.map_err(internal)?.map(Json).map_err(internal)
+}
+
+async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>, HttpError> {
+    tokio::task::spawn_blocking(move || app.generation_workflows.capabilities())
         .await.map_err(internal)?.map(Json).map_err(internal)
 }
 
@@ -283,6 +313,12 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
         tokio::task::spawn_blocking(move || {
             if store.task.borrow().closed() { return Err("Compute is stopping".into()); }
             match change {
+                Change::RefreshInventory => {
+                    let client=store.comfyui_service.generation_client()
+                        .map_err(|_|"Start ComfyUI in System before refreshing inventory".to_owned())?;
+                    client.health()?;
+                    store.generation_workflows.observe_inventory(&client.object_info()?)
+                }
                 Change::Register { workflow, expected_revision } => {
                     // Start the configured ComfyUI in the local System panel
                     // to verify installed nodes/models without running a graph.
@@ -290,6 +326,7 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
                         .map_err(|_| "Start ComfyUI in System before registering a workflow".to_owned())?;
                     client.health()?;
                     let inventory = client.object_info()?;
+                    store.generation_workflows.observe_inventory(&inventory)?;
                     store.generation_workflows.register(workflow, expected_revision, &inventory)
                 }
                 Change::Remove { id, revision } => store.generation_workflows.remove(&id, &revision),

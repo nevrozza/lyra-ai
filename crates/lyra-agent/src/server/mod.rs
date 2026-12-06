@@ -2,6 +2,7 @@ mod inference_admission;
 mod comfyui_service;
 mod generation_runtime;
 mod generation_workflows;
+mod client_workflows;
 mod executable_picker;
 mod ai_settings;
 mod assets;
