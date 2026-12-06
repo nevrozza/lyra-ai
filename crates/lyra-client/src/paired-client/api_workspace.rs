@@ -146,10 +146,7 @@ impl Access{
             let mcp_diagnostics=workspace.mcp_diagnostics();
             let native_checks=workspace.native_available();
             let terminal_max_secs=workspace.terminal_max_secs();
-            let terminal_isolated_network=workspace.terminal_network_available();
-            let terminal_publication=workspace.terminal_publish_address().is_some();
             let terminal_internet=workspace.terminal_internet_available();
-            let terminal_lan=workspace.terminal_lan();
             let native_rule=if native_checks{
                 let access=if workspace.terminal_writable(){
                     "The terminal can create, modify, move and delete files inside all approved project folders. Use normal shell commands and installed tools, including existing eligible shared dependency caches and original build artifacts; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
@@ -171,7 +168,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group,image_scope};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,terminal_isolated_network,terminal_publication,terminal_internet,terminal_lan:terminal_lan.is_some(),multi_root},&mcp_diagnostics,
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,multi_root},&mcp_diagnostics,
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
@@ -249,11 +246,7 @@ fn valid_native_args(args:&Value)->bool{
 fn valid_terminal_args(name:&str,args:&Value,review:bool,max_secs:u64)->bool {
     let id=||args["id"].as_u64().is_some_and(|v|v>0);
     match name {
-        "terminal_exec"=>fields(args,&["command"],&["stdin","timeout_secs","isolated_network","publish_port","internet","lan"])&&
-            args.get("lan").is_none_or(|v|v.as_bool().is_some_and(|b|!b||!review&&args.get("publish_port").is_none()))&&
-            args.get("internet").is_none_or(|v|v.as_bool().is_some_and(|b|!b||!review&&args.get("publish_port").is_none()))&&
-            args.get("publish_port").is_none_or(|v|!review&&args["isolated_network"]==true&&v.as_u64().is_some_and(|n|(1024..=65535).contains(&n)))&&
-            args.get("isolated_network").is_none_or(|v|v.as_bool().is_some_and(|b|!review||!b))&&
+        "terminal_exec"=>fields(args,&["command"],&["stdin","timeout_secs"])&&
             args["command"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000&&!s.contains('\0'))&&
             args.get("stdin").is_none_or(|v|v.as_bool().is_some_and(|b|!review||!b))&&
             args.get("timeout_secs").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=max_secs.min(if review{super::workspace_policy::TERMINAL_DEFAULT_SECS}else{super::workspace_policy::TERMINAL_LONG_SECS})).contains(&n))),
@@ -312,10 +305,6 @@ impl ProjectTools<'_,'_>{
                 (self.native_closed&&name=="terminal_exec")||!valid_terminal_args(&name,&args,self.review,self.workspace.terminal_max_secs()){
                 return Ok(json!({"ok":false,"message":"Terminal operation is unavailable or invalid"}))
             }
-            if name=="terminal_exec"&&args["lan"]==true&&self.workspace.terminal_lan().is_none(){return Ok(json!({"ok":false,"message":"LAN endpoint not authorized"}))}
-            if name=="terminal_exec"&&args["internet"]==true&&!self.workspace.terminal_internet_available(){return Ok(json!({"ok":false,"message":"Terminal internet is not authorized"}))}
-            if name=="terminal_exec"&&args.get("publish_port").is_some()&&self.workspace.terminal_publish_address().is_none(){return Ok(json!({"ok":false,"message":"Port publication is not authorized"}))}
-            if name=="terminal_exec"&&args["isolated_network"]==true&&!self.workspace.terminal_network_available(){return Ok(json!({"ok":false,"message":"Isolated networking is not authorized"}))}
             if name=="terminal_exec"&&self.workspace.terminal_writable(){self.prepared.clear();}
             // Correlation is internal, from the already admitted Pi round;
             // the model cannot choose an owner approval ID or a UI task ID.
@@ -551,22 +540,11 @@ mod tests{
     }
     #[test]fn terminal_args_are_scoped_and_bounded(){
         assert!(valid_terminal_args("terminal_exec",&json!({"command":"cargo check","stdin":false}),false,300));
-        assert!(valid_terminal_args("terminal_exec",&json!({"command":"./gradlew build","internet":true}),false,300));
-        assert!(valid_terminal_args("terminal_exec",&json!({"command":"test","lan":true}),false,300));
-        assert!(valid_terminal_args("terminal_exec",&json!({"command":"test","lan":true,"internet":true}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","lan":"192.168.1.2:8080"}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","lan":true}),true,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","lan":true,"isolated_network":true,"publish_port":8080}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","internet":true}),true,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","internet":"true"}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","internet":true,"isolated_network":true,"publish_port":8080}),false,300));
-        assert!(valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true}),false,300));
-        assert!(valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true,"publish_port":8080}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","publish_port":8080}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true,"publish_port":0}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true,"publish_port":8080,"host":"0.0.0.0"}),false,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":true}),true,300));
-        assert!(!valid_terminal_args("terminal_exec",&json!({"command":"test","isolated_network":"true"}),false,300));
+        for key in ["internet","lan","isolated_network","publish_port"]{
+            let mut args=json!({"command":"example"});
+            args[key]=json!(true);
+            assert!(!valid_terminal_args("terminal_exec",&args,false,300));
+        }
         assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","cwd":"/"}),false,300));
         assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","stdin":true}),true,300));
         assert!(!valid_terminal_args("terminal_exec",&json!({"command":"ls","timeout_secs":301}),false,300));
