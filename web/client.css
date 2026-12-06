@@ -503,3 +503,11 @@
 .client-vision-node>summary::-webkit-details-marker{display:none;}
 .client-vision-node>summary::before{content:'';flex:0 0 7px;width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform 150ms ease;margin-inline:3px 4px;box-sizing:border-box;}
 .client-vision-node[open]>summary::before{transform:rotate(45deg);}
+
+/* Keep approval cards in the same reading column as the worker's activity. */
+.client-chat-mcp-approvals{min-width:0;margin:8px 0 12px;}
+.client-chat-mcp-approval{min-width:0;border:1px solid var(--line-subtle);border-radius:10px;padding:12px;overflow-wrap:anywhere;}
+.client-chat-mcp-approval>details>summary{cursor:pointer;color:var(--muted);font-size:.82rem;}
+.client-chat-mcp-approval pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;}
+.client-chat-mcp-approval .react-composer-actions{justify-content:flex-end;flex-wrap:wrap;}
+.mcp-servers-body .settings-actions{flex-wrap:wrap;justify-content:flex-end;}
