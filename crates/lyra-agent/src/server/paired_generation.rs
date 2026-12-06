@@ -1,7 +1,7 @@
 //! One generation job per authenticated connection epoch. Physical
 //! admission stays in generation_runtime. No project paths or editor actions
 //! cross the Compute link. The Client owns durable chat/asset persistence.
-use std::{collections::{BTreeSet,BTreeMap},fs::File,io::Write,sync::Arc,time::{Duration,Instant}};
+use std::{collections::{BTreeSet,BTreeMap},fs::File,io::{Read,Seek,SeekFrom,Write},sync::Arc,time::{Duration,Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::{GenerationSubmission,GenerationReference,ReferenceManifest,valid_reference_upload,valid_reference_chunk,GENERATION_CHUNK_BYTES};
 use serde_json::{Value,json};
@@ -19,24 +19,23 @@ pub(super) struct Identity{
 
 struct Artifact{
     image:GeneratedImage,
-    sha256:String,
 }
 impl Artifact{
-    fn new(image:GeneratedImage)->Self{
-        let sha256=ring::digest::digest(&ring::digest::SHA256,&image.bytes).as_ref().iter()
-            .map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        Self{image,sha256}
-    }
+    fn new(image:GeneratedImage)->Self{Self{image}}
     fn manifest(&self,index:usize)->Value{
         json!({"artifact":index,"filename":self.image.filename,"media_type":self.image.media_type,
-            "byte_size":self.image.bytes.len(),"sha256":self.sha256})
+            "byte_size":self.image.byte_size,"sha256":self.image.sha256})
     }
     fn read(&self,index:u32,offset:u64)->Result<Value,String>{
         let start=usize::try_from(offset).map_err(|_|"Invalid artifact offset")?;
-        if start>=self.image.bytes.len()||start%GENERATION_CHUNK_BYTES!=0{return Err("Invalid artifact offset".into());}
-        let end=(start+GENERATION_CHUNK_BYTES).min(self.image.bytes.len());
+        if start>=self.image.byte_size||start%GENERATION_CHUNK_BYTES!=0{return Err("Invalid artifact offset".into());}
+        let end=(start+GENERATION_CHUNK_BYTES).min(self.image.byte_size);
+        let mut file=&self.image.file;
+        if file.metadata().map_err(|e|e.to_string())?.len()!=self.image.byte_size as u64{return Err("Staged output length changed".into());}
+        file.seek(SeekFrom::Start(offset)).map_err(|e|e.to_string())?;
+        let mut bytes=vec![0;end-start];file.read_exact(&mut bytes).map_err(|e|e.to_string())?;
         Ok(json!({"artifact":index,"offset":offset,"byte_size":end-start,
-            "data":STANDARD.encode(&self.image.bytes[start..end]),"eof":end==self.image.bytes.len()}))
+            "data":STANDARD.encode(bytes),"eof":end==self.image.byte_size}))
     }
 }
 enum Terminal{
@@ -62,7 +61,7 @@ struct Job{
     progress:watch::Receiver<Progress>,
     result:oneshot::Receiver<Terminal>,
     terminal:Option<Terminal>,
-    // Retained output memory stays bounded across authenticated clients.
+    // Retained temporary output files stay bounded across authenticated clients.
     _permit:Arc<OwnedSemaphorePermit>,
 }
 impl Job{
@@ -308,7 +307,9 @@ mod tests{
     #[test]
     fn artifact_chunks_are_bounded_and_reassemble_exact_bytes(){
         let bytes=vec![42;GENERATION_CHUNK_BYTES+7];
-        let artifact=Artifact::new(GeneratedImage{filename:"x.png".into(),media_type:"image/png".into(),bytes:bytes.clone()});
+        let mut file=tempfile::tempfile().unwrap();file.write_all(&bytes).unwrap();
+        let sha256=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let artifact=Artifact::new(GeneratedImage{filename:"x.png".into(),media_type:"image/png".into(),file,byte_size:bytes.len(),sha256});
         let first=artifact.read(0,0).unwrap();
         let last=artifact.read(0,GENERATION_CHUNK_BYTES as u64).unwrap();
         assert_eq!(first["eof"],false);assert_eq!(last["eof"],true);
@@ -319,6 +320,31 @@ mod tests{
         assert_eq!(artifact.manifest(0)["sha256"].as_str().unwrap().len(),64);
         assert!(artifact.read(0,1).is_err());
         assert!(artifact.read(0,(2*GENERATION_CHUNK_BYTES) as u64).is_err());
+        assert_eq!(artifact.read(0,0).unwrap(),first);
+        artifact.image.file.set_len(1).unwrap();
+        assert!(artifact.read(0,0).is_err());
+    }
+    #[tokio::test]
+    async fn staged_outputs_remain_available_until_scoped_release(){
+        let identity=Identity{project:"p".into(),chat:"c".into(),job:"j".into()};
+        let (cancel,_rx)=watch::channel(false);
+        let (_progress_tx,progress)=watch::channel(Progress::Waiting);
+        let (tx,result)=oneshot::channel();
+        let sem=Arc::new(tokio::sync::Semaphore::new(1));
+        let permit=Arc::new(sem.clone().try_acquire_owned().unwrap());
+        let mut jobs=Jobs::default();jobs.seen.insert(identity.job.clone());
+        jobs.job=Some(Job{identity:identity.clone(),cancel,progress,result,terminal:None,_permit:permit});
+        let mut file=tempfile::tempfile().unwrap();file.write_all(b"motion").unwrap();
+        let sha256=ring::digest::digest(&ring::digest::SHA256,b"motion").as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        tx.send(Terminal::Completed(vec![Artifact::new(GeneratedImage{filename:"x.motion".into(),media_type:"application/x-motion".into(),file,byte_size:6,sha256})])).ok().unwrap();
+        let mut other=identity.clone();other.project="other".into();
+        assert!(jobs.read(&other,0,0).is_err());
+        assert_eq!(jobs.status(&identity).unwrap()["state"],"succeeded");
+        let chunk=jobs.read(&identity,0,0).unwrap();
+        assert_eq!(STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap(),b"motion");
+        assert_eq!(sem.available_permits(),0);
+        assert!(jobs.release(&identity).is_ok());
+        assert!(jobs.read(&identity,0,0).is_err());assert_eq!(sem.available_permits(),1);
     }
     #[tokio::test]
     async fn job_identity_and_release_require_terminal_result(){

@@ -1,7 +1,7 @@
 //! Local ComfyUI transport. The caller must own resource admission and
 //! workflow approval before submitting a graph. No public RPC or arbitrary
 //! URL, path, custom-node installation, or global cancellation surface.
-use std::{io::Read, net::SocketAddr, time::Duration};
+use std::{fs::File,io::{Read,Seek,SeekFrom,Write},net::SocketAddr,time::Duration};
 use serde_json::{Value, json};
 
 const MAX_JSON: usize = 8 * 1024 * 1024;
@@ -75,7 +75,42 @@ impl ImageOutput {
 #[derive(Debug)]
 pub struct Image {
     pub media_type: String,
-    pub bytes: Vec<u8>,
+    pub file:File,
+    pub byte_size:usize,
+    pub sha256:String,
+}
+/// Copy an HTTP body to an anonymous private temporary file. No output
+/// filename from history is used as a local path. Bound both body length
+/// and total job budget before writing an excess block.
+fn stage_artifact(mut reader:impl Read,media_type:&str,max:usize,mut interrupted:impl FnMut()->bool)->Result<Image,String>{
+    if !lyra_protocol::generation::artifact_media_type(media_type){return Err("Invalid output media type".into());}
+    let mut file=tempfile::tempfile().map_err(|e|format!("Cannot create output staging file: {e}"))?;
+    let mut buffer=vec![0u8;lyra_protocol::client_link::GENERATION_CHUNK_BYTES];
+    let mut digest=ring::digest::Context::new(&ring::digest::SHA256);
+    let mut byte_size=0usize;
+    loop{
+        if interrupted(){return Err("Output retrieval interrupted".into());}
+        // Read at most one byte past the remaining budget to detect overflow.
+        let want=(max-byte_size).saturating_add(1).min(buffer.len());
+        let n=reader.read(&mut buffer[..want]).map_err(|e|format!("ComfyUI output read failed: {e}"))?;
+        if n==0{break;}
+        byte_size=byte_size.checked_add(n).filter(|n|*n<=max).ok_or("ComfyUI output exceeds staging limit")?;
+        file.write_all(&buffer[..n]).map_err(|e|format!("ComfyUI output staging write failed: {e}"))?;
+        digest.update(&buffer[..n]);
+    }
+    if interrupted(){return Err("Output retrieval interrupted".into());}
+    if byte_size==0{return Err("Empty ComfyUI output".into());}
+    file.flush().map_err(|e|e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    if media_type=="image/png"{
+        let mut header=[0u8;8];
+        if file.read_exact(&mut header).is_err()||&header!=b"\x89PNG\r\n\x1a\n"{return Err("Invalid declared PNG output".into());}
+    }else if media_type==lyra_protocol::generation::GLB_MEDIA_TYPE&&!lyra_protocol::generation::valid_glb_reader(&mut file,byte_size as u64){
+        return Err("Invalid declared GLB output".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    let sha256=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    Ok(Image{media_type:media_type.into(),file,byte_size,sha256})
 }
 
 fn read_bounded(response: ureq::Response, max: usize) -> Result<Vec<u8>, String> {
@@ -244,16 +279,19 @@ impl ComfyUi {
 
     /// The output handle comes from successful history, not arbitrary paths.
     /// Keep bytes staged; the Client's existing write policy owns project saves.
-    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str) -> Result<Image, String> {
+    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str,remaining:usize,interrupted:impl FnMut()->bool) -> Result<Image, String> {
+        let max=remaining.min(MAX_IMAGE);
+        if max==0{return Err("ComfyUI output budget exhausted".into());}
         let response = self.agent.get(&format!("{}/view", self.base))
             .query("filename", &output.filename)
             .query("subfolder", &output.subfolder)
             .query("type", "output")
             .call().map_err(http_error)?;
         if !(200..300).contains(&response.status()) { return Err("Unexpected ComfyUI HTTP response".into()); }
-        let bytes = read_bounded(response, MAX_IMAGE)?;
-        if !lyra_protocol::generation::valid_artifact_bytes(media_type,&bytes){return Err("Invalid declared artifact bytes".into());}
-        Ok(Image { media_type:media_type.into(), bytes })
+        if response.header("Content-Length").is_some_and(|s|s.parse::<u64>().is_ok_and(|n|n>max as u64)){
+            return Err("ComfyUI output exceeds staging limit".into());
+        }
+        stage_artifact(response.into_reader(),media_type,max,interrupted)
     }
 }
 
@@ -292,6 +330,29 @@ mod tests {
         (client, handle)
     }
 
+    #[test]
+    fn staged_artifact_is_bounded_and_hashes_exact_binary_bytes(){
+        let bytes=vec![42;lyra_protocol::client_link::GENERATION_CHUNK_BYTES+7];
+        let mut artifact=stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||false).unwrap();
+        assert_eq!(artifact.byte_size,bytes.len());
+        let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        assert_eq!(artifact.sha256,hash);
+        let mut actual=Vec::new();artifact.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
+        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len()-1,||false).is_err());
+        assert!(stage_artifact(&b""[..],"application/x-motion",10,||false).is_err());
+        assert!(stage_artifact(&b"bad png"[..],"image/png",32,||false).is_err());
+        assert!(stage_artifact(&b"bad glb"[..],lyra_protocol::generation::GLB_MEDIA_TYPE,32,||false).is_err());
+        assert!(stage_artifact(&b"opaque"[..],"invalid",32,||false).is_err());
+        let mut checks=0;
+        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||{checks+=1;checks>1}).is_err());
+    }
+    #[test]
+    fn http_output_download_respects_remaining_batch_budget(){
+        let (client,thread)=mock(vec![("GET /view?","123456789".into())]);
+        let output=ImageOutput::parse(&json!({"filename":"x.motion","subfolder":"","type":"output"})).unwrap();
+        assert!(client.download_artifact(&output,"application/x-motion",8,||false).is_err());
+        thread.join().unwrap();
+    }
     #[test]
     fn loopback_only_and_output_paths_are_bounded() {
         assert!(ComfyUi::new("192.168.1.1:8188".parse().unwrap()).is_err());

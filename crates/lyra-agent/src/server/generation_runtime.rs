@@ -29,7 +29,9 @@ pub(super) enum Progress {
 pub(super) struct GeneratedImage {
     pub filename: String,
     pub media_type: String,
-    pub bytes: Vec<u8>,
+    pub file:File,
+    pub byte_size:usize,
+    pub sha256:String,
 }
 
 #[derive(Debug)]
@@ -87,6 +89,9 @@ fn execute_outputs(
     mut progress: impl FnMut(Progress), deadline: Instant,
 ) -> Result<Outcome, String> {
     if cancelled() { return Ok(Outcome::Cancelled); }
+    // Fail before dispatch if the system temporary volume cannot hold the
+    // maximum staged result. This is a preflight, not a disk reservation.
+    check_reference_disk_space(&std::env::temp_dir(),MAX_OUTPUT_BYTES)?;
     let id = client.submit_approved(graph)?;
     let mut unknown_since = None;
     loop {
@@ -108,6 +113,9 @@ fn execute_outputs(
         std::thread::sleep(Duration::from_millis(250));
     }
     progress(Progress::Downloading);
+    // Outputs use anonymous files on the system temporary volume.
+    // Free space is a preflight check, not an atomic disk reservation.
+    check_reference_disk_space(&std::env::temp_dir(),MAX_OUTPUT_BYTES)?;
     let mut images = Vec::new();
     let mut bytes = 0usize;
     for output_spec in output_specs{
@@ -118,11 +126,13 @@ fn execute_outputs(
         if images.len()+outputs.len()>64{return Err("Too many generated artifacts".into());}
         for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
-        let image = client.download_artifact(&output,&output_spec.media_type)?;
+        let result=client.download_artifact(&output,&output_spec.media_type,MAX_OUTPUT_BYTES-bytes,||cancelled()||Instant::now()>=deadline);
+        if cancelled(){return Ok(Outcome::Cancelled);}
+        if Instant::now()>=deadline{return Err("Generation deadline exceeded while retrieving outputs".into());}
+        let image=result?;
         if image.media_type != output_spec.media_type { return Err("Registered workflow returned an unexpected media type".into()); }
-        bytes = bytes.checked_add(image.bytes.len()).ok_or("Image batch too large")?;
-        if bytes > MAX_OUTPUT_BYTES { return Err("Image batch exceeds staging limit".into()); }
-        images.push(GeneratedImage { filename: output.filename().into(), media_type: image.media_type, bytes: image.bytes });
+        bytes=bytes.checked_add(image.byte_size).filter(|n|*n<=MAX_OUTPUT_BYTES).ok_or("Output batch exceeds staging limit")?;
+        images.push(GeneratedImage{filename:output.filename().into(),media_type:image.media_type,file:image.file,byte_size:image.byte_size,sha256:image.sha256});
         }
     }
     Ok(Outcome::Completed(images))
@@ -457,7 +467,8 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].filename, "out.png");
         assert_eq!(images[0].media_type, "image/png");
-        assert_eq!(images[0].bytes, png);
+        let mut actual=Vec::new();(&images[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,png);
+        assert_eq!(images[0].byte_size,png.len());
         assert_eq!(phases, vec![Progress::Running, Progress::Downloading]);
         thread.join().unwrap();
     }
@@ -477,7 +488,10 @@ mod tests {
         let specs=vec![OutputSpec{media_type:"image/png".into(),node:Some("1".into()),history_key:"images".into(),registered:None,extension:"png".into()},
             OutputSpec{media_type:"application/x-motion".into(),node:Some("1".into()),history_key:"motions".into(),registered:None,extension:"motion".into()}];
         let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
-        assert_eq!(files.len(),2);assert_eq!(files[0].bytes,png);assert_eq!(files[1].bytes,motion);assert_eq!(files[1].media_type,"application/x-motion");
+        assert_eq!(files.len(),2);
+        let mut actual=Vec::new();(&files[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,png);
+        actual.clear();(&files[1].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,motion);
+        assert_eq!(files[1].media_type,"application/x-motion");
         thread.join().unwrap();
     }
     #[test]
