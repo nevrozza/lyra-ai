@@ -117,7 +117,7 @@ impl<'a> Workspace<'a> {
         match super::agent_settings::current(){Ok(settings)=>settings.mcp_runtime.diagnostics(settings.mcp_store(),self.mcp_run.as_ref()),Err(_)=>"Настройки MCP недоступны".into()}
     }
     pub(super) fn native_available(&self)->bool{self.native_backend.is_some()}
-    pub(super) fn terminal_internet_available(&self)->bool{self.permissions.terminal_internet_available(self.mode!=Some(false))}
+    pub(super) fn terminal_network_available(&self)->bool{self.permissions.terminal_network_available(self.mode!=Some(false))}
     pub(super) fn terminal_max_secs(&self)->u64{self.permissions.terminal_max_secs(self.mode!=Some(false))}
     pub(super) fn terminal_writable(&self)->bool{self.native_available()&&self.mode==Some(false)&&self.permissions.terminal_writable(false)}
     /// Irreversibly close the local workspace capability for this run.
@@ -161,7 +161,7 @@ impl<'a> Workspace<'a> {
             if ["isolated_network","publish_port","internet","lan"].iter().any(|key|request.get(*key).is_some()){
                 return Err(invalid("Network permission is selected by the project owner; obsolete per-command network fields are not supported"));
             }
-            let internet=self.terminal_internet_available();
+            let internet=self.terminal_network_available();
             let workspace_writable=self.terminal_writable();
             let pending = super::node_approval::begin_terminal(self.root,&self.extra_paths(), command, backend, self.mode == Some(true), stdin, timeout_secs, workspace_writable,false,None,internet,None,self.permissions.terminal,&self.terminal_scope, || self.check())?;
             self.check()?;
@@ -253,7 +253,7 @@ impl<'a> Workspace<'a> {
                 "sandbox_output_dirs": [],
                 "terminal_workspace_writable":self.terminal_writable(),
                 "terminal_max_secs":self.terminal_max_secs(),
-                "terminal_network_available":self.terminal_internet_available(),
+                "terminal_network_available":self.terminal_network_available(),
                 "command_approval": self.permissions.terminal,
                 "concurrency": 1,
                 "terminal": self.native_backend.is_some(),
