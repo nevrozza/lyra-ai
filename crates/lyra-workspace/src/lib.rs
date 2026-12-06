@@ -14,10 +14,6 @@ pub mod sandbox;
 mod terminal_environment;
 #[cfg(windows)]
 mod mxc;
-#[cfg(target_os="macos")]
-mod macos_proxy;
-#[cfg(any(target_os="linux",target_os="macos"))]
-mod terminal_port;
 pub mod storage;
 pub mod write_scope;
 

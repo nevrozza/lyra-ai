@@ -59,13 +59,6 @@ pub(crate) fn available() -> bool {
     *AVAILABLE.get_or_init(|| probe(&path, "--probe").unwrap_or(false))
 }
 
-pub(crate) fn internet_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if !available() { return false; }
-    let Ok(path) = runner() else { return false };
-    *AVAILABLE.get_or_init(|| probe(&path, "--probe-internet").unwrap_or(false))
-}
-
 pub(crate) fn host_network_available()->bool{
     static AVAILABLE:OnceLock<bool>=OnceLock::new();
     if !available(){return false}
@@ -80,7 +73,6 @@ struct LaunchSpec<'a> {
     script: &'a str,
     writable: bool,
     timeout_ms: u32,
-    internet: bool,
     host_network: bool,
     environment: &'a [(String,String)],
     read_roots: &'a [PathBuf],
@@ -97,9 +89,8 @@ pub(crate) fn command() -> io::Result<tokio::process::Command> {
 
 pub(crate) fn configure(command: &mut tokio::process::Command, data: &Path, workspace: &Path,
                         extra: &[(String, PathBuf, String)], scratch: &Path, script: &str,
-                        writable: bool, internet: bool, host_network:bool, environment: &crate::terminal_environment::Environment) -> io::Result<()> {
-    if internet && !internet_available() { return Err(denied("MXC filtered internet unavailable")); }
-    if host_network && (internet || !host_network_available()) { return Err(denied("MXC full network unavailable or incompatible")); }
+                        writable: bool, host_network:bool, environment: &crate::terminal_environment::Environment) -> io::Result<()> {
+    if host_network && !host_network_available() { return Err(denied("MXC full network unavailable")); }
     // Rebuild only the small typed request after prepare's env_clear.
     let path = runner()?;
     let system = system_root()?;
@@ -112,7 +103,7 @@ pub(crate) fn configure(command: &mut tokio::process::Command, data: &Path, work
         }
     }
     let private_roots = vec![data.canonicalize()?,install.to_path_buf()];
-    let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000, internet,host_network,
+    let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000, host_network,
         environment:&environment.vars,read_roots:&environment.read,write_roots:&environment.write,private_roots })
         .map_err(io::Error::other)?;
     if encoded.encode_utf16().count() > 30_000 { return Err(denied("MXC request exceeds Windows environment limit")); }

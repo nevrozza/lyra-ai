@@ -28,8 +28,6 @@ pub struct LaunchSpec {
     pub writable: bool,
     pub timeout_ms: u32,
     #[serde(default)]
-    pub internet: bool,
-    #[serde(default)]
     pub host_network: bool,
     #[serde(default)]
     pub environment: Vec<(String,String)>,
@@ -88,7 +86,7 @@ pub fn require_native(request: &ContainerRequest) -> Result<()> {
 }
 
 pub fn build_request(system: &Path, roots: &[PathBuf], scratch: &Path, command: String,
-                     writable: bool, timeout_ms: u32, internet: bool) -> Result<ContainerRequest> {
+                     writable: bool, timeout_ms: u32, host_network: bool) -> Result<ContainerRequest> {
     if roots.is_empty() || roots.len() > 8 || timeout_ms == 0 || timeout_ms > 3_600_000 {
         return Err("Invalid root count or timeout".into());
     }
@@ -129,34 +127,23 @@ pub fn build_request(system: &Path, roots: &[PathBuf], scratch: &Path, command: 
             readonly_paths: read, readwrite_paths: write, clear_policy_on_exit: Some(true),
             ..Default::default()
         }),
-        network: Some(network::build(internet)?),
+        network: Some(network::build(host_network)),
         ui: Some(UiPolicy { disable: false, ..Default::default() }),
         timeout_ms: Some(timeout_ms),
         ..ContainerRequest::new(command)
     })
 }
 
-pub fn internet_available() -> Result<bool> {
-    if !native_available()? { return Ok(false); }
-    // Probe the actual requested WFP rule shape without starting any process.
-    let mut request = ContainerRequest::new("cmd.exe /d /c exit 0");
-    request.containment = Containment::ProcessContainer(ProcessContainerConfig::default());
-    request.network = Some(network::build(true)?);
-    let probe = v1::probe(Some(&request))?;
-    Ok(probe.probes.base_container_api_present && probe.error.is_none())
-}
-
 pub fn host_network_available()->Result<bool>{
     if !native_available()?{return Ok(false)}
     let mut request=ContainerRequest::new("cmd.exe /d /c exit 0");
     request.containment=Containment::ProcessContainer(ProcessContainerConfig::default());
-    request.network=Some(network::host_network());
+    request.network=Some(network::build(true));
     let probe=v1::probe(Some(&request))?;
     Ok(probe.probes.base_container_api_present&&probe.error.is_none())
 }
 
 pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
-    if spec.host_network&&spec.internet{return Err("Conflicting MXC network modes".into())}
     if spec.script.trim().is_empty() || spec.script.len() > 4000 || spec.script.contains('\0') {
         return Err("Invalid MXC command".into());
     }
@@ -170,8 +157,7 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
         spec.script
     );
     let mut request=build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
-        spec.writable, spec.timeout_ms, spec.internet)?;
-    if spec.host_network{request.network=Some(network::host_network());}
+        spec.writable, spec.timeout_ms, spec.host_network)?;
     let fs=request.filesystem.as_mut().ok_or("Missing filesystem policy")?;
     let env=request.environment.as_mut().ok_or("Missing workload environment")?;
     if spec.read_roots.len()>128 || spec.write_roots.len()>16 || spec.environment.len()>128 || spec.private_roots.len()>8{
@@ -234,7 +220,7 @@ mod environment_tests{
         for p in [&scratch,&project,&tools]{std::fs::create_dir_all(p).unwrap();}
         let mut spec=LaunchSpec{
             roots:vec![project.clone()],scratch:scratch.clone(),script:"exit 0".into(),
-            writable:true,timeout_ms:2000,internet:false,host_network:false,
+            writable:true,timeout_ms:2000,host_network:false,
             environment:vec![("PATH".into(),path_string(&tools).unwrap()),("HOME".into(),path_string(t.path()).unwrap()),
                 ("LYRA_CLIENT_TOKEN".into(),"hidden".into()),("TEMP".into(),"bad".into())],
             read_roots:vec![tools.clone()],write_roots:vec![],private_roots:vec![data.clone()],
