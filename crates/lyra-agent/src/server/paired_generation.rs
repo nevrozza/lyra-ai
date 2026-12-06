@@ -90,23 +90,23 @@ impl Drop for Job{
 }
 
 const UPLOAD_IDLE:Duration=Duration::from_secs(120);
-struct UploadFile{manifest:ReferenceManifest,file:File,written:usize}
+struct UploadFile{manifest:ReferenceManifest,file:File,written:usize,poisoned:bool}
 impl UploadFile{
     fn new(directory:&std::path::Path,manifest:ReferenceManifest)->Result<Self,String>{
         let file=generation_runtime::reference_file(directory,&manifest.id,&manifest.format)?;
-        Ok(Self{manifest,file,written:0})
+        Ok(Self{manifest,file,written:0,poisoned:false})
     }
     fn append(&mut self,offset:u64,data:&str)->Result<usize,String>{
-        if !valid_reference_chunk(data)||offset!=self.written as u64||self.written>=self.manifest.byte_size||self.written%GENERATION_CHUNK_BYTES!=0{return Err("Invalid or out-of-order reference chunk".into());}
+        if self.poisoned||!valid_reference_chunk(data)||offset!=self.written as u64||self.written>=self.manifest.byte_size||self.written%GENERATION_CHUNK_BYTES!=0{return Err("Invalid or out-of-order reference chunk".into());}
         let chunk=STANDARD.decode(data).map_err(|_|"Invalid reference chunk encoding")?;
         let expected=(self.manifest.byte_size-self.written).min(GENERATION_CHUNK_BYTES);
         if chunk.len()!=expected{return Err("Reference chunk length does not match manifest".into());}
-        self.file.write_all(&chunk).map_err(|e|e.to_string())?;
+        if let Err(error)=self.file.write_all(&chunk){self.poisoned=true;return Err(format!("Reference disk write failed: {error}"));}
         self.written+=chunk.len();
         Ok(self.written)
     }
     fn finish(mut self)->Result<(String,lyra_protocol::client_link::ReferenceFormat),String>{
-        if self.written!=self.manifest.byte_size{return Err("Incomplete reference upload".into());}
+        if self.poisoned||self.written!=self.manifest.byte_size{return Err("Incomplete reference upload".into());}
         self.file.flush().map_err(|e|e.to_string())?;
         generation_runtime::verified_reference_file(&self.manifest.id,&self.manifest.format,self.written,&mut self.file)?;
         Ok((self.manifest.id,self.manifest.format))
@@ -138,6 +138,7 @@ impl Jobs{
         }
         let permit=self.reserve(&app,&identity)?;
         let references=if references.is_empty(){generation_runtime::StagedReferences::default()}else{generation_runtime::decode_references(references)?};
+        app.comfyui_service.check_reference_sizes(references.sizes()?)?;
         self.launch(app,identity,submission,references,permit,workers)
     }
     fn reserve(&mut self,app:&App,identity:&Identity)->Result<Arc<OwnedSemaphorePermit>,String>{
@@ -158,7 +159,9 @@ impl Jobs{
         let formats=references.iter().map(|r|(r.id.clone(),r.format.clone())).collect::<BTreeMap<_,_>>();
         // Reject incompatible or unregistered destinations before accepting bytes.
         app.generation_workflows.prepare_references(operation_id,revision,values,&formats)?;
+        app.comfyui_service.check_reference_sizes(references.iter().map(|r|r.byte_size))?;
         let directory=generation_runtime::reference_directory()?;
+        generation_runtime::check_reference_disk_space(directory.path(),references.iter().map(|r|r.byte_size).sum())?;
         let files=references.into_iter().map(|manifest|UploadFile::new(directory.path(),manifest)).collect::<Result<Vec<_>,_>>()?;
         self.seen.insert(identity.job.clone());
         self.upload=Some(Upload{identity,submission,files,directory,last_activity:Instant::now(),permit});
@@ -168,12 +171,9 @@ impl Jobs{
         self.expire_upload();
         let upload=self.upload.as_mut().filter(|u|&u.identity==identity).ok_or("Reference upload unavailable")?;
         let file=upload.files.get_mut(index as usize).ok_or("Unknown reference index")?;
-        let next=match file.append(offset,data){
-            Ok(next)=>next,
-            // A partial write cannot safely be retried. Discard the whole
-            // upload instead of leaving a corrupt offset or temporary file.
-            Err(error)=>{self.upload.take();return Err(error);}
-        };
+        // A failed disk write poisons the file; the owner may still abort
+        // and receive an acknowledgement, but commit can never succeed.
+        let next=file.append(offset,data)?;
         upload.last_activity=Instant::now();
         Ok(json!({"index":index,"next_offset":next}))
     }
@@ -189,6 +189,7 @@ impl Jobs{
         // Consume once, including on failure. No partially uploaded job starts.
         let upload=self.upload.take().ok_or("Reference upload unavailable")?;
         if !app.comfyui_service.paired_generation_enabled()?{return Err("Paired generation disabled".into());}
+        app.comfyui_service.check_reference_sizes(upload.files.iter().map(|f|f.manifest.byte_size))?;
         let mut formats=BTreeMap::new();
         for file in upload.files{
             let (id,format)=file.finish()?;
