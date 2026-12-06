@@ -51,9 +51,13 @@ impl Workflow {
         }
         // This release retrieves saved PNG images and accepts only explicitly
         // bound standard LoadImage inputs for staged PNG references.
-        if self.operation.output_media_types != ["image/png"] ||
-            !self.graph.as_object().is_some_and(|nodes| nodes.values().any(|node| node["class_type"] == "SaveImage")) {
-            return Err("Workflow must save PNG images through SaveImage".into());
+        let saver=match self.operation.output_media_types.as_slice(){
+            [kind] if kind=="image/png"=>"SaveImage",
+            [kind] if kind==lyra_protocol::generation::GLB_MEDIA_TYPE=>"SaveGLB",
+            _=>return Err("Workflow must declare exactly one supported output type (PNG or GLB)".into()),
+        };
+        if !self.graph.as_object().is_some_and(|nodes| nodes.values().any(|node|node["class_type"]==saver)){
+            return Err("Workflow must contain the matching standard save node".into());
         }
         if self.bindings.len() != self.operation.fields.len() {
             return Err("Every exposed field must have exactly one binding".into());
