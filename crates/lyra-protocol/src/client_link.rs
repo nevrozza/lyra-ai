@@ -93,6 +93,18 @@ pub fn valid_reference_upload(items:&[ReferenceManifest])->bool{
         &&items.iter().all(|r|r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&r.format.valid()&&(1..=GENERATION_UPLOAD_MAX_FILE).contains(&r.byte_size))
         &&items.iter().map(|r|r.byte_size).try_fold(0usize,usize::checked_add).is_some_and(|n|n<=GENERATION_UPLOAD_MAX_BYTES)
 }
+#[cfg(test)]
+#[test]
+fn chunk_upload_manifest_is_not_limited_by_legacy_inline_size(){
+    let format=ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()};
+    let make=|i:usize,size:usize|ReferenceManifest{id:format!("{i:064x}"),format:format.clone(),byte_size:size};
+    let mut items=(0..8).map(|i|make(i,8*1024*1024)).collect::<Vec<_>>();
+    assert!(valid_reference_upload(&items));
+    items.push(make(8,1));assert!(!valid_reference_upload(&items));
+    assert!(!valid_reference_upload(&[make(0,GENERATION_UPLOAD_MAX_FILE+1)]));
+    assert!(!valid_reference_upload(&[make(0,1),make(0,1)]));
+    assert!(valid_reference_chunk("AAAA"));assert!(!valid_reference_chunk("AAAA\n"));assert!(!valid_reference_chunk(&"A".repeat(GENERATION_CHUNK_BYTES.div_ceil(3)*4+4)));
+}
 pub fn valid_reference_chunk(data:&str)->bool{
     !data.is_empty()&&data.len()%4==0&&data.len()<=GENERATION_CHUNK_BYTES.div_ceil(3)*4
         &&data.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'='))
