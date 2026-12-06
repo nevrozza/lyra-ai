@@ -1412,12 +1412,14 @@ fn combined_multi_root_recovery_fixture(writable_directories:bool){
 // Like TreeLease, Drop deliberately does not attempt recovery.
 pub(super) struct CombinedTreeFixtureLease{
     lock:JournalLock,roots:Vec<PathBuf>,
+    // Only the automatic disposable fixture captures every original file.
+    witnesses:Option<Vec<FixtureDeletionWitness>>,
 }
 impl CombinedTreeFixtureLease{
     pub(super) fn acquire(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
         let lock=JournalLock::acquire(journal)?;
         grant_combined_tree_fixture(roots,&lock,sid,true,|_|{})?;
-        Ok(Self{lock,roots:roots.to_vec()})
+        Ok(Self{lock,roots:roots.to_vec(),witnesses:None})
     }
     // The test supervisor must establish that its job is empty first.
     pub(super) fn restore_after_job_empty(&self)->io::Result<()>{
@@ -1428,10 +1430,30 @@ impl CombinedTreeFixtureLease{
     pub(super) fn acquire_relocation_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
         let lock=JournalLock::acquire(journal)?;
         grant_combined_tree_fixture_with_rename(roots,&lock,sid,true,true,|_|{})?;
-        Ok(Self{lock,roots:roots.to_vec()})
+        Ok(Self{lock,roots:roots.to_vec(),witnesses:None})
     }
     pub(super) fn restore_relocated_fixture_after_job_empty(&self)->io::Result<()>{
         recover_combined_tree_fixture_mode(&self.roots,&self.lock,&[],true,true,|_|{})
+    }
+    // Exclusive disposable fixture only: no independent host writer.
+    // Capture all original regular-file identities before launching the job.
+    // No model-supplied output paths or deletion claims are trusted.
+    pub(super) fn acquire_automatic_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
+        let mut lease=Self::acquire_relocation_fixture(roots,journal,sid)?;
+        let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&lease.lock.path)?).map_err(io::Error::other)?;
+        let pins=CombinedTreeFixturePins::open(roots,&lease.lock,&r)?;
+        if pins.states(&r)?.iter().any(|s|*s!=2){return Err(denied("Automatic fixture not fully granted"))}
+        let mut witnesses=Vec::new();
+        for entry in &r.entries{
+            if let CombinedTreeFixtureEntry::Granted{path,directory:false,grant}=entry{
+                let witness=FixtureDeletionWitness::capture(path)?;
+                if witness.identity!=grant.identity{return Err(denied("Original witness identity changed"))}
+                witnesses.push(witness);
+            }
+        }
+        drop(pins);
+        lease.witnesses=Some(witnesses);
+        Ok(lease)
     }
 }
 pub(super) fn fixture_prepare_combined_object(path:&Path,user:&str)->io::Result<()>{
@@ -1521,7 +1543,7 @@ impl CombinedTreeFixtureLease{
         self.restore_fixture_outputs_mode(paths,deleted,true)
     }
     fn restore_fixture_outputs_mode(&self,paths:&[PathBuf],deleted:&[&FixtureDeletionWitness],relocations:bool)->io::Result<()>{
-        if paths.is_empty()||paths.len()>8||deleted.len()>8{return Err(denied("Unsupported fixture output/deletion count"))}
+        if (!relocations&&paths.is_empty())||paths.len()>8||deleted.len()>8{return Err(denied("Unsupported fixture output/deletion count"))}
         let mut r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&self.lock.path)?).map_err(io::Error::other)?;
         if !r.writable_directories||r.allow_file_rename!=relocations||(!relocations&&!deleted.is_empty()){
             return Err(denied("Fixture journal does not match requested recovery mode"))
@@ -1531,6 +1553,13 @@ impl CombinedTreeFixtureLease{
         for witness in deleted{
             let index=validate_fixture_deletion(&r,witness)?;
             r.entries.remove(index);
+        }
+        if paths.is_empty(){
+            // The same automatic finalizer also handles no new outputs,
+            // including an unchanged tree or a rename/deletion-only job.
+            recover_combined_tree_record_fixture(&self.roots,&self.lock,&r,&[],false,relocations,|_|{})?;
+            for witness in deleted{witness.require_unlinked()?;}
+            return fs::remove_file(&self.lock.path)
         }
         let mut entries:Vec<NewOutputFixtureEntry>=Vec::new();
         let mut files=Vec::new();
@@ -1721,4 +1750,106 @@ fn validate_fixture_deletion(r:&CombinedTreeFixtureRecord,witness:&FixtureDeleti
     }
     witness.require_unlinked()?;
     Ok(index)
+}
+
+
+// Discovery is intentionally a bounded, test-only post-job inventory.
+// It observes all reachable objects without trusting output ACLs. The
+// existing finalizer reopens and pins every object before changing rights.
+// No inference about provenance is valid if an independent host writer
+// can modify these disposable roots; production must solve that separately.
+struct FixtureObservedObject{
+    path:PathBuf,directory:bool,identity:Identity,
+}
+fn inventory_automatic_fixture(roots:&[PathBuf],r:&CombinedTreeFixtureRecord)->io::Result<Vec<FixtureObservedObject>>{
+    let mut sorted=roots.to_vec();sorted.sort();
+    if r.version!=2||!r.allow_file_rename||!r.writable_directories||sorted!=r.roots{
+        return Err(denied("Invalid automatic fixture manifest"))
+    }
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+    let mut observed:Vec<FixtureObservedObject>=Vec::new();
+    let mut handles=Vec::new();
+    for root in &sorted{
+        let guard=crate::remote_fs::Root::capture(root)?;
+        let original_root=r.entries.iter().find(|e|e.path()==root.as_path())
+            .ok_or_else(||denied("Original fixture root missing"))?;
+        let mut pending=vec![root.clone()];
+        while let Some(path)=pending.pop(){
+            if observed.len()>=MAX_TREE_OBJECTS||std::time::Instant::now()>=deadline{
+                return Err(denied("Automatic inventory inspection budget exceeded"))
+            }
+            guard.check()?;
+            let meta=fs::symlink_metadata(&path)?;
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes()&0x400!=0||(!meta.is_dir()&&!meta.is_file()){
+                return Err(denied("Automatic inventory encountered a reparse point or special object"))
+            }
+            let directory=meta.is_dir();
+            if path!=*root{
+                guard.resolve(path.strip_prefix(root).map_err(|_|denied("Inventory outside root"))?,directory)?;
+            }
+            let file=open_combined_object_fixture(&path,directory)?;
+            let identity=object_identity(&file,directory)?;
+            if identity.volume!=original_root.identity().volume||observed.iter().any(|p|p.identity==identity){
+                return Err(denied("Automatic inventory volume crossing or duplicate identity"))
+            }
+            if path==*root&&(!directory||&identity!=original_root.identity()){
+                return Err(denied("Automatic fixture root replaced"))
+            }
+            if directory{
+                for child in fs::read_dir(&path)?{
+                    if observed.len()+pending.len()+1>=MAX_TREE_OBJECTS{
+                        return Err(denied("Automatic inventory inspection budget exceeded"))
+                    }
+                    pending.push(child?.path());
+                }
+            }
+            observed.push(FixtureObservedObject{path,directory,identity});
+            handles.push(file);
+        }
+        guard.check()?;
+    }
+    // Check handle identity and canonical path again before handing the
+    // inventory to the independently validating existing finalizer.
+    for (p,file) in observed.iter().zip(&handles){
+        if p.path.canonicalize()?!=p.path||object_identity(file,p.directory)?!=p.identity{
+            return Err(denied("Automatic inventory object changed"))
+        }
+    }
+    Ok(observed)
+}
+impl CombinedTreeFixtureLease{
+    pub(super) fn restore_automatic_fixture_after_job_empty(&self)->io::Result<()>{
+        let witnesses=self.witnesses.as_ref().ok_or_else(||denied("No automatic fixture witnesses"))?;
+        let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&self.lock.path)?).map_err(io::Error::other)?;
+        let observed=inventory_automatic_fixture(&self.roots,&r)?;
+        let mut deleted=Vec::new();
+        for entry in &r.entries{
+            if observed.iter().any(|p|&p.identity==entry.identity()){continue}
+            // Missing directories are never accepted. Missing files must
+            // have an original live witness with zero remaining links.
+            let witness=witnesses.iter().find(|w|&w.identity==entry.identity()&&w.path.as_path()==entry.path())
+                .ok_or_else(||denied("Missing original object without file witness"))?;
+            validate_fixture_deletion(&r,witness)?;
+            deleted.push(witness);
+        }
+        let mut outputs=Vec::new();
+        for p in &observed{
+            if r.entries.iter().any(|e|e.identity()==&p.identity){continue}
+            if r.entries.iter().any(|e|crate::path_key(e.path())==crate::path_key(&p.path)){
+                return Err(denied("Automatic fixture original path reused"))
+            }
+            let parent=p.path.parent().ok_or_else(||denied("Missing output parent"))?;
+            let parent=observed.iter().find(|q|q.path.as_path()==parent&&q.directory)
+                .ok_or_else(||denied("Missing observed parent"))?;
+            // Only top-level unknown objects under surviving original
+            // directories are passed to the subtree finalizer. It rejects
+            // mixed original/new subtrees and independently checks all pins.
+            if r.entries.iter().any(|e|e.identity()==&parent.identity){
+                outputs.push(p.path.clone());
+            }
+        }
+        outputs.sort();
+        self.restore_mixed_fixture_after_job_empty(&outputs,&deleted)
+    }
 }
