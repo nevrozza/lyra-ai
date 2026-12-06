@@ -3,6 +3,7 @@ import {modelLabel} from '../state/model-label';
 import type {Message,Delegation} from '../api/types';
 import {Markdown} from './Markdown';
 import {activityOpen} from '../state/history-layout';
+import {actionSummary} from '../state/tool-preview';
 import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure,ThinkingDisclosure} from './MessageMeta';
 import {TimelineTool} from './ToolDetails';
 type LiveTool=NonNullable<Delegation['live_tools']>[number];
@@ -15,9 +16,11 @@ export const Activity=memo(function Activity({id,entries,working,labels,liveTool
   const [manual,setManual]=useHistoryDisclosure(id);
   const open=activityOpen(working,manual);
   const tools=entries.flatMap(m=>m.tool?[m.tool]:[]);
+  const namedTools=tools.map(tool=>liveTools?.[tool.id]??tool);
+  const summary=actionSummary(namedTools);
   const pending=tools.filter(t=>t.status==='pending').length,errors=tools.filter(t=>t.status==='error').length;
   return <section className="react-message compute-activity" data-role="activity"><details className="project-activity" open={open}>
-    <summary onClick={event=>{event.preventDefault();setManual(!open);}}><span className="project-activity-label">Действия · {entries.length}</span><span className="project-activity-status" data-error={errors>0}>{[pending?'В работе: '+pending:'',errors?'Ошибки: '+errors:'',!pending&&!errors?tools.length+' инструментов':''].filter(Boolean).join(' · ')}</span></summary>
+    <summary onClick={event=>{event.preventDefault();setManual(!open);}}><span className="project-activity-label" title={summary}>{summary||'Действия'}{!open&&tools.length>0&&<small> · {tools.length}</small>}</span><span className="project-activity-status" data-error={errors>0}>{[pending?'В работе: '+pending:'',errors?'Ошибки: '+errors:'',!pending&&!errors?tools.length+' инструментов':''].filter(Boolean).join(' · ')}</span></summary>
     {open&&<div className="project-activity-rows">{entries.map((message,index)=>message.tool?<TimelineTool key={message.tool.id} message={message} liveTool={liveTools?.[message.tool.id]}/>:<Thinking key={'thinking:'+index} id={id+':thinking:'+(message.timestamp??index)} message={message} labels={labels}/>)}</div>}
   </details></section>;
 });
