@@ -107,6 +107,34 @@ connection means the original receipt is uncertain, not permission to
 resubmit. The next layer is the Client coordinator, durable artifact store,
 and chat UI. This is a host RPC implementation, not a usable chat widget.
 
+## Client generation receipts
+
+The Client owns a bounded durable receipt store associated with existing
+project/chat IDs. Its owner-authenticated local routes inspect capabilities,
+validate a graph, start a receipt, list chat receipts, cancel, and read
+images by exact receipt membership. Start checks an active conversation and
+the authorized pinned Compute handle; the receipt is atomically saved before
+any remote Start. Duplicate local job IDs cannot replay. Receipt phase
+changes are persisted; restarting with an active receipt marks it uncertain
+rather than dispatching again. The worker outlives the initiating HTTP call.
+
+Results are fetched in aligned chunks, checked against exact size and
+SHA-256, and saved using the existing project-private content-addressed image
+store. Receipt references are committed before remote Release, and startup
+media cleanup marks them. A failed transfer closes the pinned epoch and
+leaves an uncertain receipt; it does not retry the job. Cancellation requests
+wait for a terminal host result; disconnect never proves cancellation.
+Archiving checks active generation and archived-history deletion removes
+receipt references. No project asset paths are implicitly writable.
+
+The first Client coordinator is owner-only and supports existing project
+conversations, not standalone orchestrator chats. It exposes the backend for
+the future inline widget but does not add a visible chat card, MCP calls,
+pipeline dispatch, cross-epoch resume, reference uploads or settings/history
+archive export for these new receipts. Local storage is bounded to 512
+receipts and 16 MiB metadata in addition to existing media quotas. Actual
+GPU integration remains untested.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

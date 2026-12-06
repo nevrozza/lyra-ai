@@ -65,6 +65,8 @@ mod api_chat;
 mod text_chats;
 #[path = "paired-client/compute_text.rs"]
 mod compute_text;
+#[path = "paired-client/generation_jobs.rs"]
+mod generation_jobs;
 #[path = "paired-client/pi_broker.rs"]
 mod pi_broker;
 #[path = "paired-client/pi_runner.rs"]
@@ -420,6 +422,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let owner = owner_http::Owner::with_browser_auth(listener.local_addr()?, browser_auth)?;
     let queue = Arc::new(task_queue::Queue::open(&data.join("projects")).map_err(|e|startup_error("Task queue",e))?);
     let text_chats = Arc::new(text_chats::Chats::open_with_media(&data.join("projects"),&data).map_err(|e|startup_error("Chat store",e))?);
+    let generation_jobs=Arc::new(generation_jobs::Store::open(&data).map_err(|e|startup_error("Generation receipts",e))?);
     // The slot credential locks exclude other Client processes. No workers
     // or HTTP handlers are running yet, so marking cannot race admission.
     match http::cleanup_media(&data,&queue,&text_chats){
@@ -440,6 +443,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
     let state = Arc::new(http::StateData {
         owner, local_mcp, projects, controllers, queue, api_catalog, webui_session, text_chats, agent_settings,
         pairing_lock: tokio::sync::Mutex::new(()),
+        generation_jobs:generation_jobs.clone(),
         launcher: launcher::Mailbox::new(desktop),
     });
     // Enabled servers were explicitly authorized in Client settings. Probe
@@ -512,6 +516,7 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
             }
         } => Ok(()),
     };
+    generation_jobs.shutdown();
     stop.send_replace(true);
     let _=startup_mcp_task.await;
     let mut result=result;
@@ -522,5 +527,6 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
             Err(error)=>{if result.is_ok(){result=Err(io::Error::other(error));}},
         }
     }
+    generation_jobs.drain().await;
     result
 }

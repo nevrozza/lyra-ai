@@ -73,6 +73,7 @@ async fn snapshot(app: &Arc<App>, host: &Host, device: &str) -> Value {
         "text_stream": true,
         "text_system": true,
         "client_pi": true,
+        "generation_jobs": true,
         "routing_profile": routing,
         "model_strategy": strategy.strategy,
         "primary_model": strategy.single.as_ref().filter(|_|strategy.strategy==super::ai_settings::ModelStrategy::Single),

@@ -140,12 +140,20 @@ fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAs
         return Err(invalid("Invalid media scope or oversized image"));
     }
     let bytes=STANDARD.decode(encoded).map_err(|_|invalid("Invalid image base64"))?;
-    if bytes.len()>MAX_IMAGE_BYTES||mime(&bytes)!=Some(declared){
+    store_bytes(base,project,declared,&bytes)
+}
+
+pub(crate) fn save_generated_image(base:&Path,project:&str,bytes:&[u8])->io::Result<ImageAsset>{
+    store_bytes(base,project,"image/png",bytes)
+}
+
+fn store_bytes(base:&Path,project:&str,declared:&str,bytes:&[u8])->io::Result<ImageAsset>{
+    if !hex_identity(project,32)||bytes.len()>MAX_IMAGE_BYTES||mime(bytes)!=Some(declared){
         return Err(invalid("Invalid image signature or size"));
     }
     // Signatures are not a full decoder. The owner UI receives inert binary
     // data after integrity checks and lets the browser decode it as an image.
-    let id=format!("{:x}",Sha256::digest(&bytes));
+    let id=format!("{:x}",Sha256::digest(bytes));
     let asset=ImageAsset{id:id.clone(),mime_type:declared.to_owned(),byte_size:bytes.len()};
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
     let root=crate::private_child(base,"media")?;
@@ -173,7 +181,7 @@ fn store(base:&Path,project:&str,declared:&str,encoded:&str)->io::Result<ImageAs
         }
     }
     let mut pending=tempfile::Builder::new().prefix(".pending-image-").tempfile_in(&directory)?;
-    pending.write_all(&bytes)?;
+    pending.write_all(bytes)?;
     pending.as_file().sync_all()?;
     pending.persist_noclobber(&target).map_err(|e|e.error)?;
     Ok(asset)
