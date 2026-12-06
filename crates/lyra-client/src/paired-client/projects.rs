@@ -91,7 +91,7 @@ impl Entry {
     fn permissions(&self)->Permissions {
         let terminal=if self.native_checks { self.terminal_mode.unwrap_or(TerminalMode::AskUser) } else { TerminalMode::Disabled };
         let mutate=self.file_write&&self.file_delete;
-        Permissions{terminal,file_write:mutate,file_delete:mutate,terminal_root_approved:self.terminal_root_approved,terminal_long_commands:self.terminal_long_commands,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:self.terminal_network,terminal_lan:None}
+        Permissions{terminal,file_mutation:mutate,terminal_root_approved:self.terminal_root_approved,terminal_long_commands:self.terminal_long_commands,terminal_network:self.terminal_network}
     }
 }
 
@@ -289,7 +289,7 @@ impl Registry {
             "id": entry.id, "name": entry.name, "root": entry.root,
             "imported_preferences":entry.imported_preferences,
             "additional_roots":entry.additional_roots.iter().map(|r|json!({"id":r.id,"root":r.root})).collect::<Vec<_>>(),
-            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":false,"terminal_publish_address":null,"terminal_internet":false,"terminal_network":entry.terminal_network,"terminal_lan":null,"file_mutation":entry.permissions().file_write,"file_write":entry.permissions().file_write,"file_delete":entry.permissions().file_delete, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_isolated_network":false,"terminal_publish_address":null,"terminal_internet":false,"terminal_network":entry.terminal_network,"terminal_lan":null,"file_mutation":entry.permissions().file_mutation,"file_write":entry.permissions().file_mutation,"file_delete":entry.permissions().file_mutation, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -355,9 +355,9 @@ impl PortablePreferences {
         let permissions=entry.permissions();
         let ids:BTreeSet<_>=entry.node_duties.keys().chain(entry.worker_nodes.iter()).chain(entry.api_grants.iter()).collect();
         Self{
-            terminal_mode:permissions.terminal,file_write:permissions.file_write,file_delete:permissions.file_delete,
-            terminal_long_commands:permissions.terminal_long_commands,terminal_isolated_network:permissions.terminal_isolated_network,
-            terminal_publish_address:None,terminal_internet:false,terminal_network:permissions.terminal_internet,terminal_lan:None,
+            terminal_mode:permissions.terminal,file_write:permissions.file_mutation,file_delete:permissions.file_mutation,
+            terminal_long_commands:permissions.terminal_long_commands,terminal_isolated_network:false,
+            terminal_publish_address:None,terminal_internet:false,terminal_network:permissions.terminal_network,terminal_lan:None,
             nodes:ids.into_iter().map(|id|PortableNodePreference{
                 source_id:id.clone(),name:None,duties:entry.node_duties.get(id).cloned().unwrap_or_default(),
                 granted:entry.worker_nodes.contains(id)||entry.api_grants.contains(id),
@@ -714,7 +714,7 @@ impl Live {
                 roots
             }
         };
-        if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_write:write,file_delete:delete,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_isolated_network:isolated_network,terminal_publish_address:publish_address,terminal_internet:internet,terminal_lan:lan}){return Ok(())}
+        if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_mutation:write,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_network:internet}){return Ok(())}
         self.check_approved(id)?;
         entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_isolated_network=isolated_network;entry.terminal_publish_address=publish_address;entry.terminal_internet=false;entry.terminal_network=internet;entry.terminal_lan=lan;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
         let project=Registry::approve(entry)?;
@@ -1110,12 +1110,12 @@ mod hub_policy_tests {
             "file_write":true,"file_delete":false
         })).unwrap();
         let p=entry.permissions();
-        assert!(!p.terminal_internet&&!p.terminal_isolated_network&&p.terminal_lan.is_none());
-        assert!(!p.file_write&&!p.file_delete);
+        assert!(!p.terminal_network);
+        assert!(!p.file_mutation);
         entry.file_delete=true;
         entry.terminal_network=true;
         let p=entry.permissions();
-        assert!(p.file_write&&p.file_delete&&p.terminal_internet);
+        assert!(p.file_mutation&&p.terminal_network);
     }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();
@@ -1140,10 +1140,10 @@ mod hub_policy_tests {
     }
     #[test]fn legacy_projects_keep_existing_permissions(){
         let mut e:Entry=serde_json::from_value(json!({"id":"a","name":"Project","root":"/tmp/project","identity":"test","enabled":true,"native_checks":true})).unwrap();
-        assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_write:true,file_delete:true,terminal_root_approved:false,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None});
+        assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_mutation:true,terminal_root_approved:false,terminal_long_commands:false,terminal_network:false});
         assert!(!e.permissions().terminal_writable(false));
         e.native_checks=false;assert_eq!(e.permissions().terminal,TerminalMode::Disabled);
-        e.file_write=false;assert!(!e.permissions().file_delete);
+        e.file_write=false;assert!(!e.permissions().file_mutation);
     }
     #[test]
     fn new_project_defaults_are_explicit_node_snapshots(){
