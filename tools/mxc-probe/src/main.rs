@@ -38,7 +38,7 @@ mod windows {
     impl Fixture {
         fn execute(&self, command: String, writable: bool, label: &str) -> Result<()> {
             let request = build_request(&self.system, &[self.first.clone(), self.second.clone()],
-                &self.scratch, command, writable, 20_000)?;
+                &self.scratch, command, writable, 20_000, false)?;
             require_native(&request)?;
             let output = v1::run(request, Default::default())?;
             println!("{label}: {:?}; warnings={:?}", output.outcome, output.warnings);
