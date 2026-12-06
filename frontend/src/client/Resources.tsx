@@ -24,12 +24,15 @@ export const ProviderPanel=memo(function ProviderPanel({name,provider,rs,labels}
 // Keep its real controls accessible without an empty access panel in Nodes.
 export function ClientWorkspaceAccess({status,compact=false}:{status?:Status;compact?:boolean}){
  const action=useClientAction('workspace-safety');
+ const caches=useClientAction('terminal-shared-caches');
  const disabled=!status||action.pending||(!status.workspace_access&&status.compute_nodes?.some(n=>n.pairing_busy||n.failed_cleanup));
  if(compact&&!status?.access_error)return <div className="client-work-paused"><span>Работа с проектами приостановлена.</span><button className="unload" disabled={disabled} onClick={async()=>{if(await confirmAction('Возобновить работу согласно ранее выданным разрешениям?'))void action.perform('/local/access',{enabled:true});}}>Возобновить</button>{action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}</div>;
  return <div className="panel panel-body react-editor-body">
   {status?.access_error?<><p className="settings-feedback" data-error="true">{status.access_error}</p><button disabled={action.pending} onClick={()=>void action.perform('/local/access',{enabled:false})}>Сбросить состояние</button></>:status&&<>
    <Switch label="Разрешить работу с проектами" checked={!!status.workspace_access} disabled={disabled} help="Общий защитный переключатель Client. Разрешения каждой ноды по-прежнему проверяются отдельно." onChange={async enabled=>{if(await confirmAction(enabled?'Разрешить работу согласно выданным разрешениям?':'Остановить текущие рабочие сессии всех проектов?'))void action.perform('/local/access',{enabled});}}/>
   </>}
+  {!compact&&status&&<Switch label="Общие кеши сборки" checked={!!status.terminal_shared_caches} disabled={caches.pending||status.terminal_shared_caches===undefined} help="Разрешить запись в подходящие существующие кеши зависимостей для Work с правом записи. Изменения могут повлиять на твои последующие сборки. Действует на новые команды." onChange={async enabled=>{if(!enabled||await confirmAction('Разрешить моделям изменять общие кеши зависимостей, используемые твоими сборками?'))void caches.perform('/local/agents/shared-caches',{enabled});}}/>}
+  {caches.error&&<p className="settings-feedback" data-error="true">{caches.error}</p>}
   {status?.compute_nodes?.some(n=>n.failed_cleanup)&&<p className="settings-feedback" data-error="true">Ошибка завершения рабочей сессии. Проверь проект и перезапусти Client.</p>}
   {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
  </div>;
