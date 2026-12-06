@@ -1,0 +1,177 @@
+//! Shared host development environment. The OS backend enforces the grants;
+//! never run a trusted host-side wrapper with this child environment.
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
+
+#[derive(Default, Debug)]
+pub(crate) struct Environment {
+    pub vars: Vec<(String, String)>,
+    pub read: Vec<PathBuf>,
+}
+
+fn overlap(a: &Path,b: &Path)->bool{
+    crate::paths_overlap(&crate::path_key(a),&crate::path_key(b))
+}
+
+fn existing(path: &Path)->Option<PathBuf>{
+    if !path.is_absolute(){return None}
+    path.canonicalize().ok().filter(|p|p.is_dir()&&p.parent().is_some())
+}
+
+fn host_dir(name:&str)->Option<PathBuf>{
+    existing(&PathBuf::from(std::env::var_os(name)?))
+}
+
+fn native_text(path:&Path)->Option<String>{
+    let s=path.to_str()?;
+    #[cfg(windows)]
+    let s=s.strip_prefix(r"\\?\").unwrap_or(s);
+    Some(s.to_owned())
+}
+
+// Environment values are data, not permissions. Keep shell/tool locations,
+// not arbitrary tokens, proxy settings, loader injection or agent credentials.
+fn allowed(key:&str)->bool{
+    matches!(key,
+        "HOME"|"USERPROFILE"|"HOMEDRIVE"|"HOMEPATH"|"USERNAME"|"USER"|"LOGNAME"|
+        "SYSTEMROOT"|"WINDIR"|"SYSTEMDRIVE"|"COMSPEC"|"PATHEXT"|
+        "PROGRAMFILES"|"PROGRAMFILES(X86)"|"PROGRAMW6432"|"PROGRAMDATA"|
+        "APPDATA"|"LOCALAPPDATA"|"XDG_CACHE_HOME"|"XDG_DATA_HOME"|"XDG_CONFIG_HOME"|
+        "LANG"|"LC_ALL"|"LC_CTYPE"|"TERM"|
+        "JAVA_HOME"|"CARGO_HOME"|"RUSTUP_HOME"|"GRADLE_USER_HOME"|
+        "GOROOT"|"GOPATH"|"GOMODCACHE"|"DOTNET_ROOT"|"VIRTUAL_ENV"|"CONDA_PREFIX"|
+        "NVM_HOME"|"NVM_SYMLINK"|"PYENV_ROOT"|"PNPM_HOME"|
+        "VCINSTALLDIR"|"VSINSTALLDIR"|"WINDOWSSDKDIR"|"VCTOOLSINSTALLDIR"|
+        "INCLUDE"|"LIB"|"LIBPATH"|"SDKROOT")
+}
+
+fn safe_root(path:&Path,protected:&[PathBuf],broad:&[PathBuf])->bool{
+    !protected.iter().any(|p|overlap(p,path)) &&
+    !broad.iter().any(|p|crate::path_key(p).starts_with(crate::path_key(path)))
+}
+
+fn add(read:&mut Vec<PathBuf>,path:&Path,protected:&[PathBuf],broad:&[PathBuf]){
+    if read.len()>=128{return}
+    let Some(path)=existing(path)else{return};
+    if !safe_root(&path,protected,broad) || read.iter().any(|p|overlap(p,&path)){return}
+    #[cfg(target_os="linux")]
+    {
+        if ["/usr","/bin","/sbin","/lib","/lib64","/etc","/proc","/sys","/dev","/run","/scratch","/tmp"]
+            .iter().any(|p|overlap(Path::new(p),&path)){return}
+        if crate::sandbox::reject_nested_mounts(&path,&path).is_err(){return}
+    }
+    read.push(path);
+}
+
+pub(crate) fn capture(data:&Path,projects:&[&Path])->Environment{
+    let mut vars=std::env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?)))
+        .filter_map(|(k,v)|{
+            let k=k.to_ascii_uppercase();
+            (allowed(&k)&&!v.contains('\0')).then_some((k,v))
+        }).collect::<BTreeMap<_,_>>();
+    let home=host_dir(if cfg!(windows){"USERPROFILE"}else{"HOME"});
+    let mut protected=projects.iter().map(|p|p.to_path_buf()).collect::<Vec<_>>();
+    protected.push(data.to_path_buf());
+    protected.push(crate::data_paths::agent_data_directory());
+    if let Ok(exe)=std::env::current_exe().and_then(|p|p.canonicalize()){
+        if let Some(parent)=exe.parent(){protected.push(parent.to_path_buf());}
+    }
+    let mut broad=home.iter().cloned().collect::<Vec<_>>();
+    broad.extend(["APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME"]
+        .into_iter().filter_map(host_dir));
+    if let Some(home)=&home{
+        for name in [".ssh",".gnupg",".aws",".azure",".kube",".docker",".codex",".agents",".config",".lyra",".local/share/lyra-client",".local/share/lyra-ai"]{
+            let p=home.join(name);
+            protected.push(p.canonicalize().unwrap_or(p));
+        }
+    }
+    // Real PATH order; avoid relative entries and broad/private roots.
+    // Platform roots are already available, or are added below.
+    let mut read=Vec::new();
+    let mut path=Vec::new();
+    if let Some(value)=std::env::var_os("PATH"){
+        for raw in std::env::split_paths(&value).take(256){
+            let Some(p)=existing(&raw)else{continue};
+            let in_project=projects.iter().any(|r|crate::path_key(&p).starts_with(crate::path_key(r)));
+            if in_project || safe_root(&p,&protected,&broad){
+                if let Some(s)=native_text(&p){
+                    path.push(s);
+                    if !in_project{add(&mut read,&p,&protected,&broad);}
+                }
+            }
+        }
+    }
+    for p in ["JAVA_HOME","GOROOT","DOTNET_ROOT","VIRTUAL_ENV","CONDA_PREFIX","NVM_HOME","NVM_SYMLINK",
+        "PYENV_ROOT","PNPM_HOME","VCINSTALLDIR","VSINSTALLDIR","WINDOWSSDKDIR","VCTOOLSINSTALLDIR","SDKROOT","RUSTUP_HOME"]{
+        if let Some(root)=host_dir(p){add(&mut read,&root,&protected,&broad);}
+    }
+    #[cfg(windows)]
+    for p in ["ProgramFiles","ProgramFiles(x86)","ProgramW6432"]{
+        if let Some(root)=host_dir(p){add(&mut read,&root,&protected,&broad);}
+    }
+    #[cfg(target_os="macos")]
+    add(&mut read,Path::new("/Applications"),&protected,&broad);
+    // Installed user toolchains and existing dependency stores. Never expose
+    // the whole .cargo or .gradle home (these can hold credentials/config).
+    if let Some(home)=&home{
+        let cargo=host_dir("CARGO_HOME").unwrap_or_else(||home.join(".cargo"));
+        let rustup=host_dir("RUSTUP_HOME").unwrap_or_else(||home.join(".rustup"));
+        let gradle=host_dir("GRADLE_USER_HOME").unwrap_or_else(||home.join(".gradle"));
+        let npm=if cfg!(windows){host_dir("LOCALAPPDATA").unwrap_or_else(||home.clone()).join("npm-cache")}else{home.join(".npm")};
+        for p in [cargo.join("bin"),cargo.join("registry"),cargo.join("git"),rustup,
+            gradle.join("caches"),gradle.join("wrapper/dists"),npm.join("_cacache"),home.join(".m2/repository")]{
+            add(&mut read,&p,&protected,&broad);
+        }
+        // GUI-launched Clients may not have the shell's cargo bin in PATH.
+        if let Some(p)=existing(&cargo.join("bin")){
+            if safe_root(&p,&protected,&broad){
+                if let Some(s)=native_text(&p){if !path.contains(&s){path.push(s);}}
+            }
+        }
+    }
+    // Keep platform defaults available even in a minimal GUI environment.
+    #[cfg(unix)]
+    for s in ["/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]{
+        if !path.iter().any(|p|p==s){path.push(s.to_owned());}
+    }
+    #[cfg(windows)]
+    if let Some(system)=host_dir("SystemRoot"){
+        for p in [system.join("System32"),system.join("System32/WindowsPowerShell/v1.0")]{
+            if let Some(s)=native_text(&p){if !path.contains(&s){path.push(s);}}
+        }
+    }
+    if let Ok(p)=std::env::join_paths(path.iter().map(Path::new)){
+        if let Ok(p)=p.into_string(){vars.insert("PATH".into(),p);}
+    }
+    // HOME is the original location, not a filesystem grant. Temporary
+    // directories remain private to the command. Do not copy caches.
+    if let Some(home)=home.as_deref().and_then(native_text){
+        vars.insert("HOME".into(),home);
+    }
+    #[cfg(windows)]
+    vars.entry("PATHEXT".into()).or_insert_with(||".COM;.EXE;.BAT;.CMD".into());
+    Environment{vars:vars.into_iter().collect(),read}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn environment_does_not_inherit_secrets_or_loader_hooks(){
+        for name in ["OPENAI_API_KEY","LYRA_CLIENT_TOKEN","AWS_SECRET_ACCESS_KEY","SSH_AUTH_SOCK","HTTP_PROXY","LD_PRELOAD","DYLD_INSERT_LIBRARIES","PYTHONPATH","LYRA_MXC_REQUEST"]{assert!(!allowed(name));}
+        for name in ["HOME","JAVA_HOME","RUSTUP_HOME","PATHEXT","VCINSTALLDIR"]{assert!(allowed(name));}
+    }
+    #[test]
+    fn root_grants_never_overlap_private_state_or_broad_profile(){
+        let t=tempfile::tempdir().unwrap();
+        let home=t.path().join("home");
+        let private=home.join("private");
+        let tools=home.join("tools");
+        for p in [&private,&tools]{std::fs::create_dir_all(p).unwrap();}
+        let home=home.canonicalize().unwrap();
+        let private=private.canonicalize().unwrap();
+        let tools=tools.canonicalize().unwrap();
+        assert!(!safe_root(&home,std::slice::from_ref(&private),std::slice::from_ref(&home)));
+        assert!(!safe_root(&private,std::slice::from_ref(&private),std::slice::from_ref(&home)));
+        assert!(safe_root(&tools,&[private],&[home]));
+    }
+}
