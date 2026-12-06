@@ -199,6 +199,25 @@ mod tests{
         for name in ["OPENAI_API_KEY","LYRA_CLIENT_TOKEN","AWS_SECRET_ACCESS_KEY","SSH_AUTH_SOCK","HTTP_PROXY","LD_PRELOAD","DYLD_INSERT_LIBRARIES","PYTHONPATH","LYRA_MXC_REQUEST"]{assert!(!allowed(name));}
         for name in ["HOME","JAVA_HOME","RUSTUP_HOME","PATHEXT","VCINSTALLDIR"]{assert!(allowed(name));}
     }
+    #[cfg(unix)]
+    #[test]
+    fn only_eligible_existing_cache_is_promoted(){
+        let t=tempfile::tempdir().unwrap();
+        let cache=t.path().join("cache");
+        let other=t.path().join("other");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let alias=t.path().join("alias");
+        std::os::unix::fs::symlink(&cache,&alias).unwrap();
+        let mut read=vec![cache.canonicalize().unwrap()];
+        let mut write=vec![];
+        promote_cache(&mut read,&mut write,&other);
+        promote_cache(&mut read,&mut write,&alias);
+        assert!(write.is_empty());
+        promote_cache(&mut read,&mut write,&cache);
+        assert!(read.is_empty());
+        assert_eq!(write,vec![cache.canonicalize().unwrap()]);
+    }
     #[test]
     fn root_grants_never_overlap_private_state_or_broad_profile(){
         let t=tempfile::tempdir().unwrap();
