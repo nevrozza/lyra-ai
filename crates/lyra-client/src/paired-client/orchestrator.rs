@@ -531,7 +531,7 @@ async fn acquire(state:&Shared,project:&str,key:&str,node:&str,model:&str,flag:&
 }
 // Pipeline Lyra mode is one isolated inference, not the Work agent tool
 // loop. Only the typed decision can affect the run.
-use super::generation_jobs::{Scope,GateDecision};
+use crate::generation_jobs::{Scope,GateDecision};
 const GATE_TIMEOUT:Duration=Duration::from_secs(300);
 const MAX_GATE_IMAGES:usize=16;
 
@@ -585,6 +585,9 @@ fn gate_messages(protocol:Protocol,ticket:&Value,images:&[VisualImage])->Vec<Val
     vec![json!({"role":"system","content":instruction}),visual]
 }
 async fn gate_inference(state:&Shared,scope:&Scope,node:&str,model:&str,ticket:&Value,flag:&Arc<AtomicBool>)->Result<GateDecision,String>{
+    let revision=ticket["revision"].as_u64().ok_or("Missing Vision ticket revision")? as usize;
+    let attempt=ticket["attempt"].as_u64().ok_or("Missing Vision ticket attempt")? as u32;
+    let step=ticket["step"].as_str().ok_or("Missing Vision ticket step")?.to_owned();
     let candidates=ticket["candidates"].as_array().filter(|a|!a.is_empty()&&a.len()<=MAX_GATE_IMAGES).ok_or("Too many or missing candidate images for one visual decision")?;
     let mut images=Vec::new();let mut remaining=MAX_VISUAL_BYTES;
     for c in candidates{
@@ -619,7 +622,12 @@ async fn gate_inference(state:&Shared,scope:&Scope,node:&str,model:&str,ticket:&
     let messages=gate_messages(target.protocol(),ticket,&images);
     let (state,scope,node,model,stop)=(state.clone(),scope.clone(),node.to_owned(),model.to_owned(),flag.clone());
     let out=tokio::task::spawn_blocking(move||{
-        let check=||gate_check(&state,&scope,&node,&model).map_err(std::io::Error::other);
+        let check=||{
+            if !state.generation_jobs.pipeline_lyra_current(&scope,revision,&step,attempt){
+                return Err(std::io::Error::other("Vision ticket revoked"));
+            }
+            gate_check(&state,&scope,&node,&model).map_err(std::io::Error::other)
+        };
         check()?;
         if stop.load(Ordering::Acquire){return Err(std::io::Error::other("Vision decision cancelled"));}
         let protocol=target.protocol();
@@ -955,6 +963,31 @@ mod tests{
         let wire=history_codec::wire(&[record]);
         assert!(wire[0]["content"].as_str().unwrap().contains("uncertain"));
         assert!(wire[0].get("tool_calls").is_none());
+    }
+    #[test]fn lyra_routes_only_authorized_vision_models_and_prefers_local_even_busy(){
+        let rows=json!([
+            {"id":"api:1","kind":"api","execution_enabled":true,"project_ids":["p"],"models":["cloud"],"vision_models":["cloud"],"schedule":{"available_now":true}},
+            {"id":"pc:1","kind":"computer","execution_enabled":true,"project_ids":["p"],"models":["local","text"],"vision_models":["local","missing"],"schedule":{"available_now":false}},
+            {"id":"pc:2","kind":"computer","execution_enabled":true,"project_ids":["q"],"models":["foreign"],"vision_models":["foreign"],"schedule":{"available_now":true}},
+            {"id":"pc:3","kind":"computer","execution_enabled":false,"project_ids":["p"],"models":["disabled"],"vision_models":["disabled"],"schedule":{"available_now":true}}
+        ]);
+        assert_eq!(gate_targets(&rows,"p"),vec![(true,false,"pc:1".into(),"local".into()),(false,true,"api:1".into(),"cloud".into())]);
+        assert!(gate_targets(&rows,"unknown").is_empty());
+    }
+    #[test]fn lyra_gate_requires_completed_strict_json_without_tools(){
+        let mut out=Output::default();
+        out.finish_reason=Some("stop".into());out.text=r#"{"kind":"approve"}"#.into();
+        assert!(matches!(parse_gate_output(&out),Ok(GateDecision::Approve)));
+        out.text=r#"{"kind":"approve","extra":true}"#.into();assert!(parse_gate_output(&out).is_err());
+        out.text=r#"{"kind":"approve"}"#.into();out.finish_reason=Some("length".into());assert!(parse_gate_output(&out).is_err());
+        let ticket=json!({"pipeline_label":"P","label":"Review","kind":"review","min":0,"max":0});
+        for protocol in [Protocol::Compatible,Protocol::Openai]{
+            let images=[VisualImage{metadata:json!({"image_id":"a".repeat(64)}),url:"data:image/png;base64,AAAA".into()}];
+            let messages=gate_messages(protocol,&ticket,&images);
+            let (_,body)=api_stream::payload_with_tools(protocol,"vision",&messages,Options::default(),&[]);
+            assert!(body.get("tools").is_none());assert!(body.get("tool_choice").is_none());
+            assert!(messages[1]["content"].as_array().unwrap().len()==2);
+        }
     }
     #[test]fn scope_blocks_other_projects_and_host_setup(){
         assert!(scoped("create_chat_group",&json!({"client_project_id":"p"}),"p"));

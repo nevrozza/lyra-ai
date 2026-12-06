@@ -274,8 +274,7 @@ at ready or claimed gates, never supplies its own decision.
 The external authenticated MCP role and built-in project-scoped
 orchestrator share this role-level policy; there is no separate per-agent
 principal binding yet. The orchestrator must explicitly claim, inspect
-actual candidate pixels through existing image tools, and submit. No
-automatic wakeup of Codex or Lyra worker selection is implemented here.
+actual candidate pixels through existing image tools, and submit. No automatic wakeup of Codex is implemented here.
 Plan proposals remain inert; the owner may now enable Lyra mode. Manual takeovers remain
 available even when a claim is pending.
 
