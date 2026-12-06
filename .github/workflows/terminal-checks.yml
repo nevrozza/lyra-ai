@@ -73,6 +73,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client hub_shared_project_leases_and_file_claims
       - run: cargo +stable test --locked -p lyra-client node_approval::tests
       - run: cargo +stable test --locked -p lyra-client terminal_args_are_scoped_and_bounded
+      - run: cargo +stable test --locked -p lyra-client execution_platform_context_uses_client_platform_and_real_terminal_availability
       - run: cargo +stable test --locked -p lyra-client terminal_previews_follow_exact_launch_and_survive_pi_updates
       - run: cargo +stable test --locked -p lyra-client terminal_preview_updates_live_chat_and_survives_history_reload
       - run: cargo +stable test --locked -p lyra-client console_preview_control_characters_are_inert
