@@ -885,6 +885,21 @@ impl Run {
         Ok(())
     }
 
+    /// Atomically replace one successful Generate result with owner-edited bytes.
+    /// The caller verifies the exact current receipt and stores immutable artifacts.
+    pub fn edit_generation(&mut self,id:&str,artifacts:Vec<Artifact>)->Result<(),String>{
+        if !self.paused{return Err("Pause before importing an edited result".into());}
+        if !matches!(&self.step(id)?.action,Action::Generate{..}){return Err("Only generation results can be edited".into());}
+        let revision=self.versions(id).last().ok_or("Missing original result")?.definition_revision.clone();
+        let edit=self.begin_intervention(id,Editor::User)?;
+        if let Err(error)=self.finish_intervention(edit.attempt,artifacts){
+            self.cancel_intervention(edit.attempt)?;
+            return Err(error);
+        }
+        if let Some(last)=self.versions.get_mut(id).and_then(|v|v.last_mut()){last.definition_revision=revision;}
+        Ok(())
+    }
+
     /// Restore an immutable historical generation result, including after a
     /// failed retry or definition revision. This changes output, not the
     /// current plan. The runner must verify the original artifact receipts.
@@ -904,7 +919,7 @@ impl Run {
             return Err("Wait for affected jobs or interventions before restoring".into());
         }
         let saved=self.versions(id).get(version).ok_or("Unknown generation result version")?.clone();
-        if !valid_artifacts(&saved.artifacts)||!matches!(saved.origin,ResultOrigin::Generated|ResultOrigin::Restored{..}){
+        if !valid_artifacts(&saved.artifacts)||!matches!(saved.origin,ResultOrigin::Generated|ResultOrigin::Restored{..}|ResultOrigin::Edited(Editor::User)){
             return Err("Version is not a restorable generation result".into());
         }
         if self.state(id)==Some(&State::Succeeded(saved.artifacts.clone())){return Err("Result is already active".into());}

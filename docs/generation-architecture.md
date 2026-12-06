@@ -658,3 +658,7 @@ External direct requests to local engines are not coordinated by Lyra.
 No production submission RPC is exposed: local workflow registration is implemented,
 but chat ownership, durable artifact transfer and widget integration are still required. Custom nodes remain owner-trusted Python code, not sandboxed.
 Installation/autostart and actual GPU integration tests remain outstanding.
+
+### Owner external PNG edits
+
+In the paused pipeline card, open the active Generate version, download an original PNG, edit it in any external editor and choose the replacement PNG (up to 32 MiB). The owner confirms the exact replacement; the Client binds it to the current revision, version and image ID. One image is replaced per operation; other batch images remain unchanged. The new immutable receipt is marked external_edit, retains original submission provenance, and can be selected, restored, exported or passed to downstream generation under existing limits. No editor process, arbitrary filesystem path, provider dispatch or project write is authorized. Dependent stages invalidate; independent results remain. Work/Export effects require explicit replay. PNG signature and size are checked as with existing generated images; this is not full image decoding.

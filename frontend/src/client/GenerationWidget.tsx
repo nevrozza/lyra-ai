@@ -155,7 +155,7 @@ export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationRece
    clientQueries.setQueryData<GenerationReceipt[]>(queryKey(receipt.scope.project_id,receipt.scope.chat_id),old=>old?.map(r=>r.scope.job_id===row.scope.job_id?row:r));setEditing(undefined);
   }catch(e){setError(errorText(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:queryKey(receipt.scope.project_id,receipt.scope.chat_id)});}
  }
- const title=receipt.submission.kind==='registered'?receipt.submission.operation_id:'Пользовательский workflow';
+ const title=receipt.phase==='external_edit'?'Внешнее редактирование':receipt.submission.kind==='registered'?receipt.submission.operation_id:'Пользовательский workflow';
  async function cancel(){
   if(pending||receipt.cancel_requested||readOnly)return;
   setPending(true);setError('');
@@ -169,7 +169,7 @@ export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationRece
   <header className="generation-header"><div><strong>Генерация · {title}</strong><small className="secondary">{receipt.actor==='orchestrator'?'Оркестратор':'Вручную'} · {source} · {new Date(receipt.created_ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</small></div><span className="generation-status" role="status">{active&&<span className="project-spinner" aria-hidden="true"/>}{states[receipt.state]}</span></header>
   <div className="generation-body">
    {active&&<><div className="generation-progress" role="progressbar" aria-label={phases[receipt.phase]??'Выполняется'}><span/></div><p className="secondary">{receipt.cancel_requested?'Останавливаем…':phases[receipt.phase]??receipt.phase}</p></>}
-   <details className="generation-details"><summary>Параметры задания</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>
+   <details className="generation-details"><summary>{receipt.phase==='external_edit'?'Параметры исходной генерации':'Параметры задания'}</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>
    {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets}/>}
    {(receipt.error||error)&&<p className="settings-feedback" data-error="true" role="alert">{error||receipt.error}</p>}
    {receipt.state==='unknown'&&<p className="secondary">Проверь Compute перед новой генерацией. Задание автоматически не повторяется.</p>}

@@ -94,6 +94,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/chat-image",post(chat_image))
         .route("/local/generation",post(generation_action))
         .route("/local/generation-pipeline",post(pipeline_action))
+        .route("/local/generation-pipeline/edit-image",post(pipeline_external_edit).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/generation-image",post(generation_image))
         .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/orchestrator-send-images",post(orchestrator::owner_images).layer(DefaultBodyLimit::max(45*1024*1024)))
@@ -942,6 +943,15 @@ enum PipelineAction{
 }
 async fn pipeline_action(State(state):State<Shared>,Json(input):Json<PipelineAction>)->Result<Json<Value>,ApiError>{
     pipeline_action_as(&state,input,super::generation_jobs::Actor::Manual).await.map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineExternalEdit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,version:usize,image_id:String,data:String}
+async fn pipeline_external_edit(State(state):State<Shared>,Json(input):Json<PipelineExternalEdit>)->Result<Json<Value>,ApiError>{
+    let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+    pipeline_chat(&state,&input.project_id,&input.chat_id)?;
+    let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.run_id};
+    state.generation_jobs.pipeline_external_edit(&scope,input.revision,&input.step,input.version,&input.image_id,&input.data).map(Json).map_err(failed)
 }
 fn pipeline_chat(state:&StateData,project:&str,chat:&str)->Result<Value,ApiError>{
     require_working_project(state,project).map_err(failed)?;
