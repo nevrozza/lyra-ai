@@ -326,6 +326,17 @@ impl Store {
         Ok(())
     }
 
+    // Discovery is read-only and never starts a ComfyUI process. Serialize
+    // the initial fetch so concurrent catalog/validation requests do not
+    // repeatedly enumerate the entire live inventory.
+    pub(super) fn ensure_inventory(&self, fetch:impl FnOnce()->Result<Value,String>)->Result<(),String>{
+        let mut inventory=self.inventory.lock().map_err(|e|e.to_string())?;
+        if inventory.is_none(){
+            *inventory=Some(super::client_workflows::Inventory::observe(&fetch()?));
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_inventory(&self) {
         if let Ok(mut inventory)=self.inventory.lock(){*inventory=None;}
     }
@@ -480,6 +491,19 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inventory_discovery_is_lazy_and_retries_after_failure_or_clear(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("workflows.json"));
+        assert!(store.ensure_inventory(||Err("offline".into())).is_err());
+        assert_eq!(store.capabilities(serde_json::json!({})).unwrap()["inventory_status"],"unknown");
+        store.ensure_inventory(||Ok(serde_json::json!({}))).unwrap();
+        store.ensure_inventory(||panic!("cached inventory should be reused")).unwrap();
+        assert_eq!(store.capabilities(serde_json::json!({})).unwrap()["inventory_status"],"last_observed");
+        store.clear_inventory();
+        store.ensure_inventory(||Ok(serde_json::json!({}))).unwrap();
+    }
+
     use super::*;
     use serde_json::json;
 

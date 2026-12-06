@@ -362,6 +362,13 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                             let app=local.clone();
                             calls.spawn(async move{
                                 let result=tokio::task::spawn_blocking(move||{
+                                    // An already running service can populate the cache without
+                                    // a trip to the Compute owner UI. Offline capability discovery
+                                    // still returns the registered catalog.
+                                    let _=app.generation_workflows.ensure_inventory(||{
+                                        let client=app.comfyui_service.generation_client()?;
+                                        client.object_info()
+                                    });
                                     let mut value=app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?)?;
                                     value["execution_enabled"]=json!(app.comfyui_service.paired_generation_enabled()?);
                                     Ok::<_,String>(value)
@@ -378,6 +385,10 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                             let app=local.clone();
                             calls.spawn(async move{
                                 let result=tokio::task::spawn_blocking(move||{
+                                    app.generation_workflows.ensure_inventory(||{
+                                        let client=app.comfyui_service.generation_client().map_err(|_|"Start ComfyUI on Compute to discover its inventory".to_owned())?;
+                                        client.object_info()
+                                    })?;
                                     let checked=app.generation_workflows.validate_client(&graph)?;
                                     Ok(json!({"revision":checked.revision()?,"policy":"checkpoint_png_v1","graph":checked.graph(),
                                         "inventory_status":"last_observed"}))
