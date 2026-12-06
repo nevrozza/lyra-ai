@@ -130,7 +130,7 @@ impl Runtime {
             return Err(invalid("Terminal requires a mandatory project-scoped sandbox"));
         }
         let mut prepared = sandbox::prepare(&self.data, &self.workspace, script, policy)?;
-        let launch = self.launch(&mut prepared.command, allow_stdin)?;
+        let launch = self.launch(&mut prepared.command, allow_stdin || prepared.start_gate)?;
         self.register(launch, Some(prepared), deadline, allow_stdin)
     }
 
@@ -336,8 +336,13 @@ async fn capture(
     }
 }
 
-async fn feed(mut stdin: Option<ChildStdin>, mut rx: mpsc::Receiver<Option<Vec<u8>>>) -> io::Result<()> {
-    let Some(mut stdin) = stdin.take() else { return Ok(()); };
+async fn feed(mut stdin: Option<ChildStdin>, mut rx: mpsc::Receiver<Option<Vec<u8>>>, start_gate: bool) -> io::Result<()> {
+    let Some(mut stdin) = stdin.take() else {
+        return if start_gate { Err(invalid("Missing native launcher startup pipe")) } else { Ok(()) };
+    };
+    if start_gate {
+        process_tree::release_native_gate(&mut stdin).await?;
+    }
     while let Some(Some(bytes)) = rx.recv().await {
         stdin.write_all(&bytes).await?;
         stdin.flush().await?;
@@ -359,7 +364,7 @@ async fn supervise(
             capture(err, stderr, state.clone(), Stream::Stderr),
         ).map(|_| ())
     };
-    let feed = feed(stdin, input);
+    let feed = feed(stdin, input, prepared.as_ref().is_some_and(|p| p.start_gate));
     tokio::pin!(drain, feed);
     let mut drained = false;
     let mut fed = false;
@@ -1062,12 +1067,38 @@ PY"#,ip=endpoint.ip(),port=endpoint.port(),other_port=other_port);
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn native_start_gate_does_not_consume_or_grant_model_stdin() {
+        let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        for payload in [None, Some(b"model-input".as_slice())] {
+            let mut command=Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+            command.args(["-NoLogo","-NoProfile","-NonInteractive","-Command",
+                "$s=[Console]::OpenStandardInput(); if($s.ReadByte() -ne 76){exit 9}; $r=[IO.StreamReader]::new($s); [Console]::Write($r.ReadToEnd()); exit 0"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            let mut child=command.spawn().unwrap();
+            let tree=process_tree::Tree::attach(&child).unwrap();
+            let stdin=child.stdin.take();
+            let (tx,rx)=mpsc::channel(2);
+            if let Some(bytes)=payload {tx.send(Some(bytes.to_vec())).await.unwrap();}
+            drop(tx);
+            let output=tokio::time::timeout(Duration::from_secs(10),async {
+                feed(stdin,rx,true).await.unwrap();
+                child.wait_with_output().await.unwrap()
+            }).await.unwrap();
+            drop(tree);
+            assert!(output.status.success(),"{:?}",output);
+            assert_eq!(output.stdout,payload.unwrap_or_default());
+        }
+    }
+
+    #[tokio::test]
     async fn unsupported_windows_native_sandbox_never_launches() {
         let data=tempfile::tempdir().unwrap();
         let project=tempfile::tempdir().unwrap();
         let mut runtime=Runtime::new(data.path(),project.path()).unwrap();
-        // Windows has no supported project-scoped native terminal backend
-        // yet. A harmless command must fail before creating any session.
+        // Normal Windows builds have no opted-in MXC installation.
+        // On a dedicated developer host, test absence separately from
+        // explicitly enabled native execution.
+        if sandbox::backend().is_ok() { return; }
         assert!(runtime.start_native("echo sentinel",&sandbox::Policy::default(),Duration::from_secs(1),false).is_err());
         assert!(runtime.list().unwrap().is_empty());
     }

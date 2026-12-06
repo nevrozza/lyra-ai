@@ -62,7 +62,7 @@ pub async fn execute_native(
     let prepared = super::sandbox::prepare(data, workspace, script, policy)?;
     // The prepared scratch directory remains alive while the child runs.
     let mut prepared = prepared;
-    supervise_prepared(&mut prepared.command, None, actions).await
+    supervise_prepared(&mut prepared.command, None, prepared.start_gate, actions).await
 }
 
 pub fn run_native_check(data: &Path, workspace: &Path, script: &str, policy: &super::sandbox::Policy, cancelled: impl Fn() -> bool) -> io::Result<serde_json::Value> {
@@ -77,7 +77,7 @@ pub fn run_native_check(data: &Path, workspace: &Path, script: &str, policy: &su
             // Preparation may take time (e.g. inspection of build trees).
             // Recheck local stop/disconnect immediately before spawning.
             if cancelled() { return Err(io::Error::other("NODE_CANCELLED: command cancelled during preparation")); }
-            let execute = supervise_prepared(&mut prepared.command, None, &mut actions);
+            let execute = supervise_prepared(&mut prepared.command, None, prepared.start_gate, &mut actions);
             let monitor = async {
                 loop {
                     if cancelled() { stop.send_replace(Some(Action::Stop)); break; }
@@ -104,17 +104,23 @@ async fn supervise(
     legacy_script: Option<&str>,
     actions: &mut watch::Receiver<Option<Action>>,
 ) -> io::Result<ResultBody> {
-    supervise_prepared(&mut command, legacy_script, actions).await
+    supervise_prepared(&mut command, legacy_script, false, actions).await
 }
 
 async fn supervise_prepared(
     command: &mut tokio::process::Command,
     legacy_script: Option<&str>,
+    start_gate: bool,
     actions: &mut watch::Receiver<Option<Action>>,
 ) -> io::Result<ResultBody> {
     let mut child = command.spawn()?;
     let tree = process_tree::Tree::attach(&child)?;
-    if let Some(script) = legacy_script {
+    if start_gate {
+        let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("Missing native launcher startup pipe"))?;
+        process_tree::release_native_gate(&mut stdin).await?;
+        // Bounded checks never grant interactive input.
+        drop(stdin);
+    } else if let Some(script) = legacy_script {
         process_tree::start(&mut child, script).await?;
     }
     let mut stdout = child.stdout.take().expect("piped stdout");

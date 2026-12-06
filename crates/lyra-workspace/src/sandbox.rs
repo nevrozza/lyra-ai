@@ -18,6 +18,8 @@ pub fn backend() -> io::Result<&'static str> {
     if Path::new("/usr/bin/sandbox-exec").is_file() { return Ok("seatbelt"); }
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     if Path::new("/usr/bin/bwrap").is_file() { return Ok("bubblewrap-seccomp"); }
+    #[cfg(windows)]
+    if crate::mxc::available() { return Ok("mxc-psec-experimental"); }
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox not installed or unsupported on this OS"))
 }
 
@@ -373,6 +375,7 @@ pub(crate) fn reject_nested_mounts(workspace: &Path, root: &Path) -> io::Result<
 
 pub(crate) struct Prepared {
     pub(crate) command: Command,
+    pub(crate) start_gate: bool,
     #[cfg(any(target_os="linux",target_os="macos"))]
     pub(crate) bridge:Option<crate::terminal_port::Bridge>,
     #[cfg(target_os="macos")]
@@ -410,10 +413,19 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     policy.check_project(&workspace)?;
     let roots = policy.resolve(&workspace)?;
     #[cfg(windows)]
-    debug_assert!(roots.is_empty()&&!policy.project_writable());
+    let start_gate = policy.windows.is_none();
+    #[cfg(not(windows))]
+    let start_gate = false;
     #[cfg(windows)]
-    let mut command = policy.windows.as_ref().ok_or_else(|| denied("SANDBOX_UNAVAILABLE: configure a local Codex Windows backend"))?
-        .command(&workspace, script)?;
+    let mut command = if let Some(windows) = &policy.windows {
+        if !roots.is_empty() || policy.project_writable() { return Err(denied("Legacy Windows adapter is read-only")); }
+        windows.command(&workspace, script)?
+    } else {
+        if !roots.is_empty() || policy.isolated_network || policy.internet || policy.lan.is_some() || policy.publication.is_some() {
+            return Err(denied("Experimental MXC supports only project scopes with offline networking"));
+        }
+        crate::mxc::command()?
+    };
     #[cfg(target_os="macos")]
     let local_sockets=if policy.isolated_network{
         let dir=macos_local_dir()?;
@@ -504,9 +516,13 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
         command.env("PATH", system.join("System32"))
             .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
+    #[cfg(windows)]
+    if start_gate {
+        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable())?;
+    }
     #[cfg(unix)]
     command.process_group(0);
-    Ok(Prepared { command, #[cfg(any(target_os="linux",target_os="macos"))] bridge, #[cfg(target_os="macos")] _proxy:proxy, #[cfg(target_os="macos")] _local_sockets:local_sockets, _scratch: scratch })
+    Ok(Prepared { command, start_gate, #[cfg(any(target_os="linux",target_os="macos"))] bridge, #[cfg(target_os="macos")] _proxy:proxy, #[cfg(target_os="macos")] _local_sockets:local_sockets, _scratch: scratch })
 }
 
 #[cfg(target_os="macos")]

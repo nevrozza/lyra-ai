@@ -120,6 +120,22 @@ mod platform {
     }
 }
 
+/// Release a trusted MXC launcher only after its outer Job Object is attached.
+/// This byte is not model input and never reaches the sandboxed PowerShell.
+pub(crate) async fn release_native_gate(stdin: &mut tokio::process::ChildStdin) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(&[crate::mxc::START_GATE]).await?;
+        stdin.flush().await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = stdin;
+        Err(io::Error::other("Native startup gate is Windows-only"))
+    }
+}
+
 pub use platform::Tree;
 pub use platform::SHELL;
 pub(crate) use platform::{shell, start};
