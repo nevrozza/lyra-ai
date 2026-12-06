@@ -13,6 +13,8 @@ pub mod remote_fs;
 pub mod sandbox;
 #[cfg(windows)]
 mod mxc;
+#[cfg(windows)]
+mod mxc_tools;
 #[cfg(target_os="macos")]
 mod macos_proxy;
 #[cfg(any(target_os="linux",target_os="macos"))]
