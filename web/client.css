@@ -300,7 +300,53 @@
 .client-project-tree-row{display:flex;align-items:center;gap:4px;min-width:0;}
 .client-project-tree-row>.client-local-project-name{flex:1;min-width:0;}
 .client-project-options{flex:none;padding:3px 8px;line-height:1.5;}
-.client-project-settings{width:min(600px,calc(100vw - 24px));}
+.react-editor.client-project-settings{box-sizing:border-box;width:min(760px,calc(100vw - 24px));height:min(720px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:0;overflow:hidden;border-radius:14px;}
+.react-editor.client-project-settings[open]{display:flex;flex-direction:column;}
+.client-project-settings>.compute-dialog-header{flex:none;padding:17px 22px 10px;}
+.client-project-settings>.react-editor-body{display:flex;flex-direction:column;flex:1;min-height:0;gap:0;overflow:hidden;}
+.project-settings-identity{display:flex;align-items:center;gap:12px;padding:8px 22px 16px;min-width:0;}
+.project-settings-icon{display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:11px;background:var(--surface-selected);color:var(--accent);border:1px solid var(--line-subtle);}
+.project-settings-icon svg{width:24px;height:24px;}
+.project-settings-identity>div{display:grid;gap:3px;min-width:0;}
+.project-settings-identity strong{font-size:.98rem;overflow-wrap:anywhere;}
+.project-settings-identity>div>span{font: .75rem/1.4 var(--mono);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.project-settings-nav{display:flex;gap:5px;padding:0 22px 10px;border-bottom:1px solid var(--line-subtle);flex:none;flex-wrap:wrap;}
+.project-settings-nav>button.unload{border:1px solid transparent;background:transparent;color:var(--muted);padding:7px 10px;border-radius:7px;font-size:.81rem;white-space:nowrap;}
+.project-settings-nav>button.unload:hover{background:var(--surface-hover);color:var(--text);}
+.project-settings-nav>button.unload[aria-pressed="true"]{color:var(--text);background:var(--surface-selected);border-color:var(--line);font-weight:600;}
+.project-settings-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:22px;scrollbar-gutter:stable;}
+.project-settings-page{display:grid;gap:15px;align-content:start;min-width:0;}
+.project-settings-page[hidden]{display:none;}
+.project-settings-page :is(p,h3){margin:0;}
+.project-settings-heading{display:grid;gap:5px;margin-bottom:3px;}
+.project-settings-heading h3{font-size:1.04rem;font-weight:650;}
+.project-settings-card,.project-settings-empty{display:grid;gap:12px;padding:15px;border:1px solid var(--line-subtle);border-radius:11px;min-width:0;}
+.project-settings-card-title{display:flex;justify-content:space-between;align-items:center;gap:10px;}
+.project-settings-card .client-item{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px;}
+.project-settings-card .client-item .client-code{flex:1;border:0;padding:0;background:transparent;min-width:0;}
+.project-settings-folder-actions{justify-content:flex-end;}
+.project-settings-terminal{border:0;padding:0;margin:0;min-width:0;}
+.project-settings-terminal legend{padding:0;margin:0 0 10px;font-weight:600;}
+.project-settings-modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.react-editor .project-settings-mode{display:flex;align-items:flex-start;gap:9px;padding:12px;border:1px solid var(--line);border-radius:9px;min-width:0;cursor:pointer;background:var(--surface-inset);}
+.project-settings-mode[data-selected="true"]{background:var(--surface-selected);border-color:var(--accent);}
+.project-settings-mode:has(input:disabled){opacity:.55;cursor:not-allowed;}
+.project-settings-mode:focus-within{outline:2px solid var(--accent);outline-offset:2px;}
+.project-settings-mode input[type="radio"]{flex:none;width:15px;height:15px;margin:2px 0 0;accent-color:var(--accent);}
+.project-settings-mode>span{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere;}
+.project-settings-mode strong{font-size:.82rem;}
+.project-settings-mode small{color:var(--muted);font-size:.74rem;line-height:1.4;}
+.project-settings-card>.resource-toggle-row+.resource-toggle-row{padding-top:12px;border-top:1px solid var(--line-subtle);}
+.project-settings-empty{padding:24px;text-align:center;background:var(--surface-inset);}
+.project-settings-node-name{display:grid;gap:3px;min-width:0;overflow-wrap:anywhere;}
+.project-settings-node-status{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:.75rem;}
+.project-settings-node-status::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor;}
+.project-settings-node-status[data-ready="true"]::before{background:var(--accent);}
+.client-project-settings .project-settings-footer{display:grid;gap:8px;flex:none;border-top:1px solid var(--line-subtle);padding:12px 22px;justify-content:stretch;background:var(--panel);}
+.project-settings-footer-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+.project-settings-footer-row>.react-composer-actions{margin-left:auto;justify-content:flex-end;}
+.project-settings-footer .settings-feedback{margin:0;overflow-wrap:anywhere;}
+@media(max-width:540px){.client-project-settings>.compute-dialog-header,.project-settings-identity,.project-settings-nav,.project-settings-scroll,.client-project-settings .project-settings-footer{padding-inline:13px;}.project-settings-scroll{padding-block:15px;}.project-settings-modes{grid-template-columns:minmax(0,1fr);}.project-settings-nav>button.unload{padding:6px 8px;}.project-settings-footer-row{gap:7px;}.project-settings-footer-row>.react-composer-actions{width:100%;}}
 .client-project-node{display:grid;gap:8px;padding:12px;border:1px solid var(--line-subtle);border-radius:8px;min-width:0;}
 .client-project-node label{display:grid;gap:5px;min-width:0;}
 .client-project-node textarea{resize:vertical;}
