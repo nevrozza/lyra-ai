@@ -973,6 +973,30 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
     }
 }
 
+/// Owner-armed automatic progression runs independently of the visible chat.
+pub(super) async fn run_generation_pipelines(state:Shared)->std::io::Result<()>{
+    loop{
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let candidate=match state.generation_jobs.pipeline_auto_next(){
+            Ok(v)=>v,
+            Err(error)=>{eprintln!("Pipeline scheduler: {}",error.kind());state.generation_jobs.pipeline_auto_halt();tokio::time::sleep(Duration::from_secs(5)).await;continue;}
+        };
+        let Some((scope,revision,step,actor))=candidate else{continue;};
+        let result=pipeline_action_as(&state,PipelineAction::Advance{
+            project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),run_id:scope.job_id.clone(),revision,step,
+        },actor).await;
+        if let Err((_,error))=result{
+            eprintln!("Automatic pipeline advance rejected: {error}");
+            if let Err(error)=state.generation_jobs.pipeline_auto_error(&scope,revision){
+                eprintln!("Pipeline scheduler could not persist stop: {error}");
+                // Disarm in memory rather than exiting the entire Client.
+                // Startup also disarms automation, even if this write failed.
+                state.generation_jobs.pipeline_auto_halt();
+            }
+        }
+    }
+}
+
 fn generation_handle(state:&StateData,project:&str,chat:&str,node:&str)->Result<Handle,ApiError>{
     require_working_project(state,project).map_err(failed)?;
     ensure_active_chat(&conversation_view(state,project,Some(chat)).map_err(failed)?,chat).map_err(failed)?;

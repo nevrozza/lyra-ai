@@ -128,6 +128,8 @@ impl Store{
                 receipt.updated_ms=now();changed=true;
             }
         }
+        // Auto advance is an explicit session authorization, never restored on boot.
+        for p in saved.pipelines.values_mut(){if p.auto{p.auto=false;p.auto_error=Some("Client restarted; enable auto advance again".into());changed=true;}}
         if changed{persist(&path,&saved)?;}
         Ok(Self{base:base.into(),path,live:Mutex::new(Live{saved,active:BTreeMap::new(),closing:false})})
     }
@@ -551,6 +553,9 @@ enum PipelineEvent{
     Select{step:String,images:Vec<String>},
     Approve{step:String},
     Reject{step:String,feedback:String},
+    Retry{step:String},
+    Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
+    AutoChanged,
     Pause,
     Resume,
 }
@@ -564,6 +569,10 @@ struct PipelineRecord{
     after_sequence:u64,
     created_ms:u64,
     events:Vec<PipelineEvent>,
+    #[serde(default)]
+    auto:bool,
+    #[serde(default)]
+    auto_error:Option<String>,
 }
 struct Replay{
     run:gp::Run,
@@ -591,6 +600,12 @@ impl PipelineRecord{
         }
         Ok(())
     }
+    fn validate_action(&self,action:&gp::Action)->io::Result<()>{
+        match action{
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}))=>Ok(()),
+            _=>Err(invalid("Only registered generation with literal inputs can be revised")),
+        }
+    }
     fn replay(&self)->io::Result<Replay>{
         self.validate()?;
         let mut run=gp::Run::new(self.plan.clone()).map_err(invalid)?;
@@ -615,6 +630,15 @@ impl PipelineRecord{
                 PipelineEvent::Select{step,images}=>run.select(step,images.iter().cloned().map(gp::Artifact).collect()).map_err(invalid)?,
                 PipelineEvent::Approve{step}=>run.approve(step).map_err(invalid)?,
                 PipelineEvent::Reject{step,feedback}=>run.request_changes(step,feedback.clone()).map_err(invalid)?,
+                PipelineEvent::Retry{step}=>{
+                    if !run.paused(){return Err(invalid("Pause before retrying a step"));}
+                    run.retry(step).map_err(invalid)?;
+                }
+                PipelineEvent::Revise{step,expected_revision,new_revision,action}=>{
+                    self.validate_action(action)?;
+                    run.revise_action(step,expected_revision,new_revision,action.clone()).map_err(invalid)?;
+                }
+                PipelineEvent::AutoChanged=>{},
                 PipelineEvent::Pause=>run.pause(),
                 PipelineEvent::Resume=>run.resume().map_err(invalid)?,
             }
@@ -635,7 +659,7 @@ impl PipelineRecord{
         if !r.run.ready().contains(&gp::Ready::Generate(step.into())){
             return Err(invalid("Generation step is not ready"));
         }
-        let gp::Action::Generate{source,..}=&self.plan.steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
+        let gp::Action::Generate{source,..}=&r.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let node=self.sources.get(source).ok_or_else(||invalid("Missing pipeline source mapping"))?;
         Ok((source.clone(),node.clone()))
     }
@@ -656,7 +680,9 @@ impl PipelineRecord{
                 Some(r) if r.state==State::Failed=>PipelineEvent::Fail{step,attempt,error:"Generation failed; inspect the child card".into()},
                 _=>PipelineEvent::Fail{step,attempt,error:"Generation outcome uncertain; inspect Compute. No automatic replay.".into()},
             };
+            let failed=matches!(&event,PipelineEvent::Fail{..}|PipelineEvent::Cancelled{..});
             self.append(event)?;
+            if failed&&self.auto{self.auto=false;self.auto_error=Some("Generation did not succeed; inspect the step before continuing".into());}
             return Ok(true);
         }
         Ok(false)
@@ -666,7 +692,7 @@ impl PipelineRecord{
         let ready=replay.run.ready();
         let mut rows=Vec::new();
         let mut outputs=BTreeMap::new();
-        for s in &self.plan.steps{
+        for s in &replay.run.plan().steps{
             let (state,detail,images)=match replay.run.state(&s.id).ok_or_else(||invalid("Missing step state"))?{
                 gp::State::Pending=>("pending",None,vec![]),
                 gp::State::Running{..}=>("running",None,vec![]),
@@ -676,7 +702,7 @@ impl PipelineRecord{
                 gp::State::ChangesRequested(e)=>("changes_requested",Some(e.clone()),vec![]),
                 gp::State::ReplayRequired=>("replay_required",None,vec![]),
             };
-            let job=replay.jobs.get(&s.id).map(|(id,_)|id);
+            let job=if state=="pending"{None}else{replay.jobs.get(&s.id).map(|(id,_)|id)};
             if let Some(r)=job.and_then(|id|receipts.get(id)).filter(|r|r.scope.project_id==self.scope.project_id&&r.scope.chat_id==self.scope.chat_id&&r.state==State::Succeeded){
                 for a in &r.image_assets{
                     outputs.entry(a.id().to_owned()).or_insert_with(||json!({"job_id":r.scope.job_id,"asset":a}));
@@ -696,12 +722,17 @@ impl PipelineRecord{
                 gp::Action::Review{..}=>("review",0,0),
                 _=>("unsupported",0,0),
             };
+            let history=self.events.iter().filter_map(|event|match event{
+                PipelineEvent::Begin{step,job_id,..} if step==&s.id=>Some(job_id),
+                _=>None,
+            }).collect::<Vec<_>>();
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
-                "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max}));
+                "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
+                "result_versions":replay.run.versions(&s.id).len(),"action":s.action}));
         }
         let running=rows.iter().any(|r|r["state"]=="running");
         let done=rows.iter().all(|r|r["state"]=="succeeded");
-        Ok(json!({"scope":self.scope,"actor":self.actor,"label":self.plan.label,"plan_id":self.plan.id,"plan_revision":self.plan.revision,
+        Ok(json!({"scope":self.scope,"actor":self.actor,"label":self.plan.label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
             "done":done,"steps":rows}))
     }
@@ -713,6 +744,9 @@ pub(super) enum PipelineDecision{
     Select{step:String,images:Vec<String>},
     Approve{step:String},
     Reject{step:String,feedback:String},
+    Retry{step:String},
+    Revise{step:String,action:gp::Action},
+    Auto{enabled:bool},
     Pause,
     Resume,
 }
@@ -735,7 +769,7 @@ impl Store{
         Ok(json!(rows.into_iter().map(|p|p.view(&live.saved.receipts)).collect::<io::Result<Vec<_>>>()?))
     }
     pub(super) fn pipeline_create(&self,scope:Scope,plan:gp::Plan,sources:BTreeMap<String,String>,anchor:u64,actor:Actor)->io::Result<Value>{
-        let record=PipelineRecord{scope:scope.clone(),actor,plan,sources,after_sequence:anchor,created_ms:now(),events:vec![]};
+        let record=PipelineRecord{scope:scope.clone(),actor,plan,sources,after_sequence:anchor,created_ms:now(),events:vec![],auto:false,auto_error:None};
         record.validate()?;
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
@@ -748,6 +782,48 @@ impl Store{
         }
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
         record.view(&live.saved.receipts)
+    }
+    /// One candidate per tick; no scheduler state is entrusted to a browser.
+    /// Existing local active slots are checked before selecting a candidate.
+    pub(super) fn pipeline_auto_next(&self)->io::Result<Option<(Scope,usize,String,Actor)>>{
+        let mut live=self.lock()?;
+        if live.closing||!live.saved.pipelines.values().any(|p|p.auto){return Ok(None);}
+        let mut next=live.saved.clone();
+        let mut changed=false;
+        for p in next.pipelines.values_mut().filter(|p|p.auto){changed|=p.reconcile(&next.receipts)?;}
+        if changed{self.update(&mut live,next)?;}
+        if live.active.len()>=4{return Ok(None);}
+        let mut records=live.saved.pipelines.values().filter(|p|p.auto).collect::<Vec<_>>();
+        records.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
+        for p in records{
+            let r=p.replay()?;
+            if r.run.paused()||r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),
+                Some(gp::State::Running{..}|gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){continue;}
+            let ready=r.run.ready();
+            // A ready human gate takes precedence over any independent
+            // generation branch. Never silently approve or select.
+            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_))){continue;}
+            for step in ready{
+                let gp::Ready::Generate(step)=step else{continue;};
+                let (_,node)=p.ready_source(&step)?;
+                if live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node)){continue;}
+                return Ok(Some((p.scope.clone(),p.events.len(),step,p.actor)));
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn pipeline_auto_halt(&self){
+        if let Ok(mut live)=self.lock(){for p in live.saved.pipelines.values_mut(){if p.auto{p.auto=false;p.auto_error=Some("Automatic progression stopped because durable storage could not be updated".into());}}}
+    }
+    pub(super) fn pipeline_auto_error(&self,scope:&Scope,revision:usize)->io::Result<()>{
+        let mut live=self.lock()?;
+        let Some(old)=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision&&p.auto) else{return Ok(());};
+        let mut p=old.clone();
+        p.auto=false;p.auto_error=Some("Auto advance stopped: source unavailable, admission rejected or workflow changed. Inspect and enable again.".into());
+        // When the event quota is exhausted, disabling is still safe. All
+        // subsequent execution remains subject to exact readiness and grants.
+        if p.events.len()<MAX_PIPELINE_EVENTS{p.append(PipelineEvent::AutoChanged)?;}
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
     }
     fn pipeline_record<'a>(live:&'a Live,scope:&Scope,revision:usize)->io::Result<&'a PipelineRecord>{
         live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision)
@@ -769,7 +845,8 @@ impl Store{
             (record.clone(),source)
         };
         catalog.validate().map_err(invalid)?;
-        let gp::Action::Generate{operation,revision:op_revision,..}=&record.plan.steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
+        let replay=record.replay()?;
+        let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
         if op.output_media_types!=["image/png"]||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{..})){
             return Err(invalid("Pipeline runner requires a registered PNG operation without asset inputs"));
@@ -792,7 +869,28 @@ impl Store{
         let event=match decision{
             PipelineDecision::Select{step,images}=>PipelineEvent::Select{step,images},
             PipelineDecision::Approve{step}=>PipelineEvent::Approve{step},
-            PipelineDecision::Reject{step,feedback}=>PipelineEvent::Reject{step,feedback},
+            PipelineDecision::Reject{step,feedback}=>{
+                record.auto=false;record.auto_error=None;
+                PipelineEvent::Reject{step,feedback}
+            },
+            PipelineDecision::Retry{step}=>PipelineEvent::Retry{step},
+            PipelineDecision::Revise{step,action}=>{
+                record.validate_action(&action)?;
+                let expected_revision=record.replay()?.run.plan().revision.clone();
+                let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+                let new_revision=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+                PipelineEvent::Revise{step,expected_revision,new_revision,action}
+            },
+            PipelineDecision::Auto{enabled}=>{
+                if enabled{
+                    let r=record.replay()?;
+                    if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){
+                        return Err(invalid("Resolve failed or rejected steps before enabling auto advance"));
+                    }
+                }
+                record.auto=enabled;record.auto_error=None;
+                PipelineEvent::AutoChanged
+            },
             PipelineDecision::Pause=>PipelineEvent::Pause,
             PipelineDecision::Resume=>PipelineEvent::Resume,
         };
@@ -864,6 +962,47 @@ mod pipeline_tests{
         assert_eq!(row["steps"][2]["ready"],true);
         let row=store.pipeline_decide(&scope,3,PipelineDecision::Approve{step:"review".into()}).unwrap();
         assert_eq!(row["done"],true);
+        let row=store.pipeline_decide(&scope,4,PipelineDecision::Pause).unwrap();
+        assert_eq!(row["paused"],true);
+        let mut action=self::plan().0.steps[0].action.clone();
+        if let gp::Action::Generate{inputs,..}=&mut action{inputs.insert("prompt".into(),gp::Binding::Literal{value:json!("new prompt")});}
+        let row=store.pipeline_decide(&scope,5,PipelineDecision::Revise{step:"concepts".into(),action}).unwrap();
+        assert_eq!(row["steps"][0]["state"],"pending");
+        assert_eq!(row["steps"][1]["state"],"pending");
+        assert_eq!(row["steps"][0]["result_versions"],1);
+        assert_eq!(row["steps"][0]["previous_jobs"].as_array().unwrap().len(),1);
+        assert_eq!(store.list(&scope.project_id,&scope.chat_id).unwrap()[0]["state"],"succeeded");
+        let row=store.pipeline_decide(&scope,6,PipelineDecision::Resume).unwrap();
+        assert_eq!(row["steps"][0]["ready"],true);
+        assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
+    }
+    #[test]
+    fn auto_waits_for_manual_gate_and_retry_keeps_independent_result(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        let mut independent=plan.steps[0].clone();independent.id="independent".into();
+        plan.steps.insert(1,independent);
+        let mut p=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:true,auto_error:None};
+        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec!["a".repeat(64)]}).unwrap();
+        {
+            let mut live=store.lock().unwrap();let mut next=live.saved.clone();
+            next.pipelines.insert(scope.job_id.clone(),p.clone());store.update(&mut live,next).unwrap();
+        }
+        // Independent Generate is ready, but the human selection takes priority.
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        p.append(PipelineEvent::Begin{step:"independent".into(),source:"images".into(),catalog:catalog(),job_id:"2".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Complete{step:"independent".into(),attempt:2,images:vec!["b".repeat(64)]}).unwrap();
+        p.append(PipelineEvent::Select{step:"choose".into(),images:vec!["a".repeat(64)]}).unwrap();
+        p.append(PipelineEvent::Approve{step:"review".into()}).unwrap();
+        p.append(PipelineEvent::Pause).unwrap();
+        p.append(PipelineEvent::Retry{step:"concepts".into()}).unwrap();
+        let r=p.replay().unwrap();
+        assert_eq!(r.run.state("concepts"),Some(&gp::State::Pending));
+        assert_eq!(r.run.state("choose"),Some(&gp::State::Pending));
+        assert_eq!(r.run.state("review"),Some(&gp::State::Pending));
+        assert_eq!(r.run.state("independent"),Some(&gp::State::Succeeded(vec![gp::Artifact("b".repeat(64))])));
+        assert_eq!(r.run.versions("concepts").len(),1);
     }
     #[test]
     fn rejects_unsupported_automatic_gates_and_preserves_pause(){
@@ -881,5 +1020,16 @@ mod pipeline_tests{
         assert_eq!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0]["paused"],true);
         store.pipeline_decide(&scope,1,PipelineDecision::Resume).unwrap();
         assert!(store.pipeline_source(&scope,2,"concepts",Actor::Manual).is_ok());
+        let row=store.pipeline_decide(&scope,2,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert_eq!(row["auto"],true);
+        let (candidate,revision,step,_)=store.pipeline_auto_next().unwrap().unwrap();
+        assert_eq!(candidate,scope);assert_eq!(revision,3);assert_eq!(step,"concepts");
+        store.pipeline_decide(&scope,3,PipelineDecision::Pause).unwrap();
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        store.pipeline_decide(&scope,4,PipelineDecision::Resume).unwrap();
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        assert_eq!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0]["auto"],false);
     }
 }
