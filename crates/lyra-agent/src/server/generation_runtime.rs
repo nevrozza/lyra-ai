@@ -163,6 +163,9 @@ fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows
         let graph=if restricted {
             super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
         } else {
+            if let Some((id,revision))=&output_spec.registered{
+                app.generation_workflows.check_live_registration(id,revision,&inventory)?;
+            }
             super::generation_workflows::validate_inventory(&graph,&inventory)?;
             graph
         };
