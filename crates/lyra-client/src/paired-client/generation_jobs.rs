@@ -147,7 +147,7 @@ impl Receipt{
     fn valid(&self)->bool{
         self.scope.valid()&&!self.node_id.is_empty()&&self.node_id.len()<=256
             &&self.phase.len()<=128&&self.image_assets.len()+self.file_assets.len()<=64
-            &&self.file_assets.iter().all(FileAsset::valid)&&(self.image_assets.is_empty()||self.file_assets.is_empty())
+            &&self.file_assets.iter().all(FileAsset::valid)
             &&self.image_assets.iter().all(ImageAsset::valid)
             &&self.image_assets.iter().map(|a|serde_json::to_value(a).ok()).chain(self.file_assets.iter().map(|a|serde_json::to_value(a).ok())).map(|a|a.and_then(|v|v["byte_size"].as_u64()).unwrap_or(u64::MAX)).try_fold(0u64,u64::checked_add).is_some_and(|n|n<=MAX_BATCH as u64)
             &&serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok_and(|s|s.valid())
@@ -534,7 +534,12 @@ fn manifest(v:&Value)->io::Result<Vec<Artifact>>{
         }
         total=total.checked_add(a.byte_size).ok_or_else(||invalid("Image batch too large"))?;
     }
-    if total>MAX_BATCH||artifacts.iter().any(|a|a.media_type!=artifacts[0].media_type){return Err(invalid("Asset batch too large or mixed media"));}
+    if total>MAX_BATCH{return Err(invalid("Asset batch too large"));}
+    let mut formats=BTreeMap::new();
+    for a in &artifacts{
+        let declaration=(&a.media_type,lyra_protocol::generation::filename_extension(&a.filename),a.byte_size);
+        if formats.insert(&a.sha256,declaration).is_some_and(|previous|previous!=declaration){return Err(invalid("Conflicting format declarations for identical artifact digest"));}
+    }
     Ok(artifacts)
 }
 fn chunk(v:&Value,a:&Artifact,offset:usize)->io::Result<Vec<u8>>{
@@ -1260,9 +1265,10 @@ impl Store{
         for (field,binding) in inputs{
             let gp::Binding::Artifacts{from}=binding else{continue};
             let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
-            let Some(lyra_protocol::generation::Control::Assets{media_types,..})=op.fields.iter().find(|f|f.id==*field).map(|f|&f.control) else{return Err(invalid("Artifact input not declared by destination"));};
-            let ids=values.get(field).and_then(Value::as_array).filter(|a|a.len()==1).ok_or_else(||invalid("Select exactly one artifact for each reference field"))?;
-            let id=ids[0].as_str().filter(|id|hex(id,64)&&artifacts.iter().any(|a|a.0==*id)).ok_or_else(||invalid("Invalid reference identity"))?;
+            let Some(lyra_protocol::generation::Control::Assets{media_types,max_count})=op.fields.iter().find(|f|f.id==*field).map(|f|&f.control) else{return Err(invalid("Artifact input not declared by destination"));};
+            let ids=values.get(field).and_then(Value::as_array).filter(|a|!a.is_empty()&&a.len()<=*max_count as usize).ok_or_else(||invalid("Invalid artifact reference count"))?;
+            for item in ids{
+            let id=item.as_str().filter(|id|hex(id,64)&&artifacts.iter().any(|a|a.0==*id)).ok_or_else(||invalid("Invalid reference identity"))?;
             if let Some(previous)=result.get(id){
                 if !media_types.contains(&previous.effective_format().media_type){return Err(invalid("Reference media type not accepted by destination"));}
                 continue;
@@ -1290,6 +1296,7 @@ impl Store{
             if !media_types.contains(&format.media_type)||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Incompatible reference media type or digest"));}
             total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed 8 MiB total"))?;
             result.insert(id.to_owned(),GenerationReference{id:id.to_owned(),data:STANDARD.encode(bytes),format:if format==ReferenceFormat::png(){None}else{Some(format)}});
+            }
         }
         Ok(result.into_values().collect())
     }
@@ -1313,8 +1320,8 @@ impl Store{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
-        if op.output_media_types.len()!=1||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{max_count,..} if *max_count!=1)){
-            return Err(invalid("Pipeline runner requires one declared output type and single-file reference fields"));
+        if op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{max_count,..} if *max_count as usize>GENERATION_REFERENCE_MAX_COUNT)){
+            return Err(invalid("Declared reference count exceeds transport limit"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]};
         let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
@@ -1969,6 +1976,14 @@ mod pipeline_tests{
         assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
         let wrong=json!({"reference":["f".repeat(64)]});
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
+    }
+    #[test]
+    fn mixed_manifest_accepts_distinct_formats_and_rejects_conflicting_digest(){
+        let mut v=json!({"artifacts":[{"artifact":0,"filename":"out.png","media_type":"image/png","byte_size":12,"sha256":"a".repeat(64)},
+            {"artifact":1,"filename":"walk.motion","media_type":"application/x-motion","byte_size":12,"sha256":"b".repeat(64)}]});
+        assert_eq!(manifest(&v).unwrap().len(),2);
+        v["artifacts"][1]["sha256"]=json!("a".repeat(64));
+        assert!(manifest(&v).is_err());
     }
     #[test]
     fn arbitrary_file_reference_and_export_use_declared_format(){

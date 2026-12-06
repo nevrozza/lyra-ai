@@ -80,10 +80,10 @@ fn release_text_models(app: &App) -> Result<(), String> {
 
 #[cfg(test)]
 fn execute_images(client:&ComfyUi,graph:Value,cancelled:impl FnMut()->bool,progress:impl FnMut(Progress),deadline:Instant)->Result<Outcome,String>{
-    execute_outputs(client,graph,&super::generation_workflows::OutputSpec::legacy_png(),cancelled,progress,deadline)
+    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],cancelled,progress,deadline)
 }
 fn execute_outputs(
-    client: &ComfyUi, graph: Value, output_spec:&super::generation_workflows::OutputSpec, mut cancelled: impl FnMut() -> bool,
+    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], mut cancelled: impl FnMut() -> bool,
     mut progress: impl FnMut(Progress), deadline: Instant,
 ) -> Result<Outcome, String> {
     if cancelled() { return Ok(Outcome::Cancelled); }
@@ -108,17 +108,22 @@ fn execute_outputs(
         std::thread::sleep(Duration::from_millis(250));
     }
     progress(Progress::Downloading);
-    let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension)?;
-    if outputs.is_empty(){return Err("ComfyUI returned no saved outputs of declared type".into());}
     let mut images = Vec::new();
     let mut bytes = 0usize;
-    for output in outputs {
+    for output_spec in output_specs{
+        if cancelled(){return Ok(Outcome::Cancelled);}
+        if Instant::now()>=deadline{return Err("Generation deadline exceeded while retrieving outputs".into());}
+        let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension)?;
+        if outputs.is_empty(){return Err("ComfyUI returned no saved outputs for a declared output binding".into());}
+        if images.len()+outputs.len()>64{return Err("Too many generated artifacts".into());}
+        for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
         let image = client.download_artifact(&output,&output_spec.media_type)?;
         if image.media_type != output_spec.media_type { return Err("Registered workflow returned an unexpected media type".into()); }
         bytes = bytes.checked_add(image.bytes.len()).ok_or("Image batch too large")?;
         if bytes > MAX_OUTPUT_BYTES { return Err("Image batch exceeds staging limit".into()); }
         images.push(GeneratedImage { filename: output.filename().into(), media_type: image.media_type, bytes: image.bytes });
+        }
     }
     Ok(Outcome::Completed(images))
 }
@@ -127,7 +132,7 @@ fn execute_outputs(
 /// started, this process belongs exclusively to this job; terminating it
 /// on cancellation/error is not a global interrupt of a shared server.
 struct StagedReference{format:ReferenceFormat,bytes:Vec<u8>}
-fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows::OutputSpec, restricted: bool, references:BTreeMap<String,StagedReference>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, references:BTreeMap<String,StagedReference>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         app.comfyui_service.check_generation_start()?;
@@ -164,13 +169,13 @@ fn run_reserved(app: &App, graph: Value, output_spec:super::generation_workflows
         let graph=if restricted {
             super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
         } else {
-            if let Some((id,revision))=&output_spec.registered{
+            if let Some((id,revision))=output_specs.first().and_then(|s|s.registered.as_ref()){
                 app.generation_workflows.check_live_registration(id,revision,&inventory)?;
             }
             super::generation_workflows::validate_inventory(&graph,&inventory)?;
             graph
         };
-        execute_outputs(&client, graph, &output_spec, || stopped(app, cancel),
+        execute_outputs(&client, graph, &output_specs, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
     progress.send_replace(Progress::ReleasingGenerator);
@@ -267,9 +272,9 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         // the workflow while this job was waiting.
         if !app.comfyui_service.paired_generation_enabled()? {return Err("Paired generation permission was revoked".into());}
         let graph = submission.prepare(&app)?;
-        let output_spec=match &submission{
-            Submission::Registered{operation,revision,..}=>app.generation_workflows.output_spec(operation,revision)?,
-            Submission::Client{..}=>super::generation_workflows::OutputSpec::legacy_png(),
+        let output_specs=match &submission{
+            Submission::Registered{operation,revision,..}=>app.generation_workflows.output_specs(operation,revision)?,
+            Submission::Client{..}=>vec![super::generation_workflows::OutputSpec::legacy_png()],
         };
         let restricted=matches!(submission,Submission::Client{..});
         let references=match submission{Submission::Registered{references,..}=>references,_=>BTreeMap::new()};
@@ -278,7 +283,7 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         }
         drop(admission);
         let store = app.clone();
-        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, output_spec, restricted, references, &cancel, &progress)).await;
+        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, output_specs, restricted, references, &cancel, &progress)).await;
         // A panic/failed worker does not prove process cleanup. Keep the
         // physical reservation fail-closed until local owner recovery.
         let (outcome, clean) = match result {
@@ -370,6 +375,24 @@ mod tests {
         thread.join().unwrap();
     }
 
+    #[test]
+    fn one_execution_retrieves_multiple_declared_output_lists(){
+        use super::super::generation_workflows::OutputSpec;
+        let entry=bytes(json!({(ID):{"status":{"status_str":"success","completed":true},"outputs":{"1":{"images":[{"filename":"out.png","subfolder":"","type":"output"}],"motions":[{"filename":"walk.motion","subfolder":"","type":"output"}]}}}}));
+        let png=b"\x89PNG\r\n\x1a\nmock".to_vec();let motion=b"opaque motion".to_vec();
+        let (client,thread)=mock(vec![
+            ("POST /prompt ",bytes(json!({"prompt_id":ID}))),
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[]}))),
+            ("GET /history/",entry.clone()),
+            ("GET /history/",entry.clone()),("GET /view?",png.clone()),
+            ("GET /history/",entry),("GET /view?",motion.clone())
+        ]);
+        let specs=vec![OutputSpec{media_type:"image/png".into(),node:Some("1".into()),history_key:"images".into(),registered:None,extension:"png".into()},
+            OutputSpec{media_type:"application/x-motion".into(),node:Some("1".into()),history_key:"motions".into(),registered:None,extension:"motion".into()}];
+        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
+        assert_eq!(files.len(),2);assert_eq!(files[0].bytes,png);assert_eq!(files[1].bytes,motion);assert_eq!(files[1].media_type,"application/x-motion");
+        thread.join().unwrap();
+    }
     #[test]
     fn cancellation_after_submission_never_resubmits_or_claims_provider_stopped() {
         let (client, thread) = mock(vec![("POST /prompt ", bytes(json!({"prompt_id":ID})))]);
