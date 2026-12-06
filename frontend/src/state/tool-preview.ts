@@ -83,8 +83,8 @@ export function actionIdentity(tool:{name:string;target?:string}){
 }
 export function actionSummary(tools:{name:string;target?:string}[],limit=2){
  const labels=[...new Set(tools.map(actionIdentity))];
- const shown=labels.slice(-limit);
- return shown.join(' · ')+(labels.length>shown.length?' · ещё '+(labels.length-shown.length):'');
+ const shown=limit>0?labels.slice(-limit):[];
+ return [...shown,...(labels.length>shown.length?['ещё '+(labels.length-shown.length)]:[])].join(' · ');
 }
 
 
