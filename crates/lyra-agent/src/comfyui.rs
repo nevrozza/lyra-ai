@@ -331,6 +331,29 @@ mod tests {
     }
 
     #[test]
+    fn staged_artifact_is_bounded_and_hashes_exact_binary_bytes(){
+        let bytes=vec![42;lyra_protocol::client_link::GENERATION_CHUNK_BYTES+7];
+        let mut artifact=stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||false).unwrap();
+        assert_eq!(artifact.byte_size,bytes.len());
+        let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        assert_eq!(artifact.sha256,hash);
+        let mut actual=Vec::new();artifact.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
+        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len()-1,||false).is_err());
+        assert!(stage_artifact(&b""[..],"application/x-motion",10,||false).is_err());
+        assert!(stage_artifact(&b"bad png"[..],"image/png",32,||false).is_err());
+        assert!(stage_artifact(&b"bad glb"[..],lyra_protocol::generation::GLB_MEDIA_TYPE,32,||false).is_err());
+        assert!(stage_artifact(&b"opaque"[..],"invalid",32,||false).is_err());
+        let mut checks=0;
+        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||{checks+=1;checks>1}).is_err());
+    }
+    #[test]
+    fn http_output_download_respects_remaining_batch_budget(){
+        let (client,thread)=mock(vec![("GET /view?","123456789".into())]);
+        let output=ImageOutput::parse(&json!({"filename":"x.motion","subfolder":"","type":"output"})).unwrap();
+        assert!(client.download_artifact(&output,"application/x-motion",8,||false).is_err());
+        thread.join().unwrap();
+    }
+    #[test]
     fn loopback_only_and_output_paths_are_bounded() {
         assert!(ComfyUi::new("192.168.1.1:8188".parse().unwrap()).is_err());
         assert!(ComfyUi::new("127.0.0.1:0".parse().unwrap()).is_err());
