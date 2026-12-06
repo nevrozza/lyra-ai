@@ -179,6 +179,13 @@ fn file_preview(name:&str)->bool{matches!(name,"write"|"edit"|"read"|"mkdir"|"de
 fn skill_target(args:&Value)->Option<&str>{
     args["name"].as_str().filter(|name|!name.is_empty()&&name.len()<=64&&name.split('-').all(|part|!part.is_empty()&&part.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit())))
 }
+// MCP names are bounded identifiers, not a preview of external arguments.
+// Only read the exact two identity fields after the arguments are complete.
+fn mcp_target(args:&Value)->Option<String>{
+    let server=args["server"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')))?;
+    let tool=args["name"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'|b':'|b'/')))?;
+    Some(format!("{server} · {tool}"))
+}
 fn preview_row(id:&str,name:&str,args:&Value)->Value{
     let mut row=json!({"id":id,"kind":"tool","name":name,"phase":"queued","status":"pending","argument_bytes":0,"target":""});
     if file_preview(name){
@@ -194,6 +201,8 @@ fn preview_row(id:&str,name:&str,args:&Value)->Value{
         }
     }else if name=="load_skill"{
         row["target"]=json!(skill_target(args).unwrap_or_default());
+    }else if name=="call_mcp_tool"{
+        row["target"]=json!(mcp_target(args).unwrap_or_default());
     }
     row
 }
@@ -239,7 +248,14 @@ fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
                 // Never retain an external tool's argument fragments if the
                 // provider changes the partially streamed function name.
                 if let Some(fields)=row.as_object_mut(){fields.remove("preview");fields.remove("preview_truncated");}
-                row["target"]=json!(if name=="load_skill"&&update["type"]=="toolcall_end"{skill_target(&block["arguments"]).unwrap_or_default()}else{""});row["argument_bytes"]=json!(0);
+                let target=if update["type"]=="toolcall_end"{
+                    match name{
+                        "load_skill"=>skill_target(&block["arguments"]).unwrap_or_default().to_owned(),
+                        "call_mcp_tool"=>mcp_target(&block["arguments"]).unwrap_or_default(),
+                        _=>String::new(),
+                    }
+                }else{String::new()};
+                row["target"]=json!(target);row["argument_bytes"]=json!(0);
             }
         }
         _=>{},
@@ -268,6 +284,28 @@ fn skill_preview_keeps_exact_name_without_arguments_or_content(){
     confirmed_previews(&mut out,&json!({"stopReason":"toolUse","content":[block]}),1);
     assert_eq!(out.ui_tools[0]["target"],"godot-expert");
     assert!(out.ui_tools[0]["preview"].is_null());
+}
+#[test]
+fn mcp_preview_keeps_exact_identity_without_payload(){
+    let args=json!({"server":"godot-mcp","name":"scene.get_tree","arguments":{"token":"secret-value","path":"private.txt"}});
+    let row=preview_row("mcp","call_mcp_tool",&args);
+    assert_eq!(row["target"],"godot-mcp · scene.get_tree");
+    assert!(row["preview"].is_null());
+    assert_eq!(row["argument_bytes"],0);
+    assert!(!row.to_string().contains("secret-value"));
+    assert!(!row.to_string().contains("private.txt"));
+    assert_eq!(preview_row("bad","call_mcp_tool",&json!({"server":"godot","name":"bad\nname"}))["target"],"");
+    assert_eq!(preview_row("bad","call_mcp_tool",&json!({"server":"godot","name":"x".repeat(129)}))["target"],"");
+    let mut out=Output::default();
+    let block=json!({"type":"toolCall","id":"mcp","name":"call_mcp_tool","arguments":args});
+    update_draft_preview(&mut out,&json!({"type":"toolcall_delta","contentIndex":0,"partial":{"content":[block.clone()]},"delta":"secret-value"}),1);
+    assert_eq!(out.ui_tools[0]["target"],"");
+    assert!(out.ui_tools[0]["preview"].is_null());
+    update_draft_preview(&mut out,&json!({"type":"toolcall_end","contentIndex":0,"partial":{"content":[block.clone()]}}),1);
+    assert_eq!(out.ui_tools[0]["target"],"godot-mcp · scene.get_tree");
+    confirmed_previews(&mut out,&json!({"stopReason":"toolUse","content":[block]}),1);
+    assert_eq!(out.ui_tools[0]["target"],"godot-mcp · scene.get_tree");
+    assert!(!out.ui_tools[0].to_string().contains("secret-value"));
 }
 fn confirmed_previews(out:&mut Output,message:&Value,round:usize){
     // A provider error may finalize an assistant message with empty or
