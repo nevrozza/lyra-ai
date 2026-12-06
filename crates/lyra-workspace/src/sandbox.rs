@@ -414,6 +414,8 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     reject_nested_mounts(&workspace, &workspace)?;
     policy.check_project(&workspace)?;
     let roots = policy.resolve(&workspace)?;
+    let project_paths=std::iter::once(workspace.as_path()).chain(extra.iter().map(|(_,root,_)|root.as_path())).collect::<Vec<_>>();
+    let environment=crate::terminal_environment::capture(data,&project_paths);
     #[cfg(windows)]
     let start_gate = policy.windows.is_none();
     #[cfg(not(windows))]
@@ -450,7 +452,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     #[cfg(all(not(windows),not(target_os="macos")))]
     let proxy_port=None;
     #[cfg(not(windows))]
-    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan,proxy_port,socket_dir)?;
+    let mut command = platform_command(&workspace, &scratch_path, script, &roots,extra,policy.project_writable(),policy.isolated_network,policy.publication,policy.internet,policy.lan,proxy_port,socket_dir,&environment)?;
     #[cfg(any(target_os="linux",target_os="macos"))]
     let bridge=policy.publication.map(|p|crate::terminal_port::Bridge::start(&scratch_path,p.address)).transpose()?;
     command.current_dir(&workspace).env_clear()
@@ -520,7 +522,7 @@ pub(crate) fn prepare(data: &Path, workspace: &Path, script: &str, policy: &Poli
     }
     #[cfg(windows)]
     if start_gate {
-        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable(), policy.internet)?;
+        crate::mxc::configure(&mut command, data, &workspace, extra, &scratch_path, script, policy.project_writable(), policy.internet, &environment)?;
     }
     #[cfg(unix)]
     command.process_group(0);
@@ -591,7 +593,7 @@ denied(('127.0.0.1',int(os.environ['LYRA_PROBE_TCP_PORT'])),socket.AF_INET)
 "#;
             fs::write(scratch_path.join("probe.py"),fixture)?;
             let script=r#""$LYRA_PROBE_PYTHON" -I -S "$HOME/probe.py""#;
-            let mut command=platform_command(&scratch_path,&scratch_path,script,&[],&[],false,true,None,false,None,None,Some(local.path()))?.into_std();
+            let mut command=platform_command(&scratch_path,&scratch_path,script,&[],&[],false,true,None,false,None,None,Some(local.path()),&crate::terminal_environment::Environment::default())?.into_std();
             command.current_dir(&scratch_path).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("HOME",&scratch_path).env("TMPDIR",&scratch_path)
                 .env("LYRA_PROBE_PYTHON",macos_python()?)
@@ -605,7 +607,7 @@ denied(('127.0.0.1',int(os.environ['LYRA_PROBE_TCP_PORT'])),socket.AF_INET)
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, proxy_port:Option<u16>, socket_dir:Option<&Path>) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, proxy_port:Option<u16>, socket_dir:Option<&Path>, environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
     if isolated_network!=socket_dir.is_some()||publication.is_some()&&(!isolated_network||internet||lan.is_some())||(internet||lan.is_some())!=proxy_port.is_some(){return Err(denied("Unsupported macOS terminal network mode"))}
     // Parameter substitution keeps arbitrary filesystem names out of SBPL source.
     // Closed by default: no network or general Mach service access. The native
@@ -706,6 +708,9 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 "#);
         profile.push_str(&format!("\n{}\n",crate::macos_proxy::rule(port)));
     }
+    for index in 0..environment.read.len(){
+        profile.push_str(&format!("\n(allow file-read* file-map-executable (subpath (param \"TOOL_{index}\")))\n"));
+    }
     profile.push_str("\n(deny file-link)\n");
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(profile)
@@ -720,6 +725,13 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
     if let Some(dir)=socket_dir{
         command.arg("-D").arg(parameter("LOCAL_SOCKETS",dir)?);
     }
+    for (index,root) in environment.read.iter().enumerate(){
+        command.arg("-D").arg(parameter(&format!("TOOL_{index}"),root)?);
+    }
+    // Apply host environment only after Seatbelt is active, never to the
+    // trusted launcher itself. Preserve command-local proxy and temp values.
+    command.arg("/usr/bin/env");
+    for (key,value) in &environment.vars{command.arg(format!("{key}={value}"));}
     if let Some(publication)=publication{
         let target=socket_dir.ok_or_else(||denied("Missing local socket directory"))?.join(format!("port-{}.sock",publication.port));
         command.arg(macos_python()?).args(["-I","-S","-c",include_str!("terminal_port_relay.py"),"unix"])
@@ -729,7 +741,7 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, _proxy_port:Option<u16>, _socket_dir:Option<&Path>) -> io::Result<Command> {
+fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[PathBuf], extra:&[(String,PathBuf,String)], project_writable:bool, isolated_network:bool, publication:Option<Publication>, internet:bool, lan:Option<std::net::SocketAddrV4>, _proxy_port:Option<u16>, _socket_dir:Option<&Path>, environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
     // No image, container daemon or copied source. Build a minimal native
     // mount namespace with the exact authorized project at its real host path.
     // A private PID namespace contains descendants, and a private network
@@ -780,13 +792,17 @@ fn platform_command(workspace: &Path, scratch: &Path, script: &str, roots: &[Pat
         root.strip_prefix(workspace).map_err(|_| denied("Output root escaped workspace"))?;
         command.arg("--bind").arg(root).arg(root);
     }
+    for root in &environment.read{command.arg("--ro-bind").arg(root).arg(root);}
     command.arg("--bind").arg(scratch).arg("/scratch")
         // The synthetic namespace root is initially a writable tmpfs.
         // Freeze it after all mounts exist; this is non-recursive and
         // leaves the explicit project and scratch bind mounts unchanged.
         .args(["--remount-ro", "/", "--setenv", "HOME", "/scratch", "--setenv", "TMPDIR", "/scratch",
             "--setenv", "TMP", "/scratch", "--setenv", "TEMP", "/scratch",
-            "--chdir"]).arg(workspace).arg("--");
+            ]);
+    // Keep host-side networking supervisor's environment clean.
+    for (key,value) in &environment.vars{command.args(["--setenv",key,value]);}
+    command.arg("--chdir").arg(workspace).arg("--");
     if let Some(publication)=publication{
         command.args(["/usr/bin/python3","-I","-S","-c",include_str!("terminal_port_relay.py")]).arg(publication.port.to_string()).arg(script);
     }else{command.args(["/bin/sh","-c",script]);}
@@ -905,7 +921,7 @@ fn add_seccomp_policy(command: &mut Command, terminal:bool,isolated_network:bool
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
-fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:&[(String,PathBuf,String)], _:bool, _:bool, _:Option<Publication>, _:bool, _:Option<std::net::SocketAddrV4>, _:Option<u16>, _ :Option<&Path>) -> io::Result<Command> {
+fn platform_command(_: &Path, _: &Path, _: &str, _: &[PathBuf], _:&[(String,PathBuf,String)], _:bool, _:bool, _:Option<Publication>, _:bool, _:Option<std::net::SocketAddrV4>, _:Option<u16>, _ :Option<&Path>, _environment:&crate::terminal_environment::Environment) -> io::Result<Command> {
     Err(denied("SANDBOX_UNAVAILABLE: native sandbox backend is not implemented for this platform"))
 }
 

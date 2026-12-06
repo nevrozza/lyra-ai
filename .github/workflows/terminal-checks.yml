@@ -39,6 +39,7 @@ jobs:
       - run: node --experimental-strip-types --test tests/pi-image-regions.test.mjs
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
+      - run: cargo +stable test --locked -p lyra-workspace terminal_environment::tests
       - run: cargo +stable test --locked -p lyra-workspace publication_tests
       - if: runner.os == 'macOS'
         run: cargo +stable test --locked -p lyra-workspace macos_proxy::tests
