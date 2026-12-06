@@ -700,10 +700,13 @@ mod tests{
                 let _=reply.send(Outcome::Ok(json!({"index":artifact,"next_offset":assembled.len()})));
             }
             assert_eq!(assembled,expected);
+            // Keep the link alive until the final acknowledgement is received.
+            let _=host.recv().await;
         });
         let (_tx,stop)=watch::channel(false);
         let references=vec![InputReference{id:"a".repeat(64),format:ReferenceFormat::png(),bytes}];
         upload_reference_chunks(&handle,&scope,&references,&stop).await.unwrap();
+        handle.close();
         worker.await.unwrap();
     }
     #[tokio::test]
