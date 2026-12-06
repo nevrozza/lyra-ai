@@ -40,6 +40,7 @@ pub const UPLOAD_LIMIT: usize = 32 * 1024 * 1024;
 pub struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
+    router:Mutex<Option<RouterIndex>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,6 +103,10 @@ fn profile_valid(p:&SearchProfile)->bool{
     let valid=|text:&str,max:usize|!text.trim().is_empty()&&text.len()<=max&&!text.chars().any(char::is_control);
     valid_name(&p.name)&&p.revision.len()==64&&p.revision.bytes().all(|b|b.is_ascii_hexdigit())
         &&valid(&p.description_ru,4096)&&valid(&p.description_en,4096)
+        &&p.description_ru.chars().any(|c|matches!(c,'А'..='я'|'Ё'|'ё'))
+        &&p.description_en.chars().any(|c|c.is_ascii_alphabetic())
+        &&p.keywords_ru.iter().any(|word|word.chars().any(|c|matches!(c,'А'..='я'|'Ё'|'ё')))
+        &&p.keywords_en.iter().any(|word|word.chars().any(|c|c.is_ascii_alphabetic()))
         &&[&p.keywords_ru,&p.keywords_en].into_iter().all(|words|!words.is_empty()&&words.len()<=32&&words.iter().all(|word|valid(word,160)))
 }
 fn profile_status(state:&SkillState,skill:&Skill)->&'static str{
@@ -115,7 +120,7 @@ fn search_tokens(text:&str)->Vec<String>{
     let mut result=Vec::new();
     for word in text.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()){
         let word=word.to_lowercase().replace('ё',"е");
-        if word.chars().count()>64{continue}
+        if word.chars().count()>64||matches!(word.as_str(),"the"|"and"|"for"|"with"|"from"|"this"|"that"|"are"|"use"|"not"|"you"|"your"|"can"|"will"|"all"|"как"|"для"|"что"|"это"|"или"|"при"|"надо"|"нужно"|"сделай"|"который"|"которые"|"чтобы"|"если"){continue}
         if word.chars().count()>=5&&word.chars().all(|c|('а'..='я').contains(&c)){
             for suffix in ["иями","ами","ями","ого","ему","ыми","ими","ить","ать","ять","ение","ения","ость","ости","овать","ировать","ая","ое","ые","ий","ый","ой","ов","ам","ям","ах","ях","ом","ем","ей","ую","юю","а","я","ы","и","у","ю","е","о"]{
                 if let Some(stem)=word.strip_suffix(suffix){
@@ -127,44 +132,64 @@ fn search_tokens(text:&str)->Vec<String>{
     }
     result
 }
-fn bm25(skills:&[Skill],state:&SkillState,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->Vec<SkillMatch>{
-    let terms:BTreeSet<_>=search_tokens(query).into_iter().filter(|w|w.chars().count()>1).take(128).collect();
-    if terms.is_empty(){return Vec::new()}
-    let mut docs=Vec::new();
-    for skill in skills.iter().filter(|s|s.enabled&&!s.role_template&&allowed.is_none_or(|names|names.contains(&s.name))){
-        let mut frequencies:BTreeMap<String,usize>=BTreeMap::new();
-        let mut length=0usize;
-        let mut add=|text:&str,weight:usize|{
-            for term in search_tokens(text){*frequencies.entry(term).or_default()+=weight;length+=weight;}
-        };
-        add(&skill.name,8);add(&skill.description,4);add(&skill.search_text,1);
-        for (group,members) in &state.groups{if members.contains(&skill.name){add(group,3);}}
-        if profile_status(state,skill)=="current"{
-            if let Some(p)=state.profiles.get(&skill.name){
-                add(&p.description_ru,4);add(&p.description_en,4);
-                for word in p.keywords_ru.iter().chain(&p.keywords_en){add(word,6);}
+struct SearchDocument{
+    name:String,description:String,frequencies:BTreeMap<String,usize>,length:usize,
+}
+struct RouterIndex{
+    key:[u8;32],docs:Vec<SearchDocument>,
+}
+impl RouterIndex{
+    fn key(skills:&[Skill],state:&SkillState)->io::Result<[u8;32]>{
+        let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
+        // Manifest digests also cover edits outside the UI. Group changes,
+        // toggles and profile saves automatically invalidate the cache.
+        hash.update(&serde_json::to_vec(state)?);
+        for skill in skills{hash.update(skill.name.as_bytes());hash.update(skill.revision.as_bytes());hash.update(&[u8::from(skill.enabled)]);}
+        Ok(hash.finish().as_ref().try_into().expect("SHA256 length"))
+    }
+    fn build(key:[u8;32],skills:&[Skill],state:&SkillState)->Self{
+        let mut docs=Vec::new();
+        for skill in skills.iter().filter(|s|s.enabled&&!s.role_template){
+            let mut frequencies:BTreeMap<String,usize>=BTreeMap::new();
+            let mut length=0usize;
+            let mut add=|text:&str,weight:usize|{
+                for term in search_tokens(text){*frequencies.entry(term).or_default()+=weight;length+=weight;}
+            };
+            add(&skill.name,8);add(&skill.description,4);add(&skill.search_text,1);
+            for (group,members) in &state.groups{if members.contains(&skill.name){add(group,3);}}
+            if profile_status(state,skill)=="current"{
+                if let Some(p)=state.profiles.get(&skill.name){
+                    add(&p.description_ru,4);add(&p.description_en,4);
+                    for word in p.keywords_ru.iter().chain(&p.keywords_en){add(word,6);}
+                }
             }
+            docs.push(SearchDocument{name:skill.name.clone(),description:skill.description.clone(),frequencies,length});
         }
-        docs.push((skill,frequencies,length));
+        Self{key,docs}
     }
-    if docs.is_empty(){return Vec::new()}
-    let n=docs.len() as f64;
-    let average=(docs.iter().map(|(_,_,len)|*len).sum::<usize>() as f64/n).max(1.0);
-    let idf:BTreeMap<_,_>=terms.iter().map(|term|{
-        let df=docs.iter().filter(|(_,freq,_)|freq.contains_key(term)).count() as f64;
-        (term,((n-df+0.5)/(df+0.5)+1.0).ln())
-    }).collect();
-    let mut matches=Vec::new();
-    for (skill,freq,len) in docs{
-        let norm=1.2*(0.25+0.75*len as f64/average);
-        let score:f64=idf.iter().map(|(term,idf)|{
-            let tf=freq.get(*term).copied().unwrap_or(0) as f64;
-            idf*tf*2.2/(tf+norm)
-        }).sum();
-        if score>=0.15{matches.push(SkillMatch{name:skill.name.clone(),description:skill.description.clone(),score});}
+    fn search(&self,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->Vec<SkillMatch>{
+        let terms:BTreeSet<_>=search_tokens(query).into_iter().filter(|w|w.chars().count()>1).take(128).collect();
+        if terms.is_empty(){return Vec::new()}
+        let docs:Vec<_>=self.docs.iter().filter(|d|allowed.is_none_or(|names|names.contains(&d.name))).collect();
+        if docs.is_empty(){return Vec::new()}
+        let n=docs.len() as f64;
+        let average=(docs.iter().map(|d|d.length).sum::<usize>() as f64/n).max(1.0);
+        let idf:Vec<_>=terms.iter().map(|term|{
+            let df=docs.iter().filter(|d|d.frequencies.contains_key(term)).count() as f64;
+            (term,((n-df+0.5)/(df+0.5)+1.0).ln())
+        }).collect();
+        let mut matches=Vec::new();
+        for doc in docs{
+            let norm=1.2*(0.25+0.75*doc.length as f64/average);
+            let score:f64=idf.iter().map(|(term,idf)|{
+                let tf=doc.frequencies.get(*term).copied().unwrap_or(0) as f64;
+                idf*tf*2.2/(tf+norm)
+            }).sum();
+            if score>=0.15{matches.push(SkillMatch{name:doc.name.clone(),description:doc.description.clone(),score});}
+        }
+        matches.sort_by(|a,b|b.score.total_cmp(&a.score).then_with(||a.name.cmp(&b.name)));
+        matches.truncate(limit);matches
     }
-    matches.sort_by(|a,b|b.score.total_cmp(&a.score).then_with(||a.name.cmp(&b.name)));
-    matches.truncate(limit);matches
 }
 
 #[derive(Deserialize)]
@@ -233,7 +258,7 @@ fn collect_portable(root: &Path, directory: &Path, files: &mut Vec<UploadedFile>
 
 impl Store {
     pub fn new(directory: PathBuf) -> Self {
-        Self { directory, lock: Mutex::new(()) }
+        Self { directory, lock: Mutex::new(()), router:Mutex::new(None) }
     }
 
     pub fn export_portable(&self) -> io::Result<Vec<PortableSkill>> {
@@ -687,7 +712,13 @@ impl Store {
     pub fn search(&self,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->io::Result<Vec<SkillMatch>>{
         let _guard=self.lock.lock().expect("skill store lock");
         let state=self.state()?;
-        Ok(bm25(&self.list_unlocked()?,&state,query,allowed,limit.min(10)))
+        let skills=self.list_unlocked()?;
+        let key=RouterIndex::key(&skills,&state)?;
+        let mut router=self.router.lock().expect("skill router lock");
+        if router.as_ref().is_none_or(|index|index.key!=key){
+            *router=Some(RouterIndex::build(key,&skills,&state));
+        }
+        Ok(router.as_ref().expect("skill router index").search(query,allowed,limit.min(10)))
     }
 
     /// One dispatch-time catalog, independent of the inference provider.
