@@ -97,6 +97,7 @@ impl UploadFile{
         let chunk=STANDARD.decode(data).map_err(|_|"Invalid reference chunk encoding")?;
         let expected=(self.manifest.byte_size-self.bytes.len()).min(GENERATION_CHUNK_BYTES);
         if chunk.len()!=expected{return Err("Reference chunk length does not match manifest".into());}
+        if self.bytes.is_empty(){self.bytes.try_reserve_exact(self.manifest.byte_size).map_err(|_|"Cannot reserve reference upload memory")?;}
         self.bytes.extend(chunk);
         Ok(self.bytes.len())
     }
@@ -243,6 +244,39 @@ impl Jobs{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn reference_upload_larger_than_inline_limit_checks_order_size_and_digest(){
+        use lyra_protocol::client_link::ReferenceFormat;
+        let bytes=vec![42;9*1024*1024+7];
+        let id=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let manifest=ReferenceManifest{id,format:ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()},byte_size:bytes.len()};
+        let mut file=UploadFile{manifest:manifest.clone(),bytes:Vec::new()};
+        assert!(file.append(1,&STANDARD.encode(&bytes[..GENERATION_CHUNK_BYTES])).is_err());
+        assert!(file.append(0,&STANDARD.encode(b"short")).is_err());
+        for (i,chunk) in bytes.chunks(GENERATION_CHUNK_BYTES).enumerate(){
+            let offset=i*GENERATION_CHUNK_BYTES;
+            assert_eq!(file.append(offset as u64,&STANDARD.encode(chunk)).unwrap(),offset+chunk.len());
+            assert!(file.append(offset as u64,&STANDARD.encode(chunk)).is_err());
+        }
+        assert!(file.finish().is_ok());
+        let incomplete=UploadFile{manifest:manifest.clone(),bytes:vec![]};
+        assert!(incomplete.finish().is_err());
+        let mut changed=bytes;changed[0]=0;
+        assert!(UploadFile{manifest,bytes:changed}.finish().is_err());
+    }
+    #[tokio::test]
+    async fn expired_or_aborted_upload_releases_slot_without_reusing_identity(){
+        let sem=Arc::new(tokio::sync::Semaphore::new(1));
+        let identity=Identity{project:"a".repeat(32),chat:"b".repeat(32),job:"c".repeat(32)};
+        let mut jobs=Jobs::default();jobs.seen.insert(identity.job.clone());
+        let submission=||GenerationSubmission::Registered{operation_id:"test".into(),revision:"d".repeat(64),values:Default::default()};
+        jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],last_activity:Instant::now()-UPLOAD_IDLE,permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
+        jobs.expire_upload();assert!(jobs.upload.is_none());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));
+        jobs.upload=Some(Upload{identity:identity.clone(),submission:submission(),files:vec![],last_activity:Instant::now(),permit:Arc::new(sem.clone().try_acquire_owned().unwrap())});
+        let other=Identity{chat:"e".repeat(32),..identity.clone()};
+        assert!(jobs.upload_abort(&other).is_err());assert_eq!(sem.available_permits(),0);
+        assert!(jobs.upload_abort(&identity).is_ok());assert_eq!(sem.available_permits(),1);assert!(jobs.seen.contains(&identity.job));
+    }
     #[test]
     fn artifact_chunks_are_bounded_and_reassemble_exact_bytes(){
         let bytes=vec![42;GENERATION_CHUNK_BYTES+7];
