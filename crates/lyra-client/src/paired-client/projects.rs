@@ -60,10 +60,14 @@ struct Entry {
     _legacy_lan:Option<std::net::SocketAddrV4>,
     #[serde(default)]
     terminal_network:bool,
-    #[serde(default="file_permission_default")]
-    file_write: bool,
-    #[serde(default="file_permission_default")]
-    file_delete: bool,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
+    file_mutation:Option<bool>,
+    // Legacy registry inputs only. Normalize on deserialization before any
+    // entry is used or persisted; explicit old denials always win.
+    #[serde(default,rename="file_write",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
+    legacy_write:Option<bool>,
+    #[serde(default,rename="file_delete",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
+    legacy_delete:Option<bool>,
     // Existing graphs still require explicit opt-in; old registries permit it.
     #[serde(default = "parallel_default")]
     parallel_allowed: bool,
@@ -86,12 +90,32 @@ struct Entry {
     import_source:Option<String>,
 }
 
-fn file_permission_default()->bool{true}
+// Missing legacy settings have their historical default; an explicit null
+// is malformed, not a way to silently restore write access.
+fn present_bool<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<bool>,D::Error>{
+    bool::deserialize(deserializer).map(Some)
+}
+fn mutation_allowed(current:Option<bool>,write:Option<bool>,delete:Option<bool>,default:bool)->bool{
+    current.unwrap_or(default)&&write.unwrap_or(true)&&delete.unwrap_or(true)
+}
+fn deserialize_entries<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Vec<Entry>,D::Error>{
+    let mut entries=Vec::<Entry>::deserialize(deserializer)?;
+    for entry in &mut entries{
+        entry.set_mutation(entry.mutation_allowed());
+    }
+    Ok(entries)
+}
 impl Entry {
+    fn mutation_allowed(&self)->bool{mutation_allowed(self.file_mutation,self.legacy_write,self.legacy_delete,true)}
+    fn set_mutation(&mut self,allowed:bool){
+        self.file_mutation=Some(allowed);
+        self.legacy_write=None;
+        self.legacy_delete=None;
+    }
     fn roots(&self)->impl Iterator<Item=&Path>{std::iter::once(self.root.as_path()).chain(self.additional_roots.iter().map(|r|r.root.as_path()))}
     fn permissions(&self)->Permissions {
         let terminal=if self.native_checks { self.terminal_mode.unwrap_or(TerminalMode::AskUser) } else { TerminalMode::Disabled };
-        let mutate=self.file_write&&self.file_delete;
+        let mutate=self.mutation_allowed();
         Permissions{terminal,file_mutation:mutate,terminal_root_approved:self.terminal_root_approved,terminal_long_commands:self.terminal_long_commands,terminal_network:self.terminal_network}
     }
 }
@@ -99,6 +123,7 @@ impl Entry {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Registry {
+    #[serde(deserialize_with="deserialize_entries")]
     entries: Vec<Entry>,
     #[serde(default)] explicit_compute_grants: bool,
 }
@@ -272,7 +297,7 @@ impl Registry {
             getrandom::fill(&mut random).map_err(|error| invalid(error.to_string()))?;
             let id = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let name = name.unwrap_or_else(|| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, _legacy_isolated_network:false, _legacy_publish_address:None, _legacy_internet:false, _legacy_lan:None, terminal_network:false, file_write:true,file_delete:true, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
+            self.entries.push(Entry { id: id.clone(), name, root, identity, additional_roots:Vec::new(), enabled: true, native_checks, terminal_mode:None, terminal_root_approved:true, terminal_long_commands:false, _legacy_isolated_network:false, _legacy_publish_address:None, _legacy_internet:false, _legacy_lan:None, terminal_network:false, file_mutation:Some(true),legacy_write:None,legacy_delete:None, parallel_allowed:true, orchestration_strategy:OrchestrationStrategy::default(), node_duties: BTreeMap::new(),worker_nodes:BTreeSet::new(),api_grants:BTreeSet::new(),webui_work_grant:None,imported_preferences:None,import_source:None });
             Ok(id)
         }
     }
@@ -290,7 +315,7 @@ impl Registry {
             "id": entry.id, "name": entry.name, "root": entry.root,
             "imported_preferences":entry.imported_preferences,
             "additional_roots":entry.additional_roots.iter().map(|r|json!({"id":r.id,"root":r.root})).collect::<Vec<_>>(),
-            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_network":entry.terminal_network,"file_mutation":entry.permissions().file_mutation,"file_write":entry.permissions().file_mutation,"file_delete":entry.permissions().file_mutation, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
+            "enabled": entry.enabled, "archived": !entry.enabled, "native_checks": entry.native_checks, "terminal_mode":entry.permissions().terminal,"terminal_root_approved":entry.terminal_root_approved,"terminal_long_commands":entry.terminal_long_commands,"terminal_network":entry.terminal_network,"file_mutation":entry.permissions().file_mutation, "parallel_allowed":entry.parallel_allowed, "orchestration_strategy":entry.orchestration_strategy, "node_duties": entry.node_duties,"worker_nodes":entry.worker_nodes,"api_grants":entry.api_grants,"webui_work_grant":entry.webui_work_grant,
         })).collect())
     }
 
@@ -330,8 +355,12 @@ impl Registry {
 #[serde(deny_unknown_fields)]
 pub(super) struct PortablePreferences {
     terminal_mode:TerminalMode,
-    file_write:bool,
-    file_delete:bool,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
+    file_mutation:Option<bool>,
+    #[serde(default,rename="file_write",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
+    legacy_write:Option<bool>,
+    #[serde(default,rename="file_delete",skip_serializing_if="Option::is_none",deserialize_with="present_bool")]
+    legacy_delete:Option<bool>,
     terminal_long_commands:bool,
     terminal_isolated_network:bool,
     terminal_publish_address:Option<std::net::Ipv4Addr>,
@@ -356,7 +385,7 @@ impl PortablePreferences {
         let permissions=entry.permissions();
         let ids:BTreeSet<_>=entry.node_duties.keys().chain(entry.worker_nodes.iter()).chain(entry.api_grants.iter()).collect();
         Self{
-            terminal_mode:permissions.terminal,file_write:permissions.file_mutation,file_delete:permissions.file_mutation,
+            terminal_mode:permissions.terminal,file_mutation:Some(permissions.file_mutation),legacy_write:None,legacy_delete:None,
             terminal_long_commands:permissions.terminal_long_commands,terminal_isolated_network:false,
             terminal_publish_address:None,terminal_internet:false,terminal_network:permissions.terminal_network,terminal_lan:None,
             nodes:ids.into_iter().map(|id|PortableNodePreference{
@@ -371,7 +400,9 @@ impl PortablePreferences {
         // Keep a finite bound while allowing disjoint grants and duties.
         let mut ids=BTreeSet::new();
         // Former network addresses are inert import metadata, never grants.
-        if self.nodes.len()>MAX_DUTY_NODES*2||self.file_delete&&!self.file_write{
+        if self.nodes.len()>MAX_DUTY_NODES*2
+            || self.file_mutation.is_none()&&(self.legacy_write.is_none()||self.legacy_delete.is_none())
+            || self.legacy_delete==Some(true)&&self.legacy_write==Some(false){
             return Err(invalid("Invalid portable project preferences"))
         }
         for node in &self.nodes{
@@ -681,8 +712,7 @@ impl Live {
         let previous=entry.permissions();
         let mode=terminal_mode.unwrap_or(if native_checks { if entry.native_checks { previous.terminal } else { TerminalMode::AskUser } } else { TerminalMode::Disabled });
         if native_checks!=mode.available(){return Err(invalid("Requested terminal mode is not available"))}
-        let write=file_mutation.unwrap_or(entry.file_write&&entry.file_delete);
-        let delete=write;
+        let write=file_mutation.unwrap_or(entry.mutation_allowed());
         let root_approved=entry.terminal_root_approved||confirm_terminal_root&&native_checks&&write;
         let long_commands=terminal_long_commands.unwrap_or(entry.terminal_long_commands);
         let internet=terminal_network.unwrap_or(entry.terminal_network);
@@ -713,7 +743,7 @@ impl Live {
         };
         if entry.name==name&&roots==entry.additional_roots&&previous==(Permissions{terminal:mode,file_mutation:write,terminal_root_approved:root_approved,terminal_long_commands:long_commands,terminal_network:internet}){return Ok(())}
         self.check_approved(id)?;
-        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_network=internet;entry.additional_roots=roots;entry.file_write=write;entry.file_delete=delete;
+        entry.name=name.into();entry.native_checks=native_checks;entry.terminal_mode=Some(mode);entry.terminal_root_approved=root_approved;entry.terminal_long_commands=long_commands;entry.terminal_network=internet;entry.additional_roots=roots;entry.set_mutation(write);
         let project=Registry::approve(entry)?;
         next.validate()?;
         // Compare with the original pinned root, not merely a path.
@@ -923,8 +953,7 @@ impl Live {
             entry.enabled = !project.archived;
             entry.parallel_allowed = project.parallel_allowed;
             entry.orchestration_strategy = project.orchestration_strategy;
-            entry.file_write = false;
-            entry.file_delete = false;
+            entry.set_mutation(false);
             entry.terminal_root_approved = false;
             entry.import_source=Some(project.id);
             if input.keep_preferences{entry.imported_preferences=project.preferences;}
@@ -1053,7 +1082,7 @@ mod hub_policy_tests {
         let e=&local.registry.entries[0];
         assert_eq!(e.root,primary.canonicalize().unwrap());
         assert_eq!(e.additional_roots[0].root,extra.canonicalize().unwrap());
-        assert!(!e.file_write&&!e.file_delete&&!e.native_checks&&!e.terminal_root_approved);
+        assert!(!e.mutation_allowed()&&!e.native_checks&&!e.terminal_root_approved);
         assert!(e.worker_nodes.is_empty()&&e.api_grants.is_empty()&&!e.parallel_allowed);
         assert_eq!(e.orchestration_strategy,OrchestrationStrategy::Speed);
         drop(local);
@@ -1077,7 +1106,7 @@ mod hub_policy_tests {
                 "terminal_internet":true,"terminal_lan":null,"nodes":[{"source_id":format!("pc:{}","a".repeat(64)),
                     "name":"Source Compute","duties":"Build game","granted":true,"webui_work":false}]}
         })).unwrap();
-        let mut malformed=source.clone();malformed.preferences.as_mut().unwrap().file_write=false;
+        let mut malformed=source.clone();malformed.preferences.as_mut().unwrap().legacy_write=Some(false);
         assert!(live.import_portable(vec![ProjectImport{project:malformed,roots:vec![root.clone()],keep_preferences:true}]).is_err());
         assert!(live.local.lock().unwrap().registry.entries.is_empty());
         let id=live.import_portable(vec![ProjectImport{project:source.clone(),roots:vec![root],keep_preferences:true}]).unwrap().remove(0);
@@ -1086,7 +1115,7 @@ mod hub_policy_tests {
             let local=live.local.lock().unwrap();
             let entry=local.registry.entries.iter().find(|e|e.id==id).unwrap();
             assert_eq!(entry.permissions().terminal,TerminalMode::Disabled);
-            assert!(!entry.file_write&&!entry.file_delete&&!entry.terminal_root_approved&&!entry.terminal_network);
+            assert!(!entry.mutation_allowed()&&!entry.terminal_root_approved&&!entry.terminal_network);
             assert!(entry.worker_nodes.is_empty()&&entry.api_grants.is_empty()&&entry.node_duties.is_empty());
             assert_eq!(entry.imported_preferences,source.preferences);
             assert!(local.registry.entries.iter().find(|e|e.id==skipped).unwrap().imported_preferences.is_none());
@@ -1101,7 +1130,7 @@ mod hub_policy_tests {
     }
     #[test]
     fn old_network_and_split_file_permissions_do_not_expand_implicitly(){
-        let mut entry:Entry=serde_json::from_value(json!({
+        let entry:Entry=serde_json::from_value(json!({
             "id":"a".repeat(32),"name":"A","root":"/project","identity":"test","enabled":true,"native_checks":true,
             "terminal_internet":true,"terminal_isolated_network":true,"terminal_lan":"192.168.1.10:80",
             "file_write":true,"file_delete":false
@@ -1109,16 +1138,51 @@ mod hub_policy_tests {
         let p=entry.permissions();
         assert!(!p.terminal_network);
         assert!(!p.file_mutation);
+        // Use the registry decoder, exactly as on Client startup.
+        let registry:Registry=serde_json::from_value(json!({"entries":[entry]})).unwrap();
+        let mut entry=registry.entries[0].clone();
         let saved=serde_json::to_value(&entry).unwrap();
-        for key in ["terminal_internet","terminal_isolated_network","terminal_publish_address","terminal_lan"]{
+        assert_eq!(saved["file_mutation"],false);
+        for key in ["file_write","file_delete","terminal_internet","terminal_isolated_network","terminal_publish_address","terminal_lan"]{
             assert!(saved.get(key).is_none());
         }
         let restored:Entry=serde_json::from_value(saved).unwrap();
         assert!(!restored.permissions().terminal_network&&!restored.permissions().file_mutation);
-        entry.file_delete=true;
+        entry.set_mutation(true);
         entry.terminal_network=true;
         let p=entry.permissions();
         assert!(p.file_mutation&&p.terminal_network);
+        let fresh=PortablePreferences::from_entry(&entry);
+        let fresh=serde_json::to_value(fresh).unwrap();
+        assert_eq!(fresh["file_mutation"],true);
+        assert!(fresh.get("file_write").is_none()&&fresh.get("file_delete").is_none());
+    }
+    #[test]
+    fn registry_mutation_migration_never_overrides_an_explicit_denial(){
+        let base=json!({"id":"a","name":"Project","root":"/project","identity":"test","enabled":true,"native_checks":false});
+        for (fields,expected) in [
+            (json!({}),true),
+            (json!({"file_write":false}),false),
+            (json!({"file_delete":false}),false),
+            (json!({"file_write":true,"file_delete":true}),true),
+            (json!({"file_mutation":false}),false),
+            (json!({"file_mutation":true,"file_delete":false}),false),
+            (json!({"file_mutation":false,"file_write":true,"file_delete":true}),false),
+        ]{
+            let mut item=base.clone();
+            item.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let registry:Registry=serde_json::from_value(json!({"entries":[item]})).unwrap();
+            assert_eq!(registry.entries[0].permissions().file_mutation,expected);
+            let serialized=serde_json::to_value(&registry).unwrap();
+            let entry=&serialized["entries"][0];
+            assert_eq!(entry["file_mutation"],expected);
+            assert!(entry.get("file_write").is_none()&&entry.get("file_delete").is_none());
+        }
+        for key in ["file_mutation","file_write","file_delete"]{
+            let mut item=base.clone();
+            item[key]=Value::Null;
+            assert!(serde_json::from_value::<Registry>(json!({"entries":[item]})).is_err());
+        }
     }
     #[test]fn registry_additional_roots_reject_overlap_and_duplicate_identity(){
         let d=tempfile::tempdir().unwrap();
@@ -1146,7 +1210,7 @@ mod hub_policy_tests {
         assert_eq!(e.permissions(),Permissions{terminal:TerminalMode::AskUser,file_mutation:true,terminal_root_approved:false,terminal_long_commands:false,terminal_network:false});
         assert!(!e.permissions().terminal_writable(false));
         e.native_checks=false;assert_eq!(e.permissions().terminal,TerminalMode::Disabled);
-        e.file_write=false;assert!(!e.permissions().file_mutation);
+        e.set_mutation(false);assert!(!e.permissions().file_mutation);
     }
     #[test]
     fn new_project_defaults_are_explicit_node_snapshots(){

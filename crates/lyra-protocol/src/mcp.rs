@@ -59,7 +59,7 @@ pub fn metadata(message: &Value, compute_only: bool, instructions: impl FnOnce()
 }
 
 pub fn compute_instructions(prefix: &str) -> String {
-    format!("{prefix} Select project_id via list_projects. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device; run_sandboxed_build, if advertised to a non-review worker, may also write only owner-authorized output directories. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", orchestrator_skill::INSTRUCTIONS)
+    format!("{prefix} Select project_id via list_projects. Omit workspace; use relative paths. No desktop shell, local filesystem, MCP, Code Mode, external or parallel steps. No desktop terminal or unrestricted Node shell. Owner-enabled run_sandboxed_check may run native offline read-only checks on the workspace device. The laptop owner may have to approve each native command. Report approval denial, expiration, stop or revoked/unavailable Node access as a blocker; do not resubmit equivalent commands or reconnect automatically without new owner authorization. Report actual checks and restrictions; use independent read-only review. {}", orchestrator_skill::INSTRUCTIONS)
 }
 
 /// The paired client serves the same static guide as the local server.

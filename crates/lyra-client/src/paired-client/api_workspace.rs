@@ -168,7 +168,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group,image_scope};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_write:!permissions.file_mutation,deny_delete:!permissions.file_mutation,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,multi_root},&mcp_diagnostics,
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_mutation:!permissions.file_mutation,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,multi_root},&mcp_diagnostics,
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;

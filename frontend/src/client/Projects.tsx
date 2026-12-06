@@ -61,7 +61,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const addRoot=()=>{const path=newRoot.trim();if(path&&path!==project.root&&!rootDrafts.includes(path)&&rootDrafts.length<7){setRootDrafts([...rootDrafts,path]);setNewRoot('');}};
  const originalMode=project.terminal_mode??(project.native_checks?'ask_user':'disabled');
  const [terminalMode,setTerminalMode]=useState<TerminalMode>(originalMode);
- const originalMutation=project.file_mutation??((project.file_write??true)&&(project.file_delete??true));
+ const originalMutation=project.file_mutation??false;
  const [fileMutation,setFileMutation]=useState(originalMutation);
  const [longCommands,setLongCommands]=useState(project.terminal_long_commands??false);
  const [internet,setInternet]=useState(project.terminal_network??false);
@@ -98,10 +98,10 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
     <summary><strong>Перенесённые настройки проекта</strong></summary>
     <div className="react-editor-body">
      <p className="secondary">Это сохранённый шаблон, а не действующие разрешения. Подставь нужные параметры, проверь их и сохрани обычным способом. Старые ограниченные сетевые разрешения не превращаются в полный доступ автоматически. Пока шаблон не удалён, при повторном экспорте будут сохранены его исходные параметры.</p>
-     <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Песочница'})[prefs.terminal_mode]}. Изменение файлов: {prefs.file_write&&prefs.file_delete?'да':'нет'}. Сеть: {prefs.terminal_network?'да':'нет'}.</p>
+     <p className="secondary">Терминал: {({disabled:'Нельзя',ask_user:'Спрашивать пользователя',ask_orchestrator:'Спрашивать оркестратора',sandbox:'Песочница'})[prefs.terminal_mode]}. Изменение файлов: {((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true))?'да':'нет'}. Сеть: {prefs.terminal_network?'да':'нет'}.</p>
      <button type="button" className="unload" disabled={busy} onClick={()=>{
       const mode=status.native_checks_available?prefs.terminal_mode:'disabled';
-      setTerminalMode(mode);setFileMutation(prefs.file_write&&prefs.file_delete);
+      setTerminalMode(mode);setFileMutation(((prefs.file_mutation??true)&&(prefs.file_write??true)&&(prefs.file_delete??true)));
       setLongCommands(mode!=='disabled'&&prefs.terminal_long_commands);
       setInternet(mode!=='disabled'&&!!status.terminal_network_available&&!!prefs.terminal_network);
      }}>Подставить параметры файлов и терминала</button>

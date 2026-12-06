@@ -19,7 +19,7 @@ struct Prepared{
     provider:&'static str,model:String,
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_write:bool,pub deny_delete:bool,pub terminal_long_commands:bool,pub multi_root:bool,pub image_input:bool}
+pub(super) struct Capabilities{pub work:bool,pub review:bool,pub mcp:bool,pub native_checks:bool,pub group_context:bool,pub code_mode:bool,pub deny_mutation:bool,pub terminal_long_commands:bool,pub multi_root:bool,pub image_input:bool}
 impl Prepared{
     fn new(provider:&'static str,model:&str,context_tokens:u32,instructions:&str)->io::Result<Self>{
         if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control)
@@ -77,10 +77,8 @@ impl Prepared{
             .env("LYRA_PI_CLIENT_CODE_MODE",if cap.work&&!cap.review&&cap.code_mode{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
             .env("LYRA_PI_TERMINAL_LONG",if cap.work&&cap.native_checks&&!cap.review&&cap.terminal_long_commands{"1"}else{"0"})
-            .env("LYRA_PI_NATIVE_BUILDS","0")
-            .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review&&!cap.deny_write{"1"}else{"0"})
-            .env("LYRA_PI_CLIENT_DENY_WRITE",if cap.deny_write{"1"}else{"0"})
-            .env("LYRA_PI_CLIENT_DENY_DELETE",if cap.deny_delete||cap.deny_write{"1"}else{"0"})
+            .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review&&!cap.deny_mutation{"1"}else{"0"})
+            .env("LYRA_PI_CLIENT_DENY_MUTATION",if cap.deny_mutation{"1"}else{"0"})
             .env("LYRA_MESSAGE_ORIGIN","user")
             .env("LYRA_CHAT_MODEL",&self.model)
             .args(["--provider",self.provider,"--model",self.model.as_str(),"--mode","rpc",
@@ -422,8 +420,7 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,
         "update_group_context"=>cap.group_context&&!cap.review,
-        "write"|"edit"|"mkdir"|"prepare_write"=>!cap.review&&!cap.deny_write,
-        "delete"=>!cap.review&&!cap.deny_write&&!cap.deny_delete,
+        "write"|"edit"|"mkdir"|"prepare_write"|"delete"=>!cap.review&&!cap.deny_mutation,
         "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
         "run_sandboxed_check"|"terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stop"|"terminal_forget"=>cap.native_checks,
         "terminal_stdin"=>cap.native_checks&&!cap.review,
@@ -1319,9 +1316,9 @@ mod tests{
         json!({"title":"lyra:remote-file","placeholder":args.to_string()})
     }
     #[test]fn client_file_locks_hide_and_reject_mutating_tools(){
-        let cap=Capabilities{work:true,deny_delete:true,..Default::default()};
-        assert!(allowed_tool("write",cap));assert!(!allowed_tool("delete",cap));
-        let read_only=Capabilities{deny_write:true,..cap};
+        let cap=Capabilities{work:true,..Default::default()};
+        for name in ["write","edit","mkdir","prepare_write","delete"]{assert!(allowed_tool(name,cap));}
+        let read_only=Capabilities{deny_mutation:true,..cap};
         for name in ["write","edit","mkdir","prepare_write","delete"]{assert!(!allowed_tool(name,read_only));}
         assert!(allowed_tool("read",read_only));assert!(allowed_tool("ls",read_only));
     }
