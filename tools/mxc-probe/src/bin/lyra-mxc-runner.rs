@@ -22,12 +22,15 @@ fn run() -> lyra_mxc_probe::Result<i32> {
     use std::{fs::File, io::Read, mem::ManuallyDrop, os::windows::io::{AsRawHandle, FromRawHandle}};
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 1 { return Err("Expected exactly --probe, --probe-internet or --launch".into()); }
+    if args.len() != 1 { return Err("Expected exactly --probe, --probe-internet, --probe-host-network or --launch".into()); }
     if args[0] == "--probe" {
         return Ok(if native_available()? { 0 } else { 78 });
     }
     if args[0] == "--probe-internet" {
         return Ok(if lyra_mxc_probe::internet_available()? { 0 } else { 78 });
+    }
+    if args[0]=="--probe-host-network"{
+        return Ok(if lyra_mxc_probe::host_network_available()?{0}else{78});
     }
     if args[0] != "--launch" { return Err("Unknown launcher operation".into()); }
     // Read exactly one byte directly from the inherited pipe. Stdin's
