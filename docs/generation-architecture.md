@@ -315,7 +315,7 @@ sandbox on its independently available tools. Worker receives no tools,
 project paths or chat history. Direct successful dependencies' summaries
 are bounded and included as context; output summaries are journaled and
 visible in the card. PassThrough forwards the original verified image IDs.
-No generated text binding into Generate yet; revise the prompt explicitly.
+Generate may bind text fields directly to a successful Agent summary.
 
 Each attempt is persisted before dispatch, role and revision checked
 before completion, and never replayed on restart. Pause/disarm/owner
@@ -324,6 +324,23 @@ Worker cancellation signals the inference reader; external claim
 revocation cannot stop unrelated external execution, but rejects results.
 Only Inspect is supported; Work, new artifact writes, editor dispatch,
 and automatic wakeup of an external orchestrator remain future work.
+
+## Text bindings between stages
+
+Generate inputs support `{"kind":"summary","from":"agent-step"}` in
+addition to literals. The dependency is implicit and must refer to an
+earlier Agent action. Only a currently succeeded source's latest text
+summary can be resolved; the catalog destination must be a Text control.
+Normal field validation applies, including length and multiline rules.
+The bound string is data, never graph code, a command, a path or a grant.
+No coercion to numeric/select/asset fields, truncation or historical
+fallback. The exact normalized submitted values are stored in the child
+receipt, and the journal deterministically replays resolution from the
+then-current result. Retrying or revising the source invalidates only
+its dependent branch, while old receipts retain their original prompts.
+The paused parameter editor permits switching existing text fields
+between literals and earlier Agent results and displays the resolved
+current summary. There is no expression language or templating yet.
 
 ## Inline chat widgets
 

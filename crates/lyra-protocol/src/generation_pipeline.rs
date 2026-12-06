@@ -141,6 +141,9 @@ pub enum AgentOutput {
 pub enum Binding {
     Literal { value: Value },
     Artifacts { from: String },
+    /// Use the current successful Agent result's text, never an old result
+    /// from an invalidated step. The destination must be a text field.
+    Summary { from: String },
 }
 
 impl Step {
@@ -149,7 +152,7 @@ impl Step {
         match &self.action {
             Action::Generate { inputs, .. } => {
                 for input in inputs.values() {
-                    if let Binding::Artifacts { from } = input { deps.insert(from.as_str()); }
+                    if let Binding::Artifacts { from } | Binding::Summary { from } = input { deps.insert(from.as_str()); }
                 }
             }
             Action::Agent { from, .. } => { deps.extend(from.iter().map(String::as_str)); }
@@ -190,6 +193,13 @@ impl Plan {
                     if !token(source) || !token(operation) || !token(revision) || inputs.len() > 64
                         || inputs.keys().any(|key| !token(key)) {
                         return Err("Invalid pipeline operation".into());
+                    }
+                    for binding in inputs.values() {
+                        if let Binding::Summary { from } = binding {
+                            if !self.steps.iter().any(|s| s.id == *from && matches!(&s.action, Action::Agent { .. })) {
+                                return Err("Summary binding requires an earlier Agent step".into());
+                            }
+                        }
                     }
                 }
                 Action::Agent { access, instruction, from, output, .. } => {
@@ -493,6 +503,19 @@ impl Run {
                         return Err("Use artifact bindings for pipeline asset inputs".into());
                     }
                     value.clone()
+                }
+                Binding::Summary { from } => {
+                    if !op.fields.iter().any(|f| f.id == *key && matches!(&f.control, crate::generation::Control::Text { .. })) {
+                        return Err("Summary binding requires a text field".into());
+                    }
+                    // A historical version alone is insufficient. A retry or
+                    // definition change has invalidated the current result.
+                    if !matches!(self.state(from), Some(State::Succeeded(_))) {
+                        return Err("Pipeline summary dependency is not complete".into());
+                    }
+                    let summary = self.versions(from).last().and_then(|v| v.summary.as_ref())
+                        .ok_or("Pipeline dependency has no text summary")?;
+                    Value::String(summary.clone())
                 }
                 Binding::Artifacts { from } => {
                     if !op.fields.iter().any(|f| f.id == *key && matches!(&f.control, crate::generation::Control::Assets { .. })) {
@@ -887,6 +910,74 @@ mod tests {
         crate::generation::Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
+
+    #[test]
+    fn summary_binding_waits_for_current_agent_result_and_invalidates_only_dependents() {
+        let mut p = plan();
+        p.steps = vec![
+            Step { id: "draft".into(), label: "Draft prompt".into(), after: vec![], action: Action::Agent {
+                target: AgentTarget::Worker, access: AgentAccess::Inspect, instruction: "Create a prompt".into(),
+                from: vec![], output: AgentOutput::Completion } },
+            Step { id: "render".into(), label: "Render".into(), after: vec![], action: Action::Generate {
+                source: "images".into(), operation: "illustration.generate".into(), revision: "1".into(),
+                inputs: BTreeMap::from([("prompt".into(), Binding::Summary { from: "draft".into() })]) } },
+            Step { id: "independent".into(), label: "Independent".into(), after: vec![], action: Action::Generate {
+                source: "images".into(), operation: "illustration.generate".into(), revision: "1".into(),
+                inputs: BTreeMap::from([("prompt".into(), Binding::Literal { value: json!("Other scene") })]) } },
+        ];
+        p.decision_modes.clear();
+        let mut run = Run::new(p.clone()).unwrap();
+        let cat = catalog();
+        assert!(run.begin("render", "images", &cat).is_err());
+        let d = run.begin_agent("draft").unwrap();
+        run.complete_agent("draft", d.attempt, "A forest guardian".into(), vec![]).unwrap();
+        let first = run.begin("render", "images", &cat).unwrap();
+        assert_eq!(first.inputs["prompt"], "A forest guardian");
+        run.complete("render", first.attempt, items(&["first"])).unwrap();
+        let independent = run.begin("independent", "images", &cat).unwrap();
+        run.complete("independent", independent.attempt, items(&["other"])).unwrap();
+        run.retry("draft").unwrap();
+        assert_eq!(run.state("render"), Some(&State::Pending));
+        assert_eq!(run.state("independent"), Some(&State::Succeeded(items(&["other"]))));
+        assert!(run.begin("render", "images", &cat).is_err());
+        assert_eq!(run.versions("draft")[0].summary.as_deref(), Some("A forest guardian"));
+        let d = run.begin_agent("draft").unwrap();
+        run.complete_agent("draft", d.attempt, "A desert guardian".into(), vec![]).unwrap();
+        let second = run.begin("render", "images", &cat).unwrap();
+        assert_eq!(second.inputs["prompt"], "A desert guardian");
+        assert_eq!(first.inputs["prompt"], "A forest guardian");
+        assert_eq!(run.versions("render")[0].artifacts, items(&["first"]));
+
+        // Text summaries are validated by the destination control as-is.
+        let mut strict_catalog = cat.clone();
+        let field = strict_catalog.tabs[0].operations[0].fields.iter_mut().find(|f| f.id == "prompt").unwrap();
+        field.control = crate::generation::Control::Text { max_length: 8, multiline: false };
+        let mut too_long = Run::new(p.clone()).unwrap();
+        let d = too_long.begin_agent("draft").unwrap();
+        too_long.complete_agent("draft", d.attempt, "A forest guardian".into(), vec![]).unwrap();
+        assert!(too_long.begin("render", "images", &strict_catalog).is_err());
+        assert_eq!(too_long.state("render"), Some(&State::Pending));
+        let mut multiline = Run::new(p.clone()).unwrap();
+        let d = multiline.begin_agent("draft").unwrap();
+        multiline.complete_agent("draft", d.attempt, "one\ntwo".into(), vec![]).unwrap();
+        assert!(multiline.begin("render", "images", &strict_catalog).is_err());
+
+        // Non-agent sources and forward references are rejected at plan
+        // validation; the catalog rejects non-text destinations at dispatch.
+        let mut bad = p.clone();
+        if let Action::Generate { inputs, .. } = &mut bad.steps[1].action {
+            inputs.insert("prompt".into(), Binding::Summary { from: "independent".into() });
+        }
+        assert!(bad.validate().is_err());
+        if let Action::Generate { inputs, .. } = &mut p.steps[1].action {
+            inputs.insert("width".into(), Binding::Summary { from: "draft".into() });
+        }
+        let mut run = Run::new(p).unwrap();
+        let d = run.begin_agent("draft").unwrap();
+        run.complete_agent("draft", d.attempt, "1024".into(), vec![]).unwrap();
+        assert!(run.begin("render", "images", &cat).is_err());
+        assert_eq!(run.state("render"), Some(&State::Pending));
+    }
 
     #[test]
     fn generation_waits_for_selection_and_review_then_switches_source() {

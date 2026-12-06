@@ -639,11 +639,11 @@ impl PipelineRecord{
         }
         self.plan.validate().map_err(invalid)?;
         // First real runner: explicit sequential dispatch, manual gates,
-        // PNG generation with literal inputs. No pretending to run unsupported
+        // PNG generation with literal or Agent summary inputs. No pretending to run unsupported
         // agent/edit/asset stages, or silently enabling proposed auto modes.
         for step in &self.plan.steps{
             match &step.action{
-                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}))=>{},
+                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}))=>{},
                 gp::Action::Select{..}|gp::Action::Review{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review and read-only Agent only")),
@@ -655,7 +655,7 @@ impl PipelineRecord{
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
-            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}))=>Ok(()),
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only registered generation and read-only Agent actions can be revised")),
         }
@@ -1324,6 +1324,47 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,22,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
+    }
+    #[test]
+    fn pipeline_summary_binding_replays_the_successful_text_version(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps.insert(0,gp::Step{id:"prompt".into(),label:"Prompt".into(),after:vec![],action:gp::Action::Agent{
+            target:gp::AgentTarget::Orchestrator,access:gp::AgentAccess::Inspect,instruction:"Write a prompt".into(),from:vec![],output:gp::AgentOutput::Completion}});
+        if let gp::Action::Generate{inputs,..}=&mut plan.steps[1].action{
+            inputs.insert("prompt".into(),gp::Binding::Summary{from:"prompt".into()});
+        }
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        let ticket=store.pipeline_agent_begin(&scope,1,"prompt".into(),None).unwrap();
+        store.pipeline_agent_finish(&scope,2,"prompt".into(),ticket["attempt"].as_u64().unwrap() as u32,
+            AgentResult::Complete{summary:"Original generated prompt".into()},false).unwrap();
+        let before={
+            let live=store.lock().unwrap();
+            let p=&live.saved.pipelines[&scope.job_id];
+            p.replay().unwrap().run.begin("concepts","images",&catalog()).unwrap()
+        };
+        assert_eq!(before.inputs["prompt"],"Original generated prompt");
+        store.pipeline_decide(&scope,3,PipelineDecision::Pause).unwrap();
+        store.pipeline_decide(&scope,4,PipelineDecision::Retry{step:"prompt".into()}).unwrap();
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert!(store.pipeline_source(&scope,5,"concepts",Actor::Orchestrator).is_err());
+        let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
+        // Reboot disarms auto without changing the saved journal revision.
+        assert_eq!(rows[0]["steps"][0]["state"],"pending");
+        assert_eq!(rows[0]["steps"][0]["agent_summary"],Value::Null);
+        store.pipeline_decide(&scope,5,PipelineDecision::Resume).unwrap();
+        store.pipeline_decide(&scope,6,PipelineDecision::Auto{enabled:true}).unwrap();
+        let ticket=store.pipeline_agent_begin(&scope,7,"prompt".into(),None).unwrap();
+        store.pipeline_agent_finish(&scope,8,"prompt".into(),ticket["attempt"].as_u64().unwrap() as u32,
+            AgentResult::Complete{summary:"Revised generated prompt".into()},false).unwrap();
+        let live=store.lock().unwrap();
+        let p=&live.saved.pipelines[&scope.job_id];
+        let after=p.replay().unwrap().run.begin("concepts","images",&catalog()).unwrap();
+        assert_eq!(after.inputs["prompt"],"Revised generated prompt");
+        assert_eq!(before.inputs["prompt"],"Original generated prompt");
     }
     #[test]
     fn inspect_agents_pass_summaries_and_revoke_stale_attempts(){
