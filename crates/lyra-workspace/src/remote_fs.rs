@@ -172,9 +172,20 @@ impl Root {
         check_budget()
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn check_native_tree(&self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+        // Experimental PSEC owns the filesystem boundary. Do not revive
+        // per-file ACL scans or claim that a preflight closes alias races.
+        // Keep the existing root identity/revocation checks; native alias
+        // confinement is a mandatory real-host validation before release.
+        if cancelled() { return Err(denied("NODE_CANCELLED: native root check stopped")); }
+        if !crate::mxc::available() { return Err(denied("Experimental native MXC unavailable")); }
+        self.check()
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn check_native_tree(&self, _: &impl Fn() -> bool) -> io::Result<()> {
-        Err(denied("Native remote workspace checks require the Unix sandbox"))
+        Err(denied("Native remote workspace checks unavailable"))
     }
 
     #[cfg(windows)]
