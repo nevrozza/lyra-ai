@@ -146,7 +146,7 @@ impl Access{
             let mcp_diagnostics=workspace.mcp_diagnostics();
             let native_checks=workspace.native_available();
             let terminal_max_secs=workspace.terminal_max_secs();
-            let terminal_internet=workspace.terminal_internet_available();
+            let terminal_internet=workspace.terminal_network_available();
             let native_rule=if native_checks{
                 let access=if workspace.terminal_writable(){
                     "The terminal can create, modify, move and delete files inside all approved project folders. Use normal shell commands and installed tools, including existing eligible shared dependency caches and original build artifacts; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
@@ -158,7 +158,7 @@ impl Access{
             let multi_root=workspace.multi_root();
             if multi_root{instructions.push_str(&format!("\nAll these project roots are available at once: {}. For guarded file tools and Code Mode, use root ID followed by / and relative path, including primary. List . to discover all roots; list primary/. or <root ID>/. for a root's contents. Use exact root-qualified paths for reading, preparation and mutation. Before modifying a secondary root, read its AGENTS.md if present. When native terminal tools are available, commands can use all advertised terminal_path values in a single command. Never access a non-approved root. No root selection tool is needed.",workspace.root_options()));}
             if mcp{instructions.push_str("\nClient MCP is available: use list_mcp_tools for complete schemas and call_mcp_tool for the exact advertised server/name/arguments. Resource operations appear as resources/list, resources/templates/list and resources/read in the same catalog. External MCP is outside the filesystem sandbox; respect its independent owner policy, never use it to bypass the task scope, and do not replay denied or uncertain operations. After successful read-only calls, repeat only if a fresh observation is necessary.");}
-            if !permissions.file_write||!permissions.file_delete {instructions.push_str("\nProject owner disabled project file mutations. Do not create, edit or delete files in project roots.");}
+            if !permissions.file_mutation {instructions.push_str("\nProject owner disabled project file mutations. Do not create, edit or delete files in project roots.");}
             let group_context=self.group.is_some();
             let prompt=if let Some((queue,project,group))=&self.group{
                 let notes=queue.group_context(project,group)?;
@@ -168,7 +168,7 @@ impl Access{
             }else{prompt.to_owned()};
             let mut tools=ProjectTools{workspace,review,prepared:BTreeMap::new(),receipt:None,mutations:BTreeSet::new(),native_closed:false,group:self.group,image_scope};
             let mut output=reactor.block_on(pi_runner::run_work(TextRun{runtime,target,project,model,context_tokens,thinking,
-                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_write:!permissions.file_write,deny_delete:!permissions.file_delete,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,multi_root},&mcp_diagnostics,
+                instructions:&instructions,prompt:&prompt,history:None,check,stop:stop.as_ref()},Capabilities{work:true,review,mcp,native_checks,group_context,code_mode,image_input,deny_write:!permissions.file_mutation,deny_delete:!permissions.file_mutation,terminal_long_commands:terminal_max_secs>super::workspace_policy::TERMINAL_DEFAULT_SECS,multi_root},&mcp_diagnostics,
                 |event|tools.pi_request(event),publish,on_finish))?;
             if tools.receipt.is_none(){tools.finish()?;}
             output.worker_receipt=tools.receipt;
