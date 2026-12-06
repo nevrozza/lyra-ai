@@ -160,7 +160,7 @@ async fn serve(
                     if revoked() { return Err(invalid("Terminal workspace revoked")); }
                     match request {
                         Request::Start { command, stdin, timeout_secs, isolated_network,publication,internet,lan,pending, owned,call_id } => {
-                            if active.is_some() { return Err(invalid("A native terminal command is already active")); }
+                            if active.is_some() { return Err(invalid("WORKSPACE_BUSY: a native terminal command is already active; collect or stop it first")); }
                             let lock = lease.native.try_write().map_err(|_| invalid("WORKSPACE_BUSY: another guarded operation is active"))?;
                             if workspace_writable{lease.check_native_write_claims(&owned)?;}
                             let cancelled = || pending.stopped() || revoked();
