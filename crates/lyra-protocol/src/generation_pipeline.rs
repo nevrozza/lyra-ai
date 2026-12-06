@@ -942,6 +942,42 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn export_requires_single_current_artifact_and_explicit_replay(){
+        let mut p=plan();
+        p.steps.truncate(1);
+        p.decision_modes.clear();
+        p.steps.push(Step{id:"export".into(),label:"Export".into(),after:vec![],action:Action::Export{from:p.steps[0].id.clone()}});
+        let source=p.steps[0].id.clone();
+        let Action::Generate{source:node,..}=&p.steps[0].action else{panic!("expected generate")};
+        let node=node.clone();
+        let cat=catalog();
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.begin_export("export").is_err());
+        let d=run.begin(&source,&node,&cat).unwrap();
+        run.complete(&source,d.attempt,items(&["first","second"])).unwrap();
+        assert!(run.begin_export("export").is_err());
+        run.retry(&source).unwrap();
+        let d=run.begin(&source,&node,&cat).unwrap();
+        run.complete(&source,d.attempt,items(&["first"])).unwrap();
+        let (attempt,artifact)=run.begin_export("export").unwrap();
+        assert_eq!(artifact,Artifact("first".into()));
+        run.complete_export("export",attempt,"assets/first.png".into()).unwrap();
+        assert_eq!(run.state("export"),Some(&State::Succeeded(items(&["first"]))));
+        assert_eq!(run.versions("export")[0].origin,ResultOrigin::Exported);
+        run.retry(&source).unwrap();
+        assert_eq!(run.state("export"),Some(&State::ReplayRequired));
+        assert!(run.authorize_replay("export").is_err());
+        let d=run.begin(&source,&node,&cat).unwrap();
+        run.complete(&source,d.attempt,items(&["second"])).unwrap();
+        assert!(run.begin_export("export").is_err());
+        run.authorize_replay("export").unwrap();
+        let (next,artifact)=run.begin_export("export").unwrap();
+        assert_ne!(attempt,next);assert_eq!(artifact,Artifact("second".into()));
+        assert!(run.complete_export("export",attempt,"stale".into()).is_err());
+        assert_eq!(run.versions("export")[0].artifacts,items(&["first"]));
+    }
+
+    #[test]
     fn summary_binding_waits_for_current_agent_result_and_invalidates_only_dependents() {
         let mut p = plan();
         p.steps = vec![

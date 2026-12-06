@@ -411,6 +411,33 @@ mod exclusive_creation_tests {
     use super::*;
 
     #[test]
+    fn binary_export_keeps_original_bytes_and_never_clobbers(){
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().canonicalize().unwrap();
+        let root=Root::capture(&directory).unwrap();
+        fs::create_dir(directory.join("assets")).unwrap();
+        let path=Path::new("assets/frame.png");
+        let bytes=b"\x89PNG\r\n\x1a\noriginal";
+        root.create_binary(path,bytes,1024,||Ok(())).unwrap();
+        assert_eq!(root.read(path,1024).unwrap().1,bytes);
+        assert!(root.create_binary(path,b"different",1024,||Ok(())).is_err());
+        assert_eq!(fs::read(directory.join(path)).unwrap(),bytes);
+        assert!(root.create_binary(Path::new("../escape.png"),bytes,1024,||Ok(())).is_err());
+        assert!(root.create_binary(Path::new("missing/frame.png"),bytes,1024,||Ok(())).is_err());
+        assert!(!directory.join("missing").exists());
+        assert!(root.create_binary(Path::new("assets/large.png"),bytes,1,||Ok(())).is_err());
+        assert!(root.create_binary(Path::new("assets/revoked.png"),bytes,1024,||Err(denied("revoked"))).is_err());
+        assert!(!directory.join("assets/revoked.png").exists());
+        #[cfg(unix)]
+        {
+            let outside=tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(),directory.join("alias")).unwrap();
+            assert!(root.create_binary(Path::new("alias/escape.png"),bytes,1024,||Ok(())).is_err());
+            assert!(!outside.path().join("escape.png").exists());
+        }
+    }
+
+    #[test]
     fn new_child_is_exclusive_and_cannot_escape_parent() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().canonicalize().unwrap();
