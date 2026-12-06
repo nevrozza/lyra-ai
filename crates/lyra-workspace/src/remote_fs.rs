@@ -172,101 +172,9 @@ impl Root {
         check_budget()
     }
 
-    // Candidate Windows native preflight, deliberately test-only until
-    // grant/revocation and runtime integration are ready. Unlike Unix,
-    // reject all reparse points (including directory junctions).
-    // This is a bounded preflight, NOT an atomic snapshot against host
-    // writers or permission to apply recursive ACLs to a live project.
-    #[cfg(all(windows,test))]
-    pub(crate) fn inspect_windows_native_tree(&self,cancelled:&impl Fn()->bool)->io::Result<()>{
-        const MAX_ENTRIES:usize=100_000;
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
-        let budget=||->io::Result<()>{
-            if cancelled(){return Err(denied("NODE_CANCELLED: Windows native inspection stopped"))}
-            if std::time::Instant::now()>=deadline{return Err(denied("Windows native inspection exceeded time budget"))}
-            Ok(())
-        };
-        budget()?;
-        self.check()?;
-        let root_meta=self.handle.metadata()?;
-        let mut pending=vec![self.path.clone()];
-        let mut count=0usize;
-        while let Some(dir)=pending.pop(){
-            budget()?;
-            self.check()?;
-            let relative=dir.strip_prefix(&self.path).map_err(|_|denied("Windows inspection escaped root"))?;
-            // Validate every existing component. The root itself is pinned.
-            if !relative.as_os_str().is_empty(){self.resolve(relative,true)?;}
-            let handle=open_directory(&dir)?;
-            check_handle(&handle,&self.handle)?;
-            for item in fs::read_dir(&dir)?{
-                count+=1;
-                if count>MAX_ENTRIES{return Err(denied("Windows native inspection exceeds 100000 entries"))}
-                if count%128==0{budget()?;}
-                let path=item?.path();
-                let meta=fs::symlink_metadata(&path)?;
-                check_metadata(&meta,&root_meta)?;
-                let relative=path.strip_prefix(&self.path).map_err(|_|denied("Windows inspection escaped root"))?;
-                self.resolve(relative,meta.is_dir())?;
-                if meta.is_dir(){
-                    let child=open_directory(&path)?;
-                    check_handle(&child,&self.handle)?;
-                    pending.push(path);
-                }else{
-                    let child=open_file(&path)?;
-                    check_handle(&child,&self.handle)?;
-                }
-            }
-        }
-        self.check()?;
-        budget()
-    }
-
     #[cfg(not(unix))]
     pub fn check_native_tree(&self, _: &impl Fn() -> bool) -> io::Result<()> {
         Err(denied("Native remote workspace checks require the Unix sandbox"))
-    }
-
-    // Test-only broker primitive. Open an EXISTING regular file in a
-    // selected root, without changing its ACL or integrity label. Retain
-    // non-share-delete ancestor handles and exclude other writers/deleters
-    // while the capability is live. This is not a general shell mount.
-    #[cfg(all(windows,test))]
-    pub(crate) fn pin_existing_write_fixture(&self,relative:&Path)->io::Result<WindowsWriteFixture>{
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
-        self.check()?;
-        let target=self.resolve(relative,false)?;
-        let parent=target.parent().ok_or_else(||denied("Missing write capability parent"))?;
-        let parent=parent.strip_prefix(&self.path).map_err(|_|denied("Write capability outside root"))?;
-        let mut path=self.path.clone();
-        let mut directories=Vec::new();
-        let pin_dir=|path:&Path|->io::Result<fs::File>{
-            let handle=fs::OpenOptions::new().read(true).share_mode(3)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-            check_handle(&handle,&self.handle)?;
-            if !handle.metadata()?.is_dir()||windows_final_path(&handle)?!=path{
-                return Err(denied("Write capability directory changed"))
-            }
-            Ok(handle)
-        };
-        let root=pin_dir(&path)?;
-        if !same_identity(&root,&self.handle)?{return Err(denied("Write capability root changed"))}
-        directories.push(root);
-        for component in parent.components(){
-            path.push(component);
-            directories.push(pin_dir(&path)?);
-        }
-        // OPEN_EXISTING only. No truncate/create, no pathname-based mutation.
-        let file=fs::OpenOptions::new().read(true).write(true).share_mode(1)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&target)?;
-        check_handle(&file,&self.handle)?;
-        if !file.metadata()?.is_file()||windows_final_path(&file)?!=target{
-            return Err(denied("Write capability target changed"))
-        }
-        self.check()?;
-        if self.resolve(relative,false)?!=target{return Err(denied("Write capability path changed"))}
-        Ok(WindowsWriteFixture{file,_directories:directories})
     }
 
     #[cfg(windows)]
@@ -321,22 +229,7 @@ impl Root {
 }
 
 
-#[cfg(all(windows,test))]
-pub(crate) struct WindowsWriteFixture{
-    pub(crate) file:fs::File,
-    _directories:Vec<fs::File>,
-}
 
-#[cfg(all(windows,test))]
-fn windows_final_path(file:&fs::File)->io::Result<PathBuf>{
-    use std::{ffi::OsString,os::windows::{ffi::OsStringExt,io::AsRawHandle}};
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let mut buffer=vec![0u16;32768];
-    let length=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),buffer.as_mut_ptr(),buffer.len() as u32,0)};
-    if length==0{return Err(io::Error::last_os_error())}
-    if length as usize>=buffer.len(){return Err(denied("Write capability path too long"))}
-    Ok(PathBuf::from(OsString::from_wide(&buffer[..length as usize])))
-}
 
 fn open_directory(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();

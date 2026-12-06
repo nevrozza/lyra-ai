@@ -3,6 +3,7 @@ name = "lyra-mxc-probe"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "lyra-mxc-probe"
 
 # Deliberately isolated: evaluate MXC before changing Lyra's dependency graph.
 [workspace]
@@ -11,3 +12,5 @@ publish = false
 mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "c66201839d63cae2239db5e92f1f1d6076cf5181", default-features = false }
 base64 = "0.22"
 tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

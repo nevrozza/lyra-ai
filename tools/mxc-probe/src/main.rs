@@ -12,37 +12,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(windows)]
 mod windows {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use mxc_sdk::v1::{
-        self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
-        NetworkIngressPolicy, NetworkPolicy, UiPolicy, WaitResult,
-        configs::{ProcessContainerConfig, ProcessContainerUi, ProcessContainerUiIsolation},
-    };
-    use std::{error::Error, fs, net::TcpListener, path::{Path, PathBuf}, process::Command};
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {}
-
-    type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-    fn path_string(path: &Path) -> Result<String> {
-        // MXC accepts native DOS paths. Do not silently convert a UNC/device path.
-        let path = path.canonicalize()?;
-        let path = path.to_str().ok_or("Non-Unicode path")?;
-        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-        if path.as_bytes().get(1) != Some(&b':') || !Path::new(path).is_absolute() {
-            return Err("Probe requires local DOS paths".into());
-        }
-        Ok(path.to_owned())
-    }
+    use lyra_mxc_probe::{build_request, encoded_powershell, native_available, path_string, require_native, Result};
+    use mxc_sdk::v1::{self, WaitResult};
+    use std::{fs, net::TcpListener, path::{Path, PathBuf}, process::Command};
 
     fn ps_quote(path: &Path) -> Result<String> {
         Ok(format!("'{}'", path_string(path)?.replace('\'', "''")))
-    }
-
-    fn encoded_powershell(exe: &str, script: &str) -> String {
-        let bytes = script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-        format!("\"{exe}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", STANDARD.encode(bytes))
     }
 
     fn acl_snapshot(system: &Path, paths: &[&Path]) -> Result<Vec<Vec<u8>>> {
@@ -54,57 +29,17 @@ mod windows {
     }
 
     struct Fixture {
-        system: String,
-        first: String,
-        second: String,
-        scratch: String,
+        system: PathBuf,
+        first: PathBuf,
+        second: PathBuf,
+        scratch: PathBuf,
     }
 
     impl Fixture {
-        fn request(&self, command: String, writable: bool) -> ContainerRequest {
-            let mut config = ProcessContainerConfig::default();
-            // Isolated desktop for shell startup, not desktop control or clipboard.
-            let mut ui = ProcessContainerUi::default();
-            ui.isolation = ProcessContainerUiIsolation::Desktop;
-            config.ui = Some(ui);
-
-            let mut read = vec![self.system.clone()];
-            let mut write = vec![self.scratch.clone()];
-            let roots = [self.first.clone(), self.second.clone()];
-            if writable { write.extend(roots); } else { read.extend(roots); }
-            ContainerRequest {
-                containment: Containment::ProcessContainer(config),
-                working_directory: Some(self.first.clone()),
-                environment: Some(vec![
-                    ("SystemRoot".into(), self.system.clone()),
-                    ("WINDIR".into(), self.system.clone()),
-                    ("PATH".into(), format!(r"{}\System32;{}\System32\WindowsPowerShell\v1.0", self.system, self.system)),
-                    ("TEMP".into(), self.scratch.clone()),
-                    ("TMP".into(), self.scratch.clone()),
-                    ("USERPROFILE".into(), self.scratch.clone()),
-                ]),
-                inherit_default_environment: Some(false),
-                filesystem: Some(FilesystemPolicy {
-                    readonly_paths: read, readwrite_paths: write, clear_policy_on_exit: Some(true),
-                    ..Default::default()
-                }),
-                network: Some(NetworkPolicy {
-                    egress: Some(NetworkEgressPolicy { default: Some(NetworkAction::Deny), ..Default::default() }),
-                    ingress: Some(NetworkIngressPolicy { default: Some(NetworkAction::Deny), host_loopback: Some(NetworkAction::Deny) }),
-                    ..Default::default()
-                }),
-                ui: Some(UiPolicy { disable: false, ..Default::default() }),
-                timeout_ms: Some(20_000),
-                ..ContainerRequest::new(command)
-            }
-        }
-
         fn execute(&self, command: String, writable: bool, label: &str) -> Result<()> {
-            let request = self.request(command, writable);
-            let probe = v1::probe(Some(&request))?;
-            if !probe.probes.base_container_api_present || probe.error.is_some() {
-                return Err(format!("{label}: native PSEC rejected the exact policy: {:?}", probe.error).into());
-            }
+            let request = build_request(&self.system, &[self.first.clone(), self.second.clone()],
+                &self.scratch, command, writable, 20_000)?;
+            require_native(&request)?;
             let output = v1::run(request, Default::default())?;
             println!("{label}: {:?}; warnings={:?}", output.outcome, output.warnings);
             if output.outcome != WaitResult::Exited(0) || !output.warnings.is_empty() {
@@ -115,12 +50,10 @@ mod windows {
     }
 
     pub fn run() -> Result<()> {
-        let probe = v1::probe(None)?;
-        if !probe.probes.base_container_api_present {
+        if !native_available()? {
             eprintln!("PSEC_UNAVAILABLE: host lacks native BaseContainer API; no command executed");
             std::process::exit(78);
         }
-        if probe.error.is_some() { return Err(format!("Native probe rejected: {:?}", probe.error).into()); }
         let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?);
         let temp = tempfile::tempdir()?;
         let first = temp.path().join("first");
@@ -134,8 +67,8 @@ mod windows {
         let inspected = [&first as &Path, &second, &original, &outside];
         let before = acl_snapshot(&system, &inspected)?;
         let fixture = Fixture {
-            system: path_string(&system)?, first: path_string(&first)?,
-            second: path_string(&second)?, scratch: path_string(&scratch)?,
+            system: system.clone(), first: first.clone(),
+            second: second.clone(), scratch: scratch.clone(),
         };
         let cmd = format!("\"{}\" /d /c echo native-cmd>cmd.txt", path_string(&system.join("System32/cmd.exe"))?);
         fixture.execute(cmd, true, "CMD direct write")?;
