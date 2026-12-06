@@ -77,7 +77,6 @@ impl Prepared{
             .env("LYRA_PI_CLIENT_CODE_MODE",if cap.work&&!cap.review&&cap.code_mode{"1"}else{"0"})
             .env("LYRA_PI_NATIVE_CHECKS",if cap.work&&cap.native_checks{"1"}else{"0"})
             .env("LYRA_PI_TERMINAL_LONG",if cap.work&&cap.native_checks&&!cap.review&&cap.terminal_long_commands{"1"}else{"0"})
-            .env("LYRA_PI_NATIVE_BUILDS","0")
             .env("LYRA_PI_PREPARE_WRITE",if cap.work&&!cap.review&&!cap.deny_mutation{"1"}else{"0"})
             .env("LYRA_PI_CLIENT_DENY_MUTATION",if cap.deny_mutation{"1"}else{"0"})
             .env("LYRA_MESSAGE_ORIGIN","user")
