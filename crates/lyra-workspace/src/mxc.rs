@@ -74,6 +74,7 @@ struct LaunchSpec<'a> {
     writable: bool,
     timeout_ms: u32,
     internet: bool,
+    tools: Vec<crate::mxc_tools::Toolchain>,
 }
 
 pub(crate) fn command() -> io::Result<tokio::process::Command> {
@@ -98,7 +99,9 @@ pub(crate) fn configure(command: &mut tokio::process::Command, data: &Path, work
             return Err(denied("MXC project overlaps trusted installation or private state"));
         }
     }
-    let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000, internet })
+    let protected = roots.iter().map(|p|p.to_path_buf()).chain([data.to_path_buf(),install.to_path_buf()]).collect::<Vec<_>>();
+    let tools = crate::mxc_tools::discover(&protected);
+    let encoded = serde_json::to_string(&LaunchSpec { roots, scratch, script, writable, timeout_ms: 3_600_000, internet, tools })
         .map_err(io::Error::other)?;
     if encoded.encode_utf16().count() > 30_000 { return Err(denied("MXC request exceeds Windows environment limit")); }
     command.current_dir(install).env_clear()
