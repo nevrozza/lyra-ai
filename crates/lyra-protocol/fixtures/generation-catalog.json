@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "tabs": [
+    {
+      "id": "illustration",
+      "label": "Images",
+      "operations": [
+        {
+          "id": "illustration.generate",
+          "revision": "1",
+          "label": "Generate illustration",
+          "description": "Example only; not an installed model.",
+          "fields": [
+            {
+              "id": "prompt",
+              "label": "Prompt",
+              "required": true,
+              "control": {
+                "kind": "text",
+                "multiline": true,
+                "max_length": 8192
+              }
+            },
+            {
+              "id": "width",
+              "label": "Width",
+              "advanced": true,
+              "default": 1024,
+              "control": {
+                "kind": "integer",
+                "min": 256,
+                "max": 2048
+              }
+            },
+            {
+              "id": "references",
+              "label": "References",
+              "control": {
+                "kind": "assets",
+                "media_types": [
+                  "image/png",
+                  "image/jpeg"
+                ],
+                "max_count": 4
+              }
+            }
+          ],
+          "output_media_types": [
+            "image/png"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mesh",
+      "label": "3D",
+      "operations": [
+        {
+          "id": "mesh.create",
+          "revision": "1",
+          "label": "Image to mesh",
+          "fields": [
+            {
+              "id": "reference",
+              "label": "Reference",
+              "required": true,
+              "control": {
+                "kind": "assets",
+                "media_types": [
+                  "image/png"
+                ],
+                "max_count": 1
+              }
+            },
+            {
+              "id": "quality",
+              "label": "Quality",
+              "default": "normal",
+              "control": {
+                "kind": "select",
+                "choices": [
+                  {
+                    "value": "normal",
+                    "label": "Normal"
+                  },
+                  {
+                    "value": "high",
+                    "label": "High"
+                  }
+                ]
+              }
+            }
+          ],
+          "output_media_types": [
+            "model/gltf-binary"
+          ]
+        }
+      ]
+    }
+  ]
+}
