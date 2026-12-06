@@ -2082,7 +2082,7 @@ fn windows_combined_fixture_job_child(){
         assert!(fs::write(p,b"unexpected").is_err(),"unexpected private write");
     }
     assert!(fs::remove_file(&outside).is_err(),"unexpected outside delete");
-    if mode=="granted"{
+    if mode=="granted"||mode=="granted-nested"{
         let mut gate=String::new();
         io::stdin().read_line(&mut gate).unwrap();
         assert_eq!(gate.trim(),"run");
@@ -2099,9 +2099,16 @@ fn windows_combined_fixture_job_child(){
         // reject live-workload changes rather than silently discard them.
         fs::write(roots[0].join("created.txt"),b"new fixture content").unwrap();
         fs::create_dir(roots[1].join("created-dir")).unwrap();
+        if mode=="granted-nested"{
+            let directory=roots[1].join("created-dir");
+            fs::create_dir(directory.join("nested")).expect("create nested output directory");
+            fs::write(directory.join("nested/result.txt"),b"nested result").expect("write nested output file");
+            fs::write(directory.join("index.txt"),b"index result").expect("write sibling output file");
+            fs::write(roots[0].join("nested/new.txt"),b"existing parent result").expect("write output under existing nested directory");
+        }
     }else{
-        assert!(mode=="revoked"||mode=="revoked-with-outputs");
-        if mode=="revoked-with-outputs"{
+        assert!(mode=="revoked"||mode=="revoked-with-outputs"||mode=="revoked-with-nested");
+        if mode=="revoked-with-outputs"||mode=="revoked-with-nested"{
             let created=roots[0].join("created.txt");
             let directory=roots[1].join("created-dir");
             assert_eq!(fs::read(&created).unwrap_err().kind(),io::ErrorKind::PermissionDenied);
@@ -2110,6 +2117,14 @@ fn windows_combined_fixture_job_child(){
             assert!(fs::read_dir(&directory).is_err(),"revoked new directory list succeeded");
             assert!(fs::write(directory.join("unexpected.txt"),b"unexpected").is_err(),"revoked new directory write succeeded");
             assert!(fs::remove_dir(&directory).is_err(),"revoked new directory delete succeeded");
+            if mode=="revoked-with-nested"{
+                assert!(fs::read_dir(directory.join("nested")).is_err(),"revoked nested output listing succeeded");
+                for path in [directory.join("nested/result.txt"),directory.join("index.txt"),roots[0].join("nested/new.txt")]{
+                    assert_eq!(fs::read(&path).unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+                    assert_eq!(fs::write(&path,b"unexpected").unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+                    assert!(fs::remove_file(&path).is_err(),"revoked nested output delete succeeded");
+                }
+            }
         }
         for root in &roots{
             assert!(fs::read_dir(root).is_err(),"revoked directory listing succeeded");
@@ -2123,6 +2138,13 @@ fn windows_combined_fixture_job_child(){
 }
 #[test]
 fn windows_appcontainer_foundation_combined_job_lease(){
+    combined_job_lease_fixture(false);
+}
+#[test]
+fn windows_appcontainer_foundation_combined_nested_job_outputs(){
+    combined_job_lease_fixture(true);
+}
+fn combined_job_lease_fixture(nested_outputs:bool){
     use std::{fs,io::{Read,Write},path::PathBuf,process::Command,time::Duration};
     use crate::windows_acl_recovery as recovery;
     let temp=tempfile::Builder::new().prefix("lyra-ac-combined-job-").tempdir().unwrap();
@@ -2176,7 +2198,7 @@ fn windows_appcontainer_foundation_combined_job_lease(){
     revoked("revoked");
     let (host,stdio)=pipes().unwrap();
     let HostStdio{mut input,mut output,mut error}=host;
-    let mut session=CombinedFixtureJobSession::start(&profile,&exe,OsStr::new(&line),&runner,&env("granted"),stdio,&roots,&journal).unwrap();
+    let mut session=CombinedFixtureJobSession::start(&profile,&exe,OsStr::new(&line),&runner,&env(if nested_outputs{"granted-nested"}else{"granted"}),stdio,&roots,&journal).unwrap();
     assert!(session.child.active_processes().unwrap()>0);
     let before=fs::read(&journal).unwrap();
     let err=session.restore_after_empty().unwrap_err();
@@ -2206,25 +2228,57 @@ fn windows_appcontainer_foundation_combined_job_lease(){
     let directory=second.join("created-dir").canonicalize().unwrap();
     assert_eq!(fs::read(&created).unwrap(),b"new fixture content");
     assert!(directory.is_dir());
+    let mut outputs=vec![created.clone(),directory.clone()];
+    let nested_file=first.join("nested/new.txt");
+    if nested_outputs{
+        assert_eq!(fs::read(directory.join("nested/result.txt")).unwrap(),b"nested result");
+        assert_eq!(fs::read(directory.join("index.txt")).unwrap(),b"index result");
+        assert_eq!(fs::read(&nested_file).unwrap(),b"existing parent result");
+        outputs.push(nested_file.canonicalize().unwrap());
+        // A descendant must not be supplied as a second overlapping root.
+        let mut overlapping=outputs.clone();
+        overlapping.push(directory.join("nested"));
+        assert!(session.restore_preserving_known_outputs_after_empty(&overlapping).is_err());
+        assert_eq!(fs::read(&journal).unwrap(),before);
+        assert!(!state.join("new-outputs.json").exists());
+    }
     // An unlisted extra entry must prevent even the output finalizer from
     // changing permissions. The original journal stays intact.
     let extra=first.join("unlisted.txt");
     fs::write(&extra,b"external").unwrap();
-    assert!(session.restore_preserving_known_outputs_after_empty(&[created.clone(),directory.clone()]).is_err());
+    assert!(session.restore_preserving_known_outputs_after_empty(&outputs).is_err());
     assert_eq!(fs::read(&journal).unwrap(),before);
     assert!(!state.join("new-outputs.json").exists());
     assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),granted);
     fs::remove_file(extra).unwrap(); // unrelated disposable conflict fixture only
-    session.restore_preserving_known_outputs_after_empty(&[created.clone(),directory.clone()]).unwrap();
+    session.restore_preserving_known_outputs_after_empty(&outputs).unwrap();
     assert!(!journal.exists());
     assert!(!state.join("new-outputs.json").exists());
     assert_eq!(objects.iter().map(|p|recovery::fixture_combined_object_snapshot(p).unwrap()).collect::<Vec<_>>(),baseline);
     assert_eq!(recovery::fixture_combined_object_snapshot(&created).unwrap().1,recovery::fixture_combined_object_snapshot(&first).unwrap().1);
     assert_eq!(recovery::fixture_combined_object_snapshot(&directory).unwrap().1,recovery::fixture_combined_object_snapshot(&second).unwrap().1);
-    revoked("revoked-with-outputs");
+    revoked(if nested_outputs{"revoked-with-nested"}else{"revoked-with-outputs"});
     assert_eq!(fs::read(&created).unwrap(),b"new fixture content");
     assert!(directory.is_dir());
-    assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    if nested_outputs{
+        let expected=recovery::fixture_combined_object_snapshot(&second).unwrap();
+        for path in [directory.join("nested"),directory.join("nested/result.txt"),directory.join("index.txt")]{
+            let actual=recovery::fixture_combined_object_snapshot(&path).unwrap();
+            assert_eq!(actual.1,expected.1);
+            assert_eq!(actual.2,expected.2);
+        }
+        let expected=recovery::fixture_combined_object_snapshot(&first.join("nested")).unwrap();
+        let actual=recovery::fixture_combined_object_snapshot(&nested_file).unwrap();
+        assert_eq!(actual.1,expected.1);
+        assert_eq!(actual.2,expected.2);
+        assert_eq!(fs::read(directory.join("nested/result.txt")).unwrap(),b"nested result");
+        assert_eq!(fs::read(directory.join("index.txt")).unwrap(),b"index result");
+        assert_eq!(fs::read(&nested_file).unwrap(),b"existing parent result");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(),2);
+        assert_eq!(fs::read_dir(directory.join("nested")).unwrap().count(),1);
+    }else{
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    }
     assert_eq!(fs::read(&outside).unwrap(),b"outside");
     for (i,root) in roots.iter().enumerate(){
         assert_eq!(fs::read(root.join("nested/allowed.txt")).unwrap(),format!("modified {i}").as_bytes());
