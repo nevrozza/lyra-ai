@@ -129,6 +129,49 @@ async fn save_preferences(
 struct ContextSetting {
     model: String,
     context_tokens: Option<u32>,
+    #[serde(default)]
+    load_options: Option<std::collections::BTreeMap<String, Value>>,
+}
+
+// RS 1.5.2 accepts these exact /api/load options. Keep arbitrary JSON,
+// thinking and process-level settings out of the model preference contract.
+fn validate_load_options(options: &mut std::collections::BTreeMap<String, Value>) -> Result<(), String> {
+    options.retain(|_, value| !value.is_null());
+    for (key, value) in options.iter_mut() {
+        let range = match key.as_str() {
+            "cache_ram" | "vram_margin" | "chunk" => Some((0, 1 << 20)),
+            "mtp" => Some((0, 8)),
+            "parallel" => Some((1, 255)),
+            "auto_unload" => Some((0, 31_536_000)),
+            "kv" => {
+                if !value.as_str().is_some_and(|s| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo4-3" | "turbo4-2" | "turbo3" | "turbo2" | "turbo3-2")) {
+                    return Err("Неизвестный формат KV-кэша.".into());
+                }
+                None
+            }
+            "device" => {
+                let devices = value.as_str().ok_or("Укажи индексы GPU через запятую.")?;
+                let indexes = devices.split(',').map(|s| s.trim().parse::<u32>()).collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "Укажи индексы GPU через запятую.")?;
+                if indexes.is_empty() || indexes.len() > 32 || indexes.iter().collect::<std::collections::BTreeSet<_>>().len() != indexes.len() {
+                    return Err("Индексы GPU должны быть уникальными.".into());
+                }
+                *value = json!(indexes.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+                None
+            }
+            _ => return Err(format!("Неизвестный параметр загрузки: {key}")),
+        };
+        if let Some((min, max)) = range {
+            if !value.as_u64().is_some_and(|n| (min..=max).contains(&n)) {
+                return Err(format!("{key}: ожидается целое число от {min} до {max}."));
+            }
+        }
+    }
+    if options.get("parallel").and_then(Value::as_u64).unwrap_or(1) > 1
+        && options.get("mtp").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        return Err("MTP несовместим с несколькими слотами RS.".into());
+    }
+    Ok(())
 }
 
 async fn save_context(
@@ -138,7 +181,37 @@ async fn save_context(
 ) -> Result<StatusCode, HttpError> {
     local_dashboard(&app, &headers)?;
     model_id(&request.model)?;
-    crate::server::models::save_context_preference(app, request.model, request.context_tokens, None).await
+    let Some(mut options) = request.load_options else {
+        return crate::server::models::save_context_preference(app, request.model, request.context_tokens, None).await;
+    };
+    validate_load_options(&mut options).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    if request.context_tokens.is_some_and(|tokens| !crate::context::PRESETS.contains(&tokens)) {
+        return Err((StatusCode::BAD_REQUEST, "Выбери поддерживаемый размер контекста.".into()));
+    }
+    let _admission = app.context_admission.lock().await;
+    if app.other_scope_busy() || app.task.borrow().busy() {
+        return Err((StatusCode::CONFLICT, "Сначала дождись завершения работы Lyra.".into()));
+    }
+    let store = app.clone();
+    let model = request.model;
+    let changed_model = model.clone();
+    tokio::task::spawn_blocking(move || {
+        let known = Provider::RustingStrata.preference_catalog(&store)
+            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
+        if !known.contains(&model) {
+            return Err((StatusCode::NOT_FOUND, "Модель отсутствует в каталоге.".into()));
+        }
+        let previous = store.strata_benchmarks.get(&model).map_err(storage_error)?;
+        if previous.strata_load_options != options && store.strata_models.pinned() {
+            return Err((StatusCode::CONFLICT, "Сначала отключи удержание модели в памяти.".into()));
+        }
+        store.strata_benchmarks.set_strata_settings(model, request.context_tokens, options).map_err(storage_error)
+    }).await.map_err(storage_error)??;
+    app.task.send_modify(|snapshot| {
+        snapshot.record_model_action(changed_model, None);
+        snapshot.model_record_changed();
+    });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn measured_models(State(app): State<Arc<App>>) -> Result<Json<Vec<String>>, HttpError> {
@@ -496,5 +569,26 @@ mod auto_profile_tests {
         assert!(!profile_fill_verified(32768, 256, 128));
         assert!(!profile_fill_verified(4096, 4000, 128));
         assert!(!profile_fill_verified(4096, 3920, 16));
+    }
+}
+
+#[cfg(test)]
+mod load_settings_tests {
+    use super::*;
+    #[test]
+    fn validates_rs_152_options() {
+        let mut options = std::collections::BTreeMap::from([
+            ("kv".into(), json!("q8")), ("parallel".into(), json!(2)),
+            ("device".into(), json!("0, 1")), ("auto_unload".into(), json!(0)),
+            ("cache_ram".into(), Value::Null),
+        ]);
+        validate_load_options(&mut options).unwrap();
+        assert_eq!(options["device"], "0,1");
+        assert!(!options.contains_key("cache_ram"));
+        options.insert("mtp".into(), json!(2));
+        assert!(validate_load_options(&mut options).is_err());
+        options.remove("mtp");
+        options.insert("thinking".into(), json!(false));
+        assert!(validate_load_options(&mut options).is_err());
     }
 }
