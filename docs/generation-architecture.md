@@ -1,13 +1,14 @@
 # Generation architecture (incremental)
 
-The generation tab is a generic renderer, not a hardcoded image/3D/video UI.
+Generation is an inline widget inside a project chat, not a separate top-level page.
+The widget is a generic renderer, not a hardcoded image/3D/video UI.
 The provider-neutral versioned catalog in `lyra-protocol::generation` is the
 first step. See [example catalog](../crates/lyra-protocol/fixtures/generation-catalog.json).
 It is a test fixture, **not** an advertisement of installed capabilities.
 
 ## Sources and forms
 
-- Client owns the source selector in the generation header. Select an authenticated
+- Client owns the source selector in the generation widget header. Select an authenticated
   Compute node or an explicitly configured external API profile.
 - Compute advertises only validated, runnable operations from its configured
   adapters/workflows. External profiles can import an owner-reviewed JSON descriptor
@@ -24,6 +25,25 @@ It is a test fixture, **not** an advertisement of installed capabilities.
   owner approval, an explicit API base, restricted routes/methods, and secret
   storage. Never execute arbitrary generated mappings automatically. Uploads
   use admitted opaque asset references, not local paths or remote URLs.
+
+## Inline chat widgets
+
+- A manual widget is inserted from the chat composer (generation action). An
+  orchestrator can also propose a structured generation form or start a job
+  with the same validated operation API and existing project permissions.
+- The Client creates stable widget IDs and binds them to the owning chat,
+  project, source, operation and revision. A model's ordinary text is never
+  interpreted as executable UI. The catalog is loaded from the chosen source.
+- Editable drafts and submitted jobs are separate. Editing or retrying creates
+  a new attempt; the previous result and its provenance remain visible.
+  Source changes cannot retarget an already submitted job.
+- Render progress, cancellation, previews, errors and approved project-save
+  actions inside the message timeline. Collapse old cards and restore persisted
+  job state on reconnect; never automatically resubmit an unknown job.
+- Persist source/operation identity, submitted input snapshot, artifact handles,
+  and job ID; avoid storing API secrets or duplicating binary assets in chat.
+  The same shared job manager is used by chat UI and MCP. A widget is not an
+  execution grant.
 
 ## Project context
 
@@ -43,9 +63,14 @@ Generated artifacts are staged until an authorized project write is requested.
 2. Compute adapter, local ComfyUI lifecycle and verified workflow registration.
 3. Shared LLM/generation resource admission, cancellation, progress and artifact handling.
 4. Authenticated catalog and job RPC; equivalent owner-configured external API adapter.
-5. Generic Client renderer and source selector; history and preview by result type.
+5. Generic inline chat widget and source selector; persistent job cards and preview by result type.
 6. MCP tools using the same operations, validation, permissions and queue.
 7. Project folder roles with import/export and owner UI.
 8. Add image, mesh, rigging and animation workflows only after end-to-end testing.
 
-This first change does not install ComfyUI, expose RPC, execute jobs or add UI.
+The catalog and local ComfyUI transport are now implemented as library building
+blocks. The transport supports local health, node inventory, approved graph
+submission, queue/history state, pending cancellation and saved image retrieval.
+It intentionally does not expose a route, manage a process, interrupt running
+jobs or perform automatic submissions until resource admission and ownership
+are integrated. The inline chat widget is a design requirement, not yet UI.
