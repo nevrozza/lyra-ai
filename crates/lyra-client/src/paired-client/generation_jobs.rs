@@ -744,6 +744,26 @@ mod tests{
         worker.await.unwrap();
     }
     #[tokio::test]
+    async fn mutated_reference_is_rejected_before_commit(){
+        let (client,host)=tokio::io::duplex(128*1024);
+        let mut host=Link::start(Role::Compute,host);
+        let client=Link::start(Role::Client,client);let handle=client.handle();
+        let worker=tokio::spawn(async move{
+            let (req,reply)=host.recv().await.unwrap().into_parts();
+            let Request::GenerationUploadChunk{index,data,..}=req else{panic!("expected chunk")};
+            let len=STANDARD.decode(data).unwrap().len();
+            reply.send(Outcome::Ok(json!({"index":index,"next_offset":len}))).unwrap();
+            let _=host.recv().await;
+        });
+        let mut file=tempfile::tempfile().unwrap();
+        use std::io::{Write,Seek};
+        file.write_all(b"changed").unwrap();file.rewind().unwrap();
+        let references=vec![InputReference{id:format!("{:x}",Sha256::digest(b"original")),format:ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()},byte_size:7,file}];
+        let (_tx,stop)=watch::channel(false);
+        assert!(upload_reference_chunks(&handle,&scope(),&references,&stop).await.is_err());
+        handle.close();worker.await.unwrap();
+    }
+    #[tokio::test]
     async fn job_is_persisted_and_verified_before_remote_release(){
         let dir=tempfile::tempdir().unwrap();
         let store=Arc::new(Store::open(dir.path()).unwrap());let s=scope();let host_scope=s.clone();let host_store=store.clone();
@@ -1845,12 +1865,14 @@ impl Store{
         let (receipt,ids)=Self::historical_generation(live,record,step,version)?;
         let mut total=0usize;
         for id in ids{
-            let bytes=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){media_store::read_generated_file(&self.base,&record.scope.project_id,asset)?}else{
-                let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,&id)?;
-                if mime!="image/png"{return Err(invalid("Historical image is not PNG"));}bytes
+            let (format,size)=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
+                (ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size())
+            }else{
+                let asset=receipt.image_assets.iter().find(|a|a.id()==id&&a.media_type()=="image/png").ok_or_else(||invalid("Missing historical PNG manifest"))?;
+                (ReferenceFormat::png(),asset.byte_size())
             };
-            total=total.checked_add(bytes.len()).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Historical image budget exceeded"))?;
-            if bytes.len()>MAX_IMAGE||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Historical original artifact is invalid"));}
+            total=total.checked_add(size).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Historical artifact budget exceeded"))?;
+            media_store::open_generation_blob(&self.base,&record.scope.project_id,&id,&format.media_type,&format.extension,size)?;
         }
         Ok(())
     }
