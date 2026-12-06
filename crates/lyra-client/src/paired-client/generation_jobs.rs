@@ -2201,6 +2201,18 @@ mod pipeline_tests{
         assert_eq!(restored["steps"][0]["images"],json!([image_id,file_id]));
     }
     #[test]
+    fn large_opaque_manifest_is_accepted_but_preview_and_batch_limits_remain(){
+        let size=lyra_protocol::generation::ARTIFACT_MAX_FILE;
+        let mut v=json!({"artifacts":[{"artifact":0,"filename":"out.motion","media_type":"application/x-motion","byte_size":size,"sha256":"a".repeat(64)},
+            {"artifact":1,"filename":"walk.motion","media_type":"application/x-motion","byte_size":size,"sha256":"b".repeat(64)}]});
+        assert_eq!(manifest(&v).unwrap().len(),2);
+        v["artifacts"][0]["filename"]=json!("out.png");v["artifacts"][0]["media_type"]=json!("image/png");
+        assert!(manifest(&v).is_err());
+        v["artifacts"][0]["filename"]=json!("out.motion");v["artifacts"][0]["media_type"]=json!("application/x-motion");
+        v["artifacts"].as_array_mut().unwrap().push(json!({"artifact":2,"filename":"extra.motion","media_type":"application/x-motion","byte_size":1,"sha256":"c".repeat(64)}));
+        assert!(manifest(&v).is_err());
+    }
+    #[test]
     fn mixed_manifest_accepts_distinct_formats_and_rejects_conflicting_digest(){
         let mut v=json!({"artifacts":[{"artifact":0,"filename":"out.png","media_type":"image/png","byte_size":12,"sha256":"a".repeat(64)},
             {"artifact":1,"filename":"walk.motion","media_type":"application/x-motion","byte_size":12,"sha256":"b".repeat(64)}]});
