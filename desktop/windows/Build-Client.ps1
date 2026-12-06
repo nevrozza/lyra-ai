@@ -29,7 +29,8 @@ function Publish-Bundle([string]$Source, [string]$Destination) {
     try {
         Copy-Item -LiteralPath $Source -Destination $pending -Recurse
         if (!(Test-Path -LiteralPath (Join-Path $pending 'LyraClient.exe') -PathType Leaf) -or
-            !(Test-Path -LiteralPath (Join-Path $pending 'lyra-client.exe') -PathType Leaf)) {
+            !(Test-Path -LiteralPath (Join-Path $pending 'lyra-client.exe') -PathType Leaf) -or
+            !(Test-Path -LiteralPath (Join-Path $pending 'lyra-mxc-runner.exe') -PathType Leaf)) {
             throw 'Incomplete Client bundle.'
         }
         if (Test-Path -LiteralPath $Destination) {
@@ -70,7 +71,7 @@ foreach ($tool in @('cargo.exe','npm.cmd')) {
     if (!(Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Install $tool first." }
 }
 Assert-BundleDestination $bundle
-if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
+if (Get-Process -Name 'LyraClient','lyra-client','lyra-mxc-runner' -ErrorAction SilentlyContinue) {
     throw 'Quit Lyra Client from the tray before rebuilding.'
 }
 [void][IO.Directory]::CreateDirectory($stage)
@@ -78,6 +79,10 @@ Push-Location $root
 try {
     Invoke-Build 'npm.cmd' @('--prefix','frontend','run','prepare:ui')
     Invoke-Build 'cargo.exe' @('build','--release','--locked','-p','lyra-client','--bin','lyra-client','--target',$rustTarget,'--target-dir',(Join-Path $target 'rust'))
+    # MXC is an isolated Cargo workspace: reuse its own resolution/build cache
+    # without changing the main Cargo.lock. It is built for the same target as Client.
+    Write-Host 'Building native Windows terminal launcher...'
+    Invoke-Build 'cargo.exe' @('build','--release','--manifest-path',(Join-Path $root 'tools\mxc-probe\Cargo.toml'),'--bin','lyra-mxc-runner','--target',$rustTarget,'--target-dir',(Join-Path $target 'mxc'))
     $app = Join-Path $stage 'app'
     [void][IO.Directory]::CreateDirectory($app)
     $arguments = @('/nologo','/target:winexe','/optimize+',"/out:$app\LyraClient.exe","/win32icon:$root\assets\lyra.ico")
@@ -85,6 +90,7 @@ try {
     $arguments += @((Join-Path $PSScriptRoot 'Program.cs'),(Join-Path $root 'windows\BrowserTab.cs'))
     Invoke-Build $csc $arguments
     Copy-Item -LiteralPath (Join-Path $target "rust\$rustTarget\release\lyra-client.exe") -Destination $app
+    Copy-Item -LiteralPath (Join-Path $target "mxc\$rustTarget\release\lyra-mxc-runner.exe") -Destination $app
     Set-Content -LiteralPath (Join-Path $app $marker) -Value 'Lyra Client' -Encoding ASCII
     $revision = ''
     if ((Test-Path -LiteralPath (Join-Path $root '.git')) -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
@@ -95,7 +101,7 @@ try {
         }
     }
     Set-Content -LiteralPath (Join-Path $app 'source-revision.txt') -Value ([string]$revision) -Encoding ASCII
-    if (Get-Process -Name 'LyraClient','lyra-client' -ErrorAction SilentlyContinue) {
+    if (Get-Process -Name 'LyraClient','lyra-client','lyra-mxc-runner' -ErrorAction SilentlyContinue) {
         throw 'Quit Lyra Client from the tray before replacing the build.'
     }
     Publish-Bundle $app $bundle
