@@ -489,3 +489,13 @@
 .work-user-images { align-self:flex-end; width:min(100%,520px); margin-left:auto; }
 
 .work-attachment-quality { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; }
+
+/* Agent vision catalog: expandable nodes and aligned model switches. */
+.client-vision-node{border:1px solid var(--line-subtle);border-radius:10px;padding:10px 12px;}
+.client-vision-node>summary{display:flex;align-items:center;gap:8px;min-width:0;color:inherit;}
+.client-vision-node-name{flex:1;min-width:0;overflow-wrap:anywhere;}
+.client-vision-node>summary>.secondary{flex:none;font-variant-numeric:tabular-nums;}
+.client-vision-models{display:grid;gap:0;min-width:0;}
+.client-vision-column-label{text-align:right;font-size:.75rem;padding-bottom:4px;}
+.client-vision-models>.resource-toggle-row{grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:9px 0;border-top:1px solid var(--line-subtle);}
+.client-vision-models>.resource-toggle-row>label:first-child{min-width:0;overflow-wrap:anywhere;}
