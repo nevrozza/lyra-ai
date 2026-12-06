@@ -83,7 +83,7 @@ impl Receipt{
 }
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Saved{receipts:BTreeMap<String,Receipt>}
+struct Saved{receipts:BTreeMap<String,Receipt>,#[serde(default)] pipelines:BTreeMap<String,PipelineRecord>}
 struct Live{
     saved:Saved,
     active:BTreeMap<String,watch::Sender<bool>>,
@@ -103,10 +103,15 @@ fn load(path:&Path)->io::Result<Saved>{
     if saved.receipts.len()>MAX_RECEIPTS||saved.receipts.iter().any(|(id,r)|id!=&r.scope.job_id||!r.valid()){
         return Err(invalid("Invalid saved generation receipts"));
     }
+    if saved.pipelines.len()>MAX_PIPELINES{return Err(invalid("Too many saved pipelines"));}
+    for (id,p) in &saved.pipelines{
+        if id!=&p.scope.job_id{return Err(invalid("Invalid saved pipeline identity"));}
+        p.replay()?;
+    }
     Ok(saved)
 }
 fn persist(path:&Path,saved:&Saved)->io::Result<()>{
-    if saved.receipts.len()>MAX_RECEIPTS||serde_json::to_vec(saved).map_err(invalid)?.len()>MAX_STORE_BYTES{
+    if saved.receipts.len()>MAX_RECEIPTS||saved.pipelines.len()>MAX_PIPELINES||serde_json::to_vec(saved).map_err(invalid)?.len()>MAX_STORE_BYTES{
         return Err(invalid("Generation history quota reached; delete unused archived conversations"));
     }
     lyra_workspace::storage::write_json(path,saved)
@@ -164,6 +169,7 @@ impl Store{
         let mut live=self.lock()?;
         let mut next=live.saved.clone();
         next.receipts.retain(|_,r|r.scope.project_id!=project||(!whole&&!chats.contains(&r.scope.chat_id)));
+        next.pipelines.retain(|_,r|r.scope.project_id!=project||(!whole&&!chats.contains(&r.scope.chat_id)));
         self.update(&mut live,next)
     }
     pub(super) fn draft_create(&self,scope:Scope,node_id:String,submission:GenerationSubmission,after_sequence:u64,actor:Actor)->io::Result<Value>{
@@ -171,6 +177,7 @@ impl Store{
         let definition=serde_json::to_value(submission).map_err(invalid)?;
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
+        if live.saved.pipelines.contains_key(&scope.job_id){return Err(invalid("Generation identity belongs to a pipeline"));}
         if let Some(old)=live.saved.receipts.get(&scope.job_id){
             if old.scope==scope&&old.actor==actor&&old.node_id==node_id&&old.submission==definition&&old.state==State::Draft&&old.draft_revision==1{
                 return serde_json::to_value(old).map_err(invalid);
@@ -241,10 +248,21 @@ impl Store{
         self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None)
     }
     pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>)->io::Result<Value>{
+        self.start_inner(scope,node_id,submission,handle,after_sequence,actor,expected,None)
+    }
+    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>)->io::Result<Value>{
         if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation identity or definition"));}
         let definition=serde_json::to_value(&submission).map_err(invalid)?;
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
+        if live.saved.pipelines.contains_key(&scope.job_id){return Err(invalid("Generation identity belongs to a pipeline"));}
+        if let Some((revision,record))=&pipeline{
+            let previous=live.saved.pipelines.get(&record.scope.job_id).filter(|p|p.scope==record.scope&&p.events.len()==*revision)
+                .ok_or_else(||invalid("Pipeline changed; refresh it"))?;
+            if record.events.len()!=previous.events.len()+1||live.saved.receipts.contains_key(&scope.job_id){
+                return Err(invalid("Invalid pipeline dispatch identity"));
+            }
+        }
         let draft=if let Some(old)=live.saved.receipts.get(&scope.job_id){
             if old.scope!=scope||old.node_id!=node_id||old.actor!=actor||old.submission!=definition{return Err(invalid("Generation identity already used"));}
             if old.state==State::Draft{
@@ -266,6 +284,8 @@ impl Store{
             state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid generation receipt"));}
         let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
+        if let Some((_,record))=pipeline{next.pipelines.insert(record.scope.job_id.clone(),record);}
+        // Commit the pipeline attempt and its child receipt in one write.
         self.update(&mut live,next)?;
         let (stop,rx)=watch::channel(false);live.active.insert(scope.job_id.clone(),stop);
         let store=self.clone();
@@ -501,7 +521,7 @@ mod tests{
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
         let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,submission:serde_json::to_value(submission()).unwrap(),
             after_sequence:0,created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
-        let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)])};persist(&store.path,&saved).unwrap();
+        let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)]),..Saved::default()};persist(&store.path,&saved).unwrap();
         let scoped=Store::open(dir.path()).unwrap();
         assert!(scoped.agent_cancel(&s).is_err());
         assert!(scoped.image_asset(&s,&"f".repeat(64)).is_err());
@@ -514,5 +534,269 @@ mod tests{
         let restored=Store::open(dir.path()).unwrap();assert_eq!(restored.list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"unknown");
         let a=Artifact{artifact:0,filename:"x.png".into(),media_type:"image/png".into(),byte_size:3,sha256:"a".repeat(64)};
         assert!(chunk(&json!({"artifact":0,"offset":1,"byte_size":3,"data":"AAAA","eof":true}),&a,0).is_err());
+    }
+}
+
+use lyra_protocol::{generation::{Catalog,Tab,SCHEMA_VERSION},generation_pipeline as gp};
+const MAX_PIPELINES:usize=64;
+const MAX_PIPELINE_EVENTS:usize=512;
+
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+enum PipelineEvent{
+    Begin{step:String,source:String,catalog:Catalog,job_id:String},
+    Complete{step:String,attempt:u32,images:Vec<String>},
+    Fail{step:String,attempt:u32,error:String},
+    Cancelled{step:String,attempt:u32},
+    Select{step:String,images:Vec<String>},
+    Approve{step:String},
+    Reject{step:String,feedback:String},
+    Pause,
+    Resume,
+}
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineRecord{
+    scope:Scope,
+    actor:Actor,
+    plan:gp::Plan,
+    sources:BTreeMap<String,String>,
+    after_sequence:u64,
+    created_ms:u64,
+    events:Vec<PipelineEvent>,
+}
+struct Replay{
+    run:gp::Run,
+    jobs:BTreeMap<String,(String,u32)>,
+}
+impl PipelineRecord{
+    fn validate(&self)->io::Result<()>{
+        if !self.scope.valid()||self.events.len()>MAX_PIPELINE_EVENTS||self.sources.len()>64
+            ||self.sources.values().any(|v|v.is_empty()||v.len()>256){
+            return Err(invalid("Invalid pipeline record"));
+        }
+        self.plan.validate().map_err(invalid)?;
+        // First real runner: explicit sequential dispatch, manual gates,
+        // PNG generation with literal inputs. No pretending to run unsupported
+        // agent/edit/asset stages, or silently enabling proposed auto modes.
+        for step in &self.plan.steps{
+            match &step.action{
+                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}))=>{},
+                gp::Action::Select{..}|gp::Action::Review{..}=>{},
+                _=>return Err(invalid("Pipeline runner currently supports registered Generate (literal inputs), Select and Review only")),
+            }
+        }
+        if self.plan.decision_modes.values().any(|m|*m!=gp::DecisionMode::Manual){
+            return Err(invalid("Automatic decision modes are not connected to this runner yet"));
+        }
+        Ok(())
+    }
+    fn replay(&self)->io::Result<Replay>{
+        self.validate()?;
+        let mut run=gp::Run::new(self.plan.clone()).map_err(invalid)?;
+        let mut jobs=BTreeMap::<String,(String,u32)>::new();
+        let mut ids=BTreeSet::new();
+        for event in &self.events{
+            match event{
+                PipelineEvent::Begin{step,source,catalog,job_id}=>{
+                    if !hex(job_id,32)||!ids.insert(job_id.clone())
+                        ||self.plan.steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))){
+                        return Err(invalid("Invalid or overlapping pipeline attempt"));
+                    }
+                    let d=run.begin(step,source,catalog).map_err(invalid)?;
+                    jobs.insert(step.clone(),(job_id.clone(),d.attempt));
+                }
+                PipelineEvent::Complete{step,attempt,images}=>run.complete(step,*attempt,images.iter().cloned().map(gp::Artifact).collect()).map_err(invalid)?,
+                PipelineEvent::Fail{step,attempt,error}=>run.fail(step,*attempt,error.clone()).map_err(invalid)?,
+                PipelineEvent::Cancelled{step,attempt}=>{
+                    run.request_cancel(step,*attempt).map_err(invalid)?;
+                    run.confirm_cancelled(step,*attempt).map_err(invalid)?;
+                }
+                PipelineEvent::Select{step,images}=>run.select(step,images.iter().cloned().map(gp::Artifact).collect()).map_err(invalid)?,
+                PipelineEvent::Approve{step}=>run.approve(step).map_err(invalid)?,
+                PipelineEvent::Reject{step,feedback}=>run.request_changes(step,feedback.clone()).map_err(invalid)?,
+                PipelineEvent::Pause=>run.pause(),
+                PipelineEvent::Resume=>run.resume().map_err(invalid)?,
+            }
+        }
+        Ok(Replay{run,jobs})
+    }
+    fn append(&mut self,event:PipelineEvent)->io::Result<()>{
+        if self.events.len()>=MAX_PIPELINE_EVENTS{return Err(invalid("Pipeline event limit reached"));}
+        self.events.push(event);
+        self.replay()?;
+        Ok(())
+    }
+    fn ready_source(&self,step:&str)->io::Result<(String,String)>{
+        let r=self.replay()?;
+        if self.plan.steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
+            return Err(invalid("Wait for the current pipeline generation"));
+        }
+        if !r.run.ready().contains(&gp::Ready::Generate(step.into())){
+            return Err(invalid("Generation step is not ready"));
+        }
+        let gp::Action::Generate{source,..}=&self.plan.steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
+        let node=self.sources.get(source).ok_or_else(||invalid("Missing pipeline source mapping"))?;
+        Ok((source.clone(),node.clone()))
+    }
+    fn reconcile(&mut self,receipts:&BTreeMap<String,Receipt>)->io::Result<bool>{
+        let replay=self.replay()?;
+        for (step,(job,attempt)) in replay.jobs{
+            if replay.run.state(&step)!=Some(&gp::State::Running{attempt}){continue;}
+            let r=receipts.get(&job).filter(|r|r.scope.project_id==self.scope.project_id&&r.scope.chat_id==self.scope.chat_id);
+            let event=match r{
+                Some(r) if r.state==State::Active=>continue,
+                Some(r) if r.state==State::Succeeded=>{
+                    let mut seen=BTreeSet::new();
+                    let images=r.image_assets.iter().map(|a|a.id().to_owned()).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
+                    if images.is_empty(){PipelineEvent::Fail{step,attempt,error:"Generation returned no images".into()}}
+                    else{PipelineEvent::Complete{step,attempt,images}}
+                }
+                Some(r) if r.state==State::Cancelled=>PipelineEvent::Cancelled{step,attempt},
+                Some(r) if r.state==State::Failed=>PipelineEvent::Fail{step,attempt,error:"Generation failed; inspect the child card".into()},
+                _=>PipelineEvent::Fail{step,attempt,error:"Generation outcome uncertain; inspect Compute. No automatic replay.".into()},
+            };
+            self.append(event)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn view(&self,receipts:&BTreeMap<String,Receipt>)->io::Result<Value>{
+        let replay=self.replay()?;
+        let ready=replay.run.ready();
+        let mut rows=Vec::new();
+        let mut outputs=BTreeMap::new();
+        for s in &self.plan.steps{
+            let (state,detail,images)=match replay.run.state(&s.id).ok_or_else(||invalid("Missing step state"))?{
+                gp::State::Pending=>("pending",None,vec![]),
+                gp::State::Running{..}=>("running",None,vec![]),
+                gp::State::Succeeded(items)=>("succeeded",None,items.iter().map(|a|a.0.clone()).collect::<Vec<_>>()),
+                gp::State::Failed(e)=>("failed",Some(e.clone()),vec![]),
+                gp::State::Cancelled=>("cancelled",None,vec![]),
+                gp::State::ChangesRequested(e)=>("changes_requested",Some(e.clone()),vec![]),
+                gp::State::ReplayRequired=>("replay_required",None,vec![]),
+            };
+            let job=replay.jobs.get(&s.id).map(|(id,_)|id);
+            if let Some(r)=job.and_then(|id|receipts.get(id)).filter(|r|r.scope.project_id==self.scope.project_id&&r.scope.chat_id==self.scope.chat_id&&r.state==State::Succeeded){
+                for a in &r.image_assets{
+                    outputs.entry(a.id().to_owned()).or_insert_with(||json!({"job_id":r.scope.job_id,"asset":a}));
+                }
+            }
+            let candidates=match &s.action{
+                gp::Action::Select{from,..}|gp::Action::Review{from}=>match replay.run.state(from){
+                    Some(gp::State::Succeeded(items))=>items.iter().filter_map(|a|outputs.get(&a.0).cloned()).collect::<Vec<_>>(),
+                    _=>vec![],
+                },
+                _=>vec![],
+            };
+            let is_ready=ready.iter().any(|r|match r{gp::Ready::Generate(id)|gp::Ready::Select(id)|gp::Ready::Review(id)=>id==&s.id,_=>false});
+            let (kind,min,max)=match &s.action{
+                gp::Action::Generate{..}=>("generate",0,0),
+                gp::Action::Select{min,max,..}=>("select",*min,*max),
+                gp::Action::Review{..}=>("review",0,0),
+                _=>("unsupported",0,0),
+            };
+            rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
+                "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max}));
+        }
+        let running=rows.iter().any(|r|r["state"]=="running");
+        let done=rows.iter().all(|r|r["state"]=="succeeded");
+        Ok(json!({"scope":self.scope,"actor":self.actor,"label":self.plan.label,"plan_id":self.plan.id,"plan_revision":self.plan.revision,
+            "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
+            "done":done,"steps":rows}))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub(super) enum PipelineDecision{
+    Select{step:String,images:Vec<String>},
+    Approve{step:String},
+    Reject{step:String,feedback:String},
+    Pause,
+    Resume,
+}
+impl Store{
+    fn refresh_pipelines(&self,live:&mut Live,project:&str,chat:&str)->io::Result<()>{
+        let mut next=live.saved.clone();
+        let mut changed=false;
+        for record in next.pipelines.values_mut().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat){
+            changed|=record.reconcile(&next.receipts)?;
+        }
+        if changed{self.update(live,next)?;}
+        Ok(())
+    }
+    pub(super) fn pipeline_list(&self,project:&str,chat:&str)->io::Result<Value>{
+        if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid pipeline chat"));}
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,project,chat)?;
+        let mut rows=live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat).collect::<Vec<_>>();
+        rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
+        Ok(json!(rows.into_iter().map(|p|p.view(&live.saved.receipts)).collect::<io::Result<Vec<_>>>()?))
+    }
+    pub(super) fn pipeline_create(&self,scope:Scope,plan:gp::Plan,sources:BTreeMap<String,String>,anchor:u64,actor:Actor)->io::Result<Value>{
+        let record=PipelineRecord{scope:scope.clone(),actor,plan,sources,after_sequence:anchor,created_ms:now(),events:vec![]};
+        record.validate()?;
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        if live.saved.receipts.contains_key(&scope.job_id){return Err(invalid("Pipeline identity belongs to a generation"));}
+        if let Some(old)=live.saved.pipelines.get(&scope.job_id){
+            if old.scope==scope&&old.actor==actor&&old.sources==record.sources&&serde_json::to_value(&old.plan).map_err(invalid)?==serde_json::to_value(&record.plan).map_err(invalid)?{
+                return old.view(&live.saved.receipts);
+            }
+            return Err(invalid("Pipeline identity already used"));
+        }
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+        record.view(&live.saved.receipts)
+    }
+    fn pipeline_record<'a>(live:&'a Live,scope:&Scope,revision:usize)->io::Result<&'a PipelineRecord>{
+        live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision)
+            .ok_or_else(||invalid("Pipeline changed or unavailable; refresh it"))
+    }
+    pub(super) fn pipeline_source(&self,scope:&Scope,revision:usize,step:&str,actor:Actor)->io::Result<(String,String)>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let record=Self::pipeline_record(&live,scope,revision)?;
+        if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
+        record.ready_source(step)
+    }
+    pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
+        let (mut record,source)={
+            let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+            let record=Self::pipeline_record(&live,scope,revision)?;
+            if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
+            let (source,expected)=record.ready_source(step)?;
+            if expected!=node{return Err(invalid("Pipeline source changed"));}
+            (record.clone(),source)
+        };
+        catalog.validate().map_err(invalid)?;
+        let gp::Action::Generate{operation,revision:op_revision,..}=&record.plan.steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
+        let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
+        if op.output_media_types!=["image/png"]||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{..})){
+            return Err(invalid("Pipeline runner requires a registered PNG operation without asset inputs"));
+        }
+        let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op]}]};
+        let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+        let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        record.append(PipelineEvent::Begin{step:step.into(),source,catalog,job_id:job_id.clone()})?;
+        let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
+        let submission=GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs};
+        let anchor=record.after_sequence;
+        self.start_inner(child,node.into(),submission,handle,anchor,actor,None,Some((revision,record)))?;
+        let live=self.lock()?;
+        live.saved.pipelines.get(&scope.job_id).ok_or_else(||invalid("Pipeline disappeared"))?.view(&live.saved.receipts)
+    }
+    pub(super) fn pipeline_decide(&self,scope:&Scope,revision:usize,decision:PipelineDecision)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        let event=match decision{
+            PipelineDecision::Select{step,images}=>PipelineEvent::Select{step,images},
+            PipelineDecision::Approve{step}=>PipelineEvent::Approve{step},
+            PipelineDecision::Reject{step,feedback}=>PipelineEvent::Reject{step,feedback},
+            PipelineDecision::Pause=>PipelineEvent::Pause,
+            PipelineDecision::Resume=>PipelineEvent::Resume,
+        };
+        record.append(event)?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+        record.view(&live.saved.receipts)
     }
 }

@@ -138,3 +138,5 @@ chat_id, job_id and image_id instead of message_id. Image IDs alone are not
 pixels; verify actual delivery. Use existing permissions for project work.
 
 For editable generation use `generation_draft_create`, `generation_draft_read`, `generation_draft_update`, and `generation_draft_start`. Pass the exact current draft_revision. If the owner takes manual control, stop editing or launching that draft; wait for explicit handback. Do not circumvent takeover by starting a duplicate job. A draft is not execution or completion evidence.
+
+Native pipelines: use `pipeline_create` with an existing chat, stable 32-hex run_id, a v1 Plan and explicit source alias -> exact Compute node ID mapping. The first runner supports registered PNG Generate with literal inputs, manual Select and Review. Inspect `pipeline_list`, advance one ready Generate with `pipeline_advance` using exact pipeline revision, wait for the returned child generation job, then inspect the same pipeline again. Owner must resolve manual gates. Do not bypass paused or rejected stages or uncertain outcomes; no automatic replay. Agent/Edit steps and image inputs are not wired yet.
