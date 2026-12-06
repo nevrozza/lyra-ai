@@ -24,6 +24,7 @@ import type {Status} from './types';
 import {projectTargets,externalTargetReasons} from './project-targets';
 import {CreateProjectDialog,ProjectSettingsDialog,McpChatApprovals} from './Projects';
 import {WorkImages} from '../components/WorkImages';
+import {GenerationCard,GenerationDraft,useGenerationReceipts} from './GenerationWidget';
 import type {WorkImageAsset,ImageScope} from '../api/types';
 import {WorkAttachmentDraft} from './WorkAttachmentDraft';
 import {checkAttachments,checkChatQuality,encodeAttachment,type DraftImage,type ChatImageQuality} from './work-attachments';
@@ -34,7 +35,7 @@ type Selection={id:string;mode?:Mode};
 type ChatRow=Selection&{creation_order?:number;archived?:boolean;name:string;turn_count:number;group_id?:string|null;status?:string|null};
 type Group={creation_order?:number;id:string;name:string;parallel:boolean;archived?:boolean};
 type ApprovalReceipt={id:string;actor:'owner'|'orchestrator';decision:'allow'|'deny'|'escalate';server:string;tool:string;recorded_at:number};
-type Turn={approval_receipts?:ApprovalReceipt[];image_attachments?:WorkImageAsset[];image_quality?:ChatImageQuality;mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
+type Turn={sequence?:number;approval_receipts?:ApprovalReceipt[];image_attachments?:WorkImageAsset[];image_quality?:ChatImageQuality;mode:Mode;request_id:string;batch_id?:string;prompt:string;task_id?:string;remote_project_id?:number|null;node_id:string;model:string;thinking_mode?:string|null;status:string;phase?:string|null;watchdog?:WatchdogTiming|null;text?:string|null;reasoning?:string;usage?:Record<string,number>|null;finish_reason?:string|null;error?:string|null;result_omitted?:boolean;history_error?:string|null;ui_partial_text?:string;ui_partial_reasoning?:string;duration_ms?:number|null;summary_pending?:boolean;finish_task_accepted?:boolean;ui_summary?:{text?:string;error?:string;truncated?:boolean}|null;ui_tools?:TimelineRow[];progress?:{text:string;reasoning:string;truncated:boolean;phase?:string;watchdog?:WatchdogTiming|null;tools?:ToolActivity[];ui_tools?:TimelineRow[]}};
 type ChatView={project_id:string;chat_id:string|null;chats:ChatRow[];groups?:Group[];turns:Turn[]};
 type Draft={text:string;images?:DraftImage[];imageQuality?:ChatImageQuality;mode?:Mode;node?:string;model?:string;thinking?:string;request?:{id:string;fingerprint:string};error?:string};
 const empty:Draft={text:''};
@@ -108,6 +109,12 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const resize=(width:number)=>{const next=Math.round(Math.max(180,Math.min(420,width)));setSidebarWidth(next);store('width',next);};
  const chat=data?.chats.find(c=>c.id===chatId);
  const turns=data?.turns??[];
+ const generation=useGenerationReceipts(id,chatId,visible&&!!chat);
+ const generationRows=generation.data??[];
+ const [generationDraft,setGenerationDraft]=useState<string>();
+ const showGenerationDraft=generationDraft===id+'/'+chatId;
+ const generationReadOnly=archiveView||!project?.enabled||!!chat?.archived;
+ const generationAt=(index:number)=>generationRows.filter(r=>{const anchor=r.after_sequence??0;let pos=-1;for(let i=0;i<turns.length;i++){if((turns[i].sequence??0)<=anchor)pos=i;}return pos===index;});
  const inlineApprovals=visible&&!archiveView&&!query.isError&&chat&&data?.chat_id===chatId
   ?(status?.approvals??[]).filter(a=>a.backend==='mcp'&&a.project_id===id&&!!a.task_id&&turns.some(t=>t.mode==='work'&&t.task_id===a.task_id&&(t.status==='running'||t.status==='stopping')))
   :[];
@@ -327,7 +334,8 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
      <div className="compute-reading-wrap">
      <div className="react-messages" data-following={following} ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
       <div className="client-message-list" ref={messageList}><HistoryDisclosureContext.Provider value={'client:'+draftKey}>
-      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||!turns.length?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map(t=>{
+      {generationAt(-1).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
+      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||(!turns.length&&!generationRows.length&&!showGenerationDraft)?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map((t,turnIndex)=>{
        const live=t.status==='running'||t.status==='stopping'||!!t.summary_pending;
        const traces=live?t.progress?.ui_tools??t.ui_tools??[]:t.ui_tools??[];
        const ordered=traces.some(row=>row.kind!==undefined);
@@ -367,8 +375,11 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
          {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="settings-feedback" data-error="true">{t.error}</p>}
         </div>}
+        {generationAt(turnIndex).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
        </Fragment>;
       })}
+      {chat&&generation.isError&&<p className="settings-feedback" data-error="true">История генераций: {generation.error.message} <button type="button" className="unload" onClick={()=>void generation.refetch()}>Повторить</button></p>}
+      {chat&&showGenerationDraft&&!generationReadOnly&&<GenerationDraft key={draftKey} project={id} chat={chat.id} status={status} disabled={!!group?.archived||!!project?.issue||!status?.workspace_access||query.isError} onClose={()=>setGenerationDraft(undefined)}/>}
       </HistoryDisclosureContext.Provider></div>
      </div>
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
@@ -378,6 +389,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
      onPaste={e=>{if(pending||busy||groupBusy||draft.request)return;const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();addImages(files);}}}
      onDragOver={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();e.dataTransfer.dropEffect=pending||busy||groupBusy||draft.request?'none':'copy';}}}
      onDrop={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();addImages(Array.from(e.dataTransfer.files));}}}>
+     {!showGenerationDraft&&<div className="generation-actions"><button type="button" className="unload" disabled={!status?.workspace_access||!!project?.issue||!!chat.archived||!!group?.archived||query.isError} onClick={()=>{setGenerationDraft(id+'/'+chatId);follow.current=true;setFollowing(true);}}>＋ Генерация</button></div>}
      {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
      {execution&&!stoppingComposer?<ActiveChatInput disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.mode==='work'&&execution.status==='running'&&execution.remote_project_id!=null)}
        onStop={active?.request_id===execution.request_id?()=>void stop():execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)?()=>void resolveWork(execution):undefined}

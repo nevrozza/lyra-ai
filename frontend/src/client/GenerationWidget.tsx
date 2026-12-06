@@ -1,0 +1,169 @@
+import {useRef,useState} from 'react';
+import {useQuery} from '@tanstack/react-query';
+import {clientRequest} from './api';
+import {clientQueries} from './state';
+import {WorkImages} from '../components/WorkImages';
+import type {WorkImageAsset} from '../api/types';
+import type {Status} from './types';
+import './generation-widget.css';
+
+type Scalar=string|number|boolean;
+type Control={kind:'text';max_length:number;multiline?:boolean}|{kind:'integer'|'number';min:number;max:number}|{kind:'boolean'}|{kind:'select';choices:{value:string;label:string}[]}|{kind:'assets';media_types:string[];max_count:number};
+type Field={id:string;label:string;description?:string;required?:boolean;advanced?:boolean;default?:Scalar;control:Control};
+type Operation={id:string;revision:string;label:string;description?:string;fields:Field[];output_media_types:string[]};
+type Capabilities={catalog:{schema_version:number;tabs:{id:string;label:string;operations:Operation[]}[]};execution_enabled:boolean;inventory_status:string;inventory?:{nodes:{class_type:string}[];models:{loader:string;input:string;name:string;client_workflow_supported:boolean}[]}|null};
+type Submission={kind:'registered';operation_id:string;revision:string;values:Record<string,Scalar>}|{kind:'client';graph:unknown;revision:string};
+type Validated={graph:unknown;revision:string;policy:string};
+type Scope={project_id:string;chat_id:string;job_id:string};
+export type GenerationReceipt={scope:Scope;node_id:string;submission:Submission;after_sequence?:number;created_ms:number;updated_ms:number;state:'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[]};
+const phases:Record<string,string>={submitting:'Отправка задания',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение изображений',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
+const states={active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
+const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
+const queryKey=(project:string,chat:string)=>['client-owner','generation',project,chat];
+
+export function useGenerationReceipts(project:string,chat:string|null,visible:boolean){
+ return useQuery({queryKey:queryKey(project,chat??''),queryFn:({signal})=>clientRequest<GenerationReceipt[]>('/local/generation',{action:'list',project_id:project,chat_id:chat},signal),enabled:visible&&!!project&&!!chat,retry:false,
+  refetchInterval:q=>visible?(q.state.data?.some(r=>r.state==='active')?750:2500):false});
+}
+function nodeOptions(status:Status|undefined,project:string){
+ const p=status?.projects.find(p=>p.id===project);
+ if(!p?.enabled||p.issue||!status?.workspace_access)return [];
+ return (status.execution_nodes??[]).filter(n=>n.kind==='computer'&&n.execution_enabled&&n.project_ids?.includes(project)&&p.worker_nodes?.includes(n.id)&&
+  status.compute_nodes?.some(s=>s.node_id===n.id&&s.online&&!s.pairing_busy&&!s.failed_cleanup&&s.compute_status?.generation_jobs===true));
+}
+function FieldEditor({field,value,onChange,disabled}:{field:Field;value:Scalar|undefined;onChange:(value:Scalar|undefined)=>void;disabled:boolean}){
+ const c=field.control,current=value??field.default;
+ const attrs={disabled,required:field.required};
+ return <label className="generation-field"><span>{field.label}{field.required&&' *'}</span>
+  {c.kind==='text'?(c.multiline?<textarea {...attrs} rows={3} maxLength={c.max_length} value={typeof current==='string'?current:''} onChange={e=>onChange(e.target.value)}/>:<input {...attrs} maxLength={c.max_length} value={typeof current==='string'?current:''} onChange={e=>onChange(e.target.value)}/>):
+   c.kind==='integer'||c.kind==='number'?<input {...attrs} type="number" step={c.kind==='integer'?1:'any'} min={c.min} max={c.max} value={typeof current==='number'?current:''} onChange={e=>onChange(e.target.value===''?undefined:e.target.valueAsNumber)}/>:
+   c.kind==='boolean'?<select {...attrs} value={typeof current==='boolean'?String(current):''} onChange={e=>onChange(e.target.value===''?undefined:e.target.value==='true')}><option value="">Не задано</option><option value="true">Да</option><option value="false">Нет</option></select>:
+   c.kind==='select'?<select {...attrs} value={typeof current==='string'?current:''} onChange={e=>onChange(e.target.value||undefined)}><option value="">Выбрать</option>{c.choices.map(ch=><option key={ch.value} value={ch.value}>{ch.label}</option>)}</select>:
+   <span className="secondary">Вложения в workflow пока не поддерживаются.</span>}
+  {field.description&&<small className="secondary">{field.description}</small>}
+ </label>;
+}
+function formValues(operation:Operation,draft:Record<string,Scalar|undefined>):Record<string,Scalar>{
+ const result:Record<string,Scalar>={};
+ for(const f of operation.fields){
+  if(f.control.kind==='assets'){if(f.required)throw new Error('Для этой операции требуется передача вложений.');continue;}
+  const value=draft[f.id]??f.default;
+  if(value===undefined){if(f.required)throw new Error('Заполни: '+f.label);continue;}
+  const c=f.control;
+  const valid=c.kind==='text'?typeof value==='string'&&(!f.required||!!value.trim())&&Array.from(value).length<=c.max_length&&(c.multiline||!/[\r\n]/.test(value)):
+   c.kind==='integer'||c.kind==='number'?typeof value==='number'&&Number.isFinite(value)&&value>=c.min&&value<=c.max&&(c.kind!=='integer'||Number.isSafeInteger(value)):
+   c.kind==='boolean'?typeof value==='boolean':c.kind==='select'&&c.choices.some(ch=>ch.value===value);
+  if(!valid)throw new Error('Некорректное поле: '+f.label);
+  result[f.id]=value;
+ }
+ return result;
+}
+export function GenerationDraft({project,chat,status,disabled,onClose}:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void}){
+ const nodes=nodeOptions(status,project);
+ const [source,setSource]=useState(nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>('registered');
+ const [selection,setSelection]=useState(''),[values,setValues]=useState<Record<string,Scalar|undefined>>({});
+ const [raw,setRaw]=useState(''),[checked,setChecked]=useState<Validated>(),[error,setError]=useState(''),[pending,setPending]=useState(false);
+ const [attempt,setAttempt]=useState<{job_id:string;node_id:string;submission:Submission}>();
+ const lock=useRef(false),sourceReady=nodes.some(n=>n.id===source);
+ const capabilities=useQuery({queryKey:['client-owner','generation-capabilities',project,chat,source],queryFn:({signal})=>clientRequest<Capabilities>('/local/generation',{action:'capabilities',project_id:project,chat_id:chat,node_id:source},signal),enabled:sourceReady&&!disabled,retry:false,staleTime:0,refetchOnWindowFocus:false});
+ const tabs=capabilities.data?.catalog?.schema_version===1?capabilities.data.catalog.tabs:[];
+ const operations=tabs.flatMap(t=>t.operations),key=(o:Operation)=>o.id+':'+o.revision;
+ const operation=selection?operations.find(o=>key(o)===selection):operations[0];
+ const frozen=!!attempt||pending||disabled;
+ const ready=sourceReady&&capabilities.isSuccess&&!capabilities.isFetching&&capabilities.data.execution_enabled===true;
+ function changeSource(id:string){setSource(id);setSelection('');setValues({});setChecked(undefined);setError('');}
+ function changeRaw(text:string){setRaw(text);setChecked(undefined);setError('');}
+ async function fileRead(file:File|undefined){
+  if(!file||frozen||lock.current)return;
+  if(file.size>256*1024){setError('Workflow превышает 256 КиБ.');return;}
+  lock.current=true;setPending(true);
+  try{changeRaw(await file.text());}catch(e){setError(errorText(e));}finally{setPending(false);lock.current=false;}
+ }
+ async function validate(){
+  if(!ready||frozen||lock.current)return;
+  lock.current=true;setPending(true);setError('');setChecked(undefined);
+  try{
+   if(new TextEncoder().encode(raw).length>256*1024)throw new Error('Workflow превышает 256 КиБ.');
+   const v=await clientRequest<Validated>('/local/generation',{action:'validate',project_id:project,chat_id:chat,node_id:source,graph:JSON.parse(raw)});
+   if(!/^[a-f0-9]{64}$/.test(v.revision)||!v.graph||v.policy!=='checkpoint_png_v1')throw new Error('Неизвестный ответ проверки.');
+   setChecked(v);
+  }catch(e){setError(errorText(e));}finally{setPending(false);lock.current=false;}
+ }
+ async function submit(){
+  if(lock.current||disabled||(!attempt&&!ready))return;
+  lock.current=true;setPending(true);setError('');
+  try{
+   let request=attempt;
+   if(!request){
+    let submission:Submission;
+    if(kind==='registered'){
+     if(!operation)throw new Error('Выбери workflow.');
+     submission={kind:'registered',operation_id:operation.id,revision:operation.revision,values:formValues(operation,values)};
+    }else{
+     if(!checked)throw new Error('Сначала проверь workflow.');
+     submission={kind:'client',graph:checked.graph,revision:checked.revision};
+    }
+    request={job_id:crypto.randomUUID().replaceAll('-',''),node_id:source,submission};
+    setAttempt(request);
+   }
+   const row=await clientRequest<GenerationReceipt>('/local/generation',{action:'start',project_id:project,chat_id:chat,...request});
+   if(row.scope.job_id!==request.job_id||row.scope.chat_id!==chat||row.scope.project_id!==project)throw new Error('Неверная квитанция генерации.');
+   clientQueries.setQueryData<GenerationReceipt[]>(queryKey(project,chat),old=>[...(old??[]).filter(r=>r.scope.job_id!==row.scope.job_id),row]);
+   void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});onClose();
+  }catch(e){setError(errorText(e));void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});}
+  finally{setPending(false);lock.current=false;}
+ }
+ return <section className="generation-widget generation-draft" aria-label="Новая генерация">
+  <header className="generation-header"><div><strong>Новая генерация</strong><small className="secondary">Вручную · Compute</small></div><button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></header>
+  <div className="generation-body">
+   <label className="generation-field"><span>Источник</span><select disabled={frozen} value={source} onChange={e=>changeSource(e.target.value)}><option value="">Выбери Compute</option>{source&&!sourceReady&&<option value={source}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
+   {!nodes.length&&<p className="secondary">Нет подключённых Compute с разрешением проекта и поддержкой генерации.</p>}
+   {sourceReady&&<div className="generation-source-status"><span className="secondary">{capabilities.isFetching?'Получаем каталог…':capabilities.isError?'Каталог недоступен':capabilities.data?.execution_enabled?'Удалённая генерация разрешена':'Разреши генерацию в настройках Compute'}</span><button type="button" className="unload" disabled={frozen||capabilities.isFetching} onClick={()=>{setChecked(undefined);void capabilities.refetch();}}>Обновить</button></div>}
+   {capabilities.isError&&<p className="settings-feedback" data-error="true">{errorText(capabilities.error)}</p>}
+   {capabilities.data?.inventory&&<details className="generation-details"><summary>Установленные модели и разрешённые ноды</summary><p className="secondary">Последняя проверка Compute.</p><div className="generation-inventory">{capabilities.data.inventory.models.map(m=><div key={m.loader+':'+m.input+':'+m.name}>{m.name}<small className="secondary"> · {m.loader}{m.client_workflow_supported?' · Client':''}</small></div>)}{capabilities.data.inventory.nodes.map(n=><div key={n.class_type} className="secondary">{n.class_type}</div>)}</div></details>}
+   <div className="generation-switch" role="group" aria-label="Тип workflow"><button type="button" className="unload" aria-pressed={kind==='registered'} disabled={frozen} onClick={()=>{setKind('registered');setError('');}}>Готовый workflow</button><button type="button" className="unload" aria-pressed={kind==='client'} disabled={frozen} onClick={()=>{setKind('client');setError('');}}>Свой workflow</button></div>
+   {kind==='registered'?<>
+    <label className="generation-field"><span>Операция</span><select value={operation?key(operation):selection} disabled={frozen||!ready} onChange={e=>{setSelection(e.target.value);setValues({});setError('');}}><option value="">Выбрать</option>{selection&&!operation&&<option value={selection}>Ревизия больше недоступна</option>}{tabs.map(t=><optgroup key={t.id} label={t.label}>{t.operations.map(o=><option key={key(o)} value={key(o)}>{o.label}</option>)}</optgroup>)}</select></label>
+    {ready&&!operations.length&&<p className="secondary">Нет зарегистрированных workflow. Добавь свой или зарегистрируй готовый в Compute.</p>}
+    {operation&&<div key={key(operation)} className="generation-fields">
+     {operation.description&&<p className="secondary">{operation.description}</p>}
+     {operation.fields.filter(f=>!f.advanced).map(f=><FieldEditor key={f.id} field={f} value={values[f.id]} disabled={frozen||!ready} onChange={v=>setValues(old=>({...old,[f.id]:v}))}/>)}
+     {operation.fields.some(f=>f.advanced)&&<details className="generation-details"><summary>Дополнительные параметры</summary><div className="generation-fields">{operation.fields.filter(f=>f.advanced).map(f=><FieldEditor key={f.id} field={f} value={values[f.id]} disabled={frozen||!ready} onChange={v=>setValues(old=>({...old,[f.id]:v}))}/>)}</div></details>}
+    </div>}
+   </>:<>
+    <label className="generation-field"><span>Workflow ComfyUI (API JSON)</span><input type="file" accept=".json,application/json" disabled={frozen} onChange={e=>{const file=e.target.files?.[0];e.target.value='';void fileRead(file);}}/><textarea rows={5} maxLength={256*1024} spellCheck={false} disabled={frozen} value={raw} onChange={e=>changeRaw(e.target.value)} placeholder="Вставь API-format JSON или выбери файл"/></label>
+    <p className="secondary">Проверка на Compute. Только разрешённые стандартные ноды и локальные модели.</p>
+    <button type="button" className="unload" disabled={frozen||!ready||!raw.trim()} onClick={()=>void validate()}>Проверить workflow</button>
+    {checked&&<details className="generation-details"><summary>Проверенный граф · {checked.revision.slice(0,8)}</summary><pre>{JSON.stringify(checked.graph,null,2)}</pre></details>}
+   </>}
+   {error&&<p role="alert" className="settings-feedback" data-error="true">{error}</p>}
+   {attempt&&!pending&&<p className="secondary">Повтор использует тот же ID. Если закроешь форму, проверь историю перед новым запуском.</p>}
+   <div className="generation-actions"><button type="button" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit()}>{pending?'Обработка…':attempt?'Повторить отправку':'Сгенерировать'}</button></div>
+  </div>
+ </section>;
+}
+export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationReceipt;status?:Status;readOnly:boolean}){
+ const [pending,setPending]=useState(false),[error,setError]=useState('');
+ const source=status?.execution_nodes?.find(n=>n.id===receipt.node_id)?.name??receipt.node_id;
+ const active=receipt.state==='active';
+ const title=receipt.submission.kind==='registered'?receipt.submission.operation_id:'Пользовательский workflow';
+ async function cancel(){
+  if(pending||receipt.cancel_requested||readOnly)return;
+  setPending(true);setError('');
+  try{const row=await clientRequest<GenerationReceipt>('/local/generation',{action:'cancel',...receipt.scope});
+   clientQueries.setQueryData<GenerationReceipt[]>(queryKey(receipt.scope.project_id,receipt.scope.chat_id),old=>old?.map(r=>r.scope.job_id===row.scope.job_id?row:r));
+   void clientQueries.invalidateQueries({queryKey:queryKey(receipt.scope.project_id,receipt.scope.chat_id)});
+  }catch(e){setError(errorText(e));}finally{setPending(false);}
+ }
+ return <section className="generation-widget" aria-label="Генерация" data-state={receipt.state}>
+  <header className="generation-header"><div><strong>Генерация · {title}</strong><small className="secondary">{source} · {new Date(receipt.created_ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</small></div><span className="generation-status" role="status">{active&&<span className="project-spinner" aria-hidden="true"/>}{states[receipt.state]}</span></header>
+  <div className="generation-body">
+   {active&&<><div className="generation-progress" role="progressbar" aria-label={phases[receipt.phase]??'Выполняется'}><span/></div><p className="secondary">{receipt.cancel_requested?'Останавливаем…':phases[receipt.phase]??receipt.phase}</p></>}
+   <details className="generation-details"><summary>Параметры задания</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>
+   {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets}/>}
+   {(receipt.error||error)&&<p className="settings-feedback" data-error="true" role="alert">{error||receipt.error}</p>}
+   {receipt.state==='unknown'&&<p className="secondary">Проверь Compute перед новой генерацией. Задание автоматически не повторяется.</p>}
+   {active&&!readOnly&&<div className="generation-actions"><button type="button" className="unload" disabled={pending||receipt.cancel_requested} onClick={()=>void cancel()}>{receipt.cancel_requested?'Отмена запрошена':'Остановить'}</button></div>}
+  </div>
+ </section>;
+}

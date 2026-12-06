@@ -933,7 +933,9 @@ async fn generation_action(State(state):State<Shared>,Json(input):Json<Generatio
         GenerationAction::Start{project_id,chat_id,job_id,node_id,submission}=>{
             let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
-            state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle).map(Json).map_err(failed)
+            let view=conversation_view(&state,&project_id,Some(&chat_id)).map_err(failed)?;
+            let after_sequence=view["turns"].as_array().into_iter().flatten().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0);
+            state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence).map(Json).map_err(failed)
         }
         GenerationAction::Capabilities{project_id,chat_id,node_id}=>{
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
