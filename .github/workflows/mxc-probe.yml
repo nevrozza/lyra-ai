@@ -7,32 +7,68 @@ on:
   workflow_dispatch:
     inputs:
       require_native:
-        description: 'Fail if native PSEC is absent (required before production integration)'
+        description: 'Require actual native PSEC execution on Windows 11 ARM64'
         type: boolean
         default: true
 permissions:
   contents: read
 jobs:
   native-probe:
-    runs-on: windows-latest
-    timeout-minutes: 20
+    name: MXC probe (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Inspect host OS and architecture
+        shell: pwsh
+        run: |
+          $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          Write-Host "Edition: $($os.EditionID); build: $($os.CurrentBuild).$($os.UBR); version: $($os.DisplayVersion)"
+          Write-Host "OS architecture: $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
       - run: rustup update stable --no-self-update
+      - run: rustup target add ${{ matrix.target }} --toolchain stable
       - name: Compile isolated pinned SDK probe
-        run: cargo +stable build --manifest-path tools/mxc-probe/Cargo.toml
+        run: cargo +stable build --manifest-path tools/mxc-probe/Cargo.toml --target ${{ matrix.target }}
+      - name: Package standalone diagnostic
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path mxc-probe-artifact -Force | Out-Null
+          Copy-Item 'tools/mxc-probe/target/${{ matrix.target }}/debug/lyra-mxc-probe.exe' mxc-probe-artifact/
+          Copy-Item tools/mxc-probe/Cargo.lock mxc-probe-artifact/
+          Copy-Item tools/mxc-probe/README.md mxc-probe-artifact/
+          $hash = (Get-FileHash mxc-probe-artifact/lyra-mxc-probe.exe -Algorithm SHA256).Hash
+          "$hash  lyra-mxc-probe.exe" | Set-Content mxc-probe-artifact/SHA256.txt
+          Write-Host "Probe SHA256: $hash"
+      - name: Upload diagnostic for local Windows verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyra-mxc-probe-${{ matrix.arch }}
+          path: mxc-probe-artifact/
+          if-no-files-found: error
+          retention-days: 14
       - name: Exercise native PSEC (never an ACL fallback)
         shell: pwsh
         env:
           REQUIRE_NATIVE: ${{ inputs.require_native }}
+          PROBE_ARCH: ${{ matrix.arch }}
         run: |
-          & ./tools/mxc-probe/target/debug/lyra-mxc-probe.exe
+          & ./mxc-probe-artifact/lyra-mxc-probe.exe
           $code = $LASTEXITCODE
           if ($code -eq 78) {
             '### Native PSEC not available; runtime boundary NOT verified' >> $env:GITHUB_STEP_SUMMARY
-            if ($env:REQUIRE_NATIVE -eq 'true') { exit 1 }
+            if ($env:REQUIRE_NATIVE -eq 'true' -and $env:PROBE_ARCH -eq 'arm64') { exit 1 }
             Write-Host '::warning::Compilation only. Native PSEC runtime is unsupported on this runner.'
             exit 0
           }
