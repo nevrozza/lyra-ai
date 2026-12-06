@@ -974,6 +974,48 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn generation_restore_keeps_definition_history_and_invalidates_only_descendants(){
+        let mut p=plan();p.steps.truncate(1);p.decision_modes.clear();
+        let source=p.steps[0].id.clone();
+        let mut independent=p.steps[0].clone();independent.id="other".into();
+        p.steps.push(independent);
+        p.steps.push(Step{id:"save".into(),label:"Save".into(),after:vec![],action:Action::Export{from:source.clone()}});
+        let cat=catalog();let mut run=Run::new(p).unwrap();
+        let d=run.begin(&source,"images",&cat).unwrap();
+        run.complete(&source,d.attempt,items(&["first"])).unwrap();
+        let d=run.begin("other","images",&cat).unwrap();
+        run.complete("other",d.attempt,items(&["independent"])).unwrap();
+        let (attempt,_)=run.begin_export("save").unwrap();
+        run.complete_export("save",attempt,"saved.png".into()).unwrap();
+        assert!(run.restore_generation(&source,0).is_err());
+        run.pause();
+        let mut changed=run.plan().steps[0].action.clone();
+        if let Action::Generate{inputs,..}=&mut changed{inputs.insert("prompt".into(),Binding::Literal{value:json!("New prompt")});}
+        run.revise_action(&source,"1","2",changed).unwrap();
+        assert_eq!(run.state("save"),Some(&State::ReplayRequired));
+        run.resume().unwrap();
+        let d=run.begin(&source,"images",&cat).unwrap();
+        assert_eq!(d.inputs["prompt"],"New prompt");
+        run.fail(&source,d.attempt,"Failed".into()).unwrap();
+        run.pause();
+        assert!(run.restore_generation(&source,99).is_err());
+        run.restore_generation(&source,0).unwrap();
+        assert_eq!(run.state(&source),Some(&State::Succeeded(items(&["first"]))));
+        assert_eq!(run.state("other"),Some(&State::Succeeded(items(&["independent"]))));
+        assert_eq!(run.state("save"),Some(&State::ReplayRequired));
+        assert_eq!(run.plan().revision,"2");
+        assert_eq!(run.versions(&source)[1].definition_revision,"1");
+        assert_eq!(run.versions(&source)[1].origin,ResultOrigin::Restored{version:0});
+        assert!(run.restore_generation(&source,0).is_err());
+        assert!(run.restore_generation("save",0).is_err());
+        run.retry(&source).unwrap();run.resume().unwrap();
+        let d=run.begin(&source,"images",&cat).unwrap();
+        assert_eq!(d.inputs["prompt"],"New prompt");
+        run.pause();
+        assert!(run.restore_generation(&source,0).is_err());
+    }
+
+    #[test]
     fn export_requires_single_current_artifact_and_explicit_replay(){
         let mut p=plan();
         p.steps.truncate(1);

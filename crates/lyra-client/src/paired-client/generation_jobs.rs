@@ -1667,6 +1667,50 @@ mod pipeline_tests{
         assert_eq!(before.inputs["prompt"],"Original generated prompt");
     }
     #[test]
+    fn generation_restore_reuses_original_receipt_after_failed_retry(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (plan,sources)=plan();
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let original=b"\x89PNG\r\n\x1a\noriginal";
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,original).unwrap();
+        let id=asset.id().to_owned();let first="1".repeat(32);let failed_job="2".repeat(32);
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:first.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Pause).unwrap();
+        record.append(PipelineEvent::Retry{step:"concepts".into()}).unwrap();
+        record.append(PipelineEvent::Resume).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:failed_job.clone()}).unwrap();
+        record.append(PipelineEvent::Fail{step:"concepts".into(),attempt:2,error:"Failed".into()}).unwrap();
+        record.append(PipelineEvent::Pause).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:first.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{"prompt":"Old prompt"}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset]};
+        {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(first.clone(),receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
+        let preview=store.pipeline_generation_version(&scope,"concepts",0).unwrap();
+        assert_eq!(preview["job_id"],first);assert_eq!(preview["submission"]["values"]["prompt"],"Old prompt");
+        assert_eq!(preview["assets"][0]["id"],id);
+        assert!(store.pipeline_generation_version(&Scope{chat_id:"f".repeat(32),..scope.clone()},"concepts",0).is_err());
+        assert!(store.pipeline_decide(&scope,8,PipelineDecision::Restore{step:"concepts".into(),version:0}).is_err());
+        let path=dir.path().join("media").join(&scope.project_id).join(&id);
+        fs::write(&path,b"\x89PNG\r\n\x1a\nchanged").unwrap();
+        assert!(store.pipeline_decide(&scope,9,PipelineDecision::Restore{step:"concepts".into(),version:0}).is_err());
+        fs::write(&path,original).unwrap();
+        let row=store.pipeline_decide(&scope,9,PipelineDecision::Restore{step:"concepts".into(),version:0}).unwrap();
+        assert_eq!(row["steps"][0]["state"],"succeeded");assert_eq!(row["steps"][0]["job_id"],first);
+        assert_eq!(row["steps"][0]["generation_versions"][1]["restored_from"],0);
+        assert_eq!(row["steps"][0]["generation_versions"][1]["active"],true);
+        assert_eq!(row["steps"][0]["previous_jobs"],json!([first,failed_job]));
+        assert_eq!(row["steps"][1]["state"],"pending");
+        assert_eq!(row["steps"][1]["candidates"][0]["asset"]["id"],id);
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        let row=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0].clone();
+        assert_eq!(row["steps"][0]["job_id"],first);assert_eq!(row["steps"][0]["result_versions"],2);
+        assert_eq!(store.pipeline_generation_version(&scope,"concepts",1).unwrap()["job_id"],first);
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+    }
+
+    #[test]
     fn pipeline_export_uses_original_and_recovery_never_replays(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();
