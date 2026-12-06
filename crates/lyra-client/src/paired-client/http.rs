@@ -94,6 +94,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/chat-image",post(chat_image))
         .route("/local/generation",post(generation_action))
         .route("/local/generation-pipeline",post(pipeline_action))
+        .route("/local/generation-pipeline/library",post(pipeline_library))
         .route("/local/generation-pipeline/edit-image",post(pipeline_external_edit).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/generation-image",post(generation_image))
         .route("/local/orchestrator",post(orchestrator::owner))
@@ -952,6 +953,30 @@ async fn pipeline_external_edit(State(state):State<Shared>,Json(input):Json<Pipe
     pipeline_chat(&state,&input.project_id,&input.chat_id)?;
     let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.run_id};
     state.generation_jobs.pipeline_external_edit(&scope,input.revision,&input.step,input.version,&input.image_id,&input.data).map(Json).map_err(failed)
+}
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum PipelineLibraryAction{
+    List,
+    Read{id:String},
+    Save{project_id:String,chat_id:String,run_id:String,revision:usize,id:String,label:String},
+    Import{id:String,template:super::generation_jobs::PipelineTemplate},
+    Delete{id:String},
+}
+async fn pipeline_library(State(state):State<Shared>,Json(input):Json<PipelineLibraryAction>)->Result<Json<Value>,ApiError>{
+    // This route is owner-authenticated by local_only and is not exposed via MCP.
+    let store=&state.generation_jobs;
+    match input{
+        PipelineLibraryAction::List=>store.pipeline_template_list(),
+        PipelineLibraryAction::Read{id}=>store.pipeline_template_read(&id),
+        PipelineLibraryAction::Import{id,template}=>store.pipeline_template_import(id,template),
+        PipelineLibraryAction::Delete{id}=>store.pipeline_template_delete(&id),
+        PipelineLibraryAction::Save{project_id,chat_id,run_id,revision,id,label}=>{
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            pipeline_chat(&state,&project_id,&chat_id)?;
+            store.pipeline_template_save(&super::generation_jobs::Scope{project_id,chat_id,job_id:run_id},revision,id,label)
+        }
+    }.map(Json).map_err(failed)
 }
 fn pipeline_chat(state:&StateData,project:&str,chat:&str)->Result<Value,ApiError>{
     require_working_project(state,project).map_err(failed)?;

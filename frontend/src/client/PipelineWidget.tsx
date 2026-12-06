@@ -4,6 +4,22 @@ import {clientRequest,clientWorkImage} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
+import type {Status} from './types';
+import {nodeOptions} from './GenerationWidget';
+
+type TemplatePlan={label:string;steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string}}[]};
+type TemplateFile={schema_version:1;plan:TemplatePlan};
+type TemplateRow={id:string;label:string;steps:number};
+const libraryPath='/local/generation-pipeline/library';
+const libraryKey=['client-owner','pipeline-library'];
+const newId=()=>crypto.randomUUID().replaceAll('-','');
+function templateSources(plan:TemplatePlan|undefined){
+ return [...new Set((plan?.steps??[]).filter(s=>s.action.kind==='generate'&&typeof s.action.source==='string').map(s=>s.action.source!))];
+}
+function downloadTemplate(template:TemplateFile){
+ const url=URL.createObjectURL(new Blob([JSON.stringify(template,null,2)],{type:'application/json'}));
+ const link=document.createElement('a');link.href=url;link.download='lyra-pipeline.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 
 type Candidate={job_id:string;asset:WorkImageAsset};
 type GenerationVersion={index:number;job_id:string;definition_revision:string;restored_from:number|null;external_edit?:boolean;active:boolean};
@@ -22,6 +38,15 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
+ const [templateName,setTemplateName]=useState<string|null>(null),[savedTemplate,setSavedTemplate]=useState('');
+ async function saveTemplate(){
+  if(pending||readOnly||!templateName?.trim())return;
+  setPending(true);setError('');setSavedTemplate('');
+  try{
+   const row=await clientRequest<TemplateRow>(libraryPath,{action:'save',...scope,revision:run.revision,id:newId(),label:templateName.trim()});
+   setSavedTemplate('Сохранено в библиотеке: '+row.label);setTemplateName(null);
+  }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:libraryKey});}
+ }
  const [history,setHistory]=useState<{step:string;version:number}|null>(null);
  const historical=useQuery({queryKey:['pipeline-generation-version',scope.project_id,scope.chat_id,scope.run_id,history?.step,history?.version],queryFn:({signal})=>clientRequest<VersionPreview>('/local/generation-pipeline',{...scope,action:'generation_version',step:history?.step,version:history?.version},signal),enabled:!!history,retry:false});
  const [exportForm,setExportForm]=useState<Record<string,{root:string;path:string}>>({});
@@ -51,6 +76,14 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  }
  return <section className="generation-widget"><header className="generation-header"><div><strong>Пайплайн · {run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'} · {run.steps.filter(s=>s.state==='succeeded').length}/{run.steps.length} этапов</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':'Ожидает действия'}</span></header>
  <div className="generation-body">
+ {!readOnly&&<div className="generation-details">
+  {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
+   <label className="generation-field">Название шаблона<input value={templateName} maxLength={128} disabled={pending} onChange={e=>setTemplateName(e.target.value)}/></label>
+   <small className="secondary">Сохраняются текущие определения этапов и параметры, без изображений, истории и привязки к Compute. Проверь промпты перед передачей шаблона другим людям.</small>
+   <div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>setTemplateName(null)}>Отмена</button><button type="button" disabled={pending||!templateName.trim()} onClick={()=>void saveTemplate()}>Сохранить</button></div>
+  </div>}
+  {savedTemplate&&<small className="secondary" role="status">{savedTemplate}</small>}
+ </div>}
  {run.auto_error&&<p className="secondary">{run.auto_error}</p>}
  {!readOnly&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка — по назначенному режиму</small></div>}
  {run.steps.map((step,i)=>{
@@ -152,17 +185,66 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  {!readOnly&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:run.paused?'resume':'pause'}})}>{run.paused?'Продолжить':'Пауза'}</button></div>}
  </div></section>;
 }
-export function PipelineDraft({project,chat,onClose}:{project:string;chat:string;onClose:()=>void}){
+export function PipelineDraft({project,chat,status,onClose}:{project:string;chat:string;status?:Status;onClose:()=>void}){
  const [raw,setRaw]=useState(''),[pending,setPending]=useState(false),[error,setError]=useState(''),[id,setId]=useState<string>();
- async function create(){
-  if(pending)return;setPending(true);setError('');
+ const [selected,setSelected]=useState(''),[notice,setNotice]=useState(''),[libraryBusy,setLibraryBusy]=useState(false);
+ const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
+ const nodes=nodeOptions(status,project);
+ let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
+ try{const value=JSON.parse(raw);if(Array.isArray(value?.plan?.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&value.plan.steps.every((s:unknown)=>typeof s==='object'&&s!==null&&'action' in s&&typeof s.action==='object'&&s.action!==null))parsed=value;}catch{/* raw draft remains editable */}
+ const sources=templateSources(parsed?.plan);
+ const frozen=pending||libraryBusy||!!id;
+ const missing=!!parsed&&sources.some(source=>!parsed!.sources[source]);
+ function useTemplate(template:TemplateFile){
+  setRaw(JSON.stringify({plan:template.plan,sources:{}},null,2));setNotice('Проверь параметры, инструкции и назначь Compute для каждого источника.'); 
+ }
+ async function libraryAction(action:'read'|'export'|'delete',templateId:string){
+  if(frozen||!templateId)return;setLibraryBusy(true);setError('');setNotice('');
   try{
-   if(new TextEncoder().encode(raw).length>512*1024)throw new Error('План слишком большой.');
-   const parsed=JSON.parse(raw);
-   const runId=id??crypto.randomUUID().replaceAll('-','');setId(runId);
-   const run=await clientRequest<Run>('/local/generation-pipeline',{action:'create',project_id:project,chat_id:chat,run_id:runId,plan:parsed.plan,sources:parsed.sources});
+   if(action==='delete'){
+    if(!window.confirm('Удалить шаблон из библиотеки? Созданные пайплайны останутся.'))return;
+    await clientRequest(libraryPath,{action:'delete',id:templateId});setSelected('');
+   }else{
+    const template=await clientRequest<TemplateFile>(libraryPath,{action:'read',id:templateId});
+    if(action==='export')downloadTemplate(template);else useTemplate(template);
+   }
+  }catch(e){setError(err(e));}finally{setLibraryBusy(false);void clientQueries.invalidateQueries({queryKey:libraryKey});}
+ }
+ async function importTemplate(file:File){
+  if(frozen)return;setLibraryBusy(true);setError('');setNotice('');
+  try{
+   if(file.size>600*1024)throw new Error('Файл шаблона слишком большой.');
+   const template=JSON.parse(await file.text());
+   if(!window.confirm('Добавить шаблон в библиотеку? Никакие этапы не будут запущены.'))return;
+   const row=await clientRequest<TemplateRow>(libraryPath,{action:'import',id:newId(),template});
+   setSelected(row.id);setNotice('Шаблон импортирован. Нажми «Использовать» для просмотра.');
+  }catch(e){setError(err(e));}finally{setLibraryBusy(false);void clientQueries.invalidateQueries({queryKey:libraryKey});}
+ }
+ async function create(){
+  if(pending||libraryBusy)return;setPending(true);setError('');
+  try{
+   if(new TextEncoder().encode(raw).length>600*1024)throw new Error('План слишком большой.');
+   const definition=JSON.parse(raw);
+   const runId=id??newId();setId(runId);
+   const run=await clientRequest<Run>('/local/generation-pipeline',{action:'create',project_id:project,chat_id:chat,run_id:runId,plan:definition.plan,sources:definition.sources});
    clientQueries.setQueryData<Run[]>(key(project,chat),old=>[...(old??[]).filter(r=>r.scope.job_id!==run.scope.job_id),run]);onClose();
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(project,chat)});}
  }
- return <section className="generation-widget"><header className="generation-header"><strong>Новый пайплайн</strong><button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></header><div className="generation-body"><label className="generation-field">План и источники (JSON)<textarea rows={8} spellCheck={false} value={raw} disabled={pending||!!id} onChange={e=>setRaw(e.target.value)} placeholder={'{"plan": {...}, "sources": {"images": "pc:..."}}'}/></label><p className="secondary">Поддерживаются Generate, Select, Review, Export и Agent (анализ или подтверждённый Work). Generate использует зарегистрированный workflow, явные параметры или текстовый результат предыдущего агента. Этапы запускаются вручную, оркестратором или автоматически после включения в карточке.</p>{error&&<p className="settings-feedback" data-error="true">{error}</p>}<div className="generation-actions"><button type="button" disabled={pending||!raw.trim()} onClick={()=>void create()}>{id?'Повторить отправку':'Создать пайплайн'}</button></div></div></section>;
+ return <section className="generation-widget"><header className="generation-header"><strong>Новый пайплайн</strong><button type="button" className="unload" disabled={pending||libraryBusy} onClick={onClose}>Закрыть</button></header><div className="generation-body">
+  <div className="generation-details"><strong>Библиотека пайплайнов</strong><div className="generation-fields">
+   <select aria-label="Шаблон пайплайна" value={selected} disabled={frozen} onChange={e=>setSelected(e.target.value)}><option value="">Выбери шаблон</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select>
+   {library.isError&&<p className="secondary">{err(library.error)}</p>}
+   <div className="generation-actions"><button type="button" disabled={frozen||!selected} onClick={()=>void libraryAction('read',selected)}>Использовать</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('export',selected)}>Экспорт JSON</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('delete',selected)}>Удалить</button></div>
+   <label className="generation-field">Импорт шаблона JSON<input type="file" accept=".json,application/json" disabled={frozen} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file)void importTemplate(file);}}/></label>
+   {notice&&<p className="secondary" role="status">{notice}</p>}
+  </div></div>
+  {parsed&&<div className="generation-details"><strong>{parsed.plan.label}</strong>{parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
+   {sources.map(source=><label key={source} className="generation-field">Compute · {source}<select value={parsed!.sources[source]??''} disabled={frozen} onChange={e=>setRaw(JSON.stringify({...parsed,sources:{...parsed!.sources,[source]:e.target.value}},null,2))}><option value="">Выбери Compute</option>{parsed!.sources[source]&&!nodes.some(n=>n.id===parsed!.sources[source])&&<option value={parsed!.sources[source]}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
+   {missing&&<p className="secondary">Назначь источники генерации. Совместимость workflow проверяется при запуске этапа.</p>}
+  </div>}
+  <label className="generation-field">План и источники (JSON)<textarea rows={8} spellCheck={false} value={raw} disabled={frozen} onChange={e=>setRaw(e.target.value)} placeholder={'{"plan": {...}, "sources": {"images": "pc:..."}}'}/></label>
+  <p className="secondary">Шаблон не переносит разрешения, результаты или активное автопродвижение. Проверяй инструкции Agent и параметры перед запуском. Work и Export требуют подтверждения.</p>
+  {error&&<p className="settings-feedback" data-error="true">{error}</p>}
+  <div className="generation-actions"><button type="button" disabled={pending||libraryBusy||!raw.trim()||missing} onClick={()=>void create()}>{id?'Повторить отправку':'Создать пайплайн'}</button>{id&&!pending&&<button type="button" className="unload" onClick={()=>{setId(undefined);setError('');}}>Редактировать новый черновик</button>}</div>
+ </div></section>;
 }
