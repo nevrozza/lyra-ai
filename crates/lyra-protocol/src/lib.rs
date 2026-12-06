@@ -12,3 +12,5 @@ pub mod workspace_manifest;
 pub mod workspace_wire;
 
 pub mod work_activity;
+
+pub mod generation;
