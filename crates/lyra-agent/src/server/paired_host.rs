@@ -319,6 +319,8 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
     let mut calls=JoinSet::new();
     let mut text_stream:Option<super::paired_text::Stream>=None;
     let mut generation=super::paired_generation::Jobs::default();
+    let mut upload_tick=tokio::time::interval(Duration::from_secs(5));
+    upload_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Keep at most one waiting poll per connection epoch. A short deadline
     // bounds cancellation latency for existing clients which poll synchronously.
     let mut pending_poll:Option<(Reply,tokio::time::Instant)>=None;
@@ -329,6 +331,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
             result=calls.join_next(),if !calls.is_empty()=>{
                 if result.is_some_and(|result|result.is_err()){handle.close();break}
             }
+            _=upload_tick.tick()=>{generation.expire_upload();}
             changed=device_name.changed()=>{
                 if changed.is_ok(){
                     let name=device_name.borrow_and_update().clone();
@@ -397,6 +400,30 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                         }else{
                             generation.start_references(local.clone(),super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},submission,references,&mut calls)
                         };
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationUploadBegin{project_id,chat_id,job_id,submission,references}=>{
+                        let result=if !grants.permits(&project_id)||text_stream.is_some(){
+                            Err("Project inference not granted or text stream still active".into())
+                        }else{generation.upload_begin(local,super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},submission,references)};
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationUploadChunk{project_id,chat_id,job_id,index,offset,data}=>{
+                        let result=if !grants.permits(&project_id)||!local.comfyui_service.paired_generation_enabled().unwrap_or(false){
+                            Err("Reference upload permission revoked".into())
+                        }else{generation.upload_chunk(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id},index,offset,&data)};
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationUploadCommit{project_id,chat_id,job_id}=>{
+                        let identity=super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id};
+                        let result=if !grants.permits(&identity.project)||text_stream.is_some(){
+                            let _=generation.upload_abort(&identity);
+                            Err("Project inference not granted or text stream still active".into())
+                        }else{generation.upload_commit(local.clone(),identity,&mut calls)};
+                        let _=reply.send(super::paired_text::response(result));
+                    }
+                    Request::GenerationUploadAbort{project_id,chat_id,job_id}=>{
+                        let result=generation.upload_abort(&super::paired_generation::Identity{project:project_id,chat:chat_id,job:job_id});
                         let _=reply.send(super::paired_text::response(result));
                     }
                     Request::GenerationStatus{project_id,chat_id,job_id}=>{

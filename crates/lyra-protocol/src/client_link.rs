@@ -55,6 +55,10 @@ pub enum Request {
     GenerationValidate { project_id:String, graph:Value },
     GenerationStart { project_id:String, chat_id:String, job_id:String, submission:GenerationSubmission },
     GenerationStartWithReferences { project_id:String, chat_id:String, job_id:String, submission:GenerationSubmission, references:Vec<GenerationReference> },
+    GenerationUploadBegin { project_id:String, chat_id:String, job_id:String, submission:GenerationSubmission, references:Vec<ReferenceManifest> },
+    GenerationUploadChunk { project_id:String, chat_id:String, job_id:String, index:u32, offset:u64, data:String },
+    GenerationUploadCommit { project_id:String, chat_id:String, job_id:String },
+    GenerationUploadAbort { project_id:String, chat_id:String, job_id:String },
     GenerationStatus { project_id:String, chat_id:String, job_id:String },
     GenerationCancel { project_id:String, chat_id:String, job_id:String },
     GenerationRead { project_id:String, chat_id:String, job_id:String, artifact:u32, offset:u64 },
@@ -76,6 +80,35 @@ pub enum GenerationSubmission {
 /// frame. IDs are content digests; never names or paths.
 pub const GENERATION_REFERENCE_MAX_BYTES:usize=8*1024*1024;
 pub const GENERATION_REFERENCE_MAX_COUNT:usize=4;
+/// Separate chunk-upload safety ceilings, independent of JSON frame size.
+pub const GENERATION_UPLOAD_MAX_COUNT:usize=64;
+pub const GENERATION_UPLOAD_MAX_FILE:usize=32*1024*1024;
+pub const GENERATION_UPLOAD_MAX_BYTES:usize=64*1024*1024;
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceManifest{pub id:String,pub format:ReferenceFormat,pub byte_size:usize}
+pub fn valid_reference_upload(items:&[ReferenceManifest])->bool{
+    !items.is_empty()&&items.len()<=GENERATION_UPLOAD_MAX_COUNT
+        &&items.iter().map(|r|&r.id).collect::<std::collections::BTreeSet<_>>().len()==items.len()
+        &&items.iter().all(|r|r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&r.format.valid()&&(1..=GENERATION_UPLOAD_MAX_FILE).contains(&r.byte_size))
+        &&items.iter().map(|r|r.byte_size).try_fold(0usize,usize::checked_add).is_some_and(|n|n<=GENERATION_UPLOAD_MAX_BYTES)
+}
+#[cfg(test)]
+#[test]
+fn chunk_upload_manifest_is_not_limited_by_legacy_inline_size(){
+    let format=ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()};
+    let make=|i:usize,size:usize|ReferenceManifest{id:format!("{i:064x}"),format:format.clone(),byte_size:size};
+    let mut items=(0..8).map(|i|make(i,8*1024*1024)).collect::<Vec<_>>();
+    assert!(valid_reference_upload(&items));
+    items.push(make(8,1));assert!(!valid_reference_upload(&items));
+    assert!(!valid_reference_upload(&[make(0,GENERATION_UPLOAD_MAX_FILE+1)]));
+    assert!(!valid_reference_upload(&[make(0,1),make(0,1)]));
+    assert!(valid_reference_chunk("AAAA"));assert!(!valid_reference_chunk("AAAA\n"));assert!(!valid_reference_chunk(&"A".repeat(GENERATION_CHUNK_BYTES.div_ceil(3)*4+4)));
+}
+pub fn valid_reference_chunk(data:&str)->bool{
+    !data.is_empty()&&data.len()%4==0&&data.len()<=GENERATION_CHUNK_BYTES.div_ceil(3)*4
+        &&data.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'/'|b'='))
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationReference{
@@ -226,7 +259,15 @@ impl Request {
             (Role::Client, Self::GenerationStartWithReferences{project_id,chat_id,job_id,submission,references})=>
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid()
                     &&matches!(submission,GenerationSubmission::Registered{..})&&valid_generation_references(references),
-            (Role::Client, Self::GenerationStatus{project_id,chat_id,job_id}
+            (Role::Client, Self::GenerationUploadBegin{project_id,chat_id,job_id,submission,references})=>
+                text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid()
+                    &&matches!(submission,GenerationSubmission::Registered{..})&&valid_reference_upload(references),
+            (Role::Client, Self::GenerationUploadChunk{project_id,chat_id,job_id,index,offset,data})=>
+                text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&(*index as usize)<GENERATION_UPLOAD_MAX_COUNT
+                    &&*offset<GENERATION_UPLOAD_MAX_FILE as u64&&*offset%(GENERATION_CHUNK_BYTES as u64)==0&&valid_reference_chunk(data),
+            (Role::Client, Self::GenerationUploadCommit{project_id,chat_id,job_id}
+                |Self::GenerationUploadAbort{project_id,chat_id,job_id}
+                |Self::GenerationStatus{project_id,chat_id,job_id}
                 |Self::GenerationCancel{project_id,chat_id,job_id}
                 |Self::GenerationRelease{project_id,chat_id,job_id})=>text_id(project_id)&&text_id(chat_id)&&text_id(job_id),
             (Role::Client, Self::GenerationRead{project_id,chat_id,job_id,artifact,offset})=>

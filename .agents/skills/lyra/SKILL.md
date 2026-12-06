@@ -178,3 +178,5 @@ Artifact bindings can now pass a typed file between registered stages (one per i
 Multiple generated outputs: inspect the advertised output_media_types. A registered Compute workflow may declare multiple required output slots; choose only compatible artifacts using Select before passing them to a destination. Owner-reviewed input bindings can explicitly accept a JSON-encoded list of staged filenames (up to 4 files within 8 MiB); do not invent paths or assume a custom loader accepts lists.
 
 External edit is owner-only and format-preserving for every generated artifact, not only PNG. Pause the pipeline and use the active result's download/replace controls. An edit creates a new immutable result, invalidates downstream steps and never overwrites exported project files.
+
+Reference uploads negotiate Compute capabilities; updated peers transfer files in verified 256 KiB chunks. Respect the declared workflow count and format restrictions and the advertised transfer budget. Older peers remain limited to the legacy inline reference request. Do not retry an uncertain commit automatically.
