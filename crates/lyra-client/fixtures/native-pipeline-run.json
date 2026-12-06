@@ -1,0 +1,47 @@
+{
+  "plan": {
+    "schema_version": 1,
+    "id": "concept-review",
+    "revision": "1",
+    "label": "Концепты персонажа",
+    "steps": [
+      {
+        "id": "concepts",
+        "label": "Концепты",
+        "action": {
+          "kind": "generate",
+          "source": "images",
+          "operation": "image.checkpoint",
+          "revision": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "inputs": {
+            "prompt": {
+              "kind": "literal",
+              "value": "low-poly fantasy village character, neutral pose"
+            }
+          }
+        }
+      },
+      {
+        "id": "choose",
+        "label": "Выбор концепта",
+        "action": {
+          "kind": "select",
+          "from": "concepts",
+          "min": 1,
+          "max": 1
+        }
+      },
+      {
+        "id": "review",
+        "label": "Проверка",
+        "action": {
+          "kind": "review",
+          "from": "choose"
+        }
+      }
+    ]
+  },
+  "sources": {
+    "images": "pc:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}
