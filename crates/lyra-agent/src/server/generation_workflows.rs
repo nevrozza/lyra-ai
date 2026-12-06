@@ -17,6 +17,34 @@ const REFERENCE_PLACEHOLDER:&str="__lyra_reference__";
 struct Binding {
     node: String,
     input: String,
+    #[serde(default,skip_serializing_if="is_false")]
+    owner_reviewed:bool,
+}
+fn is_false(value:&bool)->bool{!*value}
+
+/// A registered workflow chooses an exact saved history list. No URLs,
+/// arbitrary filesystem reads, custom extraction scripts or HTTP methods.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OutputBinding{
+    pub(super) node:String,
+    pub(super) history_key:String,
+}
+impl OutputBinding{
+    fn valid(&self)->bool{
+        fn token(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))}
+        token(&self.node)&&token(&self.history_key)
+    }
+}
+#[derive(Clone,Debug)]
+pub(super) struct OutputSpec{
+    pub(super) media_type:String,
+    pub(super) node:Option<String>,
+    pub(super) history_key:String,
+    pub(super) registered:Option<(String,String)>,
+}
+impl OutputSpec{
+    pub(super) fn legacy_png()->Self{Self{media_type:"image/png".into(),node:None,history_key:"images".into(),registered:None}}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +55,8 @@ struct Workflow {
     operation: Operation,
     graph: Value,
     bindings: BTreeMap<String, Binding>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    output:Option<OutputBinding>,
 }
 
 fn digest(value: &[u8]) -> String {
@@ -41,6 +71,23 @@ impl Workflow {
         Ok(digest(&serde_json::to_vec(&content).map_err(|e| e.to_string())?))
     }
 
+    fn output_spec(&self)->Result<OutputSpec,String>{
+        let kind=match self.operation.output_media_types.as_slice(){
+            [kind] if matches!(kind.as_str(),"image/png"|lyra_protocol::generation::GLB_MEDIA_TYPE)=>kind,
+            _=>return Err("No installed transport for this output media type".into()),
+        };
+        if let Some(output)=&self.output{
+            if !output.valid()||self.graph.get(&output.node).is_none(){return Err("Invalid output binding or missing graph node".into());}
+            return Ok(OutputSpec{media_type:kind.clone(),node:Some(output.node.clone()),history_key:output.history_key.clone(),registered:None});
+        }
+        // Compatibility only: preserve old on-disk definitions and revisions.
+        let (saver,key)=if kind=="image/png"{("SaveImage","images")}else{("SaveGLB","3d")};
+        if !self.graph.as_object().is_some_and(|nodes|nodes.values().any(|node|node["class_type"]==saver)){
+            return Err("Legacy workflow requires its standard save node; declare an explicit output binding instead".into());
+        }
+        Ok(OutputSpec{media_type:kind.clone(),node:None,history_key:key.into(),registered:None})
+    }
+    fn needs_owner_review(&self)->bool{self.output.is_some()||self.bindings.values().any(|b|b.owner_reviewed)}
     fn validate(&self) -> Result<(), String> {
         Catalog { schema_version: SCHEMA_VERSION, tabs: vec![Tab {
             id: self.tab_id.clone(), label: self.tab_label.clone(), operations: vec![self.operation.clone()],
@@ -49,16 +96,7 @@ impl Workflow {
         if self.operation.revision != self.revision()? {
             return Err("Workflow revision does not match approved definition".into());
         }
-        // This release retrieves saved PNG images and accepts only explicitly
-        // bound standard LoadImage inputs for staged PNG references.
-        let saver=match self.operation.output_media_types.as_slice(){
-            [kind] if kind=="image/png"=>"SaveImage",
-            [kind] if kind==lyra_protocol::generation::GLB_MEDIA_TYPE=>"SaveGLB",
-            _=>return Err("Workflow must declare exactly one supported output type (PNG or GLB)".into()),
-        };
-        if !self.graph.as_object().is_some_and(|nodes| nodes.values().any(|node|node["class_type"]==saver)){
-            return Err("Workflow must contain the matching standard save node".into());
-        }
+        self.output_spec()?;
         if self.bindings.len() != self.operation.fields.len() {
             return Err("Every exposed field must have exactly one binding".into());
         }
@@ -74,7 +112,17 @@ impl Workflow {
             // Fixed graphs are owner-trusted, but callers must not be able to
             // turn an arbitrary custom-node string into a file path/command.
             // Expand this reviewed parameter surface as new adapters arrive.
-            let permitted = match (class, binding.input.as_str(), &field.control) {
+            let permitted = if binding.owner_reviewed {
+                // A local owner deliberately approves this exact mutable input.
+                // Scalar values only; no graph edges or arbitrary file bindings.
+                match &field.control{
+                    Control::Text{..}|Control::Select{..}=>value.is_string(),
+                    Control::Integer{..}=>value.is_i64()||value.is_u64(),
+                    Control::Number{..}=>value.is_number(),
+                    Control::Boolean=>value.is_boolean(),
+                    Control::Assets{media_types,max_count}=>*max_count==1&&media_types==&["image/png"]&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
+                }
+            }else{match (class, binding.input.as_str(), &field.control) {
                 ("CLIPTextEncode", "text", Control::Text { .. }) => value.is_string(),
                 ("EmptyLatentImage", "width" | "height" | "batch_size", Control::Integer { .. }) => value.is_i64(),
                 ("KSampler", "seed" | "steps", Control::Integer { .. }) => value.is_i64() || value.is_u64(),
@@ -83,7 +131,7 @@ impl Workflow {
                 ("CheckpointLoaderSimple", "ckpt_name", Control::Select { .. }) => value.is_string(),
                 ("LoadImage", "image", Control::Assets { media_types, max_count }) => *max_count==1&&media_types==&["image/png"]&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
                 _ => false,
-            };
+            }};
             if !permitted { return Err(format!("Unsupported mutable workflow field: {}", field.id)); }
         }
         Ok(())
@@ -120,6 +168,10 @@ impl Workflow {
         let placeholders=self.operation.fields.iter().filter(|f|matches!(&f.control,Control::Assets{..}))
             .map(|f|{let b=&self.bindings[&f.id];(b.node.clone(),b.input.clone())}).collect::<BTreeSet<_>>();
         validate_inventory_inner(&self.graph, inventory,&placeholders)?;
+        if let Some(output)=&self.output{
+            let class=self.graph[&output.node]["class_type"].as_str().ok_or("Missing output node class")?;
+            if inventory[class]["output_node"]!=true{return Err("Declared output must be a live ComfyUI output node".into());}
+        }
         // Every selectable option must exist in the current inventory, not
         // just the fixed default from the graph.
         for field in &self.operation.fields {
@@ -136,7 +188,8 @@ impl Workflow {
                 Control::Integer { min, max } => check_bounds(spec, "INT", *min as f64, *max as f64)?,
                 Control::Number { min, max } => check_bounds(spec, "FLOAT", *min, *max)?,
                 Control::Text { .. } if spec.get(0).and_then(Value::as_str) == Some("STRING") => {},
-                Control::Assets { .. } if class=="LoadImage"&&binding.input=="image"&&spec.get(0).is_some_and(Value::is_array) => {},
+                Control::Boolean if spec.get(0).and_then(Value::as_str)==Some("BOOLEAN")=>{},
+                Control::Assets { .. } if (binding.owner_reviewed||class=="LoadImage"&&binding.input=="image")&&(spec.get(0).is_some_and(Value::is_array)||spec.get(0).and_then(Value::as_str)==Some("STRING")) => {},
                 _ => return Err(format!("Incompatible live workflow field: {}", field.id)),
             }
         }
@@ -175,7 +228,7 @@ fn validate_inventory_inner(graph:&Value,inventory:&Value,placeholders:&BTreeSet
         }
         for (name, value) in inputs {
             let spec = input_spec(inventory, class, name)?;
-            if placeholders.contains(&(node_id.clone(),name.clone()))&&class=="LoadImage"&&name=="image"&&value.as_str()==Some(REFERENCE_PLACEHOLDER){continue;}
+            if placeholders.contains(&(node_id.clone(),name.clone()))&&value.as_str()==Some(REFERENCE_PLACEHOLDER){continue;}
             if let Some(choices) = spec.get(0).and_then(Value::as_array) {
                 if !value.is_array() && !choices.contains(value) {
                     return Err(format!("Unavailable ComfyUI model or option: {class}.{name}"));
@@ -265,7 +318,8 @@ impl Store {
         lyra_workspace::storage::write_json(&self.path, registry).map_err(|e| e.to_string())
     }
 
-    fn register(&self, mut workflow: Workflow, expected_revision: Option<String>, inventory: &Value) -> Result<(), String> {
+    fn register(&self, mut workflow: Workflow, expected_revision: Option<String>, inventory: &Value, confirm_owner_review:bool) -> Result<(), String> {
+        if workflow.needs_owner_review()&&!confirm_owner_review{return Err("Review the custom output and every mutable input on Compute; explicit owner confirmation is required".into());}
         workflow.operation.revision = workflow.revision()?;
         workflow.validate()?;
         workflow.check_inventory(inventory)?;
@@ -289,6 +343,17 @@ impl Store {
         self.persist(&registry)
     }
 
+    pub(super) fn output_spec(&self,id:&str,revision:&str)->Result<OutputSpec,String>{
+        let registry=self.load()?;
+        let mut output=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?.output_spec()?;
+        output.registered=Some((id.into(),revision.into()));
+        Ok(output)
+    }
+    pub(super) fn check_live_registration(&self,id:&str,revision:&str,inventory:&Value)->Result<(),String>{
+        let registry=self.load()?;
+        let workflow=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?;
+        workflow.check_inventory(inventory)
+    }
     pub(super) fn prepare(&self, id: &str, revision: &str, values: &Map<String, Value>) -> Result<Value, String> {
         let registry = self.load()?;
         let workflow = registry.workflows.iter().find(|w| w.operation.id == id && w.operation.revision == revision)
@@ -306,7 +371,7 @@ impl Store {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
     RefreshInventory,
-    Register { workflow: Workflow, expected_revision: Option<String> },
+    Register { workflow: Workflow, expected_revision: Option<String>, #[serde(default)] confirm_owner_review:bool },
     Remove { id: String, revision: String },
 }
 
@@ -346,7 +411,7 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
                     client.health()?;
                     store.generation_workflows.observe_inventory(&client.object_info()?)
                 }
-                Change::Register { workflow, expected_revision } => {
+                Change::Register { workflow, expected_revision, confirm_owner_review } => {
                     // Start the configured ComfyUI in the local System panel
                     // to verify installed nodes/models without running a graph.
                     let client = store.comfyui_service.generation_client()
@@ -354,7 +419,7 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
                     client.health()?;
                     let inventory = client.object_info()?;
                     store.generation_workflows.observe_inventory(&inventory)?;
-                    store.generation_workflows.register(workflow, expected_revision, &inventory)
+                    store.generation_workflows.register(workflow, expected_revision, &inventory,confirm_owner_review)
                 }
                 Change::Remove { id, revision } => store.generation_workflows.remove(&id, &revision),
             }
@@ -388,7 +453,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workflows.json"));
         assert!(store.catalog().unwrap().tabs.is_empty());
-        store.register(workflow(), None, &inventory()).unwrap();
+        store.register(workflow(), None, &inventory(),false).unwrap();
         let catalog = store.catalog().unwrap();
         let op = &catalog.tabs[0].operations[0];
         let revision = op.revision.clone();
@@ -396,10 +461,10 @@ mod tests {
         assert_eq!(graph["2"]["inputs"]["text"], "tree");
         assert_eq!(graph["7"]["inputs"]["filename_prefix"], "Lyra");
         assert!(store.prepare(&op.id, &revision, json!({"prompt":"tree","filename_prefix":"x"}).as_object().unwrap()).is_err());
-        assert!(store.register(workflow(), None, &inventory()).is_err());
+        assert!(store.register(workflow(), None, &inventory(),false).is_err());
         let mut changed = workflow();
         changed.operation.label = "New label".into();
-        store.register(changed, Some(revision.clone()), &inventory()).unwrap();
+        store.register(changed, Some(revision.clone()), &inventory(),false).unwrap();
         assert!(store.prepare(&op.id, &revision, json!({"prompt":"tree"}).as_object().unwrap()).is_err());
         let new_revision = store.catalog().unwrap().tabs[0].operations[0].revision.clone();
         assert_ne!(revision, new_revision);
@@ -416,7 +481,7 @@ mod tests {
         let mut inv=inventory();
         inv["LoadImage"]=json!({"input":{"required":{"image":[[]]}}});
         inv["VAEEncode"]=json!({"input":{"required":{"pixels":["IMAGE"],"vae":["VAE"]}}});
-        store.register(w.clone(),None,&inv).unwrap();
+        store.register(w.clone(),None,&inv,false).unwrap();
         let cat=store.catalog().unwrap();let op=&cat.tabs[0].operations[0];
         let id="a".repeat(64);let values=json!({"prompt":"forest guardian","reference":[id]});
         let ids=BTreeSet::from([id.clone()]);
@@ -431,7 +496,34 @@ mod tests {
         let extra=BTreeSet::from([id,"b".repeat(64)]);
         assert!(store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&extra).is_err());
         let mut unsafe_workflow=w;unsafe_workflow.graph["4"]["inputs"]["image"]=json!("../private.png");
-        assert!(store.register(unsafe_workflow,Some(op.revision.clone()),&inv).is_err());
+        assert!(store.register(unsafe_workflow,Some(op.revision.clone()),&inv,false).is_err());
+    }
+    #[test]
+    fn declarative_output_and_reviewed_binding_do_not_require_known_node_classes(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("workflows.json"));
+        let mut w=workflow();
+        w.graph["2"]["class_type"]=json!("CustomPrompt");
+        w.graph["7"]["class_type"]=json!("CustomSave");
+        w.bindings.get_mut("prompt").unwrap().owner_reviewed=true;
+        w.output=Some(OutputBinding{node:"7".into(),history_key:"generated_meshes".into()});
+        let mut inv=inventory();
+        inv["CustomPrompt"]=inv["CLIPTextEncode"].clone();
+        inv["CustomSave"]=inv["SaveImage"].clone();
+        inv["CustomSave"]["output_node"]=json!(true);
+        assert!(store.register(w.clone(),None,&inv,false).is_err());
+        let mut invalid=w.clone();invalid.output.as_mut().unwrap().history_key="../bad".into();
+        assert!(store.register(invalid,None,&inv,true).is_err());
+        store.register(w,None,&inv,true).unwrap();
+        let catalog=store.catalog().unwrap();let op=&catalog.tabs[0].operations[0];
+        let output=store.output_spec(&op.id,&op.revision).unwrap();
+        assert_eq!(output.node.as_deref(),Some("7"));assert_eq!(output.history_key,"generated_meshes");
+        assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_ok());
+        inv["CustomSave"]["output_node"]=json!(false);
+        assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_err());
+        let graph=store.prepare(&op.id,&op.revision,json!({"prompt":"tree"}).as_object().unwrap()).unwrap();
+        assert_eq!(graph["2"]["inputs"]["text"],"tree");
+        assert_eq!(graph["7"]["inputs"]["filename_prefix"],"Lyra");
     }
     #[test]
     fn registration_rejects_unavailable_model_and_unreviewed_mutable_inputs() {
@@ -439,11 +531,11 @@ mod tests {
         let store = Store::new(dir.path().join("workflows.json"));
         let mut invalid = workflow();
         invalid.graph["1"]["inputs"]["ckpt_name"] = json!("missing.safetensors");
-        assert!(store.register(invalid, None, &inventory()).is_err());
+        assert!(store.register(invalid, None, &inventory(),false).is_err());
         let mut invalid = workflow();
         invalid.bindings.get_mut("prompt").unwrap().node = "7".into();
         invalid.bindings.get_mut("prompt").unwrap().input = "filename_prefix".into();
-        assert!(store.register(invalid, None, &inventory()).is_err());
+        assert!(store.register(invalid, None, &inventory(),false).is_err());
         assert!(store.catalog().unwrap().tabs.is_empty());
     }
 }

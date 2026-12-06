@@ -218,9 +218,7 @@ impl ComfyUi {
         self.state(id)
     }
 
-    pub fn images(&self, id: &PromptId) -> Result<Vec<ImageOutput>, String> {self.saved_outputs(id,"images")}
-    pub fn models(&self, id: &PromptId) -> Result<Vec<ImageOutput>, String> {self.saved_outputs(id,"3d")}
-    fn saved_outputs(&self,id:&PromptId,key:&str)->Result<Vec<ImageOutput>,String>{
+    pub(crate) fn saved_outputs(&self,id:&PromptId,node:Option<&str>,key:&str,media_type:&str)->Result<Vec<ImageOutput>,String>{
         let history = self.history(id)?;
         let entry = history.get(id.as_str()).ok_or("ComfyUI job has no history")?;
         if history_state(entry) != JobState::Succeeded {
@@ -228,14 +226,20 @@ impl ComfyUi {
         }
         let outputs = entry["outputs"].as_object().ok_or("Missing ComfyUI outputs")?;
         let mut images = Vec::new();
-        for output in outputs.values() {
+        for (node_id,output) in outputs {
+            if node.is_some_and(|id|id!=node_id.as_str()){continue;}
             if let Some(items) = output.get(key) {
                 for item in items.as_array().ok_or("Invalid ComfyUI image list")? {
                     // Preview files are not durable outputs.
                     if item["type"] != "output" { continue; }
                     if images.len() >= 64 { return Err("Too many ComfyUI outputs".into()); }
                     let output=ImageOutput::parse(item)?;
-                    if output.filename.to_ascii_lowercase().ends_with(".glb")!=(key=="3d"){return Err("Unexpected output extension".into());}
+                    let ext=match media_type{
+                        "image/png"=>".png",
+                        lyra_protocol::generation::GLB_MEDIA_TYPE=>".glb",
+                        _=>return Err("Unsupported output media type".into()),
+                    };
+                    if !output.filename.to_ascii_lowercase().ends_with(ext){return Err("Unexpected output extension".into());}
                     images.push(output);
                 }
             }
@@ -321,6 +325,20 @@ mod tests {
         let id = client.submit_approved(json!({"1":{"class_type":"SaveImage","inputs":{}}})).unwrap();
         assert_eq!(id.as_str(), ID);
         assert_eq!(client.state(&id).unwrap(), JobState::Succeeded);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn declarative_history_selects_only_the_declared_node_and_list(){
+        let entry=json!({(ID):{"status":{"status_str":"success","completed":true},"outputs":{
+            "1":{"custom":[{"filename":"unrelated.png","subfolder":"","type":"output"}]},
+            "7":{"custom":[{"filename":"chosen.png","subfolder":"a","type":"output"},{"filename":"preview.png","subfolder":"","type":"temp"}],"images":[{"filename":"other.png","subfolder":"","type":"output"}]}
+        }}}).to_string();
+        let (client,worker)=mock(vec![("GET /history/",entry.clone()),("GET /history/",entry)]);
+        let id=PromptId::parse(ID).unwrap();
+        let outputs=client.saved_outputs(&id,Some("7"),"custom","image/png").unwrap();
+        assert_eq!(outputs.len(),1);assert_eq!(outputs[0].filename(),"chosen.png");
+        assert!(client.saved_outputs(&id,Some("7"),"custom",lyra_protocol::generation::GLB_MEDIA_TYPE).is_err());
         worker.join().unwrap();
     }
 
