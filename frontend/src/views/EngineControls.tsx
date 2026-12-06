@@ -65,13 +65,13 @@ function RustingStrata({run}:{run?:ModelActivity}) {
           </select>
           <label htmlFor="compute-rs-threads">Потоки CPU</label>
           <input id="compute-rs-threads" type="number" min={1} max={1024} step={1} placeholder="По умолчанию RS" value={current.threads??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,threads:event.target.value===''?null:Number(event.target.value)}))}/>
-          <details className="strata-disclosure" style={{gridColumn:'1 / -1',minWidth:0}}>
+          <details className="strata-disclosure rs-launch-advanced">
             <summary><span>Дополнительно</span><span className="secondary strata-disclosure-value">Аргументы запуска</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
             <div className="react-editor-body">
               <label htmlFor="compute-rs-command">Команда запуска</label>
-              <pre id="compute-rs-command" style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:'0.8rem',margin:0,padding:'12px',border:'1px solid var(--border)',borderRadius:8}}>{command}</pre>
+              <pre id="compute-rs-command" className="rs-command-preview">{command}</pre>
               <label htmlFor="compute-rs-extra">Дополнительные аргументы</label>
-              <textarea id="compute-rs-extra" rows={3} spellCheck={false} maxLength={4096} placeholder="--kv q8 --vram-margin 512" value={current.extra_args??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,extra_args:event.target.value}))}/>
+              <textarea className="rs-command-editor" id="compute-rs-extra" rows={3} spellCheck={false} maxLength={4096} placeholder="--kv q8 --vram-margin 512" value={current.extra_args??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,extra_args:event.target.value}))}/>
               <p className="secondary">Порт, каталог моделей и служебные параметры контролирует Lyra. Аргументы передаются непосредственно движку без оболочки.</p>
               <button type="button" className="unload" disabled={disabled||active||!current.extra_args} onClick={()=>setDraft(old=>({...old,extra_args:''}))}>Очистить аргументы</button>
             </div>
