@@ -196,12 +196,26 @@ fn settings_root(entry:&Entry,path:&Path)->io::Result<(PathBuf,String,Option<Add
     let root=node::validate_root(path)?;
     let guard=remote_fs::Root::capture(&root)?;
     let identity=guard.identity()?;
-    if overlap(&entry.root,&root){
-        if entry.root!=root||entry.identity!=identity{return Err(invalid("Existing primary root changed or overlaps"))}
-    }else if let Some(old)=entry.additional_roots.iter().find(|old|overlap(&old.root,&root)){
-        if old.root!=root||old.identity!=identity{return Err(invalid("Existing additional root changed or overlaps"))}
-        return Ok((root,identity,Some(old.clone())))
+    let key=lyra_workspace::path_key(&root);
+    let primary_key=lyra_workspace::path_key(&entry.root);
+    if key==primary_key{
+        if entry.root!=root||entry.identity!=identity{return Err(invalid("Existing primary root changed"))}
+    }else if key.starts_with(&primary_key){
+        return Err(invalid("Folder is already covered by the primary project root"))
     }
+    for old in &entry.additional_roots{
+        let old_key=lyra_workspace::path_key(&old.root);
+        if key==old_key{
+            if old.root!=root||old.identity!=identity{return Err(invalid("Existing additional root changed"))}
+            return Ok((root,identity,Some(old.clone())))
+        }
+        if key.starts_with(&old_key){
+            return Err(invalid("Folder is already covered by an additional project root"))
+        }
+    }
+    // A new ancestor is allowed only if the final requested root list
+    // excludes its descendants (checked in settings_roots and Registry::validate).
+    // It receives a new identity, never an old path-bound additional root ID.
     Ok((root,identity,None))
 }
 
@@ -1235,6 +1249,33 @@ mod hub_policy_tests {
         assert_eq!(roots[1].id,other_id);
         entry.root=root;entry.identity=identity;entry.additional_roots=roots;
         assert_eq!(entry.id,old_id);
+        Registry::approve(entry).unwrap();
+        registry.validate().unwrap();
+    }
+    #[test]
+    fn settings_can_replace_children_with_parent_but_not_keep_overlapping_roots(){
+        let d=tempfile::tempdir().unwrap();
+        let base=d.path().canonicalize().unwrap();
+        let parent=base.join("project");
+        let primary=parent.join("code");
+        let extra=parent.join("assets");
+        let nested=primary.join("nested");
+        let other=base.join("other");
+        for path in [&nested,&extra,&other]{fs::create_dir_all(path).unwrap();}
+        let mut registry=Registry::default();
+        registry.prepare_add(&primary,Some("Project".into()),false).unwrap();
+        let entry=&mut registry.entries[0];
+        let (_,_,roots)=settings_roots(entry,None,Some(vec![extra.clone(),other.clone()])).unwrap();
+        entry.additional_roots=roots;
+        let other_id=entry.additional_roots[1].id.clone();
+        assert!(settings_roots(entry,None,Some(vec![nested.clone()])).is_err());
+        assert!(settings_roots(entry,None,Some(vec![parent.clone()])).is_err());
+        assert!(settings_roots(entry,Some(parent.clone()),Some(vec![extra.clone()])).is_err());
+        let (root,identity,roots)=settings_roots(entry,Some(parent.clone()),Some(vec![other.clone()])).unwrap();
+        assert_eq!(root,parent);
+        assert_eq!(roots.len(),1);
+        assert_eq!(roots[0].id,other_id);
+        entry.root=root;entry.identity=identity;entry.additional_roots=roots;
         Registry::approve(entry).unwrap();
         registry.validate().unwrap();
     }
