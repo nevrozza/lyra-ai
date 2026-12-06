@@ -262,6 +262,31 @@ fn task_image_attachments<'a>(data:&'a Data,project:&str,task:&str)->&'a [crate:
             .map(|turn|turn.image_attachments.as_slice())
     }).unwrap_or(&[])
 }
+// Derive blocking evidence from the original durable batch, not the latest
+// message of a dependency chat. Old blocked receipts benefit without migration.
+fn dependency_blockers(data:&Data,b:&Batch,index:usize)->Vec<Value>{
+    let mut pending=vec![index];
+    let mut visited=BTreeSet::new();
+    let mut blockers=BTreeSet::new();
+    while let Some(i)=pending.pop(){
+        if !visited.insert(i){continue}
+        for key in &b.input.tasks[i].after{
+            if let Some(j)=b.input.tasks.iter().position(|a|&a.key==key){
+                match b.tasks[j].phase{
+                    Phase::Failed|Phase::Cancelled=>{blockers.insert(j);},
+                    Phase::Blocked=>{blockers.insert(j);pending.push(j);},
+                    _=>{},
+                }
+            }
+        }
+    }
+    blockers.into_iter().map(|j|{
+        let task=&b.tasks[j];let assignment=&b.input.tasks[j];
+        let chat=data.chats.iter().find(|c|c.project==b.input.client_project_id&&c.turns.iter().any(|t|t.batch_id==b.input.batch_id&&t.task_index==j));
+        json!({"task_id":task.id,"name":assignment.name,"status":task.phase,"chat_id":chat.map(|c|&c.id),
+            "direct":b.input.tasks[index].after.contains(&assignment.key)})
+    }).collect()
+}
 fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result<Value>{
     let b=turn_batch(data,c,t)?;
     let task=&b.tasks[t.task_index];let a=&b.input.tasks[t.task_index];
@@ -274,6 +299,7 @@ fn turn_view(data:&Data,c:&LocalChat,t:&LocalTurn,history_dir:&Path)->io::Result
         "reasoning":task.result.as_ref().filter(|_|task.remote_project_id.is_none()).and_then(|r|r["reasoning"].as_str()),
         "usage":task.execution_usage.as_ref().or_else(||task.result.as_ref().and_then(|r|r.get("usage"))),"duration_ms":task.duration_ms,"role":a.role,"thinking_mode":a.thinking,"worker_receipt":task.result.as_ref().and_then(|r|r.get("worker_receipt")),"finish_task_accepted":task.result.as_ref().is_some_and(|r|r["finish_task_accepted"]==true),"recovery":task.recovery,"ui_tools":history.ui_tools,"ui_summary":history.ui_summary,"approval_receipts":history.approval_receipts,"history_error":history_error,
         "result_omitted":task.result.as_ref().is_some_and(|r|r["reason"]=="result_omitted")});
+    if task.phase==Phase::Blocked{row["dependency_blockers"]=json!(dependency_blockers(data,b,t.task_index));}
     if task.phase!=Phase::Running{
         let has_text=history.ui_tools.iter().any(|r|r["kind"]=="text");
         let has_thinking=history.ui_tools.iter().any(|r|r["kind"]=="thinking");
@@ -334,7 +360,10 @@ fn view(data:&Data,batch:&Batch,details:bool)->Value{
         if let Some(chat)=data.chats.iter().find(|c|c.project==batch.input.client_project_id&&c.turns.iter().any(|turn|turn.batch_id==batch.input.batch_id&&turn.task_index==index)){
             row["chat_id"]=json!(chat.id);row["group_id"]=json!(chat.group_id);
         }
-        if details {row["result"]=json!(t.result);}
+        if details {
+            row["result"]=json!(t.result);
+            if t.phase==Phase::Blocked{row["dependency_blockers"]=json!(dependency_blockers(data,batch,index));}
+        }
         row
     }).collect::<Vec<_>>()})
 }
@@ -2398,6 +2427,28 @@ mod tests{
         assert!(q.admit_workspace(&other,&"d".repeat(32),|_|Ok(())).is_ok());
         q.record_api(&work.id,&node,true,json!({"text":"done"}),None).unwrap();
         assert!(q.admit_workspace(&other,&project,|_|acquire()).is_ok());
+    }
+    #[test]fn blocked_turn_reports_original_failed_dependency_and_transitive_chain(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let mut batch=input();let p=batch.client_project_id.clone();let node=batch.tasks[0].node_id.clone();
+        let mut third=batch.tasks[1].clone();third.key="c".into();third.name="C".into();third.after=vec!["b".into()];batch.tasks.push(third);
+        let initial=q.enqueue(batch).unwrap();
+        let first_chat=initial["tasks"][0]["chat_id"].as_str().unwrap();
+        let second_chat=initial["tasks"][1]["chat_id"].as_str().unwrap();
+        let third_chat=initial["tasks"][2]["chat_id"].as_str().unwrap();
+        let work=q.claim_pi(&node,&BTreeSet::from([p.clone()]),&["test".into()],|_,_|true).unwrap().unwrap();
+        q.record_api(&work.id,&node,false,json!({"reason":"failed"}),Some("failed".into())).unwrap();
+        let second=q.read_chat(&p,Some(second_chat)).unwrap();
+        let blockers=&second["turns"][0]["dependency_blockers"];
+        assert_eq!(blockers[0]["chat_id"],first_chat);assert_eq!(blockers[0]["task_id"],work.id);
+        assert_eq!(blockers[0]["status"],"failed");assert_eq!(blockers[0]["direct"],true);
+        let third=q.read_chat(&p,Some(third_chat)).unwrap();
+        let blockers=&third["turns"][0]["dependency_blockers"];
+        assert_eq!(blockers.as_array().unwrap().len(),2);
+        assert_eq!(blockers[0]["chat_id"],first_chat);assert_eq!(blockers[0]["direct"],false);
+        assert_eq!(blockers[1]["chat_id"],second_chat);assert_eq!(blockers[1]["status"],"blocked");assert_eq!(blockers[1]["direct"],true);
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        assert_eq!(q.read_chat(&p,Some(third_chat)).unwrap()["turns"][0]["dependency_blockers"],*blockers);
     }
     #[test]fn hub_queue_failure_blocks_dependants(){
         let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();let batch=input();let mapping=BTreeMap::from([(batch.client_project_id.clone(),7)]);let node=batch.tasks[0].node_id.clone();
