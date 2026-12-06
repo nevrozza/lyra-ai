@@ -1180,6 +1180,8 @@ mod tests {
         store.set_enabled(name,false).unwrap();
         let pending=store.pending_profiles(20).unwrap().into_iter().find(|p|p.name==name).unwrap();
         let profile=SearchProfile{name:name.into(),revision:pending.revision,description_ru:"Поиск синтаксического дерева".into(),description_en:"Syntax tree search".into(),keywords_ru:vec!["синтаксическое дерево".into()],keywords_en:vec!["syntax tree".into()]};
+        let mut incomplete=profile.clone();incomplete.keywords_ru.clear();
+        assert!(store.save_profiles(vec![incomplete]).is_err());
         assert_eq!(store.save_profiles(vec![profile.clone()]).unwrap(),1);
         assert!(store.save_profiles(vec![profile.clone()]).is_err());
         assert!(store.pending_profiles(20).unwrap().iter().all(|p|p.name!=name));
@@ -1190,7 +1192,12 @@ mod tests {
         let original=fs::read_to_string(&file).unwrap();
         fs::write(file,format!("{original}\nupdated")).unwrap();
         assert_eq!(store.pending_profiles(20).unwrap().into_iter().find(|p|p.name==name).unwrap().status,"stale");
-        assert!(store.save_profiles(vec![profile]).is_err());
+        assert!(store.search("синтаксическое дерево",None,5).unwrap().iter().all(|p|p.name!=name));
+        assert!(store.save_profiles(vec![profile.clone()]).is_err());
+        let next=store.pending_profiles(20).unwrap().into_iter().find(|p|p.name==name).unwrap();
+        let updated=SearchProfile{revision:next.revision,..profile};
+        assert_eq!(store.save_profiles(vec![updated]).unwrap(),1);
+        assert_eq!(store.search("синтаксическое дерево",None,5).unwrap()[0].name,name);
     }
 
     #[test]
@@ -1214,6 +1221,9 @@ mod tests {
         reopened.change_group(GroupAction::Create{name:"Other".into(),members:vec![first.into()]}).unwrap();
         assert!(!reopened.groups().unwrap()["Dev"].contains(first));
         reopened.change_group(GroupAction::Rename{name:"Other".into(),new_name:"Tools".into()}).unwrap();
+        reopened.change_group(GroupAction::Edit{name:"Tools".into(),new_name:"Tools".into(),members:vec![second.into()]}).unwrap();
+        assert!(reopened.groups().unwrap()["Tools"].contains(second));
+        assert!(!reopened.groups().unwrap()["Tools"].contains(first));
         reopened.change_group(GroupAction::Delete{name:"Tools".into()}).unwrap();
         assert!(reopened.enabled(first).unwrap());
         assert!(!reopened.enabled(second).unwrap());
