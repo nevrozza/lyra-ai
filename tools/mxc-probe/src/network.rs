@@ -84,6 +84,14 @@ pub(crate) fn build(internet: bool) -> io::Result<NetworkPolicy> {
     Ok(policy(internet, if internet { host_routes()? } else { BTreeSet::new() }))
 }
 
+pub(crate) fn host_network()->NetworkPolicy{
+    NetworkPolicy{
+        egress:Some(NetworkEgressPolicy{default:Some(NetworkAction::Allow),..Default::default()}),
+        ingress:Some(NetworkIngressPolicy{default:Some(NetworkAction::Allow),host_loopback:Some(NetworkAction::Allow)}),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +114,14 @@ mod tests {
             assert!(peers.iter().any(|peer| peer.cidr == expected));
         }
         assert!(denied[0].ports.is_none());
+    }
+    #[test]
+    fn full_host_network_matches_codex_policy(){
+        let online=host_network();
+        let ingress=online.ingress.unwrap();
+        assert_eq!(ingress.default,Some(NetworkAction::Allow));
+        assert_eq!(ingress.host_loopback,Some(NetworkAction::Allow));
+        assert_eq!(online.egress.unwrap().default,Some(NetworkAction::Allow));
     }
     #[test]
     fn windows_route_snapshot_is_available_without_admin() {
