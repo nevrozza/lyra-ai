@@ -88,7 +88,7 @@ fn measure(app: &App, model: &str, engine: Provider, repeat: usize) -> Result<Va
         json!({"provider":"ollama","version":ollama::server_version(),"catalog_identity":digest,
             "weights":super::rustingstrata::ollama_comparison_weights(model)})
     } else {
-        json!({"provider":"rustingstrata","profile_identity":app.strata_models.profile_identity(&provider, model, &baseline).ok(),
+        json!({"provider":"rustingstrata","profile_identity":app.strata_models.profile_identity(&app, &provider, model, &baseline).ok(),
             "weights":app.strata_models.comparison_weights(model)})
     };
     let sampler = GpuSampler::start();

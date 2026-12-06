@@ -1,10 +1,12 @@
 import {create} from 'zustand';
+import type {StrataLoadOptions} from './model-data';
 import type {RoutingMode} from '../api/model-paths';
 
 type Role='low'|'medium'|'high';
 export type RoleDraft=Partial<Record<Role|'single',string|null>>&{strategy?:'single'|'tiers';keep_resident?:boolean;warm_on_start?:boolean};
 export interface ModelDraft {
  context?:number|null;
+ strataOptions?:StrataLoadOptions;
  contextOpen?:boolean;
  alias?:string;
  editingName?:boolean;

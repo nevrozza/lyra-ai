@@ -4,7 +4,7 @@ import { actionRequest, isRs, modelPrefix, sameModel } from '../api/model-paths'
 import { canControlModels } from '../api/global';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
-import { useEstimate, useModelMutation, useModelRecord } from '../state/model-data';
+import { useEstimate, useModelMutation, useModelRecord, type StrataLoadOptions } from '../state/model-data';
 import { QueryState } from '../components/QueryState';
 import { Switch } from '../components/Switch';
 import { usePanelCollapse } from '../components/PanelCollapse';
@@ -29,8 +29,8 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const record = useModelRecord(name);
   const action = useModelMutation();
   const {draft,patch}=useModelDraft(name);
-  const {context,alias,editingName=false}=draft;
-  const contextDisclosure=usePanelCollapse('model-context',true),contextOpen=!contextDisclosure.collapsed;
+  const {context,alias,editingName=false,strataOptions}=draft;
+  const contextDisclosure=usePanelCollapse('model-context',!isRs(name)),contextOpen=!contextDisclosure.collapsed;
   const setContext=(context:number|null|undefined)=>patch({context});
   const setAlias=(alias:string|undefined)=>patch({alias});
   const setEditingName=(editingName:boolean)=>patch({editingName});
@@ -43,10 +43,13 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
   const engineBlocked = rs ? !residency || residency.loading || residency.busy > 0 : data.models == null;
   const otherPinned = rs && residency?.pinned && residency.model !== name;
   const saved = record.data;
+  const savedOptions = saved?.strata_load_options ?? {};
+  const options = strataOptions ?? savedOptions;
+  const optionsDirty = rs && (Object.keys(options).length !== Object.keys(savedOptions).length || (Object.keys(options) as (keyof StrataLoadOptions)[]).some(key=>options[key]!==savedOptions[key]));
   const tokens = context === undefined ? saved?.context_tokens ?? null : context;
   const values = [null,...[...new Set([...presets,...(tokens?[tokens]:[]),...(saved?.context_tokens?[saved.context_tokens]:[])])].sort((a,b)=>a-b)];
   const contextLabel=(value:number|null)=>value==null?'Авто'+(estimate.data?.auto_context_tokens?' · '+estimate.data.auto_context_tokens.toLocaleString('ru-RU'):''):value.toLocaleString('ru-RU')+' токенов';
-  const memory = tokens == null ? estimate.data?.auto_memory : estimate.data?.memory_by_context?.[tokens];
+  const memory = optionsDirty ? undefined : tokens == null ? estimate.data?.auto_memory : estimate.data?.memory_by_context?.[tokens];
   const aliasValue = Object.hasOwn(data.model_aliases ?? {}, name) ? data.model_aliases![name] : '';
   async function control(kind: 'load' | 'unload' | 'pin' | 'unpin') {
     if (kind === 'unload' && rs && !await confirmAction('Выгрузка перезапустит RustingStrata и освободит все его модели. Продолжить?')) return;
@@ -54,13 +57,13 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     await action.perform(request.path, request.body, name);
   }
   async function saveContext() {
-    const body = { context_tokens: tokens, ...(rs ? { model: name } : {}) };
-    if ((await action.perform(modelPrefix(name) + '/context', body, name)).ok) setContext(undefined);
+    const body = { context_tokens: tokens, ...(rs ? { model: name, ...(optionsDirty ? {load_options:options} : {}) } : {}) };
+    if ((await action.perform(modelPrefix(name) + '/context', body, name)).ok) patch({context:undefined,strataOptions:undefined});
   }
   const running=run?.operation_model===name&&run.model_action;
   const state=running==='load'||running==='pin'||(rs&&residency?.model===name&&residency.loading)?'loading':loaded?'resident':installed?'idle':'unknown';
   const display=data.inference_model_labels?.[name]||name.replace(/^rustingstrata::/,'');
-  const dirty=editingName||context!==undefined;
+  const dirty=editingName||context!==undefined||optionsDirty;
   async function saveName(value:string){
     if((await action.perform('/model/display-name',{model:name,display_name:value.trim()},name)).ok){setAlias(undefined);setEditingName(false);}
   }
@@ -80,7 +83,12 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
           <input id="compute-context-size" type="range" min={0} max={values.length-1} step={1} value={values.indexOf(tokens)} aria-valuetext={contextLabel(tokens)} disabled={blocked} onChange={event=>setContext(values[Number(event.target.value)])}/>
           <p className="secondary">{tokens==null?estimate.data?.auto_context_reason??'Окно уточняется при запуске.':'Размер применяется при следующей загрузке.'}{memory&&' · '+(memory.source==='measured'?'Замер':'Оценка')+' ≈ '+mem(memory.total_bytes_excluding_unknown_kv)+' VRAM / '+mem(memory.required_ram_bytes)+' RAM'+(!memory.kv_included?' · без KV-кэша':'')}</p>
           {memory&&(memory.runtime_rejected||(memory.vram_shortfall_bytes??0)>0||(memory.ram_shortfall_bytes??0)>0)&&<p className="memory-warning">Выбранное окно может не поместиться в доступную память.</p>}
-          <button type="submit" className="unload" disabled={blocked||tokens===(saved.context_tokens??null)}>Применить</button>
+          {rs&&<StrataModelOptions value={options} disabled={blocked||Boolean(residency?.pinned)} onChange={value=>patch({strataOptions:value})}/>}
+           {optionsDirty&&<p className="memory-warning">После изменения параметров загрузки предыдущие замеры памяти могут стать неактуальны. Если Auto недоступен, запусти бенчмарк или выбери контекст вручную.</p>}
+           {rs?<div className="description-actions" style={{gridColumn:'1 / -1'}}>
+             <button type="button" className="unload" disabled={blocked||(!optionsDirty&&tokens===(saved.context_tokens??null))} onClick={()=>patch({context:undefined,strataOptions:undefined})}>Отмена</button>
+             <button type="submit" className="unload" disabled={blocked||(optionsDirty&&Boolean(residency?.pinned))||(!optionsDirty&&tokens===(saved.context_tokens??null))}>Сохранить</button>
+           </div>:<button type="submit" className="unload" disabled={blocked||tokens===(saved.context_tokens??null)}>Применить</button>}
         </form>
       </details><div className="model-code-mode-setting">
         <span className="secondary">Code Mode настраивается глобально в Lyra Client → Агенты. Модель сама решает, использовать ли инструмент.</span>
@@ -95,4 +103,44 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     {run?.operation_model===name&&run.model_error&&<p className="settings-feedback" data-error="true">{run.model_error}</p>}
     {action.error&&<p className="settings-feedback" data-error="true" role="alert">{action.error}</p>}
   </section>;
+}
+
+const strataNumberFields = [
+  {key:'cache_ram', label:'Кэш диалогов в RAM, МиБ', min:0, max:1048576, hint:'0 — без кэша'},
+  {key:'vram_margin', label:'Резерв VRAM, МиБ', min:0, max:1048576, hint:'Свободная память видеокарты'},
+  {key:'mtp', label:'MTP · токенов за шаг', min:0, max:8, hint:'0 — отключить'},
+  {key:'chunk', label:'Чанк prefill, токенов', min:0, max:1048576, hint:'Размер блока обработки промпта'},
+  {key:'parallel', label:'Параллельные слоты RS', min:1, max:255, hint:'Не изменяет очередь Lyra'},
+  {key:'auto_unload', label:'Автовыгрузка, секунд', min:0, max:31536000, hint:'0 — никогда; несовместимо с удержанием'}
+] as const;
+function StrataModelOptions({value,disabled,onChange}:{value:StrataLoadOptions;disabled:boolean;onChange:(value:StrataLoadOptions)=>void}) {
+  const count=Object.keys(value).length;
+  function set(key:keyof StrataLoadOptions,next:string|number|undefined){
+    const changed={...value};
+    if(next===undefined||next==='')delete changed[key];else changed[key]=next;
+    onChange(changed);
+  }
+  const conflict=Number(value.parallel??1)>1&&Number(value.mtp??0)>0;
+  return <details className="rs-model-options strata-disclosure">
+    <summary><span>Дополнительно</span><span className="secondary strata-disclosure-value">{count?count+' переопределено':'По умолчанию RS'}</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+    <div className="rs-model-options-body">
+      <p className="secondary">Параметры только этой модели. Пустое поле оставляет настройку сервера RustingStrata. Изменения применяются при следующей загрузке.</p>
+      <div className="rs-option-row">
+        <label htmlFor="rs-opt-kv">Формат KV-кэша<small>Точность и объём памяти</small></label>
+        <select id="rs-opt-kv" disabled={disabled} value={value.kv??''} onChange={e=>set('kv',e.target.value)}>
+          <option value="">По умолчанию</option>{['f16','q8','q4','q2','turbo4','turbo4-3','turbo4-2','turbo3','turbo2','turbo3-2'].map(kv=><option key={kv} value={kv}>{kv}</option>)}
+        </select>
+      </div>
+      {strataNumberFields.map(({key,label,min,max,hint})=><div key={key} className="rs-option-row">
+        <label htmlFor={'rs-opt-'+key}>{label}<small>{hint}</small></label>
+        <input id={'rs-opt-'+key} type="number" disabled={disabled} min={min} max={max} step={1} placeholder="По умолчанию" value={value[key]??''} onChange={e=>set(key,e.target.value===''?undefined:Number(e.target.value))}/>
+      </div>)}
+      <div className="rs-option-row">
+        <label htmlFor="rs-opt-device">GPU<small>Индексы через запятую, например 0,1</small></label>
+        <input id="rs-opt-device" type="text" disabled={disabled} value={value.device??''} placeholder="По умолчанию" maxLength={128} pattern="[0-9]+( *, *[0-9]+)*" onChange={e=>set('device',e.target.value)}/>
+      </div>
+      {conflict&&<p className="settings-feedback" data-error="true" role="alert">MTP нельзя использовать с несколькими слотами RS.</p>}
+      <div className="rs-option-footer"><small className="secondary">Thinking управляется из Lyra Client для каждого запроса.</small><button type="button" className="unload" disabled={disabled||!count} onClick={()=>onChange({})}>Сбросить</button></div>
+    </div>
+  </details>;
 }

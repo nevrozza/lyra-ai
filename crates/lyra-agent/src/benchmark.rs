@@ -72,6 +72,8 @@ pub struct Record {
     pub(crate) pi_check: Option<bool>,
     pi_check_error: Option<String>,
     pub context_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) strata_load_options: BTreeMap<String, Value>,
     pub(crate) think: Option<ollama::Think>,
     pub code_mode: bool,
     pub code_mode_benchmark: Option<CodeModeBenchmark>,
@@ -916,6 +918,16 @@ impl Store {
                 changed |= record.code_mode != code_mode;
                 record.code_mode = code_mode;
             }
+            changed
+        })
+    }
+
+    pub(crate) fn set_strata_settings(&self, model: String, tokens: Option<u32>, options: BTreeMap<String, Value>) -> io::Result<()> {
+        self.update(|records| {
+            let record = records.entry(model).or_default();
+            let changed = record.context_tokens != tokens || record.strata_load_options != options;
+            record.context_tokens = tokens;
+            record.strata_load_options = options;
             changed
         })
     }

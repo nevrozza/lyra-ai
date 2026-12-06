@@ -154,7 +154,7 @@ fn model_evidence(engine: Provider, record: &benchmark::Record, tools: &'static 
 fn catalog_evidence(app: &App, metrics: &telemetry::Metrics, names: &[String], details: bool) -> Value {
     let rs = names.iter().filter(|name| ModelRef::parse(name).is_ok_and(|m| m.provider == Provider::RustingStrata)).cloned().collect::<Vec<_>>();
     let worker = (!rs.is_empty()).then(|| Provider::RustingStrata.pi(Some(app)).ok()).flatten();
-    let identities = worker.as_ref().map(|p| app.strata_models.profile_identities(p, &rs, &metrics.gpus)).unwrap_or_default();
+    let identities = worker.as_ref().map(|p| app.strata_models.profile_identities(&app, p, &rs, &metrics.gpus)).unwrap_or_default();
     let residency = worker.as_ref().and_then(|p| app.strata_models.residency(p).ok());
     let mut result = serde_json::Map::new();
     for name in names {
@@ -214,7 +214,7 @@ fn exact_model(app: &App, metrics: &telemetry::Metrics, requested: &str, window:
         };
         let selection = manual.map(|tokens| AutoChoice::manual(Some(tokens))).unwrap_or(solo);
         let parallel = AutoChoice::unavailable("RustingStrata executes one Lyra worker at a time");
-        let current = app.strata_models.profile_identity(&worker, &model, &metrics.gpus).ok().map(|(id, _)| id);
+        let current = app.strata_models.profile_identity(&app, &worker, &model, &metrics.gpus).ok().map(|(id, _)| id);
         let residency = app.strata_models.residency(&worker).ok();
         let memory = budget.ok().and_then(|budget| {
             let profile = record.provider_profile.as_ref()?;
@@ -273,7 +273,7 @@ pub(super) fn rs_routing_cost(app:&App,record:&benchmark::Record,metrics:&teleme
     let provider=Provider::RustingStrata.pi(Some(app)).ok();
     let residency=provider.as_ref().and_then(|p|app.strata_models.residency(p).ok());
     let current=record.fixed_comparison.as_ref().and_then(|_|provider.as_ref())
-        .and_then(|p|app.strata_models.profile_identity(p,model,&metrics.gpus).ok()).map(|(id,_)|id);
+        .and_then(|p|app.strata_models.profile_identity(&app, p,model,&metrics.gpus).ok()).map(|(id,_)|id);
     strata_cost(record, current.as_deref(), residency.as_ref(), model, context, None)
 }
 

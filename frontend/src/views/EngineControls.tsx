@@ -7,7 +7,7 @@ import { modelBusy } from './ModelDetails';
 import { CollapsiblePanel } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
 
-interface EngineSettings { executable: string | null; directory: string | null; context_tokens: number | null }
+interface EngineSettings { executable: string | null; directory: string | null; context_tokens: number | null; backend?: string | null; threads?: number | null; extra_args?: string }
 interface EngineView { settings: EngineSettings; detected_executable?: string; directory: string; status: string; url?: string; error?: string; log?: string }
 interface Catalog { directory: string; models: { name:string; file:string; ollama_model?:string; size_bytes?:number; status:string; can_reconnect:boolean }[]; available: {name:string;size_bytes:number}[] }
 const rs = '/model/rustingstrata';
@@ -32,6 +32,13 @@ function RustingStrata({run}:{run?:ModelActivity}) {
   const [draft,setDraft]=useState<Partial<EngineSettings>>({});
   const view=query.data;
   const current=view&&{...view.settings,context_tokens:view.settings.context_tokens??8192,...draft};
+  const command=current&&[
+    JSON.stringify(current.executable||view?.detected_executable||'rustingstrata'), 'serve', '--gpu',
+    '--ctx', String(current.context_tokens), '--addr', view?.url?new URL(view.url).host:'127.0.0.1:<port>',
+    '--models-dir', JSON.stringify(current.directory||view?.directory||''),
+    ...(current.backend?['--backend',current.backend]:[]),
+    ...(current.threads?['--threads',String(current.threads)]:[]), current.extra_args?.trim()||''
+  ].filter(Boolean).join(' ');
   const active=view&&view.status!=='stopped';
   const dirty=current&&Object.keys(draft).length>0;
   const disabled=!ownerControls()||action.pending||modelBusy(run);
@@ -52,8 +59,28 @@ function RustingStrata({run}:{run?:ModelActivity}) {
           <button type="button" className="unload" disabled={disabled||active} aria-label="Выбрать папку моделей RustingStrata" onClick={()=>void pick('/projects/pick-folder','directory')}>Выбрать…</button></div>
           <label htmlFor="compute-rs-context">Контекст сервера</label><select id="compute-rs-context" value={current.context_tokens??8192} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,context_tokens:Number(event.target.value)}))}>{[...new Set([2048,4096,8192,16384,32768,65536,131072,current.context_tokens??8192])].sort((a,b)=>a-b).map(n=><option key={n} value={n}>{n/1024}K</option>)}</select>
           <p className="secondary">Стартовый контекст сервера. Контекст конкретной модели настраивается отдельно. Auto учитывает бенчмарки.</p>
+          <label htmlFor="compute-rs-backend">GPU-бэкенд</label>
+          <select id="compute-rs-backend" value={current.backend??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,backend:event.target.value||null}))}>
+            <option value="">По умолчанию RS</option><option value="cuda">CUDA</option><option value="vulkan">Vulkan</option><option value="hip">HIP</option>
+          </select>
+          <label htmlFor="compute-rs-threads">Потоки CPU</label>
+          <input id="compute-rs-threads" type="number" min={1} max={1024} step={1} placeholder="По умолчанию RS" value={current.threads??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,threads:event.target.value===''?null:Number(event.target.value)}))}/>
+          <details className="strata-disclosure rs-launch-advanced">
+            <summary><span>Дополнительно</span><span className="secondary strata-disclosure-value">Аргументы запуска</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+            <div className="react-editor-body">
+              <label htmlFor="compute-rs-command">Команда запуска</label>
+              <pre id="compute-rs-command" className="rs-command-preview">{command}</pre>
+              <label htmlFor="compute-rs-extra">Дополнительные аргументы</label>
+              <textarea className="rs-command-editor" id="compute-rs-extra" rows={3} spellCheck={false} maxLength={4096} placeholder="--kv q8 --vram-margin 512" value={current.extra_args??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,extra_args:event.target.value}))}/>
+              <p className="secondary">Порт, каталог моделей и служебные параметры контролирует Lyra. Аргументы передаются непосредственно движку без оболочки.</p>
+              <button type="button" className="unload" disabled={disabled||active||!current.extra_args} onClick={()=>setDraft(old=>({...old,extra_args:''}))}>Очистить аргументы</button>
+            </div>
+          </details>
           {active&&<p className="secondary">Останови движок, чтобы изменить конфигурацию.</p>}
-          <button className="unload" type="submit" disabled={disabled||active||!dirty||!(current.context_tokens&&current.context_tokens>0)}>Сохранить</button>
+          <div className="description-actions" style={{gridColumn:'1 / -1'}}>
+            <button className="unload" type="button" disabled={disabled||active||!dirty} onClick={()=>setDraft({})}>Отмена</button>
+            <button className="unload" type="submit" disabled={disabled||active||!dirty||!(current.context_tokens&&current.context_tokens>0)}>Сохранить</button>
+          </div>
         </form></details>
       </>}
       {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
