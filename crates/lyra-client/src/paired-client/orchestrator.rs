@@ -19,7 +19,7 @@ const MAX_ROUNDS:usize=128;
 const MAX_SESSIONS:usize=64;
 const MAX_STORE:usize=64*1024*1024;
 const SLOT_WAIT:Duration=Duration::from_secs(120);
-const PROJECT_TOOLS:&[&str]=&["create_chat_group","create_chat","get_project_chats","get_chat_group","await_chat_group","send_chat_message","await_chat_message","cancel_chat_message","resolve_chat_message","get_group_context","update_group_context","list_terminal_approvals","resolve_terminal_approval","read_orchestrator_image"];
+const PROJECT_TOOLS:&[&str]=&["create_chat_group","create_chat","get_project_chats","get_chat_group","await_chat_group","send_chat_message","await_chat_message","cancel_chat_message","resolve_chat_message","get_group_context","update_group_context","list_terminal_approvals","resolve_terminal_approval","read_orchestrator_image","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel"];
 fn allowed(name:&str)->bool{
     PROJECT_TOOLS.contains(&name)||matches!(name,"list_projects"|"list_execution_nodes"|"inspect"|"get_orchestrator_skill")
         ||crate::agent_settings::requests::handles(name)
@@ -536,6 +536,7 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
     }else{
         instructions.push_str("\nYour current model has no enabled Vision setting. Delegate all visual inspection to a Vision worker; image IDs alone are not observations.");
     }
+    instructions.push_str("\nFor generation, use the generation MCP tools in an existing visible project chat. The receipt is rendered there, not in this standalone orchestrator transcript. Use a stable job ID and wait on it; never automatically repeat uncertain outcomes. Generation image IDs are metadata only; visual delivery is not yet supported for these receipts.");
     if switched{instructions.push_str("\nThe owner selected a different model or node for this turn. Continue the same conversation using historical records. Do not recreate existing worker chats or restart already completed tasks. Before resuming delegated work, inspect their current state through MCP.");}
     if recovery{instructions.push_str("\nPrevious orchestration was stopped or failed. Before resuming any previous work, inspect original project chats and approvals through MCP; do not replay uncertain mutations.");}
     let mut history=vec![json!({"role":"system","content":instructions})];
@@ -633,7 +634,7 @@ async fn run(state:Shared,project:&str,key:&str,node:&str,model:&str,mut transcr
                 }
             }else{
                 let future=rpc(&state,"tools/call",json!({"name":call.name,"arguments":args}));
-                let reply=if matches!(call.name.as_str(),"await_chat_group"|"await_chat_message"){
+                let reply=if matches!(call.name.as_str(),"await_chat_group"|"await_chat_message"|"generation_wait"){
                     tokio::select!{r=future=>r,_=async{while !flag.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(250)).await;}}=>return Err("Stopped while waiting; workers were not cancelled".into())}
                 }else{future.await};
                 // A failed transport might have executed a mutation; abort

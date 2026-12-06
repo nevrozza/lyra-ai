@@ -15,7 +15,7 @@ type Capabilities={catalog:{schema_version:number;tabs:{id:string;label:string;o
 type Submission={kind:'registered';operation_id:string;revision:string;values:Record<string,Scalar>}|{kind:'client';graph:unknown;revision:string};
 type Validated={graph:unknown;revision:string;policy:string};
 type Scope={project_id:string;chat_id:string;job_id:string};
-export type GenerationReceipt={scope:Scope;node_id:string;submission:Submission;after_sequence?:number;created_ms:number;updated_ms:number;state:'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[]};
+export type GenerationReceipt={scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;after_sequence?:number;created_ms:number;updated_ms:number;state:'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[]};
 const phases:Record<string,string>={submitting:'Отправка задания',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение изображений',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
 const states={active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -156,7 +156,7 @@ export function GenerationCard({receipt,status,readOnly}:{receipt:GenerationRece
   }catch(e){setError(errorText(e));}finally{setPending(false);}
  }
  return <section className="generation-widget" aria-label="Генерация" data-state={receipt.state}>
-  <header className="generation-header"><div><strong>Генерация · {title}</strong><small className="secondary">{source} · {new Date(receipt.created_ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</small></div><span className="generation-status" role="status">{active&&<span className="project-spinner" aria-hidden="true"/>}{states[receipt.state]}</span></header>
+  <header className="generation-header"><div><strong>Генерация · {title}</strong><small className="secondary">{receipt.actor==='orchestrator'?'Оркестратор':'Вручную'} · {source} · {new Date(receipt.created_ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</small></div><span className="generation-status" role="status">{active&&<span className="project-spinner" aria-hidden="true"/>}{states[receipt.state]}</span></header>
   <div className="generation-body">
    {active&&<><div className="generation-progress" role="progressbar" aria-label={phases[receipt.phase]??'Выполняется'}><span/></div><p className="secondary">{receipt.cancel_requested?'Останавливаем…':phases[receipt.phase]??receipt.phase}</p></>}
    <details className="generation-details"><summary>Параметры задания</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>

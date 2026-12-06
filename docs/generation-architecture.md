@@ -153,6 +153,24 @@ future work. Reference inputs, external APIs, standalone orchestrator chats
 and cross-epoch recovery are not implemented. Generation cards are separate
 receipts anchored between text turns, not LLM messages.
 
+## Orchestrator generation tools
+
+External authenticated Lyra MCP and the built-in project-scoped orchestrator
+can discover capabilities, validate client graphs, start, list, inspect,
+wait for and request cancellation of generation jobs. They call the same
+Client coordinator used by the manual widget, with project grants and
+Compute owner opt-in unchanged. A persisted receipt records Manual or
+Orchestrator provenance; an orchestrator cannot cancel a manual job or
+reuse its job identity. The owner can cancel either. Wait does not replay
+a job and returns its current state at timeout. Status/list omit raw
+graphs, prompts and pixels. The card appears in the targeted project chat,
+not a separate generation tab or standalone orchestrator conversation.
+
+This is single-operation orchestration. Editable agent-owned draft widgets,
+Lyra worker control, visual delivery of generated images to agents, native
+pipeline dispatch, persistent workflow library and reference uploads remain
+future work. No new permission grants or direct project writes are implied.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

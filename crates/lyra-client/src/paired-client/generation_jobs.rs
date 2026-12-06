@@ -39,11 +39,16 @@ impl Scope{
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
 enum State{Active,Succeeded,Cancelled,Failed,Unknown}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+pub(super) enum Actor{#[default] Manual,Orchestrator}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt{
     scope:Scope,
     node_id:String,
+    #[serde(default)]
+    actor:Actor,
     submission:Value,
     #[serde(default)]
     after_sequence:u64,
@@ -56,6 +61,15 @@ struct Receipt{
     image_assets:Vec<ImageAsset>,
 }
 impl Receipt{
+    fn agent_view(&self)->Value{
+        // No graph, prompt, raw image bytes or local path in a status receipt.
+        json!({"scope":self.scope,"node_id":self.node_id,"actor":self.actor,
+            "operation_id":self.submission.get("operation_id"),"revision":self.submission["revision"],
+            "kind":self.submission["kind"],"created_ms":self.created_ms,"updated_ms":self.updated_ms,
+            "state":self.state,"phase":self.phase,"cancel_requested":self.cancel_requested,
+            "error":self.error.as_ref().map(|_|"See Client generation card for diagnostic details"),
+            "image_assets":self.image_assets})
+    }
     fn valid(&self)->bool{
         self.scope.valid()&&!self.node_id.is_empty()&&self.node_id.len()<=256
             &&self.phase.len()<=128&&self.image_assets.len()<=64
@@ -118,6 +132,23 @@ impl Store{
         rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
         serde_json::to_value(rows).map_err(invalid)
     }
+    pub(super) fn agent_list(&self,project:&str,chat:&str)->io::Result<Value>{
+        if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid generation chat scope"));}
+        let live=self.lock()?;
+        let mut rows:Vec<_>=live.saved.receipts.values().filter(|r|r.scope.project_id==project&&r.scope.chat_id==chat).collect();
+        rows.sort_by(|a,b|b.created_ms.cmp(&a.created_ms).then_with(||b.scope.job_id.cmp(&a.scope.job_id)));
+        let total=rows.len();
+        Ok(json!({"jobs":rows.into_iter().take(32).map(Receipt::agent_view).collect::<Vec<_>>(),"total":total,"truncated":total>32}))
+    }
+    pub(super) fn agent_status(&self,scope:&Scope)->io::Result<Value>{
+        let live=self.lock()?;
+        let row=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation receipt"))?;
+        Ok(row.agent_view())
+    }
+    pub(super) fn agent_cancel(&self,scope:&Scope)->io::Result<Value>{
+        self.cancel_as(scope,Actor::Orchestrator)?;
+        self.agent_status(scope)
+    }
     pub(super) fn ensure_idle(&self,project:&str,chats:Option<&BTreeSet<String>>)->io::Result<()>{
         let live=self.lock()?;
         if live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.scope.project_id==project&&chats.is_none_or(|c|c.contains(&r.scope.chat_id)))){
@@ -132,19 +163,19 @@ impl Store{
         next.receipts.retain(|_,r|r.scope.project_id!=project||(!whole&&!chats.contains(&r.scope.chat_id)));
         self.update(&mut live,next)
     }
-    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64)->io::Result<Value>{
+    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor)->io::Result<Value>{
         if !scope.valid(){return Err(invalid("Invalid generation identity"));}
         let definition=serde_json::to_value(&submission).map_err(invalid)?;
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
         if let Some(old)=live.saved.receipts.get(&scope.job_id){
-            if old.scope!=scope||old.node_id!=node_id||old.submission!=definition{return Err(invalid("Generation identity already used"));}
+            if old.scope!=scope||old.node_id!=node_id||old.actor!=actor||old.submission!=definition{return Err(invalid("Generation identity already used"));}
             return serde_json::to_value(old).map_err(invalid);
         }
         if live.active.len()>=4||live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node_id)){
             return Err(invalid("Generation already active on selected node"));
         }
-        let receipt=Receipt{scope:scope.clone(),node_id,submission:definition,after_sequence,created_ms:now(),updated_ms:now(),
+        let receipt=Receipt{scope:scope.clone(),node_id,actor,submission:definition,after_sequence,created_ms:now(),updated_ms:now(),
             state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid generation receipt"));}
         let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
@@ -163,9 +194,11 @@ impl Store{
         });
         serde_json::to_value(receipt).map_err(invalid)
     }
-    pub(super) fn cancel(&self,scope:&Scope)->io::Result<Value>{
+    pub(super) fn cancel(&self,scope:&Scope)->io::Result<Value>{self.cancel_as(scope,Actor::Manual)}
+    fn cancel_as(&self,scope:&Scope,actor:Actor)->io::Result<Value>{
         let mut live=self.lock()?;
         let old=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation receipt"))?;
+        if actor==Actor::Orchestrator&&old.actor!=Actor::Orchestrator{return Err(invalid("Manual generation is controlled by its owner"));}
         if old.state!=State::Active{return serde_json::to_value(old).map_err(invalid);}
         let mut next=live.saved.clone();let r=next.receipts.get_mut(&scope.job_id).unwrap();r.cancel_requested=true;r.updated_ms=now();
         let reply=serde_json::to_value(&*r).map_err(invalid)?;
@@ -332,7 +365,7 @@ mod tests{
             reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
             let _=host.recv().await;
         });
-        store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2).unwrap();
+        store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual).unwrap();
         tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
         let row=store.list(&s.project_id,&s.chat_id).unwrap();
         assert_eq!(row[0]["state"],"succeeded");
@@ -341,16 +374,24 @@ mod tests{
         let mut other=s.clone();other.chat_id="f".repeat(32);assert!(store.read_image(&other,asset).is_err());
         let mut refs=MediaReferences::new();mark_media_references(dir.path(),&mut refs).unwrap();
         assert!(refs[&s.project_id].contains(asset));
-        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2).unwrap()["state"],"succeeded");
+        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual).unwrap()["state"],"succeeded");
         drop(client);peer.await.unwrap();
         assert_eq!(Store::open(dir.path()).unwrap().list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"succeeded");
     }
     #[test]
     fn restart_marks_active_receipts_unknown_and_bad_chunks_are_rejected(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
-        let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),submission:serde_json::to_value(submission()).unwrap(),
+        let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),actor:Actor::Manual,submission:serde_json::to_value(submission()).unwrap(),
             after_sequence:0,created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
         let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)])};persist(&store.path,&saved).unwrap();
+        let scoped=Store::open(dir.path()).unwrap();
+        assert!(scoped.agent_cancel(&s).is_err());
+        let view=scoped.agent_status(&s).unwrap();
+        assert_eq!(view["actor"],"manual");
+        assert!(view.get("submission").is_none());
+        let mut foreign=s.clone();foreign.chat_id="f".repeat(32);
+        assert!(scoped.agent_status(&foreign).is_err());
+        assert_eq!(scoped.agent_list(&s.project_id,&s.chat_id).unwrap()["total"],1);
         let restored=Store::open(dir.path()).unwrap();assert_eq!(restored.list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"unknown");
         let a=Artifact{artifact:0,filename:"x.png".into(),media_type:"image/png".into(),byte_size:3,sha256:"a".repeat(64)};
         assert!(chunk(&json!({"artifact":0,"offset":1,"byte_size":3,"data":"AAAA","eof":true}),&a,0).is_err());

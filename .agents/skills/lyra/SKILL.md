@@ -114,3 +114,22 @@ For a project with additional_roots, all owner-approved roots are available in o
 When a settled worker message exposes `available_images`, pass selected saved originals to another authorized worker via `send_chat_message.image_refs` (exact source chat_id, message_id, image_id in this project). Use a Vision-capable worker for visual analysis. Metadata is not a visual observation; avoid unnecessary recapture and never embed Base64 in task text. See [project pipelines](references/project-pipelines.md).
 
 For a new owner-provided image, `send_chat_message.images` accepts actual original bytes when exposed by the host. Never reconstruct Base64 from visual tokens. Reuse saved references thereafter.
+
+
+### Generation in project chats
+
+When the owner requests asset generation, use an existing visible project chat
+(or create one). Discover the selected authorized Compute with
+`generation_capabilities`. Use a registered workflow's exact operation and
+revision, or use `generation_validate` for a temporary API-format graph and
+submit the returned normalized graph/revision. Do not bypass the node policy,
+download/install arbitrary custom nodes or access Compute directly. The
+owner must enable paired generation. Use `generation_start` with a stable
+32-character lowercase hex job ID, then `generation_wait` on that exact job.
+A timeout or disconnect is not permission to submit a new job. Read
+`generation_list` / `generation_status` to reconcile, and cancel only
+orchestrator-started jobs via `generation_cancel`. The user can cancel in
+the visible card. Image IDs are metadata, not visual evidence; generation
+image delivery to agents is not wired yet. Do not claim to have seen the
+result or integrated it into project files. Use the existing permission
+system for project work.

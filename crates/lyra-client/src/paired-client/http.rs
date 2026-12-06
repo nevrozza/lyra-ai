@@ -921,32 +921,35 @@ fn generation_handle(state:&StateData,project:&str,chat:&str,node:&str)->Result<
     Ok(handle)
 }
 async fn generation_action(State(state):State<Shared>,Json(input):Json<GenerationAction>)->Result<Json<Value>,ApiError>{
+    generation_action_as(&state,input,super::generation_jobs::Actor::Manual).await.map(Json)
+}
+async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::generation_jobs::Actor)->Result<Value,ApiError>{
     use super::generation_jobs::Scope;
     match input{
         GenerationAction::List{project_id,chat_id}=>{
             conversation_view(&state,&project_id,Some(&chat_id)).map_err(failed)?;
-            state.generation_jobs.list(&project_id,&chat_id).map(Json).map_err(failed)
+            state.generation_jobs.list(&project_id,&chat_id).map_err(failed)
         }
         GenerationAction::Cancel{project_id,chat_id,job_id}=>{
-            state.generation_jobs.cancel(&Scope{project_id,chat_id,job_id}).map(Json).map_err(failed)
+            state.generation_jobs.cancel(&Scope{project_id,chat_id,job_id}).map_err(failed)
         }
         GenerationAction::Start{project_id,chat_id,job_id,node_id,submission}=>{
             let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
             let view=conversation_view(&state,&project_id,Some(&chat_id)).map_err(failed)?;
             let after_sequence=view["turns"].as_array().into_iter().flatten().filter_map(|t|t["sequence"].as_u64()).max().unwrap_or(0);
-            state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence).map(Json).map_err(failed)
+            state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor).map_err(failed)
         }
         GenerationAction::Capabilities{project_id,chat_id,node_id}=>{
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
             match handle.call(Rpc::GenerationCapabilities{project_id},Duration::from_secs(30)).await.map_err(failed)?{
-                Outcome::Ok(v)=>Ok(Json(v)),Outcome::Error(e)=>Err(failed(e)),
+                Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(failed(e)),
             }
         }
         GenerationAction::Validate{project_id,chat_id,node_id,graph}=>{
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
             match handle.call(Rpc::GenerationValidate{project_id,graph},Duration::from_secs(30)).await.map_err(failed)?{
-                Outcome::Ok(v)=>Ok(Json(v)),Outcome::Error(e)=>Err(failed(e)),
+                Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(failed(e)),
             }
         }
     }
@@ -1267,6 +1270,10 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("create_chat_group"|"create_chat"|"get_project_chats"|"get_chat_group"|"await_chat_group"|"send_chat_message"|"await_chat_message"|"cancel_chat_message"|"resolve_chat_message"|"get_group_context"|"update_group_context")) {
         return conversation_call(&state,&message).await;
     }
+    if message["method"]=="tools/call" && message["params"]["name"].as_str().is_some_and(generation_tool_name){
+        return tool_reply(&message["id"],generation_tool_call(&state,message["params"]["name"].as_str().unwrap(),
+            message["params"].get("arguments").cloned().unwrap_or_else(||json!({}))).await);
+    }
     if message["method"] == "tools/call" && message["params"]["name"] == "list_projects" {
         return list_client_projects(&state,&message);
     }
@@ -1293,6 +1300,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
                 for tool in tools.iter_mut(){if tool["name"]=="list_projects"{tool["description"]=json!("List Client-owned projects and eligible execution nodes, including offline, with owner orchestration_strategy, parallel_allowed and node duties. Read the strategy before planning work. Use stable client_project_id for all submissions. Archived projects, groups and chats are read-only; only the owner can restore or delete them in Client.");}}
                 tools.push(lyra_protocol::orchestrator_skill::setup_tool());
                 tools.extend(conversation_tools());
+                tools.extend(generation_tools());
                 tools.extend(super::agent_settings::requests::tools());
                 tools.extend(terminal_approval_tools());
                 tools.push(registration_tool());
@@ -1378,6 +1386,104 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     })();
     tool_reply(&message["id"],result)
 }
+
+const GENERATION_TOOLS:&[&str]=&["generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel"];
+fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
+fn generation_tools()->Vec<Value>{
+    let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
+    let base=json!({"type":"object","properties":{"client_project_id":id,"chat_id":id},"required":["client_project_id","chat_id"],"additionalProperties":false});
+    let mut node=base.clone();node["properties"]["node_id"]=json!({"type":"string","minLength":1,"maxLength":256});
+    node["required"]=json!(["client_project_id","chat_id","node_id"]);
+    let mut validate=node.clone();validate["properties"]["graph"]=json!({"type":"object","description":"ComfyUI API-format graph; untrusted and checked by Compute"});
+    validate["required"]=json!(["client_project_id","chat_id","node_id","graph"]);
+    let mut job=base.clone();job["properties"]["job_id"]=id.clone();job["required"]=json!(["client_project_id","chat_id","job_id"]);
+    let mut start=node.clone();start["properties"]["job_id"]=id;
+    let revision=json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
+    start["properties"]["submission"]=json!({"oneOf":[
+        {"type":"object","properties":{"kind":{"const":"registered"},"operation_id":{"type":"string"},"revision":revision,"values":{"type":"object"}},"required":["kind","operation_id","revision","values"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"client"},"graph":{"type":"object"},"revision":revision},"required":["kind","graph","revision"],"additionalProperties":false}
+    ]});
+    start["required"]=json!(["client_project_id","chat_id","node_id","job_id","submission"]);
+    let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
+    vec![
+        json!({"name":"generation_capabilities","description":"Discover registered workflows, sanitized model inventory and supported nodes on an authorized Compute for an existing project chat. Execution must be enabled by Compute owner.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_validate","description":"Validate a temporary API-format workflow on selected Compute. Returns normalized graph and exact revision. Validation is not execution permission. Unsupported graphs are rejected; never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start}),
+        json!({"name":"generation_list","description":"List up to 32 most recent generation receipts in a project chat, including image IDs and status. No pixels or raw graph. Use exact job IDs for inspection.","inputSchema":base,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_status","description":"Inspect one exact generation receipt. Image IDs are not pixels.","inputSchema":job.clone(),"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_wait","description":"Wait for an exact existing generation to settle, or return active status at timeout. Repeat only the wait on the original ID. No replay. Image IDs are not pixels.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_cancel","description":"Request cancellation of an orchestrator-started generation in the original chat. Manual jobs are owner-controlled. Cancellation is not final until receipt confirms it.","inputSchema":job})
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenChat{client_project_id:String,chat_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenNode{client_project_id:String,chat_id:String,node_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenValidate{client_project_id:String,chat_id:String,node_id:String,graph:Value}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenStart{client_project_id:String,chat_id:String,node_id:String,job_id:String,submission:lyra_protocol::client_link::GenerationSubmission}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenJob{client_project_id:String,chat_id:String,job_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenWait{client_project_id:String,chat_id:String,job_id:String,timeout_seconds:Option<u64>}
+fn gen_args<T:serde::de::DeserializeOwned>(args:Value)->Result<T,String>{serde_json::from_value(args).map_err(|e|e.to_string())}
+fn gen_chat(state:&StateData,project:&str,chat:&str)->Result<(),String>{
+    known_project(state,project)?;
+    conversation_view(state,project,Some(chat)).map_err(|e|e.to_string())?;
+    Ok(())
+}
+async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,String>{
+    use super::generation_jobs::{Scope,Actor};
+    match name{
+        "generation_capabilities"=>{
+            let a:GenNode=gen_args(args)?;
+            generation_action_as(state,GenerationAction::Capabilities{project_id:a.client_project_id,chat_id:a.chat_id,node_id:a.node_id},Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_validate"=>{
+            let a:GenValidate=gen_args(args)?;
+            generation_action_as(state,GenerationAction::Validate{project_id:a.client_project_id,chat_id:a.chat_id,node_id:a.node_id,graph:a.graph},Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_start"=>{
+            let a:GenStart=gen_args(args)?;
+            let scope=Scope{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id};
+            generation_action_as(state,GenerationAction::Start{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),node_id:a.node_id,submission:a.submission},Actor::Orchestrator).await.map_err(|(_,e)|e)?;
+            state.generation_jobs.agent_status(&scope).map_err(|e|e.to_string())
+        }
+        "generation_list"=>{
+            let a:GenChat=gen_args(args)?;gen_chat(state,&a.client_project_id,&a.chat_id)?;
+            state.generation_jobs.agent_list(&a.client_project_id,&a.chat_id).map_err(|e|e.to_string())
+        }
+        "generation_status"|"generation_cancel"=>{
+            let a:GenJob=gen_args(args)?;gen_chat(state,&a.client_project_id,&a.chat_id)?;
+            let scope=Scope{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id};
+            if name=="generation_cancel"{
+                state.generation_jobs.agent_cancel(&scope).map_err(|e|e.to_string())
+            }else{state.generation_jobs.agent_status(&scope).map_err(|e|e.to_string())}
+        }
+        "generation_wait"=>{
+            let a:GenWait=gen_args(args)?;gen_chat(state,&a.client_project_id,&a.chat_id)?;
+            let timeout=wait_seconds(a.timeout_seconds)?;
+            let scope=Scope{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id};
+            let deadline=tokio::time::Instant::now()+Duration::from_secs(timeout);
+            loop{
+                let mut status=state.generation_jobs.agent_status(&scope).map_err(|e|e.to_string())?;
+                if status["state"]!="active"{return Ok(status);}
+                if tokio::time::Instant::now()>=deadline{status["wait_timed_out"]=json!(true);return Ok(status);}
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+        }
+        _=>Err("Unknown generation tool".into()),
+    }
+}
+
 fn conversation_tools()->Vec<Value>{
     let string=json!({"type":"string"});
     let project=json!({"type":"object","properties":{"client_project_id":string},"required":["client_project_id"],"additionalProperties":false});
