@@ -246,6 +246,18 @@ async fn probe_mcp(State(state):State<Arc<StateData>>,headers:HeaderMap,Json(inp
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn shared_caches_default_off_and_persist_owner_choice(){
+        let dir=tempfile::tempdir().unwrap();
+        let settings=Settings::open(dir.path()).unwrap();
+        assert!(!settings.shared_caches_enabled());
+        settings.set_shared_caches(true).unwrap();
+        drop(settings);
+        let settings=Settings::open(dir.path()).unwrap();
+        assert!(settings.shared_caches_enabled());
+        settings.set_shared_caches(false).unwrap();
+        drop(settings);
+        assert!(!Settings::open(dir.path()).unwrap().shared_caches_enabled());
+    }
     #[test]fn code_mode_defaults_on_and_persists_owner_choice(){
         let dir=tempfile::tempdir().unwrap();
         let settings=Settings::open(dir.path()).unwrap();
