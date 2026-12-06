@@ -786,6 +786,10 @@ mod generation_request_tests {
         assert!(!request.allowed_from(Role::Client));
         let chunk=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),artifact:0,offset:GENERATION_CHUNK_BYTES as u64};
         assert!(chunk.allowed_from(Role::Client));
+        let large=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),artifact:0,offset:64*1024*1024};
+        assert!(large.allowed_from(Role::Client));
+        let oversized=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),artifact:0,offset:crate::generation::ARTIFACT_MAX_FILE as u64};
+        assert!(!oversized.allowed_from(Role::Client));
         let bad=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id,artifact:0,offset:1};
         assert!(!bad.allowed_from(Role::Client));
     }
