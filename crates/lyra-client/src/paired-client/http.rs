@@ -985,7 +985,7 @@ async fn pipeline_external_edit_stream(State(state):State<Shared>,Query(input):Q
     if headers.get(axum::http::header::CONTENT_TYPE).and_then(|v|v.to_str().ok())!=Some("application/octet-stream"){
         return Err(failed("Expected binary artifact upload"));
     }
-    if !(1..=super::generation_jobs::MAX_IMAGE).contains(&input.byte_size)||!lyra_protocol::generation::artifact_extension(&input.extension){
+    if !(1..=super::generation_jobs::MAX_EXPORT).contains(&input.byte_size)||!lyra_protocol::generation::artifact_extension(&input.extension){
         return Err(failed("Invalid edited artifact size or extension"));
     }
     if headers.get(axum::http::header::CONTENT_LENGTH).is_some_and(|v|v.to_str().ok().and_then(|s|s.parse::<usize>().ok())!=Some(input.byte_size)){
@@ -1009,7 +1009,7 @@ async fn receive_edit_body(body:axum::body::Body,file:&mut tokio::fs::File,expec
     use futures_util::StreamExt;
     use sha2::{Digest,Sha256};
     use tokio::io::AsyncWriteExt;
-    if !(1..=super::generation_jobs::MAX_IMAGE).contains(&expected){return Err(failed("Invalid edited artifact size"));}
+    if !(1..=super::generation_jobs::MAX_EXPORT).contains(&expected){return Err(failed("Invalid edited artifact size"));}
     let mut stream=body.into_data_stream();
     let mut digest=Sha256::new();
     let mut size=0usize;

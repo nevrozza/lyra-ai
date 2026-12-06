@@ -13,9 +13,9 @@ use crate::pi_runner::media_store::{self,ImageAsset,FileAsset,MediaReferences};
 struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
-pub(super) const MAX_IMAGE:usize=32*1024*1024;
-const MAX_BATCH:usize=64*1024*1024;
-pub(super) const MAX_EXPORT:usize=32*1024*1024;
+pub(super) const MAX_IMAGE:usize=lyra_protocol::generation::ARTIFACT_MAX_PREVIEW;
+const MAX_BATCH:usize=lyra_protocol::generation::ARTIFACT_MAX_BATCH;
+pub(super) const MAX_EXPORT:usize=lyra_protocol::generation::ARTIFACT_MAX_FILE;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
 
@@ -543,7 +543,7 @@ fn manifest(v:&Value)->io::Result<Vec<Artifact>>{
     if artifacts.is_empty()||artifacts.len()>64{return Err(invalid("Invalid generated image count"));}
     let mut total=0usize;
     for (index,a) in artifacts.iter().enumerate(){
-        if a.artifact as usize!=index||!lyra_protocol::generation::filename_extension(&a.filename).is_some_and(|ext|lyra_protocol::generation::artifact_format(&a.media_type,ext))||!(1..=MAX_IMAGE).contains(&a.byte_size)
+        if a.artifact as usize!=index||!lyra_protocol::generation::filename_extension(&a.filename).is_some_and(|ext|lyra_protocol::generation::artifact_format(&a.media_type,ext))||!lyra_protocol::generation::artifact_size_valid(&a.media_type,a.byte_size)
             ||!hex(&a.sha256,64)||a.filename.is_empty()||a.filename.len()>255||a.filename.chars().any(|c|c.is_control()||matches!(c,'/'|'\\'|':')){
             return Err(invalid("Invalid generated image manifest"));
         }
@@ -1442,7 +1442,7 @@ impl Store{
             }
             let (format,byte_size)=found.ok_or_else(||invalid("Reference not owned by pipeline"))?;
             if !media_types.contains(&format.media_type){return Err(invalid("Incompatible reference media type"));}
-            if byte_size>GENERATION_UPLOAD_MAX_FILE{return Err(invalid("Reference file exceeds transfer limit"));}
+            if byte_size>GENERATION_UPLOAD_MAX_FILE||!lyra_protocol::generation::artifact_size_valid(&format.media_type,byte_size){return Err(invalid("Reference file exceeds transfer limit"));}
             total=total.checked_add(byte_size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed transfer budget"))?;
             let file=media_store::open_generation_blob(&self.base,&record.scope.project_id,id,&format.media_type,&format.extension,byte_size)?;
             result.insert(id.to_owned(),InputReference{id:id.to_owned(),format,byte_size,file});
@@ -1824,7 +1824,7 @@ impl Store{
         self.pipeline_external_edit_staged(scope,revision,step,version,image_id,file,bytes.len(),id,extension)
     }
     pub(super) fn pipeline_external_edit_staged(&self,scope:&Scope,revision:usize,step:&str,version:usize,image_id:&str,mut source:fs::File,size:usize,new_id:String,extension:Option<&str>)->io::Result<Value>{
-        if !(1..=MAX_IMAGE).contains(&size)||!hex(&new_id,64){return Err(invalid("Invalid edited artifact size or digest"));}
+        if !(1..=MAX_EXPORT).contains(&size)||!hex(&new_id,64){return Err(invalid("Invalid edited artifact size or digest"));}
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
@@ -1845,7 +1845,7 @@ impl Store{
         // The legacy image route omitted the extension. It must not be used
         // to import arbitrary opaque formats. New callers must match the
         // immutable original's extension, never choose a new media type.
-        if (extension.is_none()&&original_file.is_some())||extension.unwrap_or("png")!=expected_extension{
+        if (extension.is_none()&&original_file.is_some())||extension.unwrap_or("png")!=expected_extension||!lyra_protocol::generation::artifact_size_valid(media,size){
             return Err(invalid("Replacement must match the original artifact format"));
         }
         let original_job=original.scope.job_id.clone();
@@ -2199,6 +2199,18 @@ mod pipeline_tests{
         drop(store);let store=Store::open(dir.path()).unwrap();
         let restored=store.pipeline_decide(&scope,5,PipelineDecision::Restore{step:"concepts".into(),version:0}).unwrap();
         assert_eq!(restored["steps"][0]["images"],json!([image_id,file_id]));
+    }
+    #[test]
+    fn large_opaque_manifest_is_accepted_but_preview_and_batch_limits_remain(){
+        let size=lyra_protocol::generation::ARTIFACT_MAX_FILE;
+        let mut v=json!({"artifacts":[{"artifact":0,"filename":"out.motion","media_type":"application/x-motion","byte_size":size,"sha256":"a".repeat(64)},
+            {"artifact":1,"filename":"walk.motion","media_type":"application/x-motion","byte_size":size,"sha256":"b".repeat(64)}]});
+        assert_eq!(manifest(&v).unwrap().len(),2);
+        v["artifacts"][0]["filename"]=json!("out.png");v["artifacts"][0]["media_type"]=json!("image/png");
+        assert!(manifest(&v).is_err());
+        v["artifacts"][0]["filename"]=json!("out.motion");v["artifacts"][0]["media_type"]=json!("application/x-motion");
+        v["artifacts"].as_array_mut().unwrap().push(json!({"artifact":2,"filename":"extra.motion","media_type":"application/x-motion","byte_size":1,"sha256":"c".repeat(64)}));
+        assert!(manifest(&v).is_err());
     }
     #[test]
     fn mixed_manifest_accepts_distinct_formats_and_rejects_conflicting_digest(){

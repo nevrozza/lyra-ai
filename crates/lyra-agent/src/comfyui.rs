@@ -5,7 +5,7 @@ use std::{fs::File,io::{Read,Seek,SeekFrom,Write},net::SocketAddr,time::Duration
 use serde_json::{Value, json};
 
 const MAX_JSON: usize = 8 * 1024 * 1024;
-const MAX_IMAGE: usize = 32 * 1024 * 1024;
+ 
 const MAX_GRAPH: usize = 512 * 1024;
 
 #[derive(Clone)]
@@ -280,7 +280,7 @@ impl ComfyUi {
     /// The output handle comes from successful history, not arbitrary paths.
     /// Keep bytes staged; the Client's existing write policy owns project saves.
     pub fn download_artifact(&self, output: &ImageOutput,media_type:&str,remaining:usize,interrupted:impl FnMut()->bool) -> Result<Image, String> {
-        let max=remaining.min(MAX_IMAGE);
+        let max=remaining.min(lyra_protocol::generation::artifact_file_limit(media_type));
         if max==0{return Err("ComfyUI output budget exhausted".into());}
         let response = self.agent.get(&format!("{}/view", self.base))
             .query("filename", &output.filename)

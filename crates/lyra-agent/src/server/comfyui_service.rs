@@ -21,12 +21,13 @@ struct ReferenceLimits{
 impl Default for ReferenceLimits{
     fn default()->Self{
         use lyra_protocol::client_link::*;
-        Self{max_count:GENERATION_UPLOAD_MAX_COUNT,max_file_mib:GENERATION_UPLOAD_MAX_FILE/MIB,max_total_mib:GENERATION_UPLOAD_MAX_BYTES/MIB}
+        Self{max_count:GENERATION_UPLOAD_MAX_COUNT,max_file_mib:32,max_total_mib:64}
     }
 }
 impl ReferenceLimits{
     fn validate(&self)->Result<(),String>{
-        let ceiling=Self::default();
+        use lyra_protocol::client_link::*;
+        let ceiling=Self{max_count:GENERATION_UPLOAD_MAX_COUNT,max_file_mib:GENERATION_UPLOAD_MAX_FILE/MIB,max_total_mib:GENERATION_UPLOAD_MAX_BYTES/MIB};
         if self.max_count==0||self.max_count>ceiling.max_count||self.max_file_mib==0||self.max_file_mib>ceiling.max_file_mib||
             self.max_total_mib<self.max_file_mib||self.max_total_mib>ceiling.max_total_mib{
             return Err("Некорректные лимиты входных артефактов Compute.".into());
@@ -53,6 +54,22 @@ struct Settings {
     directory: Option<PathBuf>,
     allow_paired_generation: bool,
     reference_limits:ReferenceLimits,
+    output_limits:OutputLimits,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(default,deny_unknown_fields)]
+struct OutputLimits{max_file_mib:usize,max_total_mib:usize}
+impl Default for OutputLimits{
+    fn default()->Self{Self{max_file_mib:32,max_total_mib:64}}
+}
+impl OutputLimits{
+    fn validate(&self)->Result<(),String>{
+        use lyra_protocol::generation::*;
+        if self.max_file_mib==0||self.max_file_mib>ARTIFACT_MAX_FILE/MIB||self.max_total_mib<self.max_file_mib||self.max_total_mib>ARTIFACT_MAX_BATCH/MIB{
+            return Err("Некорректные лимиты выходных артефактов Compute.".into());
+        }
+        Ok(())
+    }
 }
 
 impl Settings {
@@ -65,7 +82,7 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<(), String> {
-        self.reference_limits.validate()?;
+        self.reference_limits.validate()?;self.output_limits.validate()?;
         if let Some(python) = &self.python {
             if !python.is_absolute() || !python.is_file() {
                 return Err("Укажи абсолютный путь к установленному Python.".into());
@@ -207,6 +224,11 @@ impl Service {
             "max_count":limits.max_count,"max_file_bytes":limits.max_file_mib*MIB,"max_total_bytes":limits.max_total_mib*MIB}))
     }
 
+    pub(super) fn output_limits(&self)->Result<(usize,usize),String>{
+        let limits=Settings::load(&self.settings).map_err(|e|e.to_string())?.output_limits;
+        limits.validate()?;
+        Ok((limits.max_file_mib*MIB,limits.max_total_mib*MIB))
+    }
     pub(super) fn check_generation_start(&self) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
@@ -354,11 +376,33 @@ mod tests {
         assert!(service.check_reference_sizes([3*MIB,2*MIB]).is_err());
     }
 
+    #[test]
+    fn large_artifact_budgets_are_opt_in_and_bounded(){
+        let mut settings=Settings::default();
+        assert_eq!(settings.output_limits,OutputLimits{max_file_mib:32,max_total_mib:64});
+        assert_eq!(settings.reference_limits.max_file_mib,32);
+        settings.reference_limits.max_file_mib=256;
+        settings.reference_limits.max_total_mib=512;
+        settings.output_limits=OutputLimits{max_file_mib:256,max_total_mib:512};
+        assert!(settings.reference_limits.validate().is_ok());
+        assert!(settings.output_limits.validate().is_ok());
+        assert!(settings.reference_limits.check([256*MIB,256*MIB]).is_ok());
+        assert!(settings.reference_limits.check([256*MIB,256*MIB,1]).is_err());
+        let dir=tempfile::tempdir().unwrap();
+        let service=Service::new(dir.path());
+        service.save(settings.clone()).unwrap();
+        assert_eq!(service.output_limits().unwrap(),(256*MIB,512*MIB));
+        let cap=service.reference_upload_capability().unwrap();
+        assert_eq!(cap["max_file_bytes"],256*MIB);
+        settings.output_limits.max_total_mib=513;
+        assert!(service.save(settings).is_err());
+    }
+
     fn setup(dir: &Path) -> Settings {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
         fs::write(&python, "").unwrap();
         fs::write(dir.join("main.py"), "").unwrap();
-        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false,reference_limits:ReferenceLimits::default() }
+        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }
     }
 
     #[test]
@@ -389,7 +433,7 @@ mod tests {
         assert_eq!(service.view().unwrap().status, "stopped");
         let settings = setup(dir.path());
         service.save(settings.clone()).unwrap();
-        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false,reference_limits:ReferenceLimits::default() }).is_err());
+        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }).is_err());
         assert_eq!(service.view().unwrap().settings, settings);
         assert!(service.start(|| false).is_err());
         service.stop().unwrap();

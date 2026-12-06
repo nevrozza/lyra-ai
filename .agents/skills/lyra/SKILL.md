@@ -190,3 +190,5 @@ Compute streams generated output bodies into private temporary file handles and 
 Project export streams one verified artifact through the guarded workspace layer, with exact size/hash checks and no-clobber publication. Explicit owner approval and an existing destination folder are required; do not retry an uncertain export automatically.
 
 Owner external edits can upload a binary file directly; the active paused pipeline version and original artifact format still determine acceptance. Original downloads stream from a verified scoped receipt. The browser may use a bounded Blob fallback when direct file saving is unavailable. Do not retry an uncertain edit automatically.
+
+Disk-backed artifact transport supports up to 256 MiB per opaque file and 512 MiB per job/batch when the owner raises Compute limits. PNG previews and legacy inline paths retain their smaller bounds. Respect the separate Client storage quota and never evict history automatically.

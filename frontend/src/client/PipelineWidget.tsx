@@ -64,7 +64,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
   try{
    if(file){
     const extension=artifactExtension(asset);
-    if(!extension||file.size<1||file.size>32*1024*1024)throw new Error('Выбери файл исходного формата размером до 32 МиБ.');
+    if(!extension||file.size<1)throw new Error('Выбери непустой файл исходного формата.');
     if(!file.name.toLowerCase().endsWith('.'+extension))throw new Error('Расширение должно совпадать с исходным: .'+extension);
    }
    const metadata={...scope,revision:run.revision,...payload};
