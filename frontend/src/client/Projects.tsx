@@ -91,7 +91,8 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
  const replacesPrimary=replacedRoots.includes(primaryRoot);
  const remainingRoots=rootDrafts.filter(path=>!replacedRoots.includes(path));
  const nextRoots=replacesPrimary?remainingRoots:[...remainingRoots,pendingRoot];
- const rootError=!rootPending?'':duplicate?'Эта папка уже добавлена':coveringRoot?'Папка уже входит в '+coveringRoot:nextRoots.length>7?'Можно добавить не более 7 дополнительных папок':'';
+ const absoluteRoot=windowsPaths?/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/]+)/i.test(pendingRoot):pendingRoot.startsWith('/');
+ const rootError=!rootPending?'':!absoluteRoot?'Укажи абсолютный путь к папке':duplicate?'Эта папка уже добавлена':coveringRoot?'Папка уже входит в '+coveringRoot:nextRoots.length>7?'Можно добавить не более 7 дополнительных папок':'';
  const rootsToSave=rootPending&&!rootError?nextRoots:rootDrafts;
  const primaryToSave=rootPending&&!rootError&&replacesPrimary?pendingRoot:primaryRoot;
  const primaryChanged=primaryToSave!==project.root;
