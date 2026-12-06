@@ -66,9 +66,7 @@ impl<'a> Workspace<'a> {
     pub(super) fn multi_root(&self)->bool{!self.additional_roots.is_empty()}
     pub(super) fn root_options(&self)->Value{
         let describe=|id:&str,path:&Path|{
-            let terminal=if cfg!(target_os="linux"){
-                if id=="primary"{"/workspace".to_owned()}else{format!("/workspaces/{id}")}
-            }else{path.to_string_lossy().into_owned()};
+            let terminal=path.to_string_lossy().into_owned();
             json!({"id":id,"name":path.file_name().unwrap_or_default().to_string_lossy(),"terminal_path":terminal})
         };
         let mut roots=vec![describe("primary",self.root)];
