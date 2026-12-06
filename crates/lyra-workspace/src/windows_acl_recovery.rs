@@ -853,6 +853,9 @@ fn combined_object_fixture_acl(before:&Acl,sid_text:&str,directory:bool)->io::Re
     combined_object_fixture_acl_with_rename(before,sid_text,directory,false)
 }
 fn combined_object_fixture_acl_with_rename(before:&Acl,sid_text:&str,directory:bool,allow_file_rename:bool)->io::Result<Acl>{
+    combined_object_fixture_acl_with_delete(before,sid_text,directory,!directory&&allow_file_rename)
+}
+fn combined_object_fixture_acl_with_delete(before:&Acl,sid_text:&str,directory:bool,allow_delete:bool)->io::Result<Acl>{
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
     // Only the fresh AppContainer SID is permitted in this experiment.
     if !sid_text.starts_with("S-1-15-2-")||sid_text=="S-1-15-2-1"||
@@ -867,10 +870,11 @@ fn combined_object_fixture_acl_with_rename(before:&Acl,sid_text:&str,directory:b
     // Directory access includes traversal and add-file/add-subdirectory,
     // but no DELETE, FILE_DELETE_CHILD, WRITE_DAC or WRITE_OWNER. ACEs
     // are explicit and non-inheriting. This is not a runtime escape proof.
-    // DELETE is needed by Windows rename. Only the dedicated relocation
-    // experiment grants it on existing regular files, never directories.
-    // It also permits deletion; missing identities remain conflicts.
-    let mask=FILE_GENERIC_READ|FILE_GENERIC_WRITE|if directory{FILE_GENERIC_EXECUTE}else if allow_file_rename{0x00010000}else{0};
+    // DELETE permits rename and deletion of the object itself. No
+    // FILE_DELETE_CHILD or inheriting ACE is granted. Root grants must
+    // never include DELETE; the journal derives this from original paths.
+    let mask=FILE_GENERIC_READ|FILE_GENERIC_WRITE|
+        (if directory{FILE_GENERIC_EXECUTE}else{0})|(if allow_delete{0x00010000}else{0});
     let after=before.grant_access(sid,mask)?;
     before.verify_single_explicit_grant(&after,mask)?;
     if directory{after.directory_is_noninheriting()?;}
@@ -1043,6 +1047,8 @@ struct CombinedTreeFixtureRecord{
     version:u32,roots:Vec<PathBuf>,sid:String,writable_directories:bool,
     #[serde(default)]
     allow_file_rename:bool,
+    #[serde(default)]
+    allow_directory_rename:bool,
     entries:Vec<CombinedTreeFixtureEntry>,
 }
 #[derive(Serialize,Deserialize)]
@@ -1059,7 +1065,7 @@ impl CombinedTreeFixtureEntry{
         match self{Self::Directory{identity,..}=>identity,Self::Granted{grant,..}=>&grant.identity}
     }
 }
-fn combined_tree_fixture_manifest(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,allow_file_rename:bool)->io::Result<CombinedTreeFixtureRecord>{
+fn combined_tree_fixture_manifest(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,allow_file_rename:bool,allow_directory_rename:bool)->io::Result<CombinedTreeFixtureRecord>{
     let (roots,pinned)=collect_tree(roots,&lock.path,false)?;
     let medium=label_fixture_sddl("S:(ML;;NW;;;ME)")?;
     let low=label_fixture_sddl("S:(ML;;NW;;;LW)")?;
@@ -1075,7 +1081,8 @@ fn combined_tree_fixture_manifest(roots:&[PathBuf],lock:&JournalLock,sid:&str,wr
                 return Err(denied("Unsupported or changed file in combined tree manifest"))
             }
             let grant=CombinedFixtureRecord{version:1,identity:p.identity.clone(),sid:sid.to_owned(),
-                dacl_before:p.acl.clone(),dacl_after:combined_object_fixture_acl_with_rename(&p.acl,sid,p.directory,allow_file_rename)?,inheritance:p.inheritance,
+                dacl_before:p.acl.clone(),dacl_after:combined_object_fixture_acl_with_delete(&p.acl,sid,p.directory,
+                    if p.directory{allow_directory_rename&&!roots.contains(&p.path)}else{allow_file_rename})?,inheritance:p.inheritance,
                 label_before:medium.clone(),label_after:low.clone()};
             entries.push(CombinedTreeFixtureEntry::Granted{path:p.path.clone(),directory:p.directory,grant});
         }
@@ -1083,7 +1090,7 @@ fn combined_tree_fixture_manifest(roots:&[PathBuf],lock:&JournalLock,sid:&str,wr
     if !entries.iter().any(|e|matches!(e,CombinedTreeFixtureEntry::Granted{directory:false,..})){
         return Err(denied("Combined tree fixture requires existing regular files"))
     }
-    Ok(CombinedTreeFixtureRecord{version:2,roots,sid:sid.to_owned(),writable_directories,allow_file_rename,entries})
+    Ok(CombinedTreeFixtureRecord{version:2,roots,sid:sid.to_owned(),writable_directories,allow_file_rename,allow_directory_rename,entries})
 }
 struct CombinedTreeFixturePins{
     tree:Vec<Pinned>,
@@ -1112,8 +1119,14 @@ impl CombinedTreeFixturePins{
             for p in &tree{
                 let e=r.entries.iter().find(|e|e.identity()==&p.identity)
                     .ok_or_else(||denied("Unknown object in relocation recovery"))?;
-                if p.path.as_path()!=e.path()&&(p.directory||r.entries.iter().any(|old|crate::path_key(old.path())==crate::path_key(&p.path))){
-                    return Err(denied("Directory relocation or occupied original path"))
+                if p.path.as_path()!=e.path()&&((p.directory&&(!r.allow_directory_rename||r.roots.iter().any(|root|root.as_path()==e.path())))||
+                    r.entries.iter().any(|old|crate::path_key(old.path())==crate::path_key(&p.path))){
+                    return Err(denied("Unsupported directory relocation or occupied original path"))
+                }
+                // Root identity and location must agree even if another
+                // original directory was moved into an approved root.
+                if r.roots.contains(&p.path)&&p.path.as_path()!=e.path(){
+                    return Err(denied("Original fixture root replaced"))
                 }
             }
             tree.sort_by_key(|p|r.entries.iter().position(|e|e.identity()==&p.identity).unwrap_or(usize::MAX));
@@ -1122,7 +1135,7 @@ impl CombinedTreeFixturePins{
         let low=label_fixture_sddl("S:(ML;;NW;;;LW)")?;
         let mut files=Vec::new();
         for (p,e) in tree.iter().zip(&r.entries){
-            if p.path.as_path()!=e.path()&&(!relocations||p.directory){return Err(denied("Combined recovery tree paths changed"))}
+            if p.path.as_path()!=e.path()&&(!relocations||(p.directory&&!r.allow_directory_rename)){return Err(denied("Combined recovery tree paths changed"))}
             match e{
                 CombinedTreeFixtureEntry::Directory{identity,dacl,inheritance,..}=>{
                     if r.writable_directories||!p.directory||p.identity!=*identity||p.acl!=*dacl||p.inheritance!=*inheritance{
@@ -1133,7 +1146,8 @@ impl CombinedTreeFixturePins{
                 CombinedTreeFixtureEntry::Granted{directory,grant,..}=>{
                     if p.directory!=*directory||(*directory&&!r.writable_directories)||p.identity!=grant.identity||grant.version!=1||grant.sid!=r.sid||
                         grant.label_before!=medium||grant.label_after!=low||
-                        grant.dacl_after!=combined_object_fixture_acl_with_rename(&grant.dacl_before,&r.sid,*directory,r.allow_file_rename)?{
+                        grant.dacl_after!=combined_object_fixture_acl_with_delete(&grant.dacl_before,&r.sid,*directory,
+                            if *directory{r.allow_directory_rename&&!r.roots.iter().any(|root|root.as_path()==e.path())}else{r.allow_file_rename})?{
                         return Err(denied("Invalid combined tree object record or replaced object"))
                     }
                     let file=open_combined_object_fixture(&p.path,*directory)?;
@@ -1182,8 +1196,11 @@ impl CombinedTreeFixturePins{
 fn grant_combined_tree_fixture(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,after_step:impl FnMut(usize))->io::Result<()>{
     grant_combined_tree_fixture_with_rename(roots,lock,sid,writable_directories,false,after_step)
 }
-fn grant_combined_tree_fixture_with_rename(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,allow_file_rename:bool,mut after_step:impl FnMut(usize))->io::Result<()>{
-    let r=combined_tree_fixture_manifest(roots,lock,sid,writable_directories,allow_file_rename)?;
+fn grant_combined_tree_fixture_with_rename(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,allow_file_rename:bool,after_step:impl FnMut(usize))->io::Result<()>{
+    grant_combined_tree_fixture_with_directory_rename(roots,lock,sid,writable_directories,allow_file_rename,false,after_step)
+}
+fn grant_combined_tree_fixture_with_directory_rename(roots:&[PathBuf],lock:&JournalLock,sid:&str,writable_directories:bool,allow_file_rename:bool,allow_directory_rename:bool,mut after_step:impl FnMut(usize))->io::Result<()>{
+    let r=combined_tree_fixture_manifest(roots,lock,sid,writable_directories,allow_file_rename,allow_directory_rename)?;
     let pins=CombinedTreeFixturePins::open(roots,lock,&r)?;
     let mut states=vec![0;pins.states(&r)?.len()];
     pins.require(&r,&states)?;
@@ -1439,14 +1456,23 @@ impl CombinedTreeFixtureLease{
     // Capture all original regular-file identities before launching the job.
     // No model-supplied output paths or deletion claims are trusted.
     pub(super) fn acquire_automatic_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
-        let mut lease=Self::acquire_relocation_fixture(roots,journal,sid)?;
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,false)
+    }
+    pub(super) fn acquire_directory_mutation_fixture(roots:&[PathBuf],journal:&Path,sid:&str)->io::Result<Self>{
+        Self::acquire_automatic_fixture_mode(roots,journal,sid,true)
+    }
+    fn acquire_automatic_fixture_mode(roots:&[PathBuf],journal:&Path,sid:&str,directory_mutations:bool)->io::Result<Self>{
+        let lock=JournalLock::acquire(journal)?;
+        grant_combined_tree_fixture_with_directory_rename(roots,&lock,sid,true,true,directory_mutations,|_|{})?;
+        let mut lease=Self{lock,roots:roots.to_vec(),witnesses:None};
         let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&lease.lock.path)?).map_err(io::Error::other)?;
         let pins=CombinedTreeFixturePins::open(roots,&lease.lock,&r)?;
         if pins.states(&r)?.iter().any(|s|*s!=2){return Err(denied("Automatic fixture not fully granted"))}
         let mut witnesses=Vec::new();
         for entry in &r.entries{
-            if let CombinedTreeFixtureEntry::Granted{path,directory:false,grant}=entry{
-                let witness=FixtureDeletionWitness::capture(path)?;
+            if let CombinedTreeFixtureEntry::Granted{path,directory,grant}=entry{
+                if *directory&&(!directory_mutations||roots.contains(path)){continue}
+                let witness=FixtureDeletionWitness::capture_object(path,*directory)?;
                 if witness.identity!=grant.identity{return Err(denied("Original witness identity changed"))}
                 witnesses.push(witness);
             }
@@ -1680,15 +1706,16 @@ impl CombinedTreeFixtureLease{
 // handle continues to refer to the original object after a rename/delete.
 // The witness is deliberately not serializable: a host crash loses it.
 pub(super) struct FixtureDeletionWitness{
-    path:PathBuf,identity:Identity,file:File,
+    path:PathBuf,identity:Identity,file:File,directory:bool,
 }
 impl FixtureDeletionWitness{
-    pub(super) fn capture(path:&Path)->io::Result<Self>{
+    pub(super) fn capture(path:&Path)->io::Result<Self>{Self::capture_object(path,false)}
+    fn capture_object(path:&Path,directory:bool)->io::Result<Self>{
         let path=path.canonicalize()?;
         let file=OpenOptions::new().access_mode(0x80).share_mode(7)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
-        let identity=identity(&file)?;
-        let witness=Self{path,identity,file};
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if directory{FILE_FLAG_BACKUP_SEMANTICS}else{0}).open(&path)?;
+        let identity=object_identity(&file,directory)?;
+        let witness=Self{path,identity,file,directory};
         if witness.link_count()?!=1{return Err(denied("Expected exactly one original file link"))}
         Ok(witness)
     }
@@ -1738,15 +1765,18 @@ fn validate_fixture_deletion(r:&CombinedTreeFixtureRecord,witness:&FixtureDeleti
     let index=r.entries.iter().position(|e|e.path()==witness.path.as_path()&&e.identity()==&witness.identity)
         .ok_or_else(||denied("Deletion witness is not an original journal object"))?;
     match &r.entries[index]{
-        CombinedTreeFixtureEntry::Granted{directory:false,grant,..}=>{
+        CombinedTreeFixtureEntry::Granted{directory,grant,..} if *directory==witness.directory=>{
+            if *directory&&(!r.allow_directory_rename||r.roots.contains(&witness.path)){
+                return Err(denied("Directory deletion not permitted by fixture journal"))
+            }
             if grant.version!=1||grant.sid!=r.sid||
-                grant.dacl_after!=combined_object_fixture_acl_with_rename(&grant.dacl_before,&r.sid,false,true)?||
+                grant.dacl_after!=combined_object_fixture_acl_with_delete(&grant.dacl_before,&r.sid,*directory,true)?||
                 grant.label_before!=label_fixture_sddl("S:(ML;;NW;;;ME)")?||
                 grant.label_after!=label_fixture_sddl("S:(ML;;NW;;;LW)")?{
                 return Err(denied("Invalid deleted fixture journal entry"))
             }
         }
-        _=>return Err(denied("Only original regular file deletions supported")),
+        _=>return Err(denied("Unsupported original deletion witness")),
     }
     witness.require_unlinked()?;
     Ok(index)
@@ -1826,10 +1856,10 @@ impl CombinedTreeFixtureLease{
         let mut deleted=Vec::new();
         for entry in &r.entries{
             if observed.iter().any(|p|&p.identity==entry.identity()){continue}
-            // Missing directories are never accepted. Missing files must
+            // Root deletions are never accepted. Any missing object must
             // have an original live witness with zero remaining links.
             let witness=witnesses.iter().find(|w|&w.identity==entry.identity()&&w.path.as_path()==entry.path())
-                .ok_or_else(||denied("Missing original object without file witness"))?;
+                .ok_or_else(||denied("Missing original object without deletion witness"))?;
             validate_fixture_deletion(&r,witness)?;
             deleted.push(witness);
         }
