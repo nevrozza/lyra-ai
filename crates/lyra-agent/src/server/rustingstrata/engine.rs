@@ -25,6 +25,12 @@ pub(super) struct Settings {
     directory: Option<PathBuf>,
     #[serde(default)]
     context_tokens: Option<u32>,
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    threads: Option<u32>,
+    #[serde(default)]
+    extra_args: String,
 }
 
 impl Settings {
@@ -40,7 +46,49 @@ impl Settings {
         self.context_tokens.unwrap_or(super::CONTEXT_TOKENS)
     }
 
+    // Only tuning flags are editable. Lyra owns the endpoint, catalog, process
+    // and authentication; arguments are passed directly, never through a shell.
+    fn tuning_args(&self) -> Result<Vec<String>, HttpError> {
+        let invalid = |message: &str| (StatusCode::BAD_REQUEST, message.to_owned());
+        let mut args = Vec::new();
+        if let Some(backend) = &self.backend {
+            if !matches!(backend.as_str(), "cuda" | "vulkan" | "hip") {
+                return Err(invalid("Неизвестный GPU-бэкенд."));
+            }
+            args.extend(["--backend".into(), backend.clone()]);
+        }
+        if let Some(threads) = self.threads {
+            if !(1..=1024).contains(&threads) { return Err(invalid("Укажи от 1 до 1024 потоков CPU.")); }
+            args.extend(["--threads".into(), threads.to_string()]);
+        }
+        if self.extra_args.len() > 4096 { return Err(invalid("Слишком длинная строка аргументов.")); }
+        let mut words = self.extra_args.split_whitespace();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(flag) = words.next() {
+            if !seen.insert(flag) { return Err(invalid("Не дублируй аргументы запуска.")); }
+            match flag {
+                "--kv" | "--k" | "--v" | "--cache-ram" | "--vram-margin" |
+                "--ram-margin" | "--max-ram" | "--mtp" | "--chunk" | "--short" |
+                "--device" | "--tail-skip" | "--status-interval" => {
+                    let value = words.next().filter(|v| !v.starts_with('-') && !v.contains(['"', '\'', '\0']))
+                        .ok_or_else(|| invalid("У аргумента отсутствует значение."))?;
+                    args.extend([flag.to_owned(), value.to_owned()]);
+                }
+                "--arena" | "--pin" | "--fixed-experts" | "--prefill-cpu" | "--pretty" | "--graph" => {
+                    args.push(flag.to_owned());
+                }
+                _ => return Err(invalid(&format!("Аргумент {flag} не поддерживается или управляется Lyra."))),
+            }
+        }
+        Ok(args)
+    }
+
+    pub(super) fn tuning_identity(&self) -> serde_json::Value {
+        serde_json::json!([self.backend, self.threads, self.extra_args.split_whitespace().collect::<Vec<_>>()])
+    }
+
     fn save(&self, data: &Path) -> Result<(), HttpError> {
+        self.tuning_args()?;
         if !crate::context::PRESETS.contains(&self.context_tokens()) {
             return Err((StatusCode::BAD_REQUEST, "Выбери поддерживаемый размер контекста.".into()));
         }
@@ -160,6 +208,7 @@ impl State {
                 "--models-dir",
             ])
             .arg(directory)
+            .args(settings.tuning_args()?)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
@@ -399,4 +448,19 @@ async fn request(
     })
     .await
     .map_err(storage_error)?
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+    #[test]
+    fn tuning_arguments_preserve_managed_flags() {
+        let settings = Settings { backend: Some("cuda".into()), threads: Some(6),
+            extra_args: "--kv q8 --arena --vram-margin 512".into(), ..Settings::default() };
+        assert_eq!(settings.tuning_args().unwrap(), ["--backend","cuda","--threads","6","--kv","q8","--arena","--vram-margin","512"]);
+        for value in ["--addr 0.0.0.0:8080", "--ctx 4096", "--preset file.toml", "--kv", "--kv q4 --kv q8", "--model x"] {
+            let settings = Settings { extra_args: value.into(), ..Settings::default() };
+            assert!(settings.tuning_args().is_err(), "{value}");
+        }
+    }
 }
