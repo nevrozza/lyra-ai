@@ -75,6 +75,37 @@ structured chat actions, not executable model text. Manual prompts and
 orchestrator proposals use the same validated plan. A separate node editor is
 optional; JSON definitions can be imported and reused without a graphical editor.
 
+### External edits and agent intervention
+
+- A plan can declare an `edit` checkpoint after an operation, or the user can
+  intervene at any completed generation/edit step without changing the plan.
+  Selection and approval gates retain their own semantics.
+- Start an intervention with a unique attempt and the current immutable artifact
+  IDs. Only one intervention is active per run initially. Wait for in-flight
+  descendants before taking the lease. Block all dependent work, including
+  indirect dependencies; unrelated branches remain runnable.
+- The future Client runner opens a separate writable working copy in an
+  owner-selected external editor or delegates to an agent under the existing
+  MCP/file/terminal permissions. Never edit staged originals in place. Import
+  and validate the saved files as new immutable artifact IDs, including type,
+  content, project ownership and destination compatibility. A Blender project
+  may be retained as an editable source, while the actual downstream input may
+  require an exported GLB/FBX or other declared format.
+- Only a trusted Client action may accept a staged replacement. Do not treat
+  a model's text or a file watcher event as approval. A planned checkpoint may
+  pass through unchanged. Cancelling leaves the original and dependent results
+  intact. Accepting a replacement keeps the producing step complete and
+  invalidates only descendants; their previous successful versions are retained.
+- Result history records generation, choice, approval, user/agent edit,
+  pass-through and explicit restore. Restore is a new revision of a result,
+  not deletion or mutation of old artifacts. A stale edit callback is rejected.
+  The transition engine bounds history; persistence and immutable file storage
+  still belong to the runner.
+
+This does not require a Blender-specific pipeline action. The same checkpoint
+can use any approved editor or agent. Runtime integration, actual file import/
+export, durable state, and editor launch are not implemented by this contract.
+
 ## Project context
 
 Reuse the existing project registry and authorized roots. Do not invent a

@@ -9,6 +9,7 @@ pub const VERSION: u32 = 1;
 const MAX_PLAN: usize = 512 * 1024;
 const MAX_STEPS: usize = 64;
 const MAX_ARTIFACTS: usize = 64;
+const MAX_RESULT_VERSIONS: usize = 1024;
 
 fn token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !matches!(s, "." | "..")
@@ -57,6 +58,10 @@ pub enum Action {
     Review {
         from: String,
     },
+    /// Explicit checkpoint for a user or an authorized agent to edit a result.
+    Edit {
+        from: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,7 +80,7 @@ impl Step {
                     if let Binding::Artifacts { from } = input { deps.insert(from.as_str()); }
                 }
             }
-            Action::Select { from, .. } | Action::Review { from } => { deps.insert(from.as_str()); }
+            Action::Select { from, .. } | Action::Review { from } | Action::Edit { from } => { deps.insert(from.as_str()); }
         }
         deps
     }
@@ -140,6 +145,40 @@ pub enum Ready {
     Generate(String),
     Select(String),
     Review(String),
+    Edit(String),
+}
+
+/// Provenance is assigned by the trusted Client, not by an editor or model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Editor {
+    User,
+    Agent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResultOrigin {
+    Generated,
+    Selected,
+    Approved,
+    Edited(Editor),
+    PassedThrough,
+    Restored { version: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultVersion {
+    pub artifacts: Vec<Artifact>,
+    pub origin: ResultOrigin,
+}
+
+/// A lease on one result and its dependent branch. The runner must stage
+/// immutable originals and use a separate writable copy for external editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Intervention {
+    pub step: String,
+    pub attempt: u32,
+    pub editor: Editor,
+    pub original: Vec<Artifact>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +194,8 @@ pub struct Run {
     plan: Plan,
     states: BTreeMap<String, State>,
     next_attempt: u32,
+    versions: BTreeMap<String, Vec<ResultVersion>>,
+    intervention: Option<Intervention>,
 }
 
 fn valid_artifacts(artifacts: &[Artifact]) -> bool {
@@ -167,7 +208,7 @@ impl Run {
     pub fn new(plan: Plan) -> Result<Self, String> {
         plan.validate()?;
         let states = plan.steps.iter().map(|s| (s.id.clone(), State::Pending)).collect();
-        Ok(Self { plan, states, next_attempt: 1 })
+        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None })
     }
 
     pub fn state(&self, id: &str) -> Option<&State> { self.states.get(id) }
@@ -176,8 +217,30 @@ impl Run {
         self.plan.steps.iter().find(|step| step.id == id).ok_or_else(|| "Unknown pipeline step".into())
     }
 
+    pub fn versions(&self, id: &str) -> &[ResultVersion] {
+        self.versions.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn intervention(&self) -> Option<&Intervention> {
+        self.intervention.as_ref()
+    }
+
+    fn affected(&self, id: &str) -> BTreeSet<String> {
+        let mut affected = BTreeSet::from([id.to_owned()]);
+        for step in &self.plan.steps {
+            if step.dependencies().iter().any(|dep| affected.contains(*dep)) {
+                affected.insert(step.id.clone());
+            }
+        }
+        affected
+    }
+
+    fn edit_blocks(&self, id: &str) -> bool {
+        self.intervention.as_ref().is_some_and(|edit| self.affected(&edit.step).contains(id))
+    }
+
     fn is_ready(&self, step: &Step) -> bool {
-        matches!(self.state(&step.id), Some(State::Pending))
+        !self.edit_blocks(&step.id) && matches!(self.state(&step.id), Some(State::Pending))
             && step.dependencies().iter().all(|dep| matches!(self.state(dep), Some(State::Succeeded(_))))
     }
 
@@ -186,6 +249,7 @@ impl Run {
             Action::Generate { .. } => Ready::Generate(step.id.clone()),
             Action::Select { .. } => Ready::Select(step.id.clone()),
             Action::Review { .. } => Ready::Review(step.id.clone()),
+            Action::Edit { .. } => Ready::Edit(step.id.clone()),
         }).collect()
     }
 
@@ -238,6 +302,14 @@ impl Run {
     pub fn complete(&mut self, id: &str, attempt: u32, artifacts: Vec<Artifact>) -> Result<(), String> {
         self.check_attempt(id, attempt)?;
         if !valid_artifacts(&artifacts) { return Err("Invalid pipeline artifacts".into()); }
+        self.publish(id, artifacts, ResultOrigin::Generated)
+    }
+
+    fn publish(&mut self, id: &str, artifacts: Vec<Artifact>, origin: ResultOrigin) -> Result<(), String> {
+        if self.versions.values().map(Vec::len).sum::<usize>() >= MAX_RESULT_VERSIONS {
+            return Err("Pipeline result history limit reached".into());
+        }
+        self.versions.entry(id.into()).or_default().push(ResultVersion { artifacts: artifacts.clone(), origin });
         self.states.insert(id.into(), State::Succeeded(artifacts));
         Ok(())
     }
@@ -264,8 +336,7 @@ impl Run {
             || chosen.iter().any(|a| !self.artifacts(from).is_ok_and(|items| items.contains(a))) {
             return Err("Invalid pipeline selection".into());
         }
-        self.states.insert(id.into(), State::Succeeded(chosen));
-        Ok(())
+        self.publish(id, chosen, ResultOrigin::Selected)
     }
 
     pub fn approve(&mut self, id: &str) -> Result<(), String> {
@@ -273,8 +344,7 @@ impl Run {
         if !self.is_ready(step) { return Err("Pipeline review is not ready".into()); }
         let Action::Review { from } = &step.action else { return Err("Not a review step".into()); };
         let approved = self.artifacts(from)?.to_vec();
-        self.states.insert(id.into(), State::Succeeded(approved));
-        Ok(())
+        self.publish(id, approved, ResultOrigin::Approved)
     }
 
     pub fn request_changes(&mut self, id: &str, feedback: String) -> Result<(), String> {
@@ -286,20 +356,101 @@ impl Run {
         Ok(())
     }
 
+    /// Begin a planned edit checkpoint or intervene at a completed generation/edit
+    /// step. Human selection and approval gates cannot be bypassed by replacing
+    /// their results. No affected job may be in flight; unrelated branches can run.
+    pub fn begin_intervention(&mut self, id: &str, editor: Editor) -> Result<Intervention, String> {
+        if self.intervention.is_some() { return Err("Finish the current intervention first".into()); }
+        let step = self.step(id)?;
+        let original = match (&step.action, self.state(id)) {
+            (Action::Generate { .. } | Action::Edit { .. }, Some(State::Succeeded(items))) => items.clone(),
+            (Action::Edit { from }, Some(State::Pending)) if self.is_ready(step) => self.artifacts(from)?.to_vec(),
+            _ => return Err("Pipeline step cannot be edited".into()),
+        };
+        if self.affected(id).iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
+            return Err("Wait for affected pipeline jobs before editing".into());
+        }
+        let attempt = self.next_attempt;
+        self.next_attempt = attempt.checked_add(1).ok_or("Pipeline attempt limit reached")?;
+        let edit = Intervention { step: id.into(), attempt, editor, original };
+        self.intervention = Some(edit.clone());
+        Ok(edit)
+    }
+
+    fn check_intervention(&self, attempt: u32) -> Result<&Intervention, String> {
+        self.intervention.as_ref().filter(|edit| edit.attempt == attempt)
+            .ok_or_else(|| "Stale pipeline intervention".into())
+    }
+
+    /// Cancel only the edit lease; original and downstream results are untouched.
+    pub fn cancel_intervention(&mut self, attempt: u32) -> Result<(), String> {
+        self.check_intervention(attempt)?;
+        self.intervention = None;
+        Ok(())
+    }
+
+    /// The caller verifies ownership, actual bytes/media types, permissions
+    /// and explicit acceptance of the staged output before committing.
+    /// Changed files must have new immutable IDs. Unchanged files may be reused.
+    /// A planned checkpoint may explicitly pass through the original result.
+    pub fn finish_intervention(&mut self, attempt: u32, artifacts: Vec<Artifact>) -> Result<(), String> {
+        let edit = self.check_intervention(attempt)?;
+        if !valid_artifacts(&artifacts) { return Err("Invalid edited artifacts".into()); }
+        if artifacts == edit.original {
+            if !matches!(self.state(&edit.step), Some(State::Pending)) {
+                return Err("No changed result; cancel the intervention instead".into());
+            }
+            return self.commit_intervention(attempt, artifacts, ResultOrigin::PassedThrough);
+        }
+        // Every newly selected output must be staged by the caller. Historical
+        // versions are restored through the explicit restore operation.
+        if self.versions(&edit.step).iter().any(|v| v.artifacts == artifacts) {
+            return Err("Use explicit version restore".into());
+        }
+        let origin = ResultOrigin::Edited(edit.editor);
+        self.commit_intervention(attempt, artifacts, origin)
+    }
+
+    /// Restore a prior successful version of the same step. Version indices
+    /// are zero-based and stable; restoring creates another history entry.
+    pub fn restore_intervention(&mut self, attempt: u32, version: usize) -> Result<(), String> {
+        let edit = self.check_intervention(attempt)?;
+        let artifacts = self.versions(&edit.step).get(version)
+            .ok_or("Unknown pipeline result version")?.artifacts.clone();
+        if artifacts == edit.original { return Err("Version is already active".into()); }
+        self.commit_intervention(attempt, artifacts, ResultOrigin::Restored { version })
+    }
+
+    fn commit_intervention(&mut self, attempt: u32, artifacts: Vec<Artifact>, origin: ResultOrigin) -> Result<(), String> {
+        let id = self.check_intervention(attempt)?.step.clone();
+        let affected = self.affected(&id);
+        if affected.iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
+            return Err("Affected pipeline job is running".into());
+        }
+        // Publish first: a history limit error leaves the lease and all states
+        // unchanged. Old versions remain addressable even after invalidation.
+        self.publish(&id, artifacts, origin)?;
+        for step in affected {
+            if step != id { self.states.insert(step, State::Pending); }
+        }
+        self.intervention = None;
+        Ok(())
+    }
+
     /// An explicit retry invalidates only this step and transitive dependents.
-    /// No in-flight attempt can be discarded. The runner must record old
-    /// states/artifacts before calling this method; it must never delete files.
+    /// No in-flight attempt or active edit may be discarded. Successful result
+    /// versions remain in history; the runner persists them and never deletes files.
     /// Changed prompts/parameters require a separately validated plan revision.
     pub fn retry(&mut self, id: &str) -> Result<(), String> {
         self.step(id)?;
         if !matches!(self.state(id), Some(State::Succeeded(_) | State::Failed(_) | State::ChangesRequested(_))) {
             return Err("Pipeline step cannot be retried".into());
         }
-        let mut affected = BTreeSet::from([id.to_owned()]);
-        for step in &self.plan.steps {
-            if step.dependencies().iter().any(|dep| affected.contains(*dep)) {
-                affected.insert(step.id.clone());
-            }
+        let affected = self.affected(id);
+        if self.intervention.as_ref().is_some_and(|edit| {
+            !affected.is_disjoint(&self.affected(&edit.step))
+        }) {
+            return Err("Finish the affected pipeline intervention before retrying".into());
         }
         if affected.iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
             return Err("Wait for affected pipeline jobs before retrying".into());
@@ -368,6 +519,83 @@ mod tests {
         let mesh = run.begin("mesh", "geometry", &catalog).unwrap();
         assert_eq!(mesh.source, "geometry");
         assert_eq!(mesh.inputs["reference"], json!(["new"]));
+    }
+
+    #[test]
+    fn edit_replaces_result_without_regenerating_ancestors_and_preserves_versions() {
+        let mut run = Run::new(plan()).unwrap();
+        let catalog = catalog();
+        let first = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", first.attempt, items(&["a"])).unwrap();
+        run.select("choose", items(&["a"])).unwrap();
+        let views = run.begin("views", "images", &catalog).unwrap();
+        run.complete("views", views.attempt, items(&["front"])).unwrap();
+        run.approve("review").unwrap();
+        let mesh = run.begin("mesh", "geometry", &catalog).unwrap();
+        assert!(run.begin_intervention("views", Editor::User).is_err());
+        run.complete("mesh", mesh.attempt, items(&["mesh-v1"])).unwrap();
+
+        let edit = run.begin_intervention("views", Editor::User).unwrap();
+        assert_eq!(edit.original, items(&["front"]));
+        assert!(run.retry("concepts").is_err());
+        assert!(run.begin_intervention("mesh", Editor::Agent).is_err());
+        assert!(run.finish_intervention(edit.attempt, items(&["../bad"])).is_err());
+        assert!(run.finish_intervention(edit.attempt, items(&["front"])).is_err());
+        run.finish_intervention(edit.attempt, items(&["front-edited"])).unwrap();
+        assert_eq!(run.state("choose"), Some(&State::Succeeded(items(&["a"]))));
+        assert_eq!(run.ready(), vec![Ready::Review("review".into())]);
+        assert_eq!(run.state("mesh"), Some(&State::Pending));
+        assert_eq!(run.versions("mesh")[0].artifacts, items(&["mesh-v1"]));
+        assert_eq!(run.versions("views")[1].origin, ResultOrigin::Edited(Editor::User));
+        assert!(run.finish_intervention(edit.attempt, items(&["stale"])).is_err());
+
+        run.approve("review").unwrap();
+        let next = run.begin("mesh", "geometry", &catalog).unwrap();
+        assert_eq!(next.inputs["reference"], json!(["front-edited"]));
+        run.complete("mesh", next.attempt, items(&["mesh-v2"])).unwrap();
+        let edit = run.begin_intervention("mesh", Editor::Agent).unwrap();
+        run.finish_intervention(edit.attempt, items(&["mesh-v3"])).unwrap();
+        assert_eq!(run.versions("mesh")[2].origin, ResultOrigin::Edited(Editor::Agent));
+        let restore = run.begin_intervention("mesh", Editor::User).unwrap();
+        run.restore_intervention(restore.attempt, 1).unwrap();
+        assert_eq!(run.state("mesh"), Some(&State::Succeeded(items(&["mesh-v2"]))));
+        assert_eq!(run.versions("mesh")[3].origin, ResultOrigin::Restored { version: 1 });
+    }
+
+    #[test]
+    fn planned_edit_gate_can_pass_through_or_cancel_without_blocking_independent_work() {
+        let mut plan = plan();
+        plan.steps.insert(1, Step {
+            id: "edit".into(), label: "External editor".into(), after: vec![],
+            action: Action::Edit { from: "concepts".into() },
+        });
+        plan.steps[2].action = Action::Select { from: "edit".into(), min: 1, max: 1 };
+        let mut independent = plan.steps[0].clone();
+        independent.id = "independent".into();
+        plan.steps.push(independent);
+        let mut run = Run::new(plan).unwrap();
+        let catalog = catalog();
+        let first = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", first.attempt, items(&["a"])).unwrap();
+        assert_eq!(run.ready(), vec![Ready::Edit("edit".into()), Ready::Generate("independent".into())]);
+        let edit = run.begin_intervention("edit", Editor::User).unwrap();
+        assert_eq!(run.ready(), vec![Ready::Generate("independent".into())]);
+        let independent = run.begin("independent", "images", &catalog).unwrap();
+        run.cancel_intervention(edit.attempt).unwrap();
+        assert_eq!(run.ready(), vec![Ready::Edit("edit".into())]);
+        let next = run.begin_intervention("edit", Editor::User).unwrap();
+        assert!(run.cancel_intervention(edit.attempt).is_err());
+        run.finish_intervention(next.attempt, items(&["a"])).unwrap();
+        assert_eq!(run.versions("edit")[0].origin, ResultOrigin::PassedThrough);
+        run.complete("independent", independent.attempt, items(&["other"])).unwrap();
+        run.select("choose", items(&["a"])).unwrap();
+        assert!(run.begin_intervention("choose", Editor::User).is_err());
+        let edit = run.begin_intervention("edit", Editor::Agent).unwrap();
+        // The view generation is not yet running and must remain blocked
+        // even though the direct selection dependency is already complete.
+        assert!(run.begin("views", "images", &catalog).is_err());
+        run.cancel_intervention(edit.attempt).unwrap();
+        assert!(run.begin("views", "images", &catalog).is_ok());
     }
 
     #[test]
