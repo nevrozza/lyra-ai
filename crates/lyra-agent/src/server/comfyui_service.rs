@@ -152,7 +152,27 @@ impl Service {
         Ok(())
     }
 
-    fn start(&self, allowed: impl Fn() -> bool) -> Result<(), String> {
+    /// Check before evicting any text model. The first generation runtime
+    /// uses a fresh dedicated process, never an externally used instance.
+    pub(super) fn check_generation_start(&self) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.reap()?;
+        if state.running.is_some() {
+            return Err("Stop the manually started ComfyUI before a Lyra generation job".into());
+        }
+        let settings = Settings::load(&self.settings).map_err(|e| e.to_string())?;
+        settings.command(8188)?;
+        Ok(())
+    }
+
+    pub(super) fn generation_client(&self) -> Result<ComfyUi, String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.reap()?;
+        let running = state.running.as_ref().ok_or("Managed ComfyUI exited")?;
+        ComfyUi::with_timeout(running.address, Duration::from_secs(5))
+    }
+
+    pub(super) fn start(&self, allowed: impl Fn() -> bool) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if !allowed() { return Err("Compute завершает работу.".into()); }
@@ -174,7 +194,7 @@ impl Service {
         Ok(())
     }
 
-    fn stop(&self) -> Result<(), String> {
+    pub(super) fn stop(&self) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if let Some(run) = &mut state.running {
@@ -203,8 +223,16 @@ fn internal(error: impl std::fmt::Display) -> HttpError {
 }
 
 async fn read(ExtractState(app): ExtractState<Arc<App>>) -> Result<Json<View>, HttpError> {
-    tokio::task::spawn_blocking(move || app.comfyui_service.view())
-        .await.map_err(internal)?.map(Json).map_err(internal)
+    tokio::task::spawn_blocking(move || {
+        let mut view = app.comfyui_service.view()?;
+        if app.task.borrow().generation_cleanup_required() {
+            view.error = Some("Не удалось подтвердить остановку генератора. Останови ComfyUI для восстановления допуска задач.".into());
+            // Even if the process has now exited, the owner must explicitly
+            // acknowledge the verified stop via the recovery action.
+            view.status = "recovery_required";
+        }
+        Ok::<_, String>(view)
+    }).await.map_err(internal)?.map(Json).map_err(internal)
 }
 
 async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Change>) -> Result<StatusCode, HttpError> {
@@ -214,13 +242,15 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
     tokio::spawn(async move {
         let _admission = app.context_admission.try_lock()
             .map_err(|_| (StatusCode::CONFLICT, "Дождись завершения текущей операции Lyra.".into()))?;
-        {
+        let recovery = {
             let task = app.task.borrow();
             if task.closed() { return Err((StatusCode::SERVICE_UNAVAILABLE, "Compute завершает работу.".into())); }
-            if app.other_scope_busy() || task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some() {
+            let recovery = task.generation_cleanup_required() && matches!(&change, Change::Stop);
+            if !recovery && (app.other_scope_busy() || task.busy() || task.active_delegation_count() != 0 || task.benchmark_model().is_some()) {
                 return Err((StatusCode::CONFLICT, "Дождись завершения активных задач и бенчмарков.".into()));
             }
-        }
+            recovery
+        };
         let store = app.clone();
         let result = tokio::task::spawn_blocking(move || {
             if store.task.borrow().closed() { return Err("Compute завершает работу.".into()); }
@@ -232,6 +262,7 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
         }).await.map_err(internal)?;
         app.metrics.lock().await.invalidate();
         result.map_err(|error| (StatusCode::CONFLICT, error))?;
+        if recovery { app.task.send_modify(crate::run::Snapshot::recover_generation); }
         Ok(StatusCode::NO_CONTENT)
     }).await.map_err(internal)?
 }

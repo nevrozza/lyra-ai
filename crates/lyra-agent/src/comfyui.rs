@@ -170,9 +170,8 @@ impl ComfyUi {
         Ok(info)
     }
 
-    /// Submit an owner-approved API-format graph. The caller is responsible
-    /// for binding only declared inputs and holding the shared resource lease.
-    pub fn submit_approved(&self, graph: Value) -> Result<PromptId, String> {
+    /// Shape/size validation is not owner approval or node validation.
+    pub(crate) fn validate_graph(graph: &Value) -> Result<(), String> {
         let nodes = graph.as_object().ok_or("Expected ComfyUI API-format graph")?;
         if nodes.is_empty() || nodes.len() > 256 || nodes.values().any(|node| {
             node["class_type"].as_str().is_none_or(str::is_empty) || !node["inputs"].is_object()
@@ -182,6 +181,13 @@ impl ComfyUi {
         if serde_json::to_vec(&graph).map_err(|e| e.to_string())?.len() > MAX_GRAPH {
             return Err("ComfyUI graph too large".into());
         }
+        Ok(())
+    }
+
+    /// Submit an owner-approved API-format graph. The caller is responsible
+    /// for binding only declared inputs and holding the shared resource lease.
+    pub fn submit_approved(&self, graph: Value) -> Result<PromptId, String> {
+        Self::validate_graph(&graph)?;
         let reply = read_json(self.post("/prompt", json!({"prompt": graph}))?)?;
         PromptId::parse(reply["prompt_id"].as_str().ok_or("Missing ComfyUI prompt ID; inspect queue before retrying")?)
     }
