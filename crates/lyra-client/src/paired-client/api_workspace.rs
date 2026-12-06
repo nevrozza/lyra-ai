@@ -155,9 +155,9 @@ impl Access{
             let local_rule=if cfg!(target_os="macos"){"Private local networking is Unix-domain sockets only, inside $LYRA_LOCAL_SOCKET_DIR. If published, bind the application to the exact $LYRA_LOCAL_SOCKET path; do not bind a TCP port. publish_port is a logical identifier for that socket, not an internal TCP listener. The host bridge returns published_address to the owner. Use a server supporting Unix sockets and test with curl --unix-socket. Other host sockets and TCP loopback remain blocked. If the application does not support Unix sockets, report the limitation. The system shell on macOS may spool here-documents outside its allowed scratch directory; if this fails, use an existing script file or a direct interpreter argument instead of requesting broader access."}else if cfg!(windows){"Local networking and port publication are unavailable on Windows."}else{"Private TCP loopback is isolated from host localhost. For publication bind the app to 127.0.0.1 and the requested port inside the sandbox."};
             let native_rule=if native_checks{
                 let access=if workspace.terminal_writable(){
-                    "The terminal can create, modify, move and delete files inside all approved project folders. Use it for normal builds, tests, generators and project operations; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
+                    "The terminal can create, modify, move and delete files inside all approved project folders. Use normal shell commands and installed tools, including existing eligible shared dependency caches and original build artifacts; no separate build-output directory grant is needed. Prefer guarded tools for targeted source edits; do not bypass another worker's file reservations. After any writable launch, reread files before guarded edits. A read-only run_sandboxed_check is available if another worker holds reservations."
                 }else{"The terminal is read-only for project files (owner grants, migration or Review); use temporary scratch and the permitted guarded file tools instead."};
-                format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches are governed by the owner-selected approval policy; host networking is blocked. Internet available: {terminal_internet}. Request internet=true only if the command requires public internet (e.g. ordinary Gradle, Cargo, npm, or pip). Each such request requires owner approval. With no grant, dependency downloads fail; do not bypass the policy. {network_rule} No separate package download tool. Owner-configured LAN TCP endpoint: {lan_description}. If advertised, lan=true requests only that exact destination, with separate owner approval. It does not grant public internet unless internet=true is also granted. Never use an approved service as a proxy to other destinations. Cannot combine LAN with port publication. Isolated loopback available: {terminal_isolated_network}. If advertised, request isolated_network=true only for tests that start and connect to a server within the same command. Separate commands cannot share that network. Port publication available: {terminal_publication}. If advertised, request isolated_network=true and publish_port=<one TCP port 1024..65535> to expose an application to the owner-selected Client interface, subject to explicit owner approval. {local_rule} Never expose credentials or unsafe services. Publication ends with the command; it never enables outbound host or internet access. Default command timeout is 300 seconds; this project permits up to {terminal_max_secs} seconds per command. For slow commands use terminal_poll with wait_ms=30000 instead of busy polling; the wait returns early on exit or cancellation. Commands remain attached to this task and cannot survive its completion. Stop watchers after verification; do not start a detached service. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Never retry denied or uncertain operations. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
+                format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches are governed by the owner-selected approval policy; host networking is blocked. Internet available: {terminal_internet}. Request internet=true only if the command requires public internet. Each such request requires owner approval. With no grant, dependency downloads fail; do not bypass the policy. {network_rule} No separate package download tool. Owner-configured LAN TCP endpoint: {lan_description}. If advertised, lan=true requests only that exact destination, with separate owner approval. It does not grant public internet unless internet=true is also granted. Never use an approved service as a proxy to other destinations. Cannot combine LAN with port publication. Isolated loopback available: {terminal_isolated_network}. If advertised, request isolated_network=true only for tests that start and connect to a server within the same command. Separate commands cannot share that network. Port publication available: {terminal_publication}. If advertised, request isolated_network=true and publish_port=<one TCP port 1024..65535> to expose an application to the owner-selected Client interface, subject to explicit owner approval. {local_rule} Never expose credentials or unsafe services. Publication ends with the command; it never enables outbound host or internet access. Default command timeout is 300 seconds; this project permits up to {terminal_max_secs} seconds per command. For slow commands use terminal_poll with wait_ms=30000 instead of busy polling; the wait returns early on exit or cancellation. Commands remain attached to this task and cannot survive its completion. Stop watchers after verification; do not start a detached service. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Do not repeat a denied command or bypass approval. After a confirmed pre-launch refusal, use other independently authorized commands; an uncertain launch closes native execution for this run. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
             }else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed.".to_owned()};
             let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             instructions.push_str(&execution_platform_context(std::env::consts::OS,std::env::consts::ARCH,native_checks,&workspace.root_options()));
@@ -229,6 +229,24 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
     };
     if !valid{return Err(invalid("Invalid guarded tool arguments"))}Ok(())
 }
+// Only explicit host-side refusals known to precede launch are recoverable.
+// Do not infer this from process output, exit status, or uncertain RPC effects.
+fn native_launch_refused_before_execution(error:&io::Error)->bool{
+    let message=error.to_string();
+    ["WORKSPACE_BUSY:","NODE_APPROVAL_DENIED:","NODE_APPROVAL_TIMEOUT:"]
+        .iter().any(|prefix|message.starts_with(prefix))
+}
+
+#[test]
+fn known_native_refusal_does_not_close_the_terminal(){
+    for message in ["WORKSPACE_BUSY: already active","NODE_APPROVAL_DENIED: owner denied command","NODE_APPROVAL_TIMEOUT: not approved"]{
+        assert!(native_launch_refused_before_execution(&io::Error::other(message)));
+    }
+    for message in ["Terminal result uncertain; do not replay","Terminal workspace revoked during launch","Native command supervisor failed","Sandbox unavailable"]{
+        assert!(!native_launch_refused_before_execution(&io::Error::other(message)));
+    }
+}
+
 fn valid_native_args(args:&Value)->bool{
     fields(args,&["command"],&[])&&args["command"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000&&!s.contains('\0'))
 }
@@ -310,11 +328,10 @@ impl ProjectTools<'_,'_>{
             return match self.workspace.execute(&args){
                 Ok(mut result)=>{self.check()?;result["ok"]=json!(true);Ok(result)},
                 Err(error)=>{
-                    // A known pre-launch reservation conflict is not an
-                    // uncertain execution or denial. Do not retry in a loop.
-                    if name=="terminal_exec"&&!error.to_string().starts_with("WORKSPACE_BUSY:"){self.native_closed=true;}
+                    let refused=name=="terminal_exec"&&native_launch_refused_before_execution(&error);
+                    if name=="terminal_exec"&&!refused{self.native_closed=true;}
                     self.check()?;
-                    Ok(json!({"ok":false,"message":error.to_string()}))
+                    Ok(json!({"ok":false,"message":error.to_string(),"terminal_closed":self.native_closed,"not_started":refused}))
                 }
             };
         }
@@ -332,11 +349,10 @@ impl ProjectTools<'_,'_>{
                     Ok(result)
                 }
                 Err(error)=>{
-                    self.native_closed=true;
+                    let refused=native_launch_refused_before_execution(&error);
+                    if !refused{self.native_closed=true;}
                     self.check()?;
-                    // Denial, timeout or unknown effects close the native
-                    // capability for this run. No fallback or automatic retry.
-                    Ok(json!({"ok":false,"message":error.to_string()}))
+                    Ok(json!({"ok":false,"message":error.to_string(),"terminal_closed":self.native_closed,"not_started":refused}))
                 }
             };
         }
