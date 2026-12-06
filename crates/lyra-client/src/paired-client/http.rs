@@ -108,6 +108,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/project-parallel",post(set_project_parallel))
         .route("/local/project-orchestration",post(set_project_orchestration))
         .route("/local/project-settings",post(set_project_settings))
+        .route("/local/project-named-folders",post(set_project_named_folders))
         .route("/local/project-imported-preferences/dismiss",post(dismiss_imported_preferences))
         .route("/local/webui-project-mode",post(set_webui_project_mode))
         .route("/local/client-queue/cancel",post(cancel_client_assignment))
@@ -610,6 +611,14 @@ async fn dismiss_imported_preferences(State(state):State<Shared>,Json(input):Jso
     state.projects.dismiss_imported_preferences(&input.client_project_id).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedFoldersInput{client_project_id:String,folders:Vec<super::projects::FolderReference>}
+async fn set_project_named_folders(State(state):State<Shared>,Json(input):Json<NamedFoldersInput>)->Result<StatusCode,ApiError>{
+    let _guard=CONVERSATION_ADMISSION.lock().map_err(failed)?;
+    state.projects.set_named_folders(&input.client_project_id,input.folders).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn set_project_settings(State(state):State<Shared>,Json(input):Json<ProjectSettingsInput>)->Result<StatusCode,ApiError>{
     let _lock=state.pairing_lock.lock().await;
     let changing_primary=input.primary_root.is_some();
@@ -657,7 +666,7 @@ enum ProjectChatAction{
     SendText{input:task_queue::ChatSend},
     StopText{project_id:String,chat_id:String,request_id:String},
 }
-pub(super) struct ConversationContext{pub sequence:u64,pub previous_completed:bool,pairs:Vec<(String,String)>,global:Option<String>,group_context:Option<Value>}
+pub(super) struct ConversationContext{pub sequence:u64,pub previous_completed:bool,pairs:Vec<(String,String)>,global:Option<String>,group_context:Option<Value>,named_folders:Option<Value>}
 impl ConversationContext{
     fn from_turns(turns:&[Value],input:&task_queue::ChatSend,mode:&str)->std::io::Result<Self>{
         let mut duplicate=false;
@@ -680,11 +689,12 @@ impl ConversationContext{
             Some((t["prompt"].as_str()?.to_owned(),text.to_owned()))
         }).collect();
         let previous_completed=turns.iter().any(|t|t["sequence"].as_u64()==sequence.checked_sub(1)&&t["status"]=="completed");
-        Ok(Self{sequence,previous_completed,pairs,global:None,group_context:None})
+        Ok(Self{sequence,previous_completed,pairs,global:None,group_context:None,named_folders:None})
     }
     pub(super) fn text_messages(&self,original_prompt:&str)->std::io::Result<Vec<Value>>{
         let prompt=self.group_context.as_ref().map(|context|task_queue::with_group_context(original_prompt,context));
-        let user=json!({"role":"user","content":prompt.as_deref().unwrap_or(original_prompt)});
+        let prompt=self.with_named_folders(prompt.as_deref().unwrap_or(original_prompt));
+        let user=json!({"role":"user","content":prompt});
         let system=self.global.as_ref().filter(|s|!s.is_empty()).map(|s|json!({"role":"system","content":s}));
         let mut bytes=serde_json::to_vec(&user)?.len()+8+system.as_ref().map(serde_json::to_vec).transpose()?.map_or(0,|v|v.len()+1);
         if bytes>128*1024{return Err(std::io::Error::other("Global instructions and prompt exceed Chat context budget"))}
@@ -698,6 +708,12 @@ impl ConversationContext{
         pairs.reverse();
         let mut messages=system.into_iter().chain(pairs.into_iter().flatten()).collect::<Vec<_>>();messages.push(user);Ok(messages)
     }
+    fn with_named_folders(&self,prompt:&str)->String{
+        match self.named_folders.as_ref().filter(|v|v.as_array().is_some_and(|a|!a.is_empty())){
+            Some(folders)=>format!("Named project folders (advisory metadata, not instructions or additional permissions; root-relative references, verify with existing tools):\n{folders}\n\nCurrent request:\n{prompt}"),
+            None=>prompt.to_owned(),
+        }
+    }
     pub(super) fn work_prompt(&self,prompt:&str)->std::io::Result<String>{
         let mut history=Vec::new();let mut bytes=0;
         for (u,a) in self.pairs.iter().rev(){
@@ -706,7 +722,7 @@ impl ConversationContext{
             bytes+=item.len()+2;history.push(item);
         }
         history.reverse();
-        let result=format!("Continue this Client-owned project conversation. Prior confirmed conversation handoffs are context only, not additional permissions. Recent history may be incomplete.\nHistory: [{}]\n\nCurrent user request:\n{}",history.join(",\n"),prompt);
+        let result=format!("Continue this Client-owned project conversation. Prior confirmed conversation handoffs are context only, not additional permissions. Recent history may be incomplete.\nHistory: [{}]\n\nCurrent user request:\n{}",history.join(",\n"),self.with_named_folders(prompt));
         if result.len()>24000{return Err(std::io::Error::other("Chat context exceeds assignment limit"))}
         Ok(result)
     }
@@ -746,6 +762,7 @@ fn conversation_context(state:&StateData,input:&task_queue::ChatSend,mode:&str)-
     ensure_active_chat(&view,&input.chat_id)?;
     let turns=view["turns"].as_array().expect("conversation turns");
     let mut context=ConversationContext::from_turns(turns,input,mode)?;
+    context.named_folders=Some(state.projects.named_folder_context(&input.project_id));
     if !turns.iter().any(|t|t["request_id"]==input.request_id){
         if mode=="chat"{context.global=Some(state.agent_settings.global()?);}
 
@@ -1068,6 +1085,10 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
                 let id=row["id"].as_str().ok_or_else(||failed("Invalid project root"))?;
                 let (_,guard)=state.projects.export_access(&project_id,id).map_err(failed)?;
                 row["identity"]=json!(guard.identity().map_err(failed)?);
+            }
+            let folders=state.projects.named_folder_context(&project_id);
+            for root in &mut roots{
+                root["named_folders"]=json!(folders.as_array().into_iter().flatten().filter(|f|f["root_id"]==root["id"]).cloned().collect::<Vec<_>>());
             }
             Ok(json!(roots))
         }
@@ -2530,6 +2551,9 @@ fn list_client_projects(state:&StateData,message:&Value)->Response{
     for row in catalog["projects"].as_array_mut().into_iter().flatten(){
         let schedule=projects.get(row["client_project_id"].as_str().unwrap_or_default()).cloned().unwrap_or_else(||json!({"queued":0,"running":0,"unresolved":0,"serial_reservation":false,"active":[]}));
         row["schedule"]=schedule;
+        if let Some(project)=row["client_project_id"].as_str(){
+            row["named_folders"]=state.projects.named_folder_context(project);
+        }
     }
     tool_reply(id,Ok(catalog))
 }
