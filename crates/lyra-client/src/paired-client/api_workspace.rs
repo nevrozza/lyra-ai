@@ -571,6 +571,9 @@ mod tests{
     }
     #[test]fn hub_api_workspace_tool_schema_and_boundary(){
         assert!(validate_args("load_skill",&json!({"name":"ast-index","offset":0}),true).is_ok());
+        assert!(validate_args("search_skills",&json!({"query":"оптимизация Godot"}),true).is_ok());
+        assert!(validate_args("search_skills",&json!({"query":"  "}),false).is_err());
+        assert!(validate_args("search_skills",&json!({"query":"Godot","path":"outside"}),false).is_err());
         assert!(validate_args("list_mcp_tools",&json!({}),false).is_ok());
         assert!(validate_args("list_mcp_tools",&json!({}),true).is_err());
         assert!(validate_args("call_mcp_tool",&json!({"server":"x","name":"read","arguments":{}}),false).is_ok());
