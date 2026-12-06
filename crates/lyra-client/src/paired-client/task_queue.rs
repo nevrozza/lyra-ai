@@ -1122,7 +1122,7 @@ impl Queue {
     pub(super) fn change_project_policy<T>(&self,project:&str,change:impl FnOnce()->io::Result<T>)->io::Result<T>{
         let d=self.data.lock().map_err(|_|invalid("Queue unavailable"))?;
         if d.batches.iter().any(|b|b.input.client_project_id==project&&b.tasks.iter().any(|t|matches!(t.phase,Phase::Queued|Phase::Running|Phase::Unknown|Phase::Attention))){
-            return Err(invalid("Finish, cancel or reconcile active project assignments before changing parallel execution"));
+            return Err(invalid("Finish, cancel or reconcile active project assignments before changing project execution policy or primary root"));
         }
         let result=change();drop(d);result
     }
