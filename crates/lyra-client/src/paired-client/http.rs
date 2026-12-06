@@ -1270,6 +1270,13 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(mut message):
     if message["method"] == "tools/call" && matches!(message["params"]["name"].as_str(),Some("create_chat_group"|"create_chat"|"get_project_chats"|"get_chat_group"|"await_chat_group"|"send_chat_message"|"await_chat_message"|"cancel_chat_message"|"resolve_chat_message"|"get_group_context"|"update_group_context")) {
         return conversation_call(&state,&message).await;
     }
+    if message["method"]=="tools/call" && message["params"]["name"]=="generation_read_image"{
+        let args=message["params"].get("arguments").cloned().unwrap_or_else(||json!({}));
+        return match orchestrator::external_generation_image(&state,args).await{
+            Ok(content)=>Json(json!({"jsonrpc":"2.0","id":message["id"],"result":{"content":content,"isError":false}})).into_response(),
+            Err(error)=>tool_reply(&message["id"],Err(error)),
+        };
+    }
     if message["method"]=="tools/call" && message["params"]["name"].as_str().is_some_and(generation_tool_name){
         return tool_reply(&message["id"],generation_tool_call(&state,message["params"]["name"].as_str().unwrap(),
             message["params"].get("arguments").cloned().unwrap_or_else(||json!({}))).await);
@@ -1404,6 +1411,10 @@ fn generation_tools()->Vec<Value>{
         {"type":"object","properties":{"kind":{"const":"client"},"graph":{"type":"object"},"revision":revision},"required":["kind","graph","revision"],"additionalProperties":false}
     ]});
     start["required"]=json!(["client_project_id","chat_id","node_id","job_id","submission"]);
+    let mut image=job.clone();
+    image["properties"]["image_id"]=json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    image["properties"]["quality"]=json!({"enum":["preview","high","original"],"default":"preview"});
+    image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
     vec![
         json!({"name":"generation_capabilities","description":"Discover registered workflows, sanitized model inventory and supported nodes on an authorized Compute for an existing project chat. Execution must be enabled by Compute owner.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
@@ -1412,6 +1423,7 @@ fn generation_tools()->Vec<Value>{
         json!({"name":"generation_list","description":"List up to 32 most recent generation receipts in a project chat, including image IDs and status. No pixels or raw graph. Use exact job IDs for inspection.","inputSchema":base,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_status","description":"Inspect one exact generation receipt. Image IDs are not pixels.","inputSchema":job.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_wait","description":"Wait for an exact existing generation to settle, or return active status at timeout. Repeat only the wait on the original ID. No replay. Image IDs are not pixels.","inputSchema":wait,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_read_image","description":"Read one saved image from a successful generation in this project. Returns an actual MCP image block and quality metadata, not just an ID. Preview by default, high or original if within inline budget. No paths or URLs. A host must actually support MCP image delivery to see pixels.","inputSchema":image,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_cancel","description":"Request cancellation of an orchestrator-started generation in the original chat. Manual jobs are owner-controlled. Cancellation is not final until receipt confirms it.","inputSchema":job})
     ]
 }
@@ -1509,7 +1521,7 @@ fn conversation_tools()->Vec<Value>{
     send["properties"]["thinking"]=thinking;
     send["properties"]["image_files"]=json!({"type":"array","maxItems":4,"description":"Owner-provided original raster files already inside the selected project's approved roots on Client. Relative paths only; no external paths or URLs. root_id defaults to primary. Snapshot bytes directly to the destination Work turn; no file content returned to orchestrator. Mutually exclusive with images and image_refs. Requires the project to have no active guarded session.","items":{"type":"object","properties":{"root_id":{"type":"string","description":"primary or exact approved additional root ID"},"path":{"type":"string","minLength":1,"maxLength":1024,"description":"Slash-separated relative path within the approved root"}},"required":["path"],"additionalProperties":false}});
     send["properties"]["images"]=json!({"type":"array","maxItems":4,"description":"Explicit original image bytes provided by the owner in the external orchestrator. Use only if the host exposes the actual attachment bytes; do not generate or transcribe base64 from visual tokens. Prefer image_refs for already saved images. Mutually exclusive with image_refs.","items":{"type":"object","properties":{"mime_type":{"enum":["image/png","image/jpeg","image/webp","image/gif"]},"data":{"type":"string","maxLength":44739244,"description":"Original standard base64, without data URI prefix"}},"required":["mime_type","data"],"additionalProperties":false}});
-    send["properties"]["image_refs"]=json!({"type":"array","maxItems":4,"description":"Explicit saved images from settled messages of this same project. Discover available_images via get_project_chats/await_chat_message. Each reference identifies its source chat, message and image. No base64 or paths. Target worker may request preview/high/original using read_image_quality.","items":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["chat_id","message_id","image_id"],"additionalProperties":false}});
+    send["properties"]["image_refs"]=json!({"type":"array","maxItems":4,"description":"Saved images from settled messages or successful generation jobs of this project. Discover message images via get_project_chats/await_chat_message, generated images via generation_status. Each reference requires exactly one of message_id or job_id. No base64 or paths. Worker may request preview/high/original via read_image_quality.","items":{"type":"object","properties":{"chat_id":{"type":"string"},"message_id":{"type":"string"},"job_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"image_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["chat_id","image_id"],"oneOf":[{"required":["message_id"]},{"required":["job_id"]}],"additionalProperties":false}});
     let mut resolve=message.clone();
     resolve["properties"]["inspection"]=json!({"type":"string","minLength":1,"maxLength":2000,"description":"Factual summary of actual inspection of files, partial changes and any external tool effects. Do not invent evidence."});
     resolve["required"].as_array_mut().unwrap().push(json!("inspection"));
@@ -1563,7 +1575,7 @@ struct MessageSend{client_project_id:String,chat_id:String,message_id:String,nod
 struct ScopedImageFile{root_id:Option<String>,path:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DelegatedImageRef{chat_id:String,message_id:String,image_id:String}
+struct DelegatedImageRef{chat_id:String,message_id:Option<String>,job_id:Option<String>,image_id:String}
 
 /// Export only validated image manifests, never tool payloads or base64.
 /// Worker output is reusable only after its execution has settled.
@@ -1594,11 +1606,20 @@ fn resolve_delegated_images(state:&StateData,project:&str,refs:&[DelegatedImageR
         // a caller-supplied media manifest, raw path or a naked content hash.
         let view=conversation_view(state,project,Some(&reference.chat_id)).map_err(|e|e.to_string())?;
         ensure_active_chat(&view,&reference.chat_id).map_err(|e|e.to_string())?;
-        let source=view["turns"].as_array().into_iter().flatten()
-            .find(|t|t["request_id"]==reference.message_id&&settled_image_source(t))
-            .ok_or("Unknown or unsettled image source message")?;
-        let asset=message_image_assets(source).into_iter().find(|a|a.id()==reference.image_id)
-            .ok_or("Image not present in the specified source message")?;
+        let asset=match (&reference.message_id,&reference.job_id){
+            (Some(message_id),None)=>{
+                let source=view["turns"].as_array().into_iter().flatten()
+                    .find(|t|t["request_id"]==*message_id&&settled_image_source(t))
+                    .ok_or("Unknown or unsettled image source message")?;
+                message_image_assets(source).into_iter().find(|a|a.id()==reference.image_id)
+                    .ok_or("Image not present in the specified source message")?
+            },
+            (None,Some(job_id))=>{
+                let scope=super::generation_jobs::Scope{project_id:project.into(),chat_id:reference.chat_id.clone(),job_id:job_id.clone()};
+                state.generation_jobs.image_asset(&scope,&reference.image_id).map_err(|e|e.to_string())?
+            },
+            _=>return Err("Specify exactly one of message_id or job_id for each image reference".into()),
+        };
         assets.push(asset);
     }
     media_store::validate_delegated_images(&assets).map_err(|e|e.to_string())?;

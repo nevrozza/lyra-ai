@@ -222,13 +222,17 @@ impl Store{
         if !r.valid(){return Err(invalid("Invalid generation result"));}
         self.update(&mut live,next)
     }
+    /// Resolve a manifest through a successful, exact chat/job receipt.
+    /// The caller still enforces project access and validates original bytes.
+    pub(super) fn image_asset(&self,scope:&Scope,id:&str)->io::Result<ImageAsset>{
+        let live=self.lock()?;
+        let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded)
+            .ok_or_else(||invalid("Unknown completed generation"))?;
+        r.image_assets.iter().find(|a|a.id()==id&&a.valid()).cloned()
+            .ok_or_else(||invalid("Image not owned by this generation"))
+    }
     pub(super) fn read_image(&self,scope:&Scope,id:&str)->io::Result<(&'static str,Vec<u8>)>{
-        {
-            let live=self.lock()?;
-            let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded)
-                .ok_or_else(||invalid("Unknown completed generation"))?;
-            if !r.image_assets.iter().any(|a|a.id()==id){return Err(invalid("Image not owned by this generation"));}
-        }
+        self.image_asset(scope,id)?;
         media_store::read_asset(&self.base,&scope.project_id,id)
     }
     pub(super) fn shutdown(&self){
@@ -371,7 +375,12 @@ mod tests{
         assert_eq!(row[0]["state"],"succeeded");
         let asset=row[0]["image_assets"][0]["id"].as_str().unwrap();
         assert_eq!(store.read_image(&s,asset).unwrap().1,b"\x89PNG\r\n\x1a\nmock");
+        assert_eq!(store.image_asset(&s,asset).unwrap().id(),asset);
         let mut other=s.clone();other.chat_id="f".repeat(32);assert!(store.read_image(&other,asset).is_err());
+        assert!(store.image_asset(&other,asset).is_err());
+        other=s.clone();other.project_id="f".repeat(32);assert!(store.image_asset(&other,asset).is_err());
+        other=s.clone();other.job_id="f".repeat(32);assert!(store.image_asset(&other,asset).is_err());
+        assert!(store.image_asset(&s,&"f".repeat(64)).is_err());
         let mut refs=MediaReferences::new();mark_media_references(dir.path(),&mut refs).unwrap();
         assert!(refs[&s.project_id].contains(asset));
         assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual).unwrap()["state"],"succeeded");
@@ -386,6 +395,7 @@ mod tests{
         let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)])};persist(&store.path,&saved).unwrap();
         let scoped=Store::open(dir.path()).unwrap();
         assert!(scoped.agent_cancel(&s).is_err());
+        assert!(scoped.image_asset(&s,&"f".repeat(64)).is_err());
         let view=scoped.agent_status(&s).unwrap();
         assert_eq!(view["actor"],"manual");
         assert!(view.get("submission").is_none());
