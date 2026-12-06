@@ -180,3 +180,5 @@ Multiple generated outputs: inspect the advertised output_media_types. A registe
 External edit is owner-only and format-preserving for every generated artifact, not only PNG. Pause the pipeline and use the active result's download/replace controls. An edit creates a new immutable result, invalidates downstream steps and never overwrites exported project files.
 
 Reference uploads negotiate Compute capabilities; updated peers transfer files in verified 256 KiB chunks. Respect the declared workflow count and format restrictions and the advertised transfer budget. Older peers remain limited to the legacy inline reference request. Do not retry an uncertain commit automatically.
+
+Compute stages input files on disk and advertises owner-configured reference limits. Respect the negotiated values and workflow field constraints. Current protocol ceilings remain 64 files / 32 MiB per file / 64 MiB total; no caller-provided temporary paths.

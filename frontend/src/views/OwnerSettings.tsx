@@ -145,7 +145,8 @@ export function LauncherSettings(){
   </CollapsiblePanel>;
 }
 
-type ComfySettings={python:string|null;directory:string|null;allow_paired_generation:boolean};
+type ReferenceLimits={max_count:number;max_file_mib:number;max_total_mib:number};
+type ComfySettings={python:string|null;directory:string|null;allow_paired_generation:boolean;reference_limits:ReferenceLimits};
 type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string};
 export function ComfyUiSettings(){
   const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
@@ -154,7 +155,7 @@ export function ComfyUiSettings(){
   if(!ownerPage())return null;
   const view=query.data;
   const current=view&&{...view.settings,...draft};
-  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory||current.allow_paired_generation!==view.settings.allow_paired_generation));
+  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory||current.allow_paired_generation!==view.settings.allow_paired_generation||JSON.stringify(current.reference_limits)!==JSON.stringify(view.settings.reference_limits)));
   const active=!!view&&view.status!=='stopped';
   const disabled=!ownerReady()||query.isError||action.pending;
   const status=view?({stopped:'Остановлен',starting:'Запускается…',running:'API доступен',unavailable:'API недоступен',recovery_required:'Требуется остановка'}[view.status]):'—';
@@ -174,6 +175,12 @@ export function ComfyUiSettings(){
             <input id="comfyui-directory" value={current.directory??''} spellCheck={false} placeholder="Папка с main.py" disabled={disabled||active} onChange={e=>setDraft(old=>({...old,directory:e.target.value||null}))}/>
             <label><input type="checkbox" checked={current.allow_paired_generation??false} disabled={disabled||active} onChange={e=>setDraft(old=>({...old,allow_paired_generation:e.target.checked}))}/> Разрешить генерацию подключённым Client</label>
             <p className="secondary">Подключённые устройства смогут запускать зарегистрированные workflow и проверенные пользовательские графы. Выключено по умолчанию.</p>
+            {current.reference_limits&&<details className="strata-disclosure"><summary><span>Лимиты входных файлов</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+              <div className="react-editor-body">
+                {([['max_count','Файлов на запуск'],['max_file_mib','Один файл, МиБ'],['max_total_mib','Всего на запуск, МиБ']] as const).map(([field,label])=><label key={field}>{label}<input type="number" min={1} step={1} value={current.reference_limits[field]} disabled={disabled||active} onChange={e=>{const value=e.target.valueAsNumber;if(Number.isSafeInteger(value))setDraft(old=>({...old,reference_limits:{...current.reference_limits,[field]:value}}));}}/></label>)}
+                <p className="secondary">Compute сообщает действующие лимиты Client. Входные файлы временно сохраняются на диск; верхние пределы текущего протокола проверяются сервером.</p>
+              </div>
+            </details>}
             <p className="secondary">Используется установленный ComfyUI с его зависимостями. Lyra запускает его только локально, без открытия браузера. Установленные custom nodes выполняются с правами владельца.</p>
             <div className="model-actions"><button type="button" className="unload" disabled={disabled||active||!dirty} onClick={()=>setDraft({})}>Отмена</button><button type="submit" className="unload" disabled={disabled||active||(!dirty&&!view.settings_error)}>Сохранить</button></div>
           </form>
@@ -182,7 +189,7 @@ export function ComfyUiSettings(){
         {view.error&&<p className="settings-feedback" data-error="true">{view.error}</p>}
         <p className="secondary">Журнал: {view.log}</p>
         <GenerationWorkflows running={view.status==='running'}/>
-        <p className="secondary">Протокол генерации доступен; виджеты и сохранение результатов в Client ещё не подключены.</p>
+        <p className="secondary">Входные файлы передаются в приватную временную папку Compute.</p>
       </>}
       {action.error&&<p className="settings-feedback" data-error="true">{action.error}</p>}
     </QueryState>

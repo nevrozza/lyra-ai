@@ -1,7 +1,7 @@
 //! First local image execution path. Only trusted, already approved workflow
 //! graphs may enter here. Do not expose this as a raw graph RPC. The future
 //! chat-bound coordinator owns registration, artifact persistence and job IDs.
-use std::{collections::BTreeMap,sync::Arc, time::{Duration, Instant}};
+use std::{collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom,Write},sync::Arc,time::{Duration,Instant}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::{GenerationReference,ReferenceFormat,GENERATION_REFERENCE_MAX_BYTES,valid_generation_references};
 use serde_json::{Map, Value};
@@ -131,8 +131,62 @@ fn execute_outputs(
 /// Returns both the job outcome and proof of managed-process cleanup. Once
 /// started, this process belongs exclusively to this job; terminating it
 /// on cancellation/error is not a global interrupt of a shared server.
-pub(super) struct StagedReference{format:ReferenceFormat,bytes:Vec<u8>}
-fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, references:BTreeMap<String,StagedReference>, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+#[derive(Default)]
+pub(super) struct StagedReferences{
+    pub(super) formats:BTreeMap<String,ReferenceFormat>,
+    pub(super) directory:Option<tempfile::TempDir>,
+}
+impl StagedReferences{
+    pub(super) fn is_empty(&self)->bool{self.formats.is_empty()}
+    pub(super) fn sizes(&self)->Result<Vec<usize>,String>{
+        if self.is_empty(){return Ok(vec![]);}
+        let dir=self.directory.as_ref().ok_or("Missing staged reference directory")?;
+        self.formats.iter().map(|(id,format)|{
+            let len=std::fs::metadata(dir.path().join(format!("{id}.{}",format.extension))).map_err(|e|e.to_string())?.len();
+            usize::try_from(len).map_err(|_|"Invalid staged file length".to_owned())
+        }).collect()
+    }
+}
+/// A directory is owned by exactly one upload or managed process, and
+/// disappears on cancellation, failure or release of the process.
+pub(super) fn reference_directory()->Result<tempfile::TempDir,String>{
+    tempfile::Builder::new().prefix("lyra-generation-").tempdir().map_err(|e|e.to_string())
+}
+#[cfg(unix)]
+fn available_reference_space(path:&std::path::Path)->std::io::Result<u64>{
+    use std::{ffi::CString,os::unix::ffi::OsStrExt,mem::MaybeUninit};
+    let path=CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    let mut stat=MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe{libc::statvfs(path.as_ptr(),stat.as_mut_ptr())}!=0{return Err(std::io::Error::last_os_error());}
+    let stat=unsafe{stat.assume_init()};
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+#[cfg(windows)]
+fn available_reference_space(path:&std::path::Path)->std::io::Result<u64>{
+    use std::os::windows::ffi::OsStrExt;
+    let path:Vec<u16>=path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut available=0u64;
+    let ok=unsafe{windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(),&mut available,std::ptr::null_mut(),std::ptr::null_mut())};
+    if ok==0{return Err(std::io::Error::last_os_error());}
+    Ok(available)
+}
+#[cfg(not(any(unix,windows)))]
+fn available_reference_space(_path:&std::path::Path)->std::io::Result<u64>{
+    Err(std::io::Error::other("Reference disk space check unavailable"))
+}
+pub(super) fn check_reference_disk_space(path:&std::path::Path,bytes:usize)->Result<(),String>{
+    let available=available_reference_space(path).map_err(|e|format!("Cannot check reference staging disk space: {e}"))?;
+    if available<bytes as u64{return Err("Not enough free disk space for generation inputs".into());}
+    Ok(())
+}
+pub(super) fn reference_file(directory:&std::path::Path,id:&str,format:&ReferenceFormat)->Result<File,String>{
+    if id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||!format.valid(){
+        return Err("Invalid reference identity or format".into());
+    }
+    std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(directory.join(format!("{id}.{}",format.extension))).map_err(|e|e.to_string())
+}
+fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+    let has_references=!references.is_empty();
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         app.comfyui_service.check_generation_start()?;
@@ -140,13 +194,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         release_text_models(app)?;
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
-        let input=if references.is_empty(){None}else{
-            let dir=tempfile::Builder::new().prefix("lyra-generation-").tempdir().map_err(|e|e.to_string())?;
-            for (id,reference) in &references{
-                std::fs::write(dir.path().join(format!("{id}.{}",reference.format.extension)),&reference.bytes).map_err(|e|e.to_string())?;
-            }
-            Some(dir)
-        };
+        let input=references.directory;
         app.comfyui_service.start_with_input(restricted,input, || !stopped(app, cancel))?;
         Ok::<_, String>(true)
     })();
@@ -165,7 +213,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             std::thread::sleep(Duration::from_millis(400));
         };
         let inventory=client.object_info()?;
-        if !restricted&&references.is_empty() { app.generation_workflows.observe_inventory(&inventory)?; }
+        if !restricted&&!has_references { app.generation_workflows.observe_inventory(&inventory)?; }
         let graph=if restricted {
             super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
         } else {
@@ -197,14 +245,14 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
 /// No production submit route is wired until registered workflow and
 /// chat ownership checks are implemented.
 enum Submission {
-    Registered { operation:String, revision:String, values:Map<String,Value>,references:BTreeMap<String,StagedReference> },
+    Registered { operation:String, revision:String, values:Map<String,Value>,references:StagedReferences },
     Client { graph:Value, revision:String },
 }
 impl Submission {
     fn prepare(&self,app:&App)->Result<Value,String>{
         match self {
             Self::Registered{operation,revision,values,references}=>{
-                if references.is_empty(){app.generation_workflows.prepare(operation,revision,values)}else{app.generation_workflows.prepare_references(operation,revision,values,&references.iter().map(|(id,r)|(id.clone(),r.format.clone())).collect::<BTreeMap<_,_>>())}
+                if references.is_empty(){app.generation_workflows.prepare(operation,revision,values)}else{app.generation_workflows.prepare_references(operation,revision,values,&references.formats)}
             },
             Self::Client{graph,revision}=>{
                 let checked=app.generation_workflows.validate_client(graph)?;
@@ -219,36 +267,56 @@ pub(super) fn spawn_registered_images(
     app: Arc<App>, operation: String, revision: String, values: Map<String, Value>,
     cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
 ) -> Result<tokio::task::JoinHandle<Result<Outcome, String>>, String> {
-    spawn_images(app,Submission::Registered{operation,revision,values,references:BTreeMap::new()},cancel,progress)
+    spawn_images(app,Submission::Registered{operation,revision,values,references:StagedReferences::default()},cancel,progress)
 }
 
-pub(super) fn decode_references(items:Vec<GenerationReference>)->Result<BTreeMap<String,StagedReference>,String>{
+pub(super) fn decode_references(items:Vec<GenerationReference>)->Result<StagedReferences,String>{
     if !valid_generation_references(&items){return Err("Invalid reference manifest".into());}
-    let mut total=0usize;let mut result=BTreeMap::new();
+    let directory=reference_directory()?;
+    check_reference_disk_space(directory.path(),items.iter().map(|r|r.data.len()/4*3).sum())?;
+    let mut total=0usize;let mut formats=BTreeMap::new();
     for item in items{
         let format=item.effective_format();
         let bytes=STANDARD.decode(item.data).map_err(|_|"Invalid reference encoding")?;
         total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_REFERENCE_MAX_BYTES).ok_or("Reference byte budget exceeded")?;
-        let reference=verified_reference(&item.id,format,bytes)?;
-        result.insert(item.id,reference);
+        let mut file=reference_file(directory.path(),&item.id,&format)?;
+        file.write_all(&bytes).map_err(|e|e.to_string())?;
+        verified_reference_file(&item.id,&format,bytes.len(),&mut file)?;
+        formats.insert(item.id,format);
     }
-    Ok(result)
+    Ok(StagedReferences{formats,directory:Some(directory)})
 }
-pub(super) fn verified_reference(id:&str,format:ReferenceFormat,bytes:Vec<u8>)->Result<StagedReference,String>{
-    if !format.valid(){return Err("Invalid reference format".into());}
-        if !lyra_protocol::generation::valid_artifact_bytes(&format.media_type,&bytes){return Err("Invalid reference bytes".into());}
-        if format.media_type=="image/png"{
-            if bytes.len()<33||!bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"){return Err("Reference must be PNG".into());}
-            let width=u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-            let height=u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-            if width==0||height==0||width>4096||height>4096||width as u64*height as u64>16*1024*1024{return Err("Reference PNG dimensions exceed limit".into());}
-        }
-        let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        if hash!=id{return Err("Reference digest mismatch".into());}
-
-    Ok(StagedReference{format,bytes})
+/// Re-read private staged files in bounded blocks, verifying actual bytes
+/// rather than trusting client-provided hashes or chunk metadata.
+pub(super) fn verified_reference_file(id:&str,format:&ReferenceFormat,len:usize,file:&mut File)->Result<(),String>{
+    if !format.valid()||len==0||len>lyra_protocol::client_link::GENERATION_UPLOAD_MAX_FILE||file.metadata().map_err(|e|e.to_string())?.len()!=len as u64{
+        return Err("Invalid reference format or length".into());
+    }
+    if format.media_type=="image/png"{
+        let mut header=[0u8;33];
+        file.seek(SeekFrom::Start(0)).and_then(|_|file.read_exact(&mut header)).map_err(|_|"Invalid reference PNG header")?;
+        if !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"){return Err("Reference must be PNG".into());}
+        let width=u32::from_be_bytes(header[16..20].try_into().unwrap());
+        let height=u32::from_be_bytes(header[20..24].try_into().unwrap());
+        if width==0||height==0||width>4096||height>4096||width as u64*height as u64>16*1024*1024{return Err("Reference PNG dimensions exceed limit".into());}
+    }else if format.media_type==lyra_protocol::generation::GLB_MEDIA_TYPE&&!lyra_protocol::generation::valid_glb_reader(&mut *file,len as u64){
+        return Err("Invalid reference GLB container".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    let mut digest=ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf=vec![0u8;lyra_protocol::client_link::GENERATION_CHUNK_BYTES];
+    let mut count=0usize;
+    loop{
+        let n=file.read(&mut buf).map_err(|e|e.to_string())?;
+        if n==0{break;}
+        count=count.checked_add(n).filter(|n|*n<=len).ok_or("Reference length changed")?;
+        digest.update(&buf[..n]);
+    }
+    let hash=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    if count!=len||hash!=id{return Err("Reference digest mismatch".into());}
+    Ok(())
 }
-pub(super) fn spawn_staged_references(app:Arc<App>,operation:String,revision:String,values:Map<String,Value>,references:BTreeMap<String,StagedReference>,
+pub(super) fn spawn_staged_references(app:Arc<App>,operation:String,revision:String,values:Map<String,Value>,references:StagedReferences,
     cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
     spawn_images(app,Submission::Registered{operation,revision,values,references},cancel,progress)
 }
@@ -282,7 +350,7 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
             Submission::Client{..}=>vec![super::generation_workflows::OutputSpec::legacy_png()],
         };
         let restricted=matches!(submission,Submission::Client{..});
-        let references=match submission{Submission::Registered{references,..}=>references,_=>BTreeMap::new()};
+        let references=match submission{Submission::Registered{references,..}=>references,_=>StagedReferences::default()};
         if !app.task.send_if_modified(|state| state.begin_generation()) {
             return Err("Compute is busy".into());
         }
@@ -341,11 +409,24 @@ mod tests {
     fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
 
     #[test]
+    fn staged_directory_is_private_owned_and_disk_check_fails_closed(){
+        let dir=reference_directory().unwrap();
+        assert!(check_reference_disk_space(dir.path(),0).is_ok());
+        assert!(check_reference_disk_space(&dir.path().join("missing"),0).is_err());
+        let path=dir.path().to_owned();
+        assert!(reference_file(&path,"../escape",&ReferenceFormat::png()).is_err());
+        let id="a".repeat(64);
+        let file=reference_file(&path,&id,&ReferenceFormat::png()).unwrap();
+        assert!(reference_file(&path,&id,&ReferenceFormat::png()).is_err());
+        drop(file);drop(dir);assert!(!path.exists());
+    }
+    #[test]
     fn reference_transport_verifies_content_identity_and_bounded_dimensions(){
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII=").unwrap();
         let make=|bytes:&[u8]|GenerationReference{id:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),data:STANDARD.encode(bytes),format:None};
         let item=make(&png);
-        assert_eq!(decode_references(vec![item.clone()]).unwrap()[&item.id].bytes,png);
+        let staged=decode_references(vec![item.clone()]).unwrap();
+        assert_eq!(std::fs::read(staged.directory.as_ref().unwrap().path().join(format!("{}.png",item.id))).unwrap(),png);
         let mut bad=item.clone();bad.id="f".repeat(64);assert!(decode_references(vec![bad]).is_err());
         let mut bad=item.clone();bad.id="../test.png".into();assert!(decode_references(vec![bad]).is_err());
         assert!(decode_references(vec![item.clone(),item]).is_err());
@@ -353,7 +434,8 @@ mod tests {
         assert!(decode_references(vec![make(&huge)]).is_err());
         assert!(decode_references(vec![make(b"not png")]).is_err());
         let mut custom=make(b"opaque custom data");custom.format=Some(ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()});
-        assert_eq!(decode_references(vec![custom.clone()]).unwrap()[&custom.id].bytes,b"opaque custom data");
+        let staged=decode_references(vec![custom.clone()]).unwrap();
+        assert_eq!(std::fs::read(staged.directory.as_ref().unwrap().path().join(format!("{}.motion",custom.id))).unwrap(),b"opaque custom data");
         custom.format.as_mut().unwrap().extension="../bad".into();assert!(decode_references(vec![custom]).is_err());
     }
 
