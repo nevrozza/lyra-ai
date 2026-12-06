@@ -1131,10 +1131,9 @@ impl Store{
         let c=&candidates[0];
         let id=artifact.0;
         if c["asset"]["id"]!=id||!hex(&id,64){return Err(invalid("Export artifact mismatch"));}
-        let source=c["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
+        c["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
             .filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==scope.chat_id&&r.state==State::Succeeded&&r.image_assets.iter().any(|a|a.id()==id))
             .ok_or_else(||invalid("Original export receipt unavailable"))?;
-        if source.image_assets.iter().all(|a|a.id()!=id){return Err(invalid("Missing export image"));}
         let (mime,bytes)=media_store::read_asset(&self.base,&scope.project_id,&id)?;
         if mime!="image/png"||bytes.len()>MAX_EXPORT||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Export original PNG invalid"));}
         Ok((id,bytes))

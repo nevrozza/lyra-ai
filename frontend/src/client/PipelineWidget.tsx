@@ -6,7 +6,7 @@ import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 
 type Candidate={job_id:string;asset:WorkImageAsset};
-type ExportRoot={id:string;root:string};
+type ExportRoot={id:string;root:string;identity:string};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
 type Step={export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
@@ -77,7 +77,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
         <label className="generation-field">Папка проекта<select value={exportForm[step.id]?.root??'primary'} onChange={e=>{const root=e.target.value;setExportForm(old=>({...old,[step.id]:{root,path:old[step.id]?.path??''}}));}}>{(roots.data??[]).map(r=><option key={r.id} value={r.id}>{r.root}</option>)}</select></label>
         <label className="generation-field">Относительный путь<input placeholder="assets/character.png" value={exportForm[step.id]?.path??''} onChange={e=>{const path=e.target.value;setExportForm(old=>({...old,[step.id]:{root:old[step.id]?.root??'primary',path}}));}}/></label>
         {roots.isError&&<p className="secondary">{err(roots.error)}</p>}
-        <button type="button" disabled={pending||run.running||!roots.data?.some(r=>r.id===(exportForm[step.id]?.root??'primary'))||!exportForm[step.id]?.path} onClick={()=>{const f=exportForm[step.id];if(f&&window.confirm('Сохранить оригинал в '+(roots.data?.find(r=>r.id===f.root)?.root??f.root)+' / '+f.path+'? Существующий файл не будет перезаписан.'))void act({action:'export_start',step:step.id,root_id:f.root,path:f.path});}}>Сохранить в проект</button>
+        <button type="button" disabled={pending||run.running||!roots.data?.some(r=>r.id===(exportForm[step.id]?.root??'primary'))||!exportForm[step.id]?.path} onClick={()=>{const f=exportForm[step.id];const root=roots.data?.find(r=>r.id===f?.root);if(f&&root&&window.confirm('Сохранить оригинал в '+root.root+' / '+f.path+'? Существующий файл не будет перезаписан.'))void act({action:'export_start',step:step.id,root_id:f.root,root_identity:root.identity,path:f.path});}}>Сохранить в проект</button>
       </>}
     </div>}
    </>}

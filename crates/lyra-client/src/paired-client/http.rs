@@ -934,7 +934,7 @@ enum PipelineAction{
     AgentBegin{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     AgentSubmit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,attempt:u32,result:super::generation_jobs::AgentResult},
     ExportRoots{project_id:String,chat_id:String},
-    ExportStart{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,root_id:String,path:String},
+    ExportStart{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,root_id:String,root_identity:String,path:String},
     WorkTargets{project_id:String,chat_id:String},
     WorkStart{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,node_id:String,model:String},
     WorkCancel{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
@@ -1011,9 +1011,14 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             let row=projects.as_array().into_iter().flatten().find(|p|p["id"]==project_id&&p["file_mutation"]==true&&p["issue"].is_null()).ok_or_else(||failed("Project file mutation unavailable"))?;
             let mut roots=vec![json!({"id":"primary","root":row["root"]})];
             roots.extend(row["additional_roots"].as_array().into_iter().flatten().cloned());
+            for row in &mut roots{
+                let id=row["id"].as_str().ok_or_else(||failed("Invalid project root"))?;
+                let (_,guard)=state.projects.export_access(&project_id,id).map_err(failed)?;
+                row["identity"]=json!(guard.identity().map_err(failed)?);
+            }
             Ok(json!(roots))
         }
-        PipelineAction::ExportStart{project_id,chat_id,run_id,revision,step,root_id,path}=>{
+        PipelineAction::ExportStart{project_id,chat_id,run_id,revision,step,root_id,root_identity,path}=>{
             if actor!=Actor::Manual{return Err(failed("Export requires explicit owner authorization"));}
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let scope=Scope{project_id,chat_id,job_id:run_id};
@@ -1021,7 +1026,7 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             if !super::generation_jobs::valid_export_path(&path){return Err(failed("Choose a relative PNG path in an existing folder"));}
             let _lease=super::workspace_locks::project_lease(&scope.project_id,false).map_err(failed)?;
             let (admission,root)=state.projects.export_access(&scope.project_id,&root_id).map_err(failed)?;
-            let root_identity=root.identity().map_err(failed)?;
+            if root.identity().map_err(failed)?!=root_identity{return Err(failed("Project root changed; refresh the destination before confirming"));}
             let relative=std::path::Path::new(&path);
             let target=root.resolve(relative,false).map_err(failed)?;
             if !target.parent().is_some_and(|p|p.is_dir()){return Err(failed("Choose an existing destination directory"));}
