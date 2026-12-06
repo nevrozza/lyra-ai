@@ -1295,7 +1295,7 @@ impl Store{
         let gp::Action::Generate{operation,revision:op_revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a generation step"));};
         let op=catalog.operation(operation,op_revision).ok_or_else(||invalid("Pipeline operation revision unavailable"))?.clone();
         if (op.output_media_types!=["image/png"]&&op.output_media_types!=[lyra_protocol::generation::GLB_MEDIA_TYPE])||op.fields.iter().any(|f|matches!(&f.control,lyra_protocol::generation::Control::Assets{media_types,max_count} if media_types!=&["image/png"]||*max_count!=1)){
-            return Err(invalid("Pipeline runner requires registered PNG output and single PNG asset fields"));
+            return Err(invalid("Pipeline runner requires registered PNG or GLB output and single PNG reference fields"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op]}]};
         let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
@@ -2056,6 +2056,40 @@ mod pipeline_tests{
         let revision=restored["revision"].as_u64().unwrap() as usize;
         let restored=store.pipeline_decide(&scope,revision,PipelineDecision::Restore{step:"concepts".into(),version:2}).unwrap();
         assert_eq!(restored["steps"][0]["images"],json!([changed_id]));
+    }
+
+    #[test]
+    fn glb_receipt_is_not_an_image_and_exports_exact_original(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(2);
+        plan.steps.push(gp::Step{id:"save".into(),label:"Save".into(),after:vec![],action:gp::Action::Export{from:"choose".into()}});
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let mut chunk=br#"{"asset":{"version":"2.0"},"animations":[]}"#.to_vec();
+        while chunk.len()%4!=0{chunk.push(b' ');}
+        let mut bytes=b"glTF".to_vec();bytes.extend(2u32.to_le_bytes());bytes.extend(((20+chunk.len()) as u32).to_le_bytes());bytes.extend((chunk.len() as u32).to_le_bytes());bytes.extend(b"JSON");bytes.extend(chunk);
+        let asset=media_store::save_generated_model(dir.path(),&scope.project_id,&bytes).unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        let mut catalog=catalog();catalog.tabs[0].operations[0].output_media_types=vec![lyra_protocol::generation::GLB_MEDIA_TYPE.into()];
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog,job_id:job.clone()}).unwrap();
+        let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()};
+        let receipt=Receipt{scope:child.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![],model_assets:vec![asset]};
+        {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
+        let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["steps"][0]["state"],"succeeded");
+        assert_eq!(rows[0]["steps"][1]["candidates"][0]["asset"]["mime_type"],lyra_protocol::generation::GLB_MEDIA_TYPE);
+        assert!(store.read_image(&child,&id).is_err());
+        assert_eq!(store.read_model(&child,&id).unwrap(),bytes);
+        assert!(store.read_model(&scope,&id).is_err());
+        store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        let (actual,original)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        assert_eq!(actual,id);assert_eq!(original,bytes);
+        assert!(valid_export_path("assets/model.glb"));assert!(!valid_export_path("../model.glb"));
+        drop(store);let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.read_model(&child,&id).unwrap(),bytes);
+        assert_eq!(store.pipeline_generation_version(&scope,"concepts",0).unwrap()["models"][0]["id"],id);
+        let mut refs=MediaReferences::new();mark_media_references(dir.path(),&mut refs).unwrap();
+        assert!(refs[&scope.project_id].contains(&id));
     }
 
     #[test]
