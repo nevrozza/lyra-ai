@@ -499,3 +499,7 @@
 .client-vision-column-label{text-align:right;font-size:.75rem;padding-bottom:4px;}
 .client-vision-models>.resource-toggle-row{grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:9px 0;border-top:1px solid var(--line-subtle);}
 .client-vision-models>.resource-toggle-row>label:first-child{min-width:0;overflow-wrap:anywhere;}
+.client-vision-node>summary{list-style:none;}
+.client-vision-node>summary::-webkit-details-marker{display:none;}
+.client-vision-node>summary::before{content:'';flex:0 0 7px;width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform 150ms ease;margin-inline:3px 4px;box-sizing:border-box;}
+.client-vision-node[open]>summary::before{transform:rotate(45deg);}
