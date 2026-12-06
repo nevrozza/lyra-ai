@@ -346,7 +346,7 @@ current summary. There is no expression language or templating yet.
 
 An owner-approved workflow may bind a required Assets field (exactly
 image/png, max_count 1) to standard LoadImage.image. The stored graph uses
-the placeholder __lyra_reference__; registration verifies the live node
+the placeholder __lyra_reference__; see the [img2img registry example](../crates/lyra-agent/fixtures/comfyui-reference-workflow.json). Registration verifies the live node
 schema and skips the placeholder choice only for that explicitly bound
 input. At execution every reference must resolve to an exact successful
 pipeline child receipt. The Client sends at most four distinct PNGs,

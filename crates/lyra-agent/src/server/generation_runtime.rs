@@ -315,6 +315,20 @@ mod tests {
     fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
 
     #[test]
+    fn reference_transport_verifies_content_identity_and_bounded_dimensions(){
+        let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII=").unwrap();
+        let make=|bytes:&[u8]|GenerationReference{id:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),data:STANDARD.encode(bytes)};
+        let item=make(&png);
+        assert_eq!(decode_references(vec![item.clone()]).unwrap()[&item.id],png);
+        let mut bad=item.clone();bad.id="f".repeat(64);assert!(decode_references(vec![bad]).is_err());
+        let mut bad=item.clone();bad.id="../test.png".into();assert!(decode_references(vec![bad]).is_err());
+        assert!(decode_references(vec![item.clone(),item]).is_err());
+        let mut huge=png.clone();huge[16..20].copy_from_slice(&4097u32.to_be_bytes());
+        assert!(decode_references(vec![make(&huge)]).is_err());
+        assert!(decode_references(vec![make(b"not png")]).is_err());
+    }
+
+    #[test]
     fn image_job_submits_once_polls_and_downloads_saved_output() {
         let entry = bytes(json!({(ID):{"status":{"status_str":"success","completed":true},"outputs":{"1":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}}}}));
         let png = b"\x89PNG\r\n\x1a\nmock".to_vec();

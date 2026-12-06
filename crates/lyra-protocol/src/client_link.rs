@@ -721,6 +721,14 @@ mod generation_request_tests {
         let bad=Request::GenerationStart{project_id:id.clone(),chat_id:"../other".into(),job_id:id.clone(),
             submission:GenerationSubmission::Client{graph:serde_json::json!({}),revision:"b".repeat(64)}};
         assert!(!bad.allowed_from(Role::Client));
+        let refs=vec![GenerationReference{id:"a".repeat(64),data:"AAAA".into()}];
+        let request=Request::GenerationStartWithReferences{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),
+            submission:GenerationSubmission::Registered{operation_id:"image.reference".into(),revision:"b".repeat(64),values:serde_json::Map::new()},references:refs.clone()};
+        assert!(request.allowed_from(Role::Client));assert!(!request.allowed_from(Role::Compute));
+        assert!(!valid_generation_references(&[refs[0].clone(),refs[0].clone()]));
+        let request=Request::GenerationStartWithReferences{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),
+            submission:GenerationSubmission::Client{graph:serde_json::json!({}),revision:"b".repeat(64)},references:refs};
+        assert!(!request.allowed_from(Role::Client));
         let chunk=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id.clone(),artifact:0,offset:GENERATION_CHUNK_BYTES as u64};
         assert!(chunk.allowed_from(Role::Client));
         let bad=Request::GenerationRead{project_id:id.clone(),chat_id:id.clone(),job_id:id,artifact:0,offset:1};

@@ -49,8 +49,8 @@ impl Workflow {
         if self.operation.revision != self.revision()? {
             return Err("Workflow revision does not match approved definition".into());
         }
-        // This release can retrieve saved PNG images only; other outputs and
-        // asset inputs will require their own staging and transport support.
+        // This release retrieves saved PNG images and accepts only explicitly
+        // bound standard LoadImage inputs for staged PNG references.
         if self.operation.output_media_types != ["image/png"] ||
             !self.graph.as_object().is_some_and(|nodes| nodes.values().any(|node| node["class_type"] == "SaveImage")) {
             return Err("Workflow must save PNG images through SaveImage".into());
@@ -404,6 +404,31 @@ mod tests {
         assert!(store.catalog().unwrap().tabs.is_empty());
     }
 
+    #[test]
+    fn reference_binding_accepts_only_admitted_digest_and_live_staged_filename(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("workflows.json"));
+        let w:Workflow=serde_json::from_str(include_str!("../../fixtures/comfyui-reference-workflow.json")).unwrap();
+        let mut inv=inventory();
+        inv["LoadImage"]=json!({"input":{"required":{"image":[[]]}}});
+        inv["VAEEncode"]=json!({"input":{"required":{"pixels":["IMAGE"],"vae":["VAE"]}}});
+        store.register(w.clone(),None,&inv).unwrap();
+        let cat=store.catalog().unwrap();let op=&cat.tabs[0].operations[0];
+        let id="a".repeat(64);let values=json!({"prompt":"forest guardian","reference":[id]});
+        let ids=BTreeSet::from([id.clone()]);
+        assert!(store.prepare(&op.id,&op.revision,values.as_object().unwrap()).is_err());
+        let graph=store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&ids).unwrap();
+        assert_eq!(graph["4"]["inputs"]["image"],format!("{id}.png"));
+        assert!(validate_inventory(&graph,&inv).is_err());
+        inv["LoadImage"]["input"]["required"]["image"]=json!([[format!("{id}.png")]]);
+        validate_inventory(&graph,&inv).unwrap();
+        let wrong=json!({"prompt":"x","reference":["other.png"]});
+        assert!(store.prepare_references(&op.id,&op.revision,wrong.as_object().unwrap(),&ids).is_err());
+        let extra=BTreeSet::from([id,"b".repeat(64)]);
+        assert!(store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&extra).is_err());
+        let mut unsafe_workflow=w;unsafe_workflow.graph["4"]["inputs"]["image"]=json!("../private.png");
+        assert!(store.register(unsafe_workflow,Some(op.revision.clone()),&inv).is_err());
+    }
     #[test]
     fn registration_rejects_unavailable_model_and_unreviewed_mutable_inputs() {
         let dir = tempfile::tempdir().unwrap();

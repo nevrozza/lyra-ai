@@ -639,7 +639,7 @@ impl PipelineRecord{
         }
         self.plan.validate().map_err(invalid)?;
         // First real runner: explicit sequential dispatch, manual gates,
-        // PNG generation with literal or Agent summary inputs. No pretending to run unsupported
+        // PNG generation with literal, Agent summary or verified artifact inputs. No pretending to run unsupported
         // agent/edit/asset stages, or silently enabling proposed auto modes.
         for step in &self.plan.steps{
             match &step.action{
@@ -1349,6 +1349,32 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,22,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
+    }
+    #[test]
+    fn pipeline_reference_resolution_requires_a_successful_child_receipt(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps.push(gp::Step{id:"refine".into(),label:"Refine".into(),after:vec![],action:gp::Action::Generate{
+            source:"images".into(),operation:"image.reference".into(),revision:"e".repeat(64),inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"choose".into()})])}});
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let bytes=b"\x89PNG\r\n\x1a\nmock";
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        let values=json!({"reference":[id]});
+        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap()).is_err());
+        let mut receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:"f".repeat(32),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset]};
+        {let mut live=store.lock().unwrap();live.saved.receipts.insert(job.clone(),receipt.clone());}
+        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap()).is_err());
+        receipt.scope.chat_id=scope.chat_id.clone();
+        {let mut live=store.lock().unwrap();live.saved.receipts.insert(job,receipt);}
+        let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap()).unwrap();
+        assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
+        let wrong=json!({"reference":["f".repeat(64)]});
+        assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap()).is_err());
     }
     #[test]
     fn pipeline_summary_binding_replays_the_successful_text_version(){
