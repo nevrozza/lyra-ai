@@ -99,3 +99,12 @@ test('images survive history projection and grouped reads without copying bytes'
  const mcp=workTimeline([{...row,name:'call_mcp_tool'}],'model','msg',false,undefined,scope);
  assert.deepEqual(mcp.entries[0].tool.image_assets,[asset]);
 });
+
+test('MCP names survive both live and saved Work actions without raw payloads',()=>{
+ const row={kind:'tool',id:'mcp',phase:'executing',name:'call_mcp_tool',target:'godot · get_scene_tree',status:'pending',argument_bytes:0};
+ const active=workTimeline([row],'model','msg',true);
+ assert.equal(active.liveTools['msg:mcp'].target,row.target);
+ const saved=workTimeline([{...row,phase:'returned',status:'ok'}],'model','msg',false);
+ assert.equal(saved.entries[0].tool.target,row.target);
+ assert.equal(saved.entries[0].tool.arguments,undefined);
+});
