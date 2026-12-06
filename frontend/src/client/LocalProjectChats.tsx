@@ -118,7 +118,10 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const [generationDraft,setGenerationDraft]=useState<string>();
  const showGenerationDraft=generationDraft===id+'/'+chatId;
  const generationReadOnly=archiveView||!project?.enabled||!!chat?.archived;
- const generationAt=(index:number)=>generationRows.filter(r=>{const anchor=r.after_sequence??0;let pos=-1;for(let i=0;i<turns.length;i++){if((turns[i].sequence??0)<=anchor)pos=i;}return pos===index;});
+ const position=(anchor:number)=>{let pos=-1;for(let i=0;i<turns.length;i++){if((turns[i].sequence??0)<=anchor)pos=i;}return pos;};
+ const generationAt=(index:number)=>generationRows.filter(r=>position(r.after_sequence??0)===index);
+ const pipelineAt=(index:number)=>pipelineRows.filter(r=>position(r.after_sequence??0)===index);
+ const pipelineCards=(index:number)=>pipelineAt(index).map(run=><PipelineCard key={run.scope.job_id} run={run} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>);
  const inlineApprovals=visible&&!archiveView&&!query.isError&&chat&&data?.chat_id===chatId
   ?(status?.approvals??[]).filter(a=>a.backend==='mcp'&&a.project_id===id&&!!a.task_id&&turns.some(t=>t.mode==='work'&&t.task_id===a.task_id&&(t.status==='running'||t.status==='stopping')))
   :[];
@@ -339,6 +342,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
      <div className="compute-reading-wrap">
      <div className="react-messages" data-following={following} ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
       <div className="client-message-list" ref={messageList}><HistoryDisclosureContext.Provider value={'client:'+draftKey}>
+      {pipelineCards(-1)}
       {generationAt(-1).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
       {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||(!turns.length&&!generationRows.length&&!pipelineRows.length&&!showGenerationDraft&&!showPipelineDraft)?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map((t,turnIndex)=>{
        const live=t.status==='running'||t.status==='stopping'||!!t.summary_pending;
@@ -380,10 +384,10 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
          {t.result_omitted&&<p className="secondary">Полный результат не поместился в сохранённую квитанцию.</p>}
          {!live&&t.error&&!(chat&&!archiveView&&!stoppingComposer&&execution?.request_id===t.request_id)&&<p className="settings-feedback" data-error="true">{t.error}</p>}
         </div>}
+        {pipelineCards(turnIndex)}
         {generationAt(turnIndex).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
        </Fragment>;
       })}
-      {pipelineRows.map(run=><PipelineCard key={run.scope.job_id} run={run} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>)}
       {chat&&pipelines.isError&&<p className="settings-feedback" data-error="true">Пайплайны: {pipelines.error.message}</p>}
       {chat&&showPipelineDraft&&!generationReadOnly&&<PipelineDraft key={draftKey} project={id} chat={chat.id} onClose={()=>setPipelineDraft(undefined)}/>}
       {chat&&generation.isError&&<p className="settings-feedback" data-error="true">История генераций: {generation.error.message} <button type="button" className="unload" onClick={()=>void generation.refetch()}>Повторить</button></p>}

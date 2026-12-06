@@ -231,7 +231,7 @@ gates and pause/resume remain owner-only; pause stops new dispatch, not an
 already running child. Cancel that child in its normal generation card.
 An inline pipeline card shows step states, selection previews and review.
 A JSON import accepts {plan, sources}; sources maps plan aliases to exact
-node IDs. No automatic scheduler, automatic decisions, retries/revisions,
+node IDs; see [example run descriptor](../crates/lyra-client/fixtures/native-pipeline-run.json), replacing the illustrative revision and node ID with actual values. No automatic scheduler, automatic decisions, retries/revisions,
 Agent/Edit dispatch, asset inputs, external editor integration or permanent
 template library yet. Archive history deletion removes both run records and
 child receipts. Local build/browser/GPU tests remain outstanding.

@@ -718,6 +718,7 @@ pub(super) enum PipelineDecision{
 }
 impl Store{
     fn refresh_pipelines(&self,live:&mut Live,project:&str,chat:&str)->io::Result<()>{
+        if !live.saved.pipelines.values().any(|p|p.scope.project_id==project&&p.scope.chat_id==chat){return Ok(());}
         let mut next=live.saved.clone();
         let mut changed=false;
         for record in next.pipelines.values_mut().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat){
@@ -798,5 +799,87 @@ impl Store{
         record.append(event)?;
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
         record.view(&live.saved.receipts)
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests{
+    use super::*;
+    use lyra_protocol::client_link::{Link,Role};
+    fn scope()->Scope{Scope{project_id:"a".repeat(32),chat_id:"b".repeat(32),job_id:"c".repeat(32)}}
+    fn plan()->(gp::Plan,BTreeMap<String,String>){
+        let fixture:Value=serde_json::from_str(include_str!("../../fixtures/native-pipeline-run.json")).unwrap();
+        (serde_json::from_value(fixture["plan"].clone()).unwrap(),serde_json::from_value(fixture["sources"].clone()).unwrap())
+    }
+    fn catalog()->Catalog{
+        serde_json::from_value(json!({"schema_version":1,"tabs":[{"id":"images","label":"Images","operations":[
+            {"id":"image.checkpoint","revision":"d".repeat(64),"label":"Generate","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":8192,"multiline":true}}
+            ],"output_media_types":["image/png"]}
+        ]}]})).unwrap()
+    }
+    #[tokio::test]
+    async fn dispatch_persists_pipeline_attempt_and_child_before_start_then_restores_manual_gates(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(Store::open(dir.path()).unwrap());let scope=scope();
+        let (plan,sources)=plan();let node=sources["images"].clone();
+        let row=store.pipeline_create(scope.clone(),plan,sources,7,Actor::Orchestrator).unwrap();
+        assert_eq!(row["revision"],0);assert_eq!(row["steps"][0]["ready"],true);
+        let (client,host)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
+        let peer_scope=scope.clone();let peer_store=store.clone();
+        let bytes=b"\x89PNG\r\n\x1a\nmock".to_vec();
+        let hash=format!("{:x}",Sha256::digest(&bytes));let selected_hash=hash.clone();
+        let peer=tokio::spawn(async move{
+            let (req,reply)=host.recv().await.unwrap().into_parts();
+            let Request::GenerationStart{project_id,chat_id,job_id,submission:_}=req else{panic!("expected generation start")};
+            assert_eq!(project_id,peer_scope.project_id);assert_eq!(chat_id,peer_scope.chat_id);
+            {
+                let live=peer_store.lock().unwrap();
+                let record=&live.saved.pipelines[&peer_scope.job_id];
+                assert_eq!(record.events.len(),1);
+                assert!(live.saved.receipts.contains_key(&job_id));
+                assert_eq!(record.replay().unwrap().jobs["concepts"].0,job_id);
+            }
+            reply.send(Outcome::Ok(json!({"project_id":project_id,"chat_id":chat_id,"job_id":job_id,"state":"succeeded","artifacts":[
+                {"artifact":0,"filename":"concept.png","media_type":"image/png","byte_size":bytes.len(),"sha256":hash}
+            ]}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRead{offset:0,..}));
+            reply.send(Outcome::Ok(json!({"artifact":0,"offset":0,"byte_size":bytes.len(),"data":STANDARD.encode(bytes),"eof":true}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRelease{..}));
+            reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
+            let _=host.recv().await;
+        });
+        store.pipeline_start(&scope,0,"concepts",Actor::Orchestrator,&node,catalog(),client.handle()).unwrap();
+        assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
+        tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        drop(client);peer.await.unwrap();drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["revision"],2);assert_eq!(rows[0]["steps"][1]["ready"],true);
+        assert_eq!(rows[0]["steps"][1]["candidates"][0]["asset"]["id"],selected_hash);
+        assert!(store.pipeline_decide(&scope,1,PipelineDecision::Select{step:"choose".into(),images:vec![selected_hash.clone()]}).is_err());
+        assert!(store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec!["f".repeat(64)]}).is_err());
+        let row=store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![selected_hash]}).unwrap();
+        assert_eq!(row["steps"][2]["ready"],true);
+        let row=store.pipeline_decide(&scope,3,PipelineDecision::Approve{step:"review".into()}).unwrap();
+        assert_eq!(row["done"],true);
+    }
+    #[test]
+    fn rejects_unsupported_automatic_gates_and_preserves_pause(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.decision_modes.insert("choose".into(),gp::DecisionMode::Lyra);
+        assert!(store.pipeline_create(scope.clone(),plan.clone(),sources.clone(),0,Actor::Manual).is_err());
+        plan.decision_modes.clear();
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Manual).unwrap();
+        assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
+        let row=store.pipeline_decide(&scope,0,PipelineDecision::Pause).unwrap();assert_eq!(row["paused"],true);
+        assert!(store.pipeline_source(&scope,1,"concepts",Actor::Manual).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0]["paused"],true);
+        store.pipeline_decide(&scope,1,PipelineDecision::Resume).unwrap();
+        assert!(store.pipeline_source(&scope,2,"concepts",Actor::Manual).is_ok());
     }
 }
