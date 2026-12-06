@@ -1,0 +1,356 @@
+//! Client-owned generation receipts and verified image downloads. The owner
+//! creates a chat-scoped receipt before dispatch. Never replay an uncertain
+//! attempt or switch its pinned connection. No direct writes into projects.
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GENERATION_CHUNK_BYTES};
+use serde::{Deserialize,Serialize};
+use serde_json::{Value,json};
+use sha2::{Digest,Sha256};
+use tokio::sync::watch;
+use crate::pi_runner::media_store::{self,ImageAsset,MediaReferences};
+
+const MAX_RECEIPTS:usize=512;
+const MAX_STORE_BYTES:usize=16*1024*1024;
+const MAX_IMAGE:usize=32*1024*1024;
+const MAX_BATCH:usize=64*1024*1024;
+const RPC_TIMEOUT:Duration=Duration::from_secs(30);
+const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
+
+fn invalid(s:impl ToString)->io::Error{io::Error::other(s.to_string())}
+fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64}
+
+#[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Scope{
+    pub project_id:String,
+    pub chat_id:String,
+    pub job_id:String,
+}
+impl Scope{
+    fn valid(&self)->bool{hex(&self.project_id,32)&&hex(&self.chat_id,32)&&hex(&self.job_id,32)}
+    fn status(&self)->Request{Request::GenerationStatus{project_id:self.project_id.clone(),chat_id:self.chat_id.clone(),job_id:self.job_id.clone()}}
+    fn cancel(&self)->Request{Request::GenerationCancel{project_id:self.project_id.clone(),chat_id:self.chat_id.clone(),job_id:self.job_id.clone()}}
+    fn release(&self)->Request{Request::GenerationRelease{project_id:self.project_id.clone(),chat_id:self.chat_id.clone(),job_id:self.job_id.clone()}}
+    fn read(&self,artifact:u32,offset:u64)->Request{Request::GenerationRead{project_id:self.project_id.clone(),chat_id:self.chat_id.clone(),job_id:self.job_id.clone(),artifact,offset}}
+    fn matches(&self,v:&Value)->bool{v["project_id"]==self.project_id&&v["chat_id"]==self.chat_id&&v["job_id"]==self.job_id}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+enum State{Active,Succeeded,Cancelled,Failed,Unknown}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt{
+    scope:Scope,
+    node_id:String,
+    submission:Value,
+    created_ms:u64,
+    updated_ms:u64,
+    state:State,
+    phase:String,
+    cancel_requested:bool,
+    error:Option<String>,
+    image_assets:Vec<ImageAsset>,
+}
+impl Receipt{
+    fn valid(&self)->bool{
+        self.scope.valid()&&!self.node_id.is_empty()&&self.node_id.len()<=256
+            &&self.phase.len()<=128&&self.image_assets.len()<=64
+            &&self.image_assets.iter().all(ImageAsset::valid)
+            &&self.image_assets.iter().map(|a|serde_json::to_value(a).ok().and_then(|v|v["byte_size"].as_u64()).unwrap_or(u64::MAX)).try_fold(0u64,u64::checked_add).is_some_and(|n|n<=MAX_BATCH as u64)
+            &&serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok()
+    }
+}
+#[derive(Clone,Default,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct Saved{receipts:BTreeMap<String,Receipt>}
+struct Live{
+    saved:Saved,
+    active:BTreeMap<String,watch::Sender<bool>>,
+    closing:bool,
+}
+pub(super) struct Store{
+    base:PathBuf,
+    path:PathBuf,
+    live:Mutex<Live>,
+}
+fn load(path:&Path)->io::Result<Saved>{
+    let file=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Saved::default()),Err(e)=>return Err(e)};
+    let mut bytes=Vec::new();
+    file.take(MAX_STORE_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len()>MAX_STORE_BYTES{return Err(invalid("Generation receipt store too large"));}
+    let saved:Saved=serde_json::from_slice(&bytes).map_err(invalid)?;
+    if saved.receipts.len()>MAX_RECEIPTS||saved.receipts.iter().any(|(id,r)|id!=&r.scope.job_id||!r.valid()){
+        return Err(invalid("Invalid saved generation receipts"));
+    }
+    Ok(saved)
+}
+fn persist(path:&Path,saved:&Saved)->io::Result<()>{
+    if saved.receipts.len()>MAX_RECEIPTS||serde_json::to_vec(saved).map_err(invalid)?.len()>MAX_STORE_BYTES{
+        return Err(invalid("Generation history quota reached; delete unused archived conversations"));
+    }
+    lyra_workspace::storage::write_json(path,saved)
+}
+impl Store{
+    pub(super) fn open(base:&Path)->io::Result<Self>{
+        let path=crate::private_child(base,"generation")?.join("receipts.json");
+        let mut saved=load(&path)?;
+        let mut changed=false;
+        for receipt in saved.receipts.values_mut(){
+            if receipt.state==State::Active{
+                receipt.state=State::Unknown;receipt.phase="interrupted".into();
+                receipt.error=Some("Client restarted before terminal receipt; do not automatically repeat".into());
+                receipt.updated_ms=now();changed=true;
+            }
+        }
+        if changed{persist(&path,&saved)?;}
+        Ok(Self{base:base.into(),path,live:Mutex::new(Live{saved,active:BTreeMap::new(),closing:false})})
+    }
+    fn lock(&self)->io::Result<std::sync::MutexGuard<'_,Live>>{self.live.lock().map_err(|_|invalid("Generation store unavailable"))}
+    fn update(&self,live:&mut Live,next:Saved)->io::Result<()>{persist(&self.path,&next)?;live.saved=next;Ok(())}
+    pub(super) fn list(&self,project:&str,chat:&str)->io::Result<Value>{
+        if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid generation chat scope"));}
+        let live=self.lock()?;
+        let mut rows:Vec<_>=live.saved.receipts.values().filter(|r|r.scope.project_id==project&&r.scope.chat_id==chat).collect();
+        rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
+        serde_json::to_value(rows).map_err(invalid)
+    }
+    pub(super) fn ensure_idle(&self,project:&str,chats:Option<&BTreeSet<String>>)->io::Result<()>{
+        let live=self.lock()?;
+        if live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.scope.project_id==project&&chats.is_none_or(|c|c.contains(&r.scope.chat_id)))){
+            return Err(invalid("Finish or cancel active generation before archiving"));
+        }
+        Ok(())
+    }
+    pub(super) fn delete_history(&self,project:&str,chats:&BTreeSet<String>,whole:bool)->io::Result<()>{
+        self.ensure_idle(project,if whole{None}else{Some(chats)})?;
+        let mut live=self.lock()?;
+        let mut next=live.saved.clone();
+        next.receipts.retain(|_,r|r.scope.project_id!=project||(!whole&&!chats.contains(&r.scope.chat_id)));
+        self.update(&mut live,next)
+    }
+    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle)->io::Result<Value>{
+        if !scope.valid(){return Err(invalid("Invalid generation identity"));}
+        let definition=serde_json::to_value(&submission).map_err(invalid)?;
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        if let Some(old)=live.saved.receipts.get(&scope.job_id){
+            if old.scope!=scope||old.node_id!=node_id||old.submission!=definition{return Err(invalid("Generation identity already used"));}
+            return serde_json::to_value(old).map_err(invalid);
+        }
+        if live.active.len()>=4||live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node_id)){
+            return Err(invalid("Generation already active on selected node"));
+        }
+        let receipt=Receipt{scope:scope.clone(),node_id,submission:definition,created_ms:now(),updated_ms:now(),
+            state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![]};
+        if !receipt.valid(){return Err(invalid("Invalid generation receipt"));}
+        let mut next=live.saved.clone();next.receipts.insert(scope.job_id.clone(),receipt.clone());
+        self.update(&mut live,next)?;
+        let (stop,rx)=watch::channel(false);live.active.insert(scope.job_id.clone(),stop);
+        let store=self.clone();
+        tokio::spawn(async move{
+            let result=run(&store,&scope,submission,&handle,rx).await;
+            if let Err(error)=result{
+                // Closing this exact connection requests remote cleanup;
+                // it does not assert that the original job was cancelled.
+                handle.close();
+                let _=store.finish(&scope,State::Unknown,"uncertain",Some(error.to_string()),vec![]);
+            }
+            if let Ok(mut live)=store.lock(){live.active.remove(&scope.job_id);}
+        });
+        serde_json::to_value(receipt).map_err(invalid)
+    }
+    pub(super) fn cancel(&self,scope:&Scope)->io::Result<Value>{
+        let mut live=self.lock()?;
+        let old=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation receipt"))?;
+        if old.state!=State::Active{return serde_json::to_value(old).map_err(invalid);}
+        let mut next=live.saved.clone();let r=next.receipts.get_mut(&scope.job_id).unwrap();r.cancel_requested=true;r.updated_ms=now();
+        let reply=serde_json::to_value(&*r).map_err(invalid)?;
+        self.update(&mut live,next)?;
+        if let Some(stop)=live.active.get(&scope.job_id){stop.send_replace(true);}
+        Ok(reply)
+    }
+    fn phase(&self,scope:&Scope,phase:&str)->io::Result<()>{
+        let mut live=self.lock()?;
+        let old=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation receipt"))?;
+        if old.phase==phase||old.state!=State::Active{return Ok(());}
+        let mut next=live.saved.clone();let r=next.receipts.get_mut(&scope.job_id).unwrap();r.phase=phase.into();r.updated_ms=now();
+        self.update(&mut live,next)
+    }
+    fn finish(&self,scope:&Scope,state:State,phase:&str,error:Option<String>,assets:Vec<ImageAsset>)->io::Result<()>{
+        let mut live=self.lock()?;
+        let old=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope).ok_or_else(||invalid("Unknown generation receipt"))?;
+        if old.state!=State::Active{return Ok(());}
+        let mut next=live.saved.clone();let r=next.receipts.get_mut(&scope.job_id).unwrap();
+        r.state=state;r.phase=phase.into();r.error=error;r.image_assets=assets;r.updated_ms=now();
+        if !r.valid(){return Err(invalid("Invalid generation result"));}
+        self.update(&mut live,next)
+    }
+    pub(super) fn read_image(&self,scope:&Scope,id:&str)->io::Result<(&'static str,Vec<u8>)>{
+        {
+            let live=self.lock()?;
+            let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded)
+                .ok_or_else(||invalid("Unknown completed generation"))?;
+            if !r.image_assets.iter().any(|a|a.id()==id){return Err(invalid("Image not owned by this generation"));}
+        }
+        media_store::read_asset(&self.base,&scope.project_id,id)
+    }
+    pub(super) fn shutdown(&self){
+        if let Ok(mut live)=self.lock(){live.closing=true;for stop in live.active.values(){stop.send_replace(true);}}
+    }
+    pub(super) async fn drain(&self){
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while self.lock().is_ok_and(|l|!l.active.is_empty())&&Instant::now()<deadline{
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+pub(super) fn mark_media_references(base:&Path,refs:&mut MediaReferences)->io::Result<()>{
+    for r in load(&base.join("generation/receipts.json"))?.receipts.values(){
+        media_store::mark_assets(refs,&r.scope.project_id,&r.image_assets)?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Artifact{artifact:u32,filename:String,media_type:String,byte_size:usize,sha256:String}
+fn manifest(v:&Value)->io::Result<Vec<Artifact>>{
+    let artifacts:Vec<Artifact>=serde_json::from_value(v["artifacts"].clone()).map_err(invalid)?;
+    if artifacts.is_empty()||artifacts.len()>64{return Err(invalid("Invalid generated image count"));}
+    let mut total=0usize;
+    for (index,a) in artifacts.iter().enumerate(){
+        if a.artifact as usize!=index||a.media_type!="image/png"||!(1..=MAX_IMAGE).contains(&a.byte_size)
+            ||!hex(&a.sha256,64)||a.filename.len()>255||a.filename.chars().any(char::is_control){
+            return Err(invalid("Invalid generated image manifest"));
+        }
+        total=total.checked_add(a.byte_size).ok_or_else(||invalid("Image batch too large"))?;
+    }
+    if total>MAX_BATCH{return Err(invalid("Image batch too large"));}
+    Ok(artifacts)
+}
+fn chunk(v:&Value,a:&Artifact,offset:usize)->io::Result<Vec<u8>>{
+    let count=(a.byte_size-offset).min(GENERATION_CHUNK_BYTES);
+    let data=v["data"].as_str().filter(|s|s.len()<=GENERATION_CHUNK_BYTES.div_ceil(3)*4).ok_or_else(||invalid("Invalid generated image chunk encoding"))?;
+    let bytes=STANDARD.decode(data).map_err(invalid)?;
+    if v["artifact"].as_u64()!=Some(a.artifact as u64)||v["offset"].as_u64()!=Some(offset as u64)
+        ||v["byte_size"].as_u64()!=Some(count as u64)||bytes.len()!=count
+        ||v["eof"].as_bool()!=Some(offset+count==a.byte_size){
+        return Err(invalid("Generated image chunk does not match manifest"));
+    }
+    Ok(bytes)
+}
+async fn call(handle:&Handle,request:Request)->io::Result<Value>{
+    match handle.call(request,RPC_TIMEOUT).await?{Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(invalid(e))}
+}
+async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result<Vec<ImageAsset>>{
+    let artifacts=manifest(v)?;
+    let mut assets=Vec::new();
+    for a in artifacts{
+        let mut bytes=Vec::with_capacity(a.byte_size);
+        while bytes.len()<a.byte_size{
+            let value=call(handle,scope.read(a.artifact,bytes.len() as u64)).await?;
+            bytes.extend(chunk(&value,&a,bytes.len())?);
+        }
+        if format!("{:x}",Sha256::digest(&bytes))!=a.sha256{return Err(invalid("Generated image hash mismatch"));}
+        let base=store.base.clone();let project=scope.project_id.clone();
+        let asset=tokio::task::spawn_blocking(move||media_store::save_generated_image(&base,&project,&bytes)).await.map_err(invalid)??;
+        if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}
+        assets.push(asset);
+    }
+    Ok(assets)
+}
+async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&Handle,stop:watch::Receiver<bool>)->io::Result<()>{
+    if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
+    let request=Request::GenerationStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission};
+    let mut status=match handle.call(request,RPC_TIMEOUT).await?{
+        Outcome::Ok(v)=>v,
+        Outcome::Error(e)=>return store.finish(scope,State::Failed,"rejected",Some(e),vec![]),
+    };
+    let mut cancel_at=None;
+    loop{
+        if !scope.matches(&status){return Err(invalid("Compute generation receipt identity mismatch"));}
+        match status["state"].as_str(){
+            Some("active")=>{
+                let phase=status["phase"].as_str().filter(|s|matches!(*s,"waiting"|"releasing_text_models"|"starting"|"queued"|"running"|"downloading"|"releasing_generator"))
+                    .ok_or_else(||invalid("Invalid generation phase"))?;
+                store.phase(scope,phase)?;
+                if *stop.borrow()&&cancel_at.is_none(){
+                    cancel_at=Some(Instant::now());
+                    status=call(handle,scope.cancel()).await?;
+                    continue;
+                }
+                if cancel_at.is_some_and(|at|at.elapsed()>CLEANUP_LIMIT){return Err(invalid("Generation cancellation not confirmed"));}
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                status=call(handle,scope.status()).await?;
+            }
+            Some("succeeded")=>{
+                store.phase(scope,"receiving")?;
+                let assets=download(store,scope,handle,&status).await?;
+                // Persist all references before releasing Compute's only copy.
+                store.finish(scope,State::Succeeded,"completed",None,assets)?;
+                break;
+            }
+            Some("cancelled")=>{store.finish(scope,State::Cancelled,"cancelled",None,vec![])?;break;}
+            Some("failed")=>{store.finish(scope,State::Failed,"failed",Some("Generation failed; check Compute diagnostics".into()),vec![])?;break;}
+            Some("unknown")=>{store.finish(scope,State::Unknown,"uncertain",Some("Compute could not verify the outcome".into()),vec![])?;break;}
+            _=>return Err(invalid("Invalid Compute generation state")),
+        }
+    }
+    if call(handle,scope.release()).await?["released"]!=true{return Err(invalid("Compute generation release not acknowledged"));}
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use lyra_protocol::client_link::{Link,Role};
+    fn scope()->Scope{Scope{project_id:"a".repeat(32),chat_id:"b".repeat(32),job_id:"c".repeat(32)}}
+    fn submission()->GenerationSubmission{GenerationSubmission::Registered{operation_id:"image.checkpoint".into(),revision:"d".repeat(64),values:Default::default()}}
+    fn status(s:&Scope,state:&str)->Value{json!({"project_id":s.project_id,"chat_id":s.chat_id,"job_id":s.job_id,"state":state})}
+    #[tokio::test]
+    async fn job_is_persisted_and_verified_before_remote_release(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(Store::open(dir.path()).unwrap());let s=scope();let host_scope=s.clone();let host_store=store.clone();
+        let (client,host)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
+        let bytes=b"\x89PNG\r\n\x1a\nmock".to_vec();let hash=format!("{:x}",Sha256::digest(&bytes));
+        let peer=tokio::spawn(async move{
+            let (req,reply)=host.recv().await.unwrap().into_parts();
+            assert!(matches!(req,Request::GenerationStart{..}));
+            assert_eq!(host_store.list(&host_scope.project_id,&host_scope.chat_id).unwrap()[0]["state"],"active");
+            let mut v=status(&host_scope,"succeeded");v["artifacts"]=json!([{"artifact":0,"filename":"x.png","media_type":"image/png","byte_size":bytes.len(),"sha256":hash}]);
+            reply.send(Outcome::Ok(v)).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRead{offset:0,..}));
+            reply.send(Outcome::Ok(json!({"artifact":0,"offset":0,"byte_size":bytes.len(),"data":STANDARD.encode(bytes),"eof":true}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRelease{..}));
+            assert_eq!(host_store.list(&host_scope.project_id,&host_scope.chat_id).unwrap()[0]["state"],"succeeded");
+            reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
+            let _=host.recv().await;
+        });
+        store.start(s.clone(),"pc:test".into(),submission(),client.handle()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        let row=store.list(&s.project_id,&s.chat_id).unwrap();
+        assert_eq!(row[0]["state"],"succeeded");
+        let asset=row[0]["image_assets"][0]["id"].as_str().unwrap();
+        assert_eq!(store.read_image(&s,asset).unwrap().1,b"\x89PNG\r\n\x1a\nmock");
+        let mut other=s.clone();other.chat_id="f".repeat(32);assert!(store.read_image(&other,asset).is_err());
+        let mut refs=MediaReferences::new();mark_media_references(dir.path(),&mut refs).unwrap();
+        assert!(refs[&s.project_id].contains(asset));
+        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle()).unwrap()["state"],"succeeded");
+        drop(client);peer.await.unwrap();
+        assert_eq!(Store::open(dir.path()).unwrap().list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"succeeded");
+    }
+    #[test]
+    fn restart_marks_active_receipts_unknown_and_bad_chunks_are_rejected(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let s=scope();
+        let receipt=Receipt{scope:s.clone(),node_id:"pc:test".into(),submission:serde_json::to_value(submission()).unwrap(),
+            created_ms:0,updated_ms:0,state:State::Active,phase:"running".into(),cancel_requested:false,error:None,image_assets:vec![]};
+        let saved=Saved{receipts:BTreeMap::from([(s.job_id.clone(),receipt)])};persist(&store.path,&saved).unwrap();
+        let restored=Store::open(dir.path()).unwrap();assert_eq!(restored.list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"unknown");
+        let a=Artifact{artifact:0,filename:"x.png".into(),media_type:"image/png".into(),byte_size:3,sha256:"a".repeat(64)};
+        assert!(chunk(&json!({"artifact":0,"offset":1,"byte_size":3,"data":"AAAA","eof":true}),&a,0).is_err());
+    }
+}

@@ -33,6 +33,7 @@ pub(super) struct StateData {
     pub(super) api_catalog: Arc<api_catalog::Catalog>,
     pub(super) webui_session: Arc<super::webui_session::Session>,
     pub(super) pairing_lock: tokio::sync::Mutex<()>,
+    pub(super) generation_jobs: Arc<super::generation_jobs::Store>,
     // Long-running waits must leave room for task status/cancellation.
 }
 
@@ -50,6 +51,7 @@ pub(super) fn cleanup_media(base:&std::path::Path,queue:&task_queue::Queue,chats
         queue.mark_media_references(projects,&mut refs)?;
         chats.mark_media_references(projects,&mut refs)?;
         orchestrator::mark_media_references(base,projects,&mut refs)?;
+        super::generation_jobs::mark_media_references(base,&mut refs)?;
         Ok(refs)
     })
 }
@@ -90,6 +92,8 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/work-send-images",post(work_send_images).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/chat-send-images",post(chat_send_images).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/chat-image",post(chat_image))
+        .route("/local/generation",post(generation_action))
+        .route("/local/generation-image",post(generation_image))
         .route("/local/orchestrator",post(orchestrator::owner))
         .route("/local/orchestrator-send-images",post(orchestrator::owner_images).layer(DefaultBodyLimit::max(45*1024*1024)))
         .route("/local/orchestrator-image",post(orchestrator::owner_image))
@@ -900,6 +904,63 @@ async fn chat_image(State(state):State<Shared>,Json(input):Json<ChatImageInput>)
         (axum::http::header::CONTENT_DISPOSITION,"attachment"),
         (axum::http::HeaderName::from_static("x-lyra-image-type"),media)],bytes).into_response())
 }
+#[derive(Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+enum GenerationAction{
+    Capabilities{project_id:String,chat_id:String,node_id:String},
+    Validate{project_id:String,chat_id:String,node_id:String,graph:Value},
+    Start{project_id:String,chat_id:String,job_id:String,node_id:String,submission:lyra_protocol::client_link::GenerationSubmission},
+    List{project_id:String,chat_id:String},
+    Cancel{project_id:String,chat_id:String,job_id:String},
+}
+fn generation_handle(state:&StateData,project:&str,chat:&str,node:&str)->Result<Handle,ApiError>{
+    require_working_project(state,project).map_err(failed)?;
+    ensure_active_chat(&conversation_view(state,project,Some(chat)).map_err(failed)?,chat).map_err(failed)?;
+    let handle=queue_handle(state,node,project).ok_or_else(||failed("Selected Compute is not ready or authorized"))?;
+    if !handle.compute_status().is_some_and(|s|s["generation_jobs"]==true){return Err(failed("Update Compute for generation jobs"));}
+    Ok(handle)
+}
+async fn generation_action(State(state):State<Shared>,Json(input):Json<GenerationAction>)->Result<Json<Value>,ApiError>{
+    use super::generation_jobs::Scope;
+    match input{
+        GenerationAction::List{project_id,chat_id}=>{
+            conversation_view(&state,&project_id,Some(&chat_id)).map_err(failed)?;
+            state.generation_jobs.list(&project_id,&chat_id).map(Json).map_err(failed)
+        }
+        GenerationAction::Cancel{project_id,chat_id,job_id}=>{
+            state.generation_jobs.cancel(&Scope{project_id,chat_id,job_id}).map(Json).map_err(failed)
+        }
+        GenerationAction::Start{project_id,chat_id,job_id,node_id,submission}=>{
+            let _admission=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
+            state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle).map(Json).map_err(failed)
+        }
+        GenerationAction::Capabilities{project_id,chat_id,node_id}=>{
+            let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
+            match handle.call(Rpc::GenerationCapabilities{project_id},Duration::from_secs(30)).await.map_err(failed)?{
+                Outcome::Ok(v)=>Ok(Json(v)),Outcome::Error(e)=>Err(failed(e)),
+            }
+        }
+        GenerationAction::Validate{project_id,chat_id,node_id,graph}=>{
+            let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
+            match handle.call(Rpc::GenerationValidate{project_id,graph},Duration::from_secs(30)).await.map_err(failed)?{
+                Outcome::Ok(v)=>Ok(Json(v)),Outcome::Error(e)=>Err(failed(e)),
+            }
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerationImage{project_id:String,chat_id:String,job_id:String,image_id:String}
+async fn generation_image(State(state):State<Shared>,Json(input):Json<GenerationImage>)->Result<Response,ApiError>{
+    conversation_view(&state,&input.project_id,Some(&input.chat_id)).map_err(failed)?;
+    let scope=super::generation_jobs::Scope{project_id:input.project_id,chat_id:input.chat_id,job_id:input.job_id};
+    let (media,bytes)=tokio::task::spawn_blocking(move||state.generation_jobs.read_image(&scope,&input.image_id))
+        .await.map_err(failed)?.map_err(|_|(StatusCode::NOT_FOUND,"Generated image unavailable".into()))?;
+    Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),
+        (axum::http::header::CONTENT_DISPOSITION,"attachment"),
+        (axum::http::HeaderName::from_static("x-lyra-image-type"),media)],bytes).into_response())
+}
 async fn project_chat(State(state):State<Shared>,Json(action):Json<ProjectChatAction>)->Result<Json<Value>,ApiError>{
     // Read/create are local owner operations, independent of all node links,
     // the workspace gate and the existence of the project's current disk.
@@ -1053,12 +1114,14 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
     if whole&&input.action!=ArchiveAction::Delete{
         state.queue.ensure_archive_idle(id).map_err(failed)?;
         state.text_chats.ensure_archive_idle(id).map_err(failed)?;
+        state.generation_jobs.ensure_idle(id,None).map_err(failed)?;
         // Manifest reconnect and global admission generation rotation must
         // not interrupt an unrelated project. No new submissions while this
         // owner action holds CONVERSATION_ADMISSION.
         for other in local.as_array().into_iter().flatten().filter_map(|p|p["id"].as_str()).filter(|p|*p!=id.as_str()){
             state.queue.ensure_archive_idle(other).map_err(failed)?;
             state.text_chats.ensure_archive_idle(other).map_err(failed)?;
+            state.generation_jobs.ensure_idle(other,None).map_err(failed)?;
         }
         match input.action{
             ArchiveAction::Archive if !archived=>state.projects.archive(id).map_err(failed)?,
@@ -1096,8 +1159,10 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
         // each store's mutation lock; admission prevents new submissions.
         state.queue.ensure_archive_selection_idle(id,&chats,&groups,whole).map_err(failed)?;
         state.text_chats.ensure_archive_selection_idle(id,&chats,whole).map_err(failed)?;
+        state.generation_jobs.ensure_idle(id,if whole{None}else{Some(&chats)}).map_err(failed)?;
         state.text_chats.delete_history(id,&chats,whole).map_err(failed)?;
         state.queue.delete_history(id,&chats,&groups,whole).map_err(failed)?;
+        state.generation_jobs.delete_history(id,&chats,whole).map_err(failed)?;
         if whole{state.projects.delete_archived(id).map_err(failed)?;}
         return Ok(StatusCode::NO_CONTENT)
     }
@@ -1111,6 +1176,7 @@ async fn project_archive(State(state):State<Shared>,Json(input):Json<ArchiveInpu
         !input.children_only||c["archived"]==true||input.group_id.is_none()&&group_rows.iter().any(|g|g["id"]==c["group_id"]&&g["archived"]==true)
     }).filter_map(|c|c["id"].as_str().map(str::to_owned)).collect();
     state.text_chats.ensure_archive_selection_idle(id,&selected,false).map_err(failed)?;
+    state.generation_jobs.ensure_idle(id,Some(&selected)).map_err(failed)?;
     if let Some(c)=chat{
         // A text-only legacy row must have a shared conversation record to
         // hold the archive state. New conversations already have one.
