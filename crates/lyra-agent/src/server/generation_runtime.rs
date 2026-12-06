@@ -89,6 +89,9 @@ fn execute_outputs(
     mut progress: impl FnMut(Progress), deadline: Instant,
 ) -> Result<Outcome, String> {
     if cancelled() { return Ok(Outcome::Cancelled); }
+    // Fail before dispatch if the system temporary volume cannot hold the
+    // maximum staged result. This is a preflight, not a disk reservation.
+    check_reference_disk_space(&std::env::temp_dir(),MAX_OUTPUT_BYTES)?;
     let id = client.submit_approved(graph)?;
     let mut unknown_since = None;
     loop {
