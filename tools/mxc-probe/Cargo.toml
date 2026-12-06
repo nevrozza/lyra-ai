@@ -1,0 +1,13 @@
+[package]
+name = "lyra-mxc-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Deliberately isolated: evaluate MXC before changing Lyra's dependency graph.
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "c66201839d63cae2239db5e92f1f1d6076cf5181", default-features = false }
+base64 = "0.22"
+tempfile = "3"
