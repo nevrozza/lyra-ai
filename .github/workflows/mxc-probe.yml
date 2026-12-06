@@ -1,0 +1,40 @@
+name: MXC feasibility probe
+on:
+  pull_request:
+    paths:
+      - 'tools/mxc-probe/**'
+      - '.github/workflows/mxc-probe.yml'
+  workflow_dispatch:
+    inputs:
+      require_native:
+        description: 'Fail if native PSEC is absent (required before production integration)'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  native-probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - name: Compile isolated pinned SDK probe
+        run: cargo +stable build --manifest-path tools/mxc-probe/Cargo.toml
+      - name: Exercise native PSEC (never an ACL fallback)
+        shell: pwsh
+        env:
+          REQUIRE_NATIVE: ${{ inputs.require_native }}
+        run: |
+          & ./tools/mxc-probe/target/debug/lyra-mxc-probe.exe
+          $code = $LASTEXITCODE
+          if ($code -eq 78) {
+            '### Native PSEC not available; runtime boundary NOT verified' >> $env:GITHUB_STEP_SUMMARY
+            if ($env:REQUIRE_NATIVE -eq 'true') { exit 1 }
+            Write-Host '::warning::Compilation only. Native PSEC runtime is unsupported on this runner.'
+            exit 0
+          }
+          if ($code -ne 0) { exit $code }
+          '### Native PSEC feasibility checks passed' >> $env:GITHUB_STEP_SUMMARY
