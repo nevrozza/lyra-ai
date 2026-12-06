@@ -508,6 +508,27 @@ mod tests {
         assert!(store.register(unsafe_workflow,Some(op.revision.clone()),&inv,false).is_err());
     }
     #[test]
+    fn custom_staged_artifact_binding_checks_declared_type(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::new(dir.path().join("workflows.json"));
+        let mut w:Workflow=serde_json::from_str(include_str!("../../fixtures/comfyui-reference-workflow.json")).unwrap();
+        w.graph["4"]["class_type"]=json!("CustomArtifactLoader");
+        w.bindings.get_mut("reference").unwrap().owner_reviewed=true;
+        w.operation.fields.iter_mut().find(|f|f.id=="reference").unwrap().control=Control::Assets{media_types:vec!["application/x-motion".into()],max_count:1};
+        let mut inv=inventory();
+        inv["CustomArtifactLoader"]=json!({"input":{"required":{"image":["STRING"]}}});
+        inv["VAEEncode"]=json!({"input":{"required":{"pixels":["IMAGE"],"vae":["VAE"]}}});
+        assert!(store.register(w.clone(),None,&inv,false).is_err());
+        store.register(w,None,&inv,true).unwrap();
+        let catalog=store.catalog().unwrap();let op=&catalog.tabs[0].operations[0];
+        let id="a".repeat(64);let values=json!({"prompt":"tree","reference":[id]});
+        let refs=BTreeMap::from([(id.clone(),lyra_protocol::client_link::ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()})]);
+        let graph=store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&refs).unwrap();
+        assert_eq!(graph["4"]["inputs"]["image"],format!("{id}.motion"));
+        let wrong=BTreeMap::from([(id,lyra_protocol::client_link::ReferenceFormat::png())]);
+        assert!(store.prepare_references(&op.id,&op.revision,values.as_object().unwrap(),&wrong).is_err());
+    }
+    #[test]
     fn declarative_output_and_reviewed_binding_do_not_require_known_node_classes(){
         let dir=tempfile::tempdir().unwrap();
         let store=Store::new(dir.path().join("workflows.json"));
