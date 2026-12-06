@@ -1,6 +1,6 @@
 import {memo,useMemo,useState,useRef,useLayoutEffect} from 'react';
 import type {Delegation,Message,ReadRequestTrace,ToolWireStream,TerminalPreview} from '../api/types';
-import {livePreview,savedPreview,codeLanguage,toolFields,actionLabel,actionIdentity,toolExecutionDuration} from '../state/tool-preview';
+import {livePreview,savedPreview,codeLanguage,toolFields,actionIdentity,toolExecutionDuration} from '../state/tool-preview';
 import {clientRequest} from '../client/api';
 import {WorkImages} from './WorkImages';
 import {CopyAction,MessageTime,MessageUsage,useHistoryDisclosure} from './MessageMeta';
