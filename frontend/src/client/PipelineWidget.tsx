@@ -62,9 +62,10 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
         <button type="button" disabled={pending||!chosen||run.running} onClick={()=>{if(chosen&&window.confirm('Запустить Work с выбранной моделью? Она может менять файлы в рамках разрешений проекта.'))void act({action:'work_start',step:step.id,node_id:chosen.node,model:chosen.model});}}>Запустить Work</button>
       </div>}
       {!readOnly&&step.state==='running'&&<button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'work_cancel',step:step.id})}>Остановить Work</button>}
-      {!readOnly&&step.state==='replay_required'&&run.paused&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Предыдущие изменения файлов не отменены. Ты проверил проект и разрешаешь повтор этого Work-этапа?'))void act({action:'decide',decision:{kind:'work_replay',step:step.id}});}}>Разрешить повтор Work</button>}
+
     </>}
    </>}
+      {!readOnly&&step.state==='replay_required'&&run.paused&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Предыдущие изменения файлов не отменены. Ты проверил проект и разрешаешь повтор этого Work-этапа?'))void act({action:'decide',decision:{kind:'work_replay',step:step.id}});}}>Разрешить повтор Work</button>}
    {step.decision_worker&&<small className="secondary">Vision · {step.decision_worker.model} · {step.decision_worker.node_id}</small>}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='summary').map(([field,b])=>{const source=run.steps.find(s=>s.id===b.from);return <details className="generation-details" key={field}><summary>{field} ← {source?.label??b.from}</summary>{source?.state==='succeeded'&&source.agent_summary?<p style={{whiteSpace:'pre-wrap'}}>{source.agent_summary}</p>:<p className="secondary">Ожидает актуального результата агента.</p>}</details>;})}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='artifacts').map(([field,b])=><p key={field} className="secondary">{field} ← изображение этапа {run.steps.find(s=>s.id===b.from)?.label??b.from} · PNG</p>)}

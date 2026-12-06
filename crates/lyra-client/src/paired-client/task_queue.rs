@@ -1525,6 +1525,24 @@ mod tests{
     use super::*;
     fn input()->BatchInput{serde_json::from_value(json!({"client_project_id":"a".repeat(32),"batch_id":"test","tasks":[{"key":"a","node_id":format!("pc:{}","b".repeat(64)),"name":"A","model":"test","prompt":"Implement"},{"key":"b","node_id":format!("pc:{}","b".repeat(64)),"name":"B","model":"test","prompt":"Review","after":["a"]}]})).unwrap()}
     #[test]
+    fn pipeline_work_request_namespace_is_reserved_and_receipts_are_scoped(){
+        let dir=tempfile::tempdir().unwrap();let q=Queue::open(dir.path()).unwrap();
+        let p="a".repeat(32);let c="b".repeat(32);let node=format!("pc:{}","c".repeat(64));
+        q.create_chat(&p,&c,"Pipeline").unwrap();
+        let id=format!("pipeline-work-{}","d".repeat(32));
+        let send=||ChatSend{project_id:p.clone(),chat_id:c.clone(),request_id:id.clone(),node_id:node.clone(),model:"test".into(),prompt:"Integrate".into(),thinking:None};
+        assert!(q.send_chat(send(),Ok(())).is_err());
+        assert!(q.pipeline_work_receipt(&p,&c,&id,&node,"test").unwrap().is_none());
+        q.send_chat_with_manifest(send(),Ok(()),None,"implement",vec![],&[],None,true).unwrap();
+        assert_eq!(q.pipeline_work_receipt(&p,&c,&id,&node,"test").unwrap().unwrap()["status"],"queued");
+        assert!(q.pipeline_work_receipt(&p,&"e".repeat(32),&id,&node,"test").unwrap().is_none());
+        assert!(q.pipeline_work_receipt(&p,&c,&id,&node,"other").is_err());
+        q.cancel_message(&p,&c,&id).unwrap();
+        assert_eq!(q.pipeline_work_receipt(&p,&c,&id,&node,"test").unwrap().unwrap()["status"],"cancelled");
+        drop(q);let q=Queue::open(dir.path()).unwrap();
+        assert_eq!(q.pipeline_work_receipt(&p,&c,&id,&node,"test").unwrap().unwrap()["status"],"cancelled");
+    }
+    #[test]
     fn portable_work_retains_settled_receipts_and_rejects_live_work(){
         let dir=tempfile::tempdir().unwrap();
         let target_dir=tempfile::tempdir().unwrap();

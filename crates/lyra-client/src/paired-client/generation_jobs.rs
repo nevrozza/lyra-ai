@@ -652,7 +652,7 @@ impl PipelineRecord{
                 gp::Action::Select{..}|gp::Action::Review{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
-                _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review and read-only Agent only")),
+                _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review, Inspect and owner-confirmed Worker Work")),
             }
         }
         // Suggested plan modes are inert. Only an owner transition enables
@@ -664,7 +664,7 @@ impl PipelineRecord{
             gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
-            _=>Err(invalid("Only registered generation and read-only Agent actions can be revised")),
+            _=>Err(invalid("Only supported registered generation and Agent actions can be revised")),
         }
     }
     fn replay(&self)->io::Result<Replay>{
@@ -1129,9 +1129,11 @@ impl Store{
             Some("queued"|"running"|"stopping"|"attention"|"unknown")=>return Ok(()),
             Some("completed")=>{
                 let text=receipt.and_then(|v|v["text"].as_str()).unwrap_or("");
-                let sanitized=text.chars().filter(|c|!c.is_control()||*c=='\n'||*c=='\t').collect::<String>();
-                let summary=sanitized[..sanitized.floor_char_boundary(sanitized.len().min(4096))].trim().to_owned();
-                if summary.is_empty(){PipelineEvent::WorkFailed{step:step.into(),attempt}}else{PipelineEvent::WorkFinish{step:step.into(),attempt,summary}}
+                // The full handoff remains in the Work message. Do not
+                // silently truncate model output that may feed another stage.
+                if text.trim().is_empty()||text.len()>4096||text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t')){
+                    PipelineEvent::WorkFailed{step:step.into(),attempt}
+                }else{PipelineEvent::WorkFinish{step:step.into(),attempt,summary:text.to_owned()}}
             }
             _=>PipelineEvent::WorkFailed{step:step.into(),attempt},
         };
@@ -1522,6 +1524,54 @@ mod pipeline_tests{
         let after=p.replay().unwrap().run.begin("concepts","images",&catalog()).unwrap();
         assert_eq!(after.inputs["prompt"],"Revised generated prompt");
         assert_eq!(before.inputs["prompt"],"Original generated prompt");
+    }
+    #[test]
+    fn guarded_work_reconciles_exact_attempt_and_requires_explicit_replay(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps=vec![gp::Step{id:"integrate".into(),label:"Integrate".into(),after:vec![],action:gp::Action::Agent{
+            target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,instruction:"Update the scene".into(),from:vec![],output:gp::AgentOutput::Completion}}];
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert!(store.pipeline_agent_next().unwrap().is_none());
+        let worker=AgentWorker{node_id:"pc:test".into(),model:"model".into()};
+        assert!(store.pipeline_agent_begin(&scope,1,"integrate".into(),Some(worker.clone())).is_err());
+        assert_eq!(store.pipeline_work_prepare(&scope,1,"integrate").unwrap()["instruction"],"Update the scene");
+        let request=format!("pipeline-work-{}","1".repeat(32));
+        store.pipeline_work_begin(&scope,1,"integrate".into(),worker.clone(),request.clone()).unwrap();
+        let active=store.pipeline_work_active().unwrap();
+        assert_eq!(active.len(),1);let attempt=active[0].2;
+        assert!(store.pipeline_agent_finish(&scope,2,"integrate".into(),attempt,AgentResult::Complete{summary:"forged".into()},true).is_err());
+        store.pipeline_decide(&scope,2,PipelineDecision::Pause).unwrap();
+        assert_eq!(store.pipeline_work_active().unwrap().len(),1);
+        assert!(store.pipeline_decide(&scope,3,PipelineDecision::AgentCancel{step:"integrate".into()}).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_work_active().unwrap()[0].3,request);
+        store.pipeline_work_settle(&scope,"integrate",attempt,&request,Some(&json!({"status":"unknown"}))).unwrap();
+        assert_eq!(store.pipeline_work_active().unwrap().len(),1);
+        store.pipeline_work_settle(&scope,"integrate",attempt,"wrong",Some(&json!({"status":"completed","text":"fake"}))).unwrap();
+        assert_eq!(store.pipeline_work_active().unwrap().len(),1);
+        store.pipeline_work_settle(&scope,"integrate",attempt,&request,None).unwrap();
+        assert!(store.pipeline_work_active().unwrap().is_empty());
+        let row=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0].clone();
+        assert_eq!(row["steps"][0]["state"],"failed");
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        let row=store.pipeline_decide(&scope,revision,PipelineDecision::Retry{step:"integrate".into()}).unwrap();
+        assert_eq!(row["steps"][0]["state"],"replay_required");
+        assert!(store.pipeline_work_prepare(&scope,revision+1,"integrate").is_err());
+        store.pipeline_decide(&scope,revision+1,PipelineDecision::WorkReplay{step:"integrate".into()}).unwrap();
+        store.pipeline_decide(&scope,revision+2,PipelineDecision::Resume).unwrap();
+        let next=format!("pipeline-work-{}","2".repeat(32));
+        store.pipeline_work_begin(&scope,revision+3,"integrate".into(),worker,next.clone()).unwrap();
+        let next_attempt=store.pipeline_work_active().unwrap()[0].2;
+        assert_ne!(attempt,next_attempt);
+        store.pipeline_work_settle(&scope,"integrate",attempt,&request,Some(&json!({"status":"completed","text":"stale"}))).unwrap();
+        assert_eq!(store.pipeline_work_active().unwrap()[0].2,next_attempt);
+        store.pipeline_work_settle(&scope,"integrate",next_attempt,&next,Some(&json!({"status":"completed","text":"Scene updated"}))).unwrap();
+        let row=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0].clone();
+        assert_eq!(row["steps"][0]["agent_summary"],"Scene updated");
+        assert_eq!(row["done"],true);
     }
     #[test]
     fn inspect_agents_pass_summaries_and_revoke_stale_attempts(){
