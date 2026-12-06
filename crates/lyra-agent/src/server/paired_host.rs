@@ -362,7 +362,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                             let app=local.clone();
                             calls.spawn(async move{
                                 let result=tokio::task::spawn_blocking(move||{
-                                    let mut value=app.generation_workflows.capabilities()?;
+                                    let mut value=app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?)?;
                                     value["execution_enabled"]=json!(app.comfyui_service.paired_generation_enabled()?);
                                     Ok::<_,String>(value)
                                 })
