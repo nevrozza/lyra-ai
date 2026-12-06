@@ -1102,7 +1102,7 @@ impl CombinedTreeFixturePins{
             return Err(denied("Combined recovery tree manifest changed"))
         }
         if relocations{
-            if !r.allow_file_rename||!r.writable_directories||!outputs.is_empty(){
+            if !r.allow_file_rename||!r.writable_directories{
                 return Err(denied("Unsupported relocation recovery mode"))
             }
             // Preserve original journal order for the recovery phase
@@ -1511,9 +1511,27 @@ impl CombinedTreeFixtureLease{
     // a general crash-resume path for new outputs is NOT implemented here.
     // No contents are removed, rewritten, copied or moved.
     pub(super) fn restore_preserving_known_fixture_outputs(&self,paths:&[PathBuf])->io::Result<()>{
-        if paths.is_empty()||paths.len()>8{return Err(denied("Expected one to eight new fixture outputs"))}
-        let r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&self.lock.path)?).map_err(io::Error::other)?;
-        if !r.writable_directories||r.allow_file_rename{return Err(denied("Expected writable directory fixture without relocation grants"))}
+        self.restore_fixture_outputs_mode(paths,&[],false)
+    }
+    // Mixed drained-job fixture: keep known new subtrees, reconcile
+    // relocated originals and omit only witnessed zero-link deletions.
+    // New subtrees containing moved originals and reused original paths
+    // remain conflicts. No crash-resume protocol is claimed.
+    pub(super) fn restore_mixed_fixture_after_job_empty(&self,paths:&[PathBuf],deleted:&[&FixtureDeletionWitness])->io::Result<()>{
+        self.restore_fixture_outputs_mode(paths,deleted,true)
+    }
+    fn restore_fixture_outputs_mode(&self,paths:&[PathBuf],deleted:&[&FixtureDeletionWitness],relocations:bool)->io::Result<()>{
+        if paths.is_empty()||paths.len()>8||deleted.len()>8{return Err(denied("Unsupported fixture output/deletion count"))}
+        let mut r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&self.lock.path)?).map_err(io::Error::other)?;
+        if !r.writable_directories||r.allow_file_rename!=relocations||(!relocations&&!deleted.is_empty()){
+            return Err(denied("Fixture journal does not match requested recovery mode"))
+        }
+        // Keep the published record intact. Validate every deletion
+        // witness before considering any output security changes.
+        for witness in deleted{
+            let index=validate_fixture_deletion(&r,witness)?;
+            r.entries.remove(index);
+        }
         let mut entries:Vec<NewOutputFixtureEntry>=Vec::new();
         let mut files=Vec::new();
         let mut excluded=Vec::new();
@@ -1523,6 +1541,7 @@ impl CombinedTreeFixtureLease{
             // are mandatory. Never accept an arbitrary path or alias.
             let key=crate::path_key(path);
             if path.canonicalize()?!=*path||r.entries.iter().any(|e|crate::path_key(e.path())==key)||
+                deleted.iter().any(|w|crate::paths_overlap(&crate::path_key(&w.path),&key))||
                 excluded.iter().any(|p:&PathBuf|crate::paths_overlap(&crate::path_key(p),&key)){
                 return Err(denied("Invalid, duplicate or overlapping new output path"))
             }
@@ -1552,10 +1571,8 @@ impl CombinedTreeFixtureLease{
                 guard.resolve(relative,directory)?;
                 let file=open_combined_object_fixture(&p,directory)?;
                 let identity=object_identity(&file,directory)?;
-                if entries.iter().any(|e|e.identity==identity)||r.entries.iter().any(|e|match e{
-                    CombinedTreeFixtureEntry::Directory{identity:original,..}=>*original==identity,
-                    CombinedTreeFixtureEntry::Granted{grant,..}=>grant.identity==identity,
-                }){
+                if entries.iter().any(|e|e.identity==identity)||r.entries.iter().any(|e|e.identity()==&identity)||
+                    deleted.iter().any(|w|w.identity==identity){
                     return Err(denied("New output aliases an original or already recorded object"))
                 }
                 let (before,before_flags)=Acl::read_state(&file,true)?;
@@ -1586,7 +1603,7 @@ impl CombinedTreeFixtureLease{
         verify_output_fixture_manifest(&entries,&files)?;
         // Confirm ALL original objects and all remaining paths before
         // making any security changes to the new outputs.
-        let pins=CombinedTreeFixturePins::open_excluding_fixture_outputs(&self.roots,&self.lock,&r,&excluded)?;
+        let pins=CombinedTreeFixturePins::open_with_relocations(&self.roots,&self.lock,&r,&excluded,relocations)?;
         let states=pins.states(&r)?;
         if states.iter().any(|s|*s!=2){return Err(denied("Expected fully granted original manifest"))}
         let output_journal=self.lock.path.with_file_name("new-outputs.json");
@@ -1595,6 +1612,8 @@ impl CombinedTreeFixtureLease{
         if encoded.len() as u64>MAX_JOURNAL{return Err(denied("Oversized new output journal"))}
         output_lock.publish(&encoded)?;
         for (file,e) in files.iter().zip(&entries){
+            for witness in deleted{witness.require_unlinked()?;}
+            pins.require(&r,&states)?;
             verify_output_fixture_manifest(&entries,&files)?;
             if Acl::read_state(file,true)?!=(e.before.clone(),e.before_flags)||
                 read_optional_label_fixture(file)?!=e.before_label{
@@ -1615,9 +1634,11 @@ impl CombinedTreeFixtureLease{
         drop(pins);
         // Keep both journals until the original and new objects have
         // been checked. Keep new output handles pinned throughout.
-        recover_combined_tree_excluding_fixture_outputs(&self.roots,&self.lock,&excluded,false,|_|{})?;
+        for witness in deleted{witness.require_unlinked()?;}
+        recover_combined_tree_record_fixture(&self.roots,&self.lock,&r,&excluded,false,relocations,|_|{})?;
         verify_output_fixture_manifest(&entries,&files)?;
         for (file,e) in files.iter().zip(&entries){verify_finalized_output_fixture(file,e)?;}
+        for witness in deleted{witness.require_unlinked()?;}
         fs::remove_file(&self.lock.path)?;
         fs::remove_file(&output_lock.path)
     }
@@ -1669,23 +1690,7 @@ impl CombinedTreeFixtureLease{
     // entry. The live witness must remain held through final verification.
     pub(super) fn restore_deleted_fixture_after_job_empty(&self,witness:&FixtureDeletionWitness)->io::Result<()>{
         let mut r:CombinedTreeFixtureRecord=serde_json::from_slice(&load_data(&self.lock.path)?).map_err(io::Error::other)?;
-        if r.version!=2||!r.allow_file_rename||!r.writable_directories{
-            return Err(denied("Expected a relocation-enabled fixture journal"))
-        }
-        let index=r.entries.iter().position(|e|e.path()==witness.path.as_path()&&e.identity()==&witness.identity)
-            .ok_or_else(||denied("Deletion witness is not an original journal object"))?;
-        match &r.entries[index]{
-            CombinedTreeFixtureEntry::Granted{directory:false,grant,..}=>{
-                if grant.version!=1||grant.sid!=r.sid||
-                    grant.dacl_after!=combined_object_fixture_acl_with_rename(&grant.dacl_before,&r.sid,false,true)?||
-                    grant.label_before!=label_fixture_sddl("S:(ML;;NW;;;ME)")?||
-                    grant.label_after!=label_fixture_sddl("S:(ML;;NW;;;LW)")?{
-                    return Err(denied("Invalid deleted fixture journal entry"))
-                }
-            }
-            _=>return Err(denied("Only original regular file deletions supported")),
-        }
-        witness.require_unlinked()?;
+        let index=validate_fixture_deletion(&r,witness)?;
         // Filter only the proven unlinked file in memory. All surviving
         // original identities, root locations and ACLs must still match.
         // On any error the unmodified published journal remains.
@@ -1694,4 +1699,26 @@ impl CombinedTreeFixtureLease{
         witness.require_unlinked()?;
         fs::remove_file(&self.lock.path)
     }
+}
+
+// Shared validation for deletion-only and mixed fixture reconciliation.
+fn validate_fixture_deletion(r:&CombinedTreeFixtureRecord,witness:&FixtureDeletionWitness)->io::Result<usize>{
+    if r.version!=2||!r.allow_file_rename||!r.writable_directories{
+        return Err(denied("Expected a relocation-enabled fixture journal"))
+    }
+    let index=r.entries.iter().position(|e|e.path()==witness.path.as_path()&&e.identity()==&witness.identity)
+        .ok_or_else(||denied("Deletion witness is not an original journal object"))?;
+    match &r.entries[index]{
+        CombinedTreeFixtureEntry::Granted{directory:false,grant,..}=>{
+            if grant.version!=1||grant.sid!=r.sid||
+                grant.dacl_after!=combined_object_fixture_acl_with_rename(&grant.dacl_before,&r.sid,false,true)?||
+                grant.label_before!=label_fixture_sddl("S:(ML;;NW;;;ME)")?||
+                grant.label_after!=label_fixture_sddl("S:(ML;;NW;;;LW)")?{
+                return Err(denied("Invalid deleted fixture journal entry"))
+            }
+        }
+        _=>return Err(denied("Only original regular file deletions supported")),
+    }
+    witness.require_unlinked()?;
+    Ok(index)
 }
