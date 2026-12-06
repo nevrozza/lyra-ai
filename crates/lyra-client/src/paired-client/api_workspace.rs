@@ -141,7 +141,7 @@ impl Access{
                     archive:Arc::new(move|runtime,id,launch|archive_queue.archive_terminal(&archive_task,launch,runtime,id)),
                 });
             }
-            let context=workspace.execute(&json!({"tool":"instructions","role":self.role}))?;
+            let context=workspace.execute(&json!({"tool":"instructions","role":self.role,"query":prompt}))?;
             let mcp=workspace.mcp_available();
             let mcp_diagnostics=workspace.mcp_diagnostics();
             let native_checks=workspace.native_available();
@@ -201,6 +201,9 @@ fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
             fields(args,&["server","name","arguments"],&[])&&["server","name"].iter().all(|key|args[*key].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&args["arguments"].is_object()&&serde_json::to_vec(&args["arguments"])?.len()<=lyra_workspace::mcp_settings::MAX_ARGS_KIB*1024
         };
         return if valid{Ok(())}else{Err(invalid("Invalid Client MCP arguments"))}
+    }
+    if name=="search_skills"{
+        return if fields(args,&["query"],&[])&&args["query"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4096){Ok(())}else{Err(invalid("Invalid skill search arguments"))}
     }
     if name=="load_skill"{
         if fields(args,&["name"],&["resource","offset"])&&args["name"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=64)&&args.get("resource").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=1024))&&args.get("offset").is_none_or(|v|v.as_u64().is_some_and(|n|n<=1024*1024)){return Ok(())}
@@ -425,7 +428,7 @@ impl ProjectTools<'_,'_>{
             }
             return Ok(json!({"ok":true,"result":result}))
         }
-        if name=="load_skill"{
+        if matches!(name,"load_skill"|"search_skills"){
             args["tool"]=json!(name);
             let result=self.workspace.execute(&args);
             self.check()?;
