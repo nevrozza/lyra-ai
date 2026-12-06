@@ -257,6 +257,28 @@ first. The first editing UI modifies existing literal fields, not DAG
 topology. Automatic worker decisions, asset bindings and editor dispatch
 remain pending.
 
+## Orchestrator decision gates
+
+Select/Review are manual by default, even if a plan proposes automatic
+modes. The local owner explicitly delegates individual pending gates
+to the orchestrator role. A journaled claim snapshots candidate artifacts
+and the kernel's monotonic decision attempt. MCP begin/submit/cancel are
+scoped to the run/project/chat and require exact revision and attempt
+where applicable. The existing kernel validates membership, selection
+bounds, typed review and controller. The owner may take over at any
+time; pause, retry/revision, mode change and Client restart revoke
+affected pending tickets. Successful automated results expose decision
+provenance. Rejection disarms automatic progression. The scheduler waits
+at ready or claimed gates, never supplies its own decision.
+
+The external authenticated MCP role and built-in project-scoped
+orchestrator share this role-level policy; there is no separate per-agent
+principal binding yet. The orchestrator must explicitly claim, inspect
+actual candidate pixels through existing image tools, and submit. No
+automatic wakeup of Codex or Lyra worker selection is implemented here.
+Lyra proposals are inert and cannot be enabled. Manual takeovers remain
+available even when a claim is pending.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

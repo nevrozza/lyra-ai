@@ -668,6 +668,13 @@ impl Run {
         Ok(ticket)
     }
 
+    /// Inspect the current ticket, not a permission grant.
+    pub fn decision_ticket(&self, id: &str) -> Option<&DecisionTicket> { self.decisions.get(id) }
+
+    /// The session ended; no old decision callback may be applied.
+    /// Leave execution and pause state untouched.
+    pub fn revoke_decisions(&mut self) { self.decisions.clear(); }
+
     pub fn cancel_decision(&mut self, id: &str, attempt: u32, actor: DecisionMode) -> Result<(), String> {
         self.check_decision(id, attempt, actor)?;
         self.decisions.remove(id);

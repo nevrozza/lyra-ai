@@ -129,7 +129,17 @@ impl Store{
             }
         }
         // Auto advance is an explicit session authorization, never restored on boot.
-        for p in saved.pipelines.values_mut(){if p.auto{p.auto=false;p.auto_error=Some("Client restarted; enable auto advance again".into());changed=true;}}
+        for p in saved.pipelines.values_mut(){
+            if p.auto{p.auto=false;p.auto_error=Some("Client restarted; enable auto advance again".into());changed=true;}
+            let r=p.replay()?;
+            if r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){
+                // Reserve one journal entry for this reset, even at the
+                // normal transition limit. Old attempts can never be reused.
+                p.events.push(PipelineEvent::RevokeDecisions);
+                p.replay()?;
+                changed=true;
+            }
+        }
         if changed{persist(&path,&saved)?;}
         Ok(Self{base:base.into(),path,live:Mutex::new(Live{saved,active:BTreeMap::new(),closing:false})})
     }
@@ -556,8 +566,29 @@ enum PipelineEvent{
     Retry{step:String},
     Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
     AutoChanged,
+    DecisionMode{step:String,mode:gp::DecisionMode},
+    DecisionBegin{step:String},
+    DecisionApply{step:String,attempt:u32,decision:GateDecision},
+    DecisionCancel{step:String,attempt:u32},
+    RevokeDecisions,
     Pause,
     Resume,
+}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub(super) enum GateDecision{
+    Select{images:Vec<String>},
+    Approve,
+    Reject{feedback:String},
+}
+impl GateDecision{
+    fn kernel(&self)->gp::Decision{
+        match self{
+            Self::Select{images}=>gp::Decision::Select(images.iter().cloned().map(gp::Artifact).collect()),
+            Self::Approve=>gp::Decision::Approve,
+            Self::Reject{feedback}=>gp::Decision::RequestChanges(feedback.clone()),
+        }
+    }
 }
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -595,9 +626,8 @@ impl PipelineRecord{
                 _=>return Err(invalid("Pipeline runner currently supports registered Generate (literal inputs), Select and Review only")),
             }
         }
-        if self.plan.decision_modes.values().any(|m|*m!=gp::DecisionMode::Manual){
-            return Err(invalid("Automatic decision modes are not connected to this runner yet"));
-        }
+        // Suggested plan modes are inert. Only an owner transition enables
+        // an actual controller. Lyra worker routing is not available yet.
         Ok(())
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
@@ -639,6 +669,14 @@ impl PipelineRecord{
                     run.revise_action(step,expected_revision,new_revision,action.clone()).map_err(invalid)?;
                 }
                 PipelineEvent::AutoChanged=>{},
+                PipelineEvent::DecisionMode{step,mode}=>{
+                    if *mode==gp::DecisionMode::Lyra{return Err(invalid("Lyra decision routing is not connected"));}
+                    run.set_decision_mode(step,*mode).map_err(invalid)?;
+                }
+                PipelineEvent::DecisionBegin{step}=>{run.begin_decision(step,gp::DecisionMode::Orchestrator).map_err(invalid)?;},
+                PipelineEvent::DecisionApply{step,attempt,decision}=>run.decide(step,*attempt,gp::DecisionMode::Orchestrator,decision.kernel()).map_err(invalid)?,
+                PipelineEvent::DecisionCancel{step,attempt}=>run.cancel_decision(step,*attempt,gp::DecisionMode::Orchestrator).map_err(invalid)?,
+                PipelineEvent::RevokeDecisions=>run.revoke_decisions(),
                 PipelineEvent::Pause=>run.pause(),
                 PipelineEvent::Resume=>run.resume().map_err(invalid)?,
             }
@@ -646,7 +684,7 @@ impl PipelineRecord{
         Ok(Replay{run,jobs})
     }
     fn append(&mut self,event:PipelineEvent)->io::Result<()>{
-        if self.events.len()>=MAX_PIPELINE_EVENTS{return Err(invalid("Pipeline event limit reached"));}
+        if self.events.len()>=MAX_PIPELINE_EVENTS-1{return Err(invalid("Pipeline event limit reached"));}
         self.events.push(event);
         self.replay()?;
         Ok(())
@@ -728,7 +766,15 @@ impl PipelineRecord{
             }).collect::<Vec<_>>();
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
-                "result_versions":replay.run.versions(&s.id).len(),"action":s.action}));
+                "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "decision_mode":replay.run.decision_mode(&s.id),
+                "proposed_mode":replay.run.proposed_decision_mode(&s.id),
+                "decision_attempt":replay.run.decision_ticket(&s.id).map(|t|t.attempt),
+                "decision_origin":if state=="succeeded"{replay.run.versions(&s.id).last().and_then(|v|match &v.origin{
+                    gp::ResultOrigin::AutoSelected(mode)|gp::ResultOrigin::AutoApproved(mode)=>Some(*mode),
+                    gp::ResultOrigin::Selected|gp::ResultOrigin::Approved=>Some(gp::DecisionMode::Manual),
+                    _=>None,
+                })}else{None}}));
         }
         let running=rows.iter().any(|r|r["state"]=="running");
         let done=rows.iter().all(|r|r["state"]=="succeeded");
@@ -747,6 +793,7 @@ pub(super) enum PipelineDecision{
     Retry{step:String},
     Revise{step:String,action:gp::Action},
     Auto{enabled:bool},
+    Mode{step:String,mode:gp::DecisionMode},
     Pause,
     Resume,
 }
@@ -802,7 +849,7 @@ impl Store{
             let ready=r.run.ready();
             // A ready human gate takes precedence over any independent
             // generation branch. Never silently approve or select.
-            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_))){continue;}
+            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)))||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){continue;}
             for step in ready{
                 let gp::Ready::Generate(step)=step else{continue;};
                 let (_,node)=p.ready_source(&step)?;
@@ -822,7 +869,7 @@ impl Store{
         p.auto=false;p.auto_error=Some("Auto advance stopped: source unavailable, admission rejected or workflow changed. Inspect and enable again.".into());
         // When the event quota is exhausted, disabling is still safe. All
         // subsequent execution remains subject to exact readiness and grants.
-        if p.events.len()<MAX_PIPELINE_EVENTS{p.append(PipelineEvent::AutoChanged)?;}
+        if p.events.len()<MAX_PIPELINE_EVENTS-1{p.append(PipelineEvent::AutoChanged)?;}
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
     }
     fn pipeline_record<'a>(live:&'a Live,scope:&Scope,revision:usize)->io::Result<&'a PipelineRecord>{
@@ -863,6 +910,43 @@ impl Store{
         let live=self.lock()?;
         live.saved.pipelines.get(&scope.job_id).ok_or_else(||invalid("Pipeline disappeared"))?.view(&live.saved.receipts)
     }
+    /// The authenticated orchestrator role can only claim a gate that the
+    /// owner explicitly delegated. A claim binds the precise input artifact
+    /// set and attempt to this persisted run; it is not a permission grant.
+    pub(super) fn pipeline_decision_begin(&self,scope:&Scope,revision:usize,step:String)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        record.append(PipelineEvent::DecisionBegin{step:step.clone()})?;
+        let replay=record.replay()?;
+        let ticket=replay.run.decision_ticket(&step).ok_or_else(||invalid("Decision ticket unavailable"))?;
+        let view=record.view(&live.saved.receipts)?;
+        let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing decision gate"))?;
+        let candidates=row["candidates"].as_array().ok_or_else(||invalid("Missing decision images"))?;
+        if candidates.len()!=ticket.artifacts.len()||ticket.artifacts.iter().any(|a|!candidates.iter().any(|c|c["asset"]["id"]==a.0)){
+            return Err(invalid("Decision input images unavailable; inspect the original generation"));
+        }
+        let reply=json!({"scope":scope,"revision":record.events.len(),"step":step,"attempt":ticket.attempt,
+            "kind":row["kind"],"min":row["min"],"max":row["max"],"candidates":candidates,
+            "label":row["label"],"pipeline_label":record.plan.label});
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record);self.update(&mut live,next)?;
+        Ok(reply)
+    }
+    pub(super) fn pipeline_decision_finish(&self,scope:&Scope,revision:usize,step:String,attempt:u32,decision:Option<GateDecision>)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        let event=match decision{
+            Some(decision)=>{
+                if matches!(&decision,GateDecision::Reject{..}){record.auto=false;record.auto_error=None;}
+                PipelineEvent::DecisionApply{step,attempt,decision}
+            }
+            None=>PipelineEvent::DecisionCancel{step,attempt},
+        };
+        record.append(event)?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+        record.view(&live.saved.receipts)
+    }
     pub(super) fn pipeline_decide(&self,scope:&Scope,revision:usize,decision:PipelineDecision)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
@@ -890,6 +974,10 @@ impl Store{
                 }
                 record.auto=enabled;record.auto_error=None;
                 PipelineEvent::AutoChanged
+            },
+            PipelineDecision::Mode{step,mode}=>{
+                if mode==gp::DecisionMode::Lyra{return Err(invalid("Lyra decision routing is not connected"));}
+                PipelineEvent::DecisionMode{step,mode}
             },
             PipelineDecision::Pause=>PipelineEvent::Pause,
             PipelineDecision::Resume=>PipelineEvent::Resume,
@@ -956,23 +1044,43 @@ mod pipeline_tests{
         let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
         assert_eq!(rows[0]["revision"],2);assert_eq!(rows[0]["steps"][1]["ready"],true);
         assert_eq!(rows[0]["steps"][1]["candidates"][0]["asset"]["id"],selected_hash);
-        assert!(store.pipeline_decide(&scope,1,PipelineDecision::Select{step:"choose".into(),images:vec![selected_hash.clone()]}).is_err());
-        assert!(store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec!["f".repeat(64)]}).is_err());
-        let row=store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![selected_hash]}).unwrap();
+        assert!(store.pipeline_decision_begin(&scope,2,"choose".into()).is_err());
+        store.pipeline_decide(&scope,2,PipelineDecision::Mode{step:"choose".into(),mode:gp::DecisionMode::Orchestrator}).unwrap();
+        let ticket=store.pipeline_decision_begin(&scope,3,"choose".into()).unwrap();
+        let attempt=ticket["attempt"].as_u64().unwrap() as u32;
+        assert_eq!(ticket["candidates"][0]["asset"]["id"],selected_hash);
+        assert!(store.pipeline_decision_finish(&scope,4,"choose".into(),attempt,Some(GateDecision::Select{images:vec!["f".repeat(64)]})).is_err());
+        assert!(store.pipeline_decide(&scope,4,PipelineDecision::Select{step:"choose".into(),images:vec![selected_hash.clone()]}).is_err());
+        store.pipeline_decide(&scope,4,PipelineDecision::Mode{step:"choose".into(),mode:gp::DecisionMode::Manual}).unwrap();
+        assert!(store.pipeline_decision_finish(&scope,5,"choose".into(),attempt,Some(GateDecision::Select{images:vec![selected_hash.clone()]})).is_err());
+        store.pipeline_decide(&scope,5,PipelineDecision::Mode{step:"choose".into(),mode:gp::DecisionMode::Orchestrator}).unwrap();
+        let ticket=store.pipeline_decision_begin(&scope,6,"choose".into()).unwrap();
+        let second=ticket["attempt"].as_u64().unwrap() as u32;
+        assert_ne!(attempt,second);
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert!(store.pipeline_decision_finish(&scope,8,"choose".into(),second,Some(GateDecision::Select{images:vec![selected_hash.clone()]})).is_err());
+        let ticket=store.pipeline_decision_begin(&scope,8,"choose".into()).unwrap();
+        let third=ticket["attempt"].as_u64().unwrap() as u32;
+        let row=store.pipeline_decision_finish(&scope,9,"choose".into(),third,Some(GateDecision::Select{images:vec![selected_hash]})).unwrap();
+        assert_eq!(row["steps"][1]["decision_origin"],"orchestrator");
         assert_eq!(row["steps"][2]["ready"],true);
-        let row=store.pipeline_decide(&scope,3,PipelineDecision::Approve{step:"review".into()}).unwrap();
+        store.pipeline_decide(&scope,10,PipelineDecision::Mode{step:"review".into(),mode:gp::DecisionMode::Orchestrator}).unwrap();
+        let ticket=store.pipeline_decision_begin(&scope,11,"review".into()).unwrap();
+        let row=store.pipeline_decision_finish(&scope,12,"review".into(),ticket["attempt"].as_u64().unwrap() as u32,Some(GateDecision::Approve)).unwrap();
+        assert_eq!(row["steps"][2]["decision_origin"],"orchestrator");
         assert_eq!(row["done"],true);
-        let row=store.pipeline_decide(&scope,4,PipelineDecision::Pause).unwrap();
+        let row=store.pipeline_decide(&scope,13,PipelineDecision::Pause).unwrap();
         assert_eq!(row["paused"],true);
         let mut action=self::plan().0.steps[0].action.clone();
         if let gp::Action::Generate{inputs,..}=&mut action{inputs.insert("prompt".into(),gp::Binding::Literal{value:json!("new prompt")});}
-        let row=store.pipeline_decide(&scope,5,PipelineDecision::Revise{step:"concepts".into(),action}).unwrap();
+        let row=store.pipeline_decide(&scope,14,PipelineDecision::Revise{step:"concepts".into(),action}).unwrap();
         assert_eq!(row["steps"][0]["state"],"pending");
         assert_eq!(row["steps"][1]["state"],"pending");
         assert_eq!(row["steps"][0]["result_versions"],1);
         assert_eq!(row["steps"][0]["previous_jobs"].as_array().unwrap().len(),1);
         assert_eq!(store.list(&scope.project_id,&scope.chat_id).unwrap()[0]["state"],"succeeded");
-        let row=store.pipeline_decide(&scope,6,PipelineDecision::Resume).unwrap();
+        let row=store.pipeline_decide(&scope,15,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
     }
@@ -1009,7 +1117,10 @@ mod pipeline_tests{
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();
         plan.decision_modes.insert("choose".into(),gp::DecisionMode::Lyra);
-        assert!(store.pipeline_create(scope.clone(),plan.clone(),sources.clone(),0,Actor::Manual).is_err());
+        let proposed=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan:plan.clone(),sources:sources.clone(),after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let r=proposed.replay().unwrap();
+        assert_eq!(r.run.decision_mode("choose"),Some(gp::DecisionMode::Manual));
+        assert_eq!(r.run.proposed_decision_mode("choose"),Some(gp::DecisionMode::Lyra));
         plan.decision_modes.clear();
         store.pipeline_create(scope.clone(),plan,sources,0,Actor::Manual).unwrap();
         assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());

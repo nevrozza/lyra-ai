@@ -928,6 +928,9 @@ enum PipelineAction{
     Create{project_id:String,chat_id:String,run_id:String,plan:lyra_protocol::generation_pipeline::Plan,sources:std::collections::BTreeMap<String,String>},
     Advance{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     Decide{project_id:String,chat_id:String,run_id:String,revision:usize,decision:super::generation_jobs::PipelineDecision},
+    DecisionBegin{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
+    DecisionSubmit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,attempt:u32,decision:super::generation_jobs::GateDecision},
+    DecisionCancel{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,attempt:u32},
 }
 async fn pipeline_action(State(state):State<Shared>,Json(input):Json<PipelineAction>)->Result<Json<Value>,ApiError>{
     pipeline_action_as(&state,input,super::generation_jobs::Actor::Manual).await.map(Json)
@@ -963,6 +966,24 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
             state.generation_jobs.pipeline_start(&scope,revision,&step,actor,&node,catalog,handle).map_err(failed)
+        }
+        PipelineAction::DecisionBegin{project_id,chat_id,run_id,revision,step}=>{
+            if actor!=Actor::Orchestrator{return Err(failed("Use the manual decision controls"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            pipeline_chat(state,&project_id,&chat_id)?;
+            state.generation_jobs.pipeline_decision_begin(&Scope{project_id,chat_id,job_id:run_id},revision,step).map_err(failed)
+        }
+        PipelineAction::DecisionSubmit{project_id,chat_id,run_id,revision,step,attempt,decision}=>{
+            if actor!=Actor::Orchestrator{return Err(failed("Use the manual decision controls"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            pipeline_chat(state,&project_id,&chat_id)?;
+            state.generation_jobs.pipeline_decision_finish(&Scope{project_id,chat_id,job_id:run_id},revision,step,attempt,Some(decision)).map_err(failed)
+        }
+        PipelineAction::DecisionCancel{project_id,chat_id,run_id,revision,step,attempt}=>{
+            if actor!=Actor::Orchestrator{return Err(failed("Use the manual decision controls"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            pipeline_chat(state,&project_id,&chat_id)?;
+            state.generation_jobs.pipeline_decision_finish(&Scope{project_id,chat_id,job_id:run_id},revision,step,attempt,None).map_err(failed)
         }
         PipelineAction::Decide{project_id,chat_id,run_id,revision,decision}=>{
             if actor!=Actor::Manual{return Err(failed("Pipeline gates and pause/resume are controlled by the owner"));}
@@ -1516,7 +1537,7 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-const GENERATION_TOOLS:&[&str]=&["generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance"];
+const GENERATION_TOOLS:&[&str]=&["generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel"];
 fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
 fn generation_tools()->Vec<Value>{
     let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
@@ -1540,20 +1561,33 @@ fn generation_tools()->Vec<Value>{
     draft_start["required"].as_array_mut().unwrap().push(json!("revision"));
     let mut run=base.clone();run["properties"]["run_id"]=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
     run["required"].as_array_mut().unwrap().push(json!("run_id"));
-    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: registered Generate with literal bindings, manual Select and Review. Source aliases map to exact Compute node IDs."});
+    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: registered Generate with literal bindings, Select and Review (owner chooses actual decision mode). Source aliases map to exact Compute node IDs."});
     plan["properties"]["sources"]=json!({"type":"object","additionalProperties":{"type":"string"}});
     plan["required"]=json!(["client_project_id","chat_id","run_id","plan","sources"]);
     let mut advance=run.clone();advance["properties"]["revision"]=json!({"type":"integer","minimum":0});
     advance["properties"]["step"]=json!({"type":"string"});advance["required"]=json!(["client_project_id","chat_id","run_id","revision","step"]);
+    let mut claim=advance.clone();
+    claim["properties"]["attempt"]=json!({"type":"integer","minimum":1,"maximum":4294967295u64});
+    claim["required"].as_array_mut().unwrap().push(json!("attempt"));
+    let mut decide=claim.clone();
+    decide["properties"]["decision"]=json!({"oneOf":[
+        {"type":"object","properties":{"kind":{"const":"select"},"images":{"type":"array","items":{"type":"string","pattern":"^[a-f0-9]{64}$"},"minItems":1,"maxItems":64}},"required":["kind","images"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"approve"}},"required":["kind"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"reject"},"feedback":{"type":"string","minLength":1,"maxLength":8192}},"required":["kind","feedback"],"additionalProperties":false}
+    ]});
+    decide["required"].as_array_mut().unwrap().push(json!("decision"));
     let mut image=job.clone();
     image["properties"]["image_id"]=json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     image["properties"]["quality"]=json!({"enum":["preview","high","original"],"default":"preview"});
     image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
     vec![
-        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal inputs, Select and Review (manual owner gates only). Use a stable run_id and exact source mapping.","inputSchema":plan}),
+        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal inputs, Select and Review (manual by default, owner may delegate). Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
-        json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance}),
+        json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance.clone()}),
+        json!({"name":"pipeline_decision_begin","description":"Claim a ready Select or Review gate only when its actual owner-selected decision_mode is orchestrator. Returns the exact attempt and candidate image references. Inspect actual pixels with generation_read_image or read_orchestrator_image before deciding. Never infer visual quality from IDs.","inputSchema":advance}),
+        json!({"name":"pipeline_decision_submit","description":"Submit a typed selection or review for the exact current gate attempt and pipeline revision. Only owner-delegated orchestrator gates accept this. Invalid selection, pause, takeover, restart and invalidated results reject stale decisions. Reject stops auto advance. Never bypass a revoked decision.","inputSchema":decide}),
+        json!({"name":"pipeline_decision_cancel","description":"Release your pending decision attempt without approving or changing outputs. The owner can take control instead. Use the exact current revision and attempt.","inputSchema":claim}),
         json!({"name":"generation_capabilities","description":"Discover registered workflows, sanitized model inventory and supported nodes on an authorized Compute for an existing project chat. Execution must be enabled by Compute owner.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_validate","description":"Validate a temporary API-format workflow on selected Compute. Returns normalized graph and exact revision. Validation is not execution permission. Unsupported graphs are rejected; never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
@@ -1602,7 +1636,7 @@ fn gen_chat(state:&StateData,project:&str,chat:&str)->Result<(),String>{
 async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,String>{
     use super::generation_jobs::{Scope,Actor};
     match name{
-        "pipeline_create"|"pipeline_list"|"pipeline_advance"=>{
+        "pipeline_create"|"pipeline_list"|"pipeline_advance"|"pipeline_decision_begin"|"pipeline_decision_submit"|"pipeline_decision_cancel"=>{
             let mut value=args;
             let fields=value.as_object_mut().ok_or("Invalid pipeline arguments")?;
             let project=fields.remove("client_project_id").ok_or("Missing project ID")?;
