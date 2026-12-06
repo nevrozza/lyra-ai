@@ -57,9 +57,17 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    }else if(!rootLauncher.pending)setRootPickId(undefined);
  },[rootLauncher,rootPickId]);
  const rootPicking=rootPicker.pending||!!rootPickId;
- const rootsChanged=JSON.stringify(initialRoots)!==JSON.stringify(rootDrafts);
- const rootPending=newRoot.trim()!=='';
- const addRoot=()=>{const path=newRoot.trim();if(path&&path!==project.root&&!rootDrafts.includes(path)&&rootDrafts.length<7){setRootDrafts([...rootDrafts,path]);setNewRoot('');}};
+ const pendingRoot=newRoot.trim();
+ const rootPending=pendingRoot!=='';
+ const rootError=!rootPending?'':pendingRoot===project.root||rootDrafts.includes(pendingRoot)?'Эта папка уже добавлена':rootDrafts.length>=7?'Можно добавить не более 7 дополнительных папок':'';
+ const rootsToSave=rootPending&&!rootError?[...rootDrafts,pendingRoot]:rootDrafts;
+ const rootsChanged=JSON.stringify(initialRoots)!==JSON.stringify(rootsToSave);
+ // Optional inline save only stages a folder, allowing another path to be entered.
+ // The main save also includes an uncommitted input without this extra step.
+ function stageRoot(){
+  if(!rootPending||rootError)return;
+  setRootDrafts(rootsToSave);setNewRoot('');
+ }
  const originalMode=project.terminal_mode??(project.native_checks?'ask_user':'disabled');
  const [terminalMode,setTerminalMode]=useState<TerminalMode>(originalMode);
  const originalMutation=project.file_mutation??false;
@@ -118,7 +126,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
   const node=nodes.find(n=>n.id===id);
   return !node||nodeLocked(node);
  });
- const blockedReason=rootPending?'Добавь или очисти введённый путь':!name.trim()?'Укажи название проекта':invalidDuties?'Обязанности ноды: максимум 8000 байт, без нулевых символов':unavailableNode?'Изменённая нода сейчас недоступна':parallelChanged&&unsettled?'Дождись завершения текущих задач для изменения параллельной работы':'';
+ const blockedReason=rootError||(!name.trim()?'Укажи название проекта':invalidDuties?'Обязанности ноды: максимум 8000 байт, без нулевых символов':unavailableNode?'Изменённая нода сейчас недоступна':parallelChanged&&unsettled?'Дождись завершения текущих задач для изменения параллельной работы':'');
  async function save(){
   if(savingRef.current||busy||!editable||rootPicking||blockedReason||!hasChanges)return;
   savingRef.current=true;setSaving(true);setSaveError('');
@@ -149,7 +157,7 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
    const reductions=accessChanges.filter(([id,mode])=>rank[mode]<rank[currentAccess(nodes.find(n=>n.id===id)!)]);
    const expansions=accessChanges.filter(([id,mode])=>rank[mode]>rank[currentAccess(nodes.find(n=>n.id===id)!)]);
    for(const [id,mode] of reductions)addAccess(id,mode);
-   if(settingsChanged)steps.push({label:'Параметры проекта',path:'/local/project-settings',body:{client_project_id:projectId,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootDrafts}:{})}});
+   if(settingsChanged)steps.push({label:'Параметры проекта',path:'/local/project-settings',body:{client_project_id:projectId,name:name.trim(),native_checks:terminalMode!=='disabled',terminal_mode:terminalMode,file_mutation:fileMutation,confirm_terminal_root:confirmTerminalRoot,terminal_long_commands:longCommands,terminal_network:internet,...(rootsChanged?{additional_roots:rootsToSave}:{})},done:()=>{if(rootPending){setRootDrafts(rootsToSave);setNewRoot('');}}});
    if(parallelChanged)steps.push({label:'Параллельная работа',path:'/local/project-parallel',body:{client_project_id:projectId,enabled:parallel},done:()=>setParallelDraft(undefined)});
    if(strategyChanged)steps.push({label:'Стратегия оркестрации',path:'/local/project-orchestration',body:{client_project_id:projectId,strategy},done:()=>setStrategyDraft(undefined)});
    for(const [id,value] of dutiesChanges)steps.push({label:'Обязанности: '+nodes.find(n=>n.id===id)!.name,path:'/local/node-duties',body:{client_project_id:projectId,node_id:id,duties:value.trim()},done:()=>setDrafts(old=>{const next={...old};delete next[id];return next;})});
@@ -183,18 +191,19 @@ export function ProjectSettingsDialog({status,project,onClose}:{status:Status;pr
   <div className="project-settings-scroll" key={activeSection}>
   <section className="project-settings-page" hidden={activeSection!=='general'}>
    <div className="project-settings-heading"><h3>Основное</h3><p className="secondary">Название и папки, доступные агентам.</p></div>
-   <label>Название проекта<input value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
+   <label className="project-settings-field">Название проекта<input type="text" className="project-settings-input" value={name} disabled={!editable||busy} maxLength={120} onChange={e=>setName(e.target.value)}/></label>
    <div className="project-settings-card"><span className="secondary">Основная папка</span><code className="client-code">{project.root}</code></div>
    <div className="project-settings-card">
-   <div className="project-settings-card-title"><strong>Дополнительные папки</strong><span className="secondary">{rootDrafts.length} / 7</span></div>
-   {!rootDrafts.length&&<p className="secondary">Дополнительных папок пока нет.</p>}
+   <div className="project-settings-card-title"><strong>Дополнительные папки</strong><span className="secondary">{rootsToSave.length} / 7</span></div>
+   {!rootDrafts.length&&!rootPending&&<p className="secondary">Дополнительных папок пока нет.</p>}
    {rootDrafts.map((root,i)=><div className="client-item" key={root}><code className="client-code">{root}</code>{editable&&<button type="button" className="unload" disabled={busy||rootPicking} onClick={()=>setRootDrafts(rootDrafts.filter((_,index)=>index!==i))}>Убрать доступ</button>}</div>)}
-   {editable&&rootDrafts.length<7&&<div className="react-editor-body">
-     <label>Папка на этом устройстве<input value={newRoot} disabled={busy||rootPicking} onChange={e=>setNewRoot(e.target.value)} placeholder="Абсолютный путь"/></label>
-     <div className="react-composer-actions project-settings-folder-actions">
-       {rootLauncher?.available&&<button type="button" className="unload" disabled={busy||rootPicking||rootLauncher.pending} onClick={async()=>{const result=await rootPicker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setRootPickId(result.data.id);}}>{rootPicking?'Выбери папку…':'Выбрать папку…'}</button>}
-       <button type="button" className="unload" disabled={busy||rootPicking||!rootPending||newRoot.trim()===project.root||rootDrafts.includes(newRoot.trim())} onClick={addRoot}>Добавить папку</button>
+   {editable&&rootDrafts.length<7&&<div className="project-settings-field">
+     <label htmlFor="project-settings-folder">Папка на этом устройстве</label>
+     <div className="project-settings-folder-input">
+      <input id="project-settings-folder" type="text" className="project-settings-input" value={newRoot} disabled={busy||rootPicking} onChange={e=>setNewRoot(e.target.value)} placeholder="Абсолютный путь" aria-invalid={!!rootError} onKeyDown={e=>{if(e.key==='Enter'&&rootPending&&!busy&&!rootPicking&&!rootError){e.preventDefault();stageRoot();}}}/>
+      {(rootPending||rootLauncher?.available)&&<button type="button" className="unload" disabled={busy||rootPicking||(rootPending?!!rootError:!!rootLauncher?.pending)} onClick={async()=>{if(rootPending){stageRoot();return;}const result=await rootPicker.perform<{id:string}>('/local/launcher',{action:'pick_folder'});if(result.ok)setRootPickId(result.data.id);}}>{rootPicking?'Выбери папку…':rootPending?'Сохранить':'Выбрать папку'}</button>}
      </div>
+     {rootError?<p className="settings-feedback" data-error="true" role="alert">{rootError}</p>:rootPending&&<p className="secondary">Путь будет добавлен при сохранении настроек проекта.</p>}
    </div>}
    {rootPicker.error&&<p className="settings-feedback" data-error="true">{rootPicker.error}</p>}
    <p className="secondary">До 8 непересекающихся папок вместе с основной. Права проекта действуют во всех этих папках и их подпапках. Удаление доступа не удаляет файлы.</p>

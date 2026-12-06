@@ -324,7 +324,15 @@
 .project-settings-card-title{display:flex;justify-content:space-between;align-items:center;gap:10px;}
 .project-settings-card .client-item{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px;}
 .project-settings-card .client-item .client-code{flex:1;border:0;padding:0;background:transparent;min-width:0;}
-.project-settings-folder-actions{justify-content:flex-end;}
+.project-settings-field{display:grid;gap:7px;min-width:0;}
+.react-editor .project-settings-field>label{font-size:.85rem;}
+.react-editor.client-project-settings input.project-settings-input[type="text"]{box-sizing:border-box;min-width:0;width:100%;height:40px;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-inset);color:var(--text);font:inherit;}
+.react-editor.client-project-settings input.project-settings-input[type="text"]:focus{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:1px;}
+.react-editor.client-project-settings input.project-settings-input[aria-invalid="true"]{border-color:#d97d7d;}
+.project-settings-folder-input{display:flex;align-items:stretch;gap:8px;min-width:0;}
+.project-settings-folder-input>.project-settings-input{flex:1 1 0;}
+.project-settings-folder-input>button.unload{flex:0 0 auto;min-height:40px;padding:8px 13px;white-space:nowrap;}
+@media(max-width:420px){.project-settings-folder-input{flex-wrap:wrap;}.project-settings-folder-input>.project-settings-input{flex-basis:100%;}.project-settings-folder-input>button.unload{margin-left:auto;}}
 .project-settings-terminal{border:0;padding:0;margin:0;min-width:0;}
 .project-settings-terminal legend{padding:0;margin:0 0 10px;font-weight:600;}
 .project-settings-modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
