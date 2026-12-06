@@ -1,6 +1,6 @@
 import {useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
-import {clientRequest,clientWorkImage,downloadGenerationModel} from './api';
+import {clientRequest,clientWorkImage,downloadGenerationFile,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
@@ -21,9 +21,9 @@ function downloadTemplate(template:TemplateFile){
  const link=document.createElement('a');link.href=url;link.download='lyra-pipeline.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
-type Candidate={job_id:string;asset:WorkImageAsset};
+type Candidate={job_id:string;asset:GenerationFileAsset};
 type GenerationVersion={index:number;job_id:string;definition_revision:string;restored_from:number|null;external_edit?:boolean;active:boolean};
-type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;assets:WorkImageAsset[];models?:WorkImageAsset[]};
+type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;assets:WorkImageAsset[];files?:GenerationFileAsset[]};
 type ExportRoot={id:string;root:string;identity:string;named_folders?:{name:string;purpose:string;path:string}[]};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
 type Step={source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
@@ -53,10 +53,10 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const roots=useQuery({queryKey:['pipeline-export-roots',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<ExportRoot[]>('/local/generation-pipeline',{action:'export_roots',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.kind==='export'),retry:false});
  const [workTarget,setWorkTarget]=useState<Record<string,string>>({});
  const targets=useQuery({queryKey:['pipeline-work-targets',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<WorkTarget[]>('/local/generation-pipeline',{action:'work_targets',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.action.access==='work'),refetchInterval:5000,retry:false});
- async function downloadOriginal(job:string,asset:WorkImageAsset){
+ async function downloadOriginal(job:string,asset:GenerationFileAsset){
   if(pending||readOnly)return;setPending(true);setError('');
   try{
-   if(asset.mime_type==='model/gltf-binary'){await downloadGenerationModel({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset);return;}
+   if(asset.mime_type!=='image/png'){await downloadGenerationFile({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset);return;}
    const blob=await clientWorkImage({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset,new AbortController().signal);
    const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=asset.id+'.png';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }catch(e){setError(err(e));}finally{setPending(false);}
@@ -121,13 +121,13 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    </>}
       {!readOnly&&step.state==='replay_required'&&run.paused&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Предыдущие изменения файлов не отменены. Ты проверил проект и разрешаешь повтор этого этапа?'))void act({action:'decide',decision:{kind:'work_replay',step:step.id}});}}>Разрешить повтор изменения проекта</button>}
    {step.kind==='export'&&<>
-    <p className="secondary">Сохранение оригинала PNG или GLB в проект (без перезаписи).</p>
+    <p className="secondary">Сохранение оригинального артефакта в проект (без перезаписи). Неисполняемые здесь файлы могут содержать непроверенные данные.</p>
     {step.export_target&&<p className="secondary">{step.export_target.root_id} · {step.export_target.path}</p>}
     {step.ready&&!run.paused&&!readOnly&&<div className="generation-fields">
       {step.candidates.length!==1?<p className="secondary">На предыдущем этапе нужно выбрать ровно один ассет.</p>:<>
         <label className="generation-field">Папка проекта<select value={exportForm[step.id]?.root??'primary'} onChange={e=>{const root=e.target.value;setExportForm(old=>({...old,[step.id]:{root,path:old[step.id]?.path??''}}));}}>{(roots.data??[]).map(r=><option key={r.id} value={r.id}>{r.root}</option>)}</select></label>
-        {!!roots.data?.some(r=>r.named_folders?.length)&&<label className="generation-field">Именованная папка<select value="" onChange={e=>{if(!e.target.value)return;const [root,path]=JSON.parse(e.target.value) as [string,string];const filename=exportForm[step.id]?.path.split('/').pop()||(step.candidates[0]?.asset.mime_type==='model/gltf-binary'?'asset.glb':'asset.png');setExportForm(old=>({...old,[step.id]:{root,path:path?path+'/'+filename:filename}}));}}><option value="">Выбери назначение</option>{roots.data.flatMap(r=>(r.named_folders??[]).map(f=><option key={r.id+':'+f.name} value={JSON.stringify([r.id,f.path])}>{f.name} · {f.purpose}</option>))}</select></label>}
-        <label className="generation-field">Относительный путь<input placeholder={step.candidates[0]?.asset.mime_type==='model/gltf-binary'?'assets/character.glb':'assets/character.png'} value={exportForm[step.id]?.path??''} onChange={e=>{const path=e.target.value;setExportForm(old=>({...old,[step.id]:{root:old[step.id]?.root??'primary',path}}));}}/></label>
+        {!!roots.data?.some(r=>r.named_folders?.length)&&<label className="generation-field">Именованная папка<select value="" onChange={e=>{if(!e.target.value)return;const [root,path]=JSON.parse(e.target.value) as [string,string];const filename=exportForm[step.id]?.path.split('/').pop()||('asset.'+artifactExtension(step.candidates[0]?.asset));setExportForm(old=>({...old,[step.id]:{root,path:path?path+'/'+filename:filename}}));}}><option value="">Выбери назначение</option>{roots.data.flatMap(r=>(r.named_folders??[]).map(f=><option key={r.id+':'+f.name} value={JSON.stringify([r.id,f.path])}>{f.name} · {f.purpose}</option>))}</select></label>}
+        <label className="generation-field">Относительный путь<input placeholder={'assets/asset.'+artifactExtension(step.candidates[0]?.asset)} value={exportForm[step.id]?.path??''} onChange={e=>{const path=e.target.value;setExportForm(old=>({...old,[step.id]:{root:old[step.id]?.root??'primary',path}}));}}/></label>
         {roots.isError&&<p className="secondary">{err(roots.error)}</p>}
         <button type="button" disabled={pending||run.running||!roots.data?.some(r=>r.id===(exportForm[step.id]?.root??'primary'))||!exportForm[step.id]?.path} onClick={()=>{const f=exportForm[step.id];const root=roots.data?.find(r=>r.id===f?.root);if(f&&root&&window.confirm('Сохранить оригинал в '+root.root+' / '+f.path+'? Существующий файл не будет перезаписан.'))void act({action:'export_start',step:step.id,root_id:f.root,root_identity:root.identity,path:f.path});}}>Сохранить в проект</button>
       </>}
@@ -150,7 +150,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
       {historical.isError&&<p className="secondary">{err(historical.error)}</p>}
       {historical.data&&<>
        <WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:historical.data.job_id}} assets={historical.data.assets}/>
-       {historical.data.models?.map(asset=><div key={asset.id} className="generation-fields"><strong>GLB · {(asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(historical.data!.job_id,asset)}>Скачать оригинал GLB</button></div>)}
+       {historical.data.files?.map(asset=><div key={asset.id} className="generation-fields"><strong>{artifactExtension(asset).toUpperCase()} · {(asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(historical.data!.job_id,asset)}>Скачать оригинал</button></div>)}
        {historical.data.external_edit&&<p className="secondary">Результат изменён владельцем во внешнем редакторе. Новая генерация не запускалась.</p>}
        {!readOnly&&historical.data.assets.map(asset=><div key={asset.id} className="generation-fields">
         <button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(historical.data!.job_id,asset)}>Скачать оригинал PNG</button>
@@ -177,7 +177,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    {step.ready&&!run.paused&&!readOnly&&step.kind==='generate'&&!run.running&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':'Запустить этап'}</button></div>}
    {(step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&<div className="generation-fields">
     {step.candidates.map(c=><div key={c.asset.id}>
-     {c.asset.mime_type==='model/gltf-binary'?<div className="generation-fields"><strong>GLB · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать GLB</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>} 
+     {c.asset.mime_type!=='image/png'?<div className="generation-fields"><strong>{artifactExtension(c.asset).toUpperCase()} · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать оригинал</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>} 
      {step.kind==='select'&&!readOnly&&manual&&<label><input type="checkbox" checked={selected.includes(c.asset.id)} disabled={pending||(!selected.includes(c.asset.id)&&selected.length>=step.max)} onChange={e=>setSelection(old=>({...old,[step.id]:e.target.checked?[...selected,c.asset.id]:selected.filter(id=>id!==c.asset.id)}))}/> Выбрать</label>}
     </div>)}
     {!readOnly&&manual&&step.kind==='select'&&<button type="button" disabled={pending||selected.length<step.min||selected.length>step.max} onClick={()=>void act({action:'decide',decision:{kind:'select',step:step.id,images:selected}})}>Подтвердить выбор ({selected.length})</button>}

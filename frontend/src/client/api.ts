@@ -78,12 +78,19 @@ export async function clientWorkImage(scope:ImageScope|GenerationImageScope,asse
   return new Blob([bytes],{type:mime!});
 }
 
-export async function downloadGenerationModel(scope:GenerationImageScope,asset:{id:string;mime_type:string;byte_size:number}){
- if(asset.mime_type!=='model/gltf-binary'||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024)throw new Error('Некорректный GLB.');
- const response=await ownerResponse('/local/generation-model',{body:{...scope,image_id:asset.id}});
- if(response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный ответ GLB.');
+export type GenerationFileAsset={id:string;mime_type:string;byte_size:number;extension?:string};
+export function artifactExtension(asset:GenerationFileAsset|undefined):string{
+ const ext=asset?.extension??(asset?.mime_type==='model/gltf-binary'?'glb':asset?.mime_type==='image/png'?'png':'');
+ if(!/^[a-z0-9]{1,16}$/.test(ext))return '';
+ return ext;
+}
+export async function downloadGenerationFile(scope:GenerationImageScope,asset:GenerationFileAsset){
+ const extension=artifactExtension(asset);
+ if(!extension||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024||!/^[a-f0-9]{64}$/.test(asset.id))throw new Error('Некорректный артефакт.');
+ const response=await ownerResponse('/local/generation-file',{body:{...scope,image_id:asset.id}});
+ if(response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный ответ при скачивании.');
  const bytes=await response.arrayBuffer();
- if(bytes.byteLength!==asset.byte_size)throw new Error('Размер GLB изменился.');
+ if(bytes.byteLength!==asset.byte_size)throw new Error('Размер артефакта изменился.');
  const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
- const link=document.createElement('a');link.href=url;link.download=asset.id+'.glb';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ const link=document.createElement('a');link.href=url;link.download=asset.id+'.'+extension;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
