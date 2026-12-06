@@ -933,6 +933,8 @@ enum PipelineAction{
     DecisionCancel{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,attempt:u32},
     AgentBegin{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     AgentSubmit{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,attempt:u32,result:super::generation_jobs::AgentResult},
+    ExportRoots{project_id:String,chat_id:String},
+    ExportStart{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,root_id:String,root_identity:String,path:String},
     WorkTargets{project_id:String,chat_id:String},
     WorkStart{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,node_id:String,model:String},
     WorkCancel{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
@@ -1001,6 +1003,49 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             pipeline_chat(state,&project_id,&chat_id)?;
             state.generation_jobs.pipeline_agent_finish(&Scope{project_id,chat_id,job_id:run_id},revision,step,attempt,result,false).map_err(failed)
+        }
+        PipelineAction::ExportRoots{project_id,chat_id}=>{
+            if actor!=Actor::Manual{return Err(failed("Export is owner-controlled"));}
+            pipeline_chat(state,&project_id,&chat_id)?;
+            let (projects,_)=state.projects.view();
+            let row=projects.as_array().into_iter().flatten().find(|p|p["id"]==project_id&&p["file_mutation"]==true&&p["issue"].is_null()).ok_or_else(||failed("Project file mutation unavailable"))?;
+            let mut roots=vec![json!({"id":"primary","root":row["root"]})];
+            roots.extend(row["additional_roots"].as_array().into_iter().flatten().cloned());
+            for row in &mut roots{
+                let id=row["id"].as_str().ok_or_else(||failed("Invalid project root"))?;
+                let (_,guard)=state.projects.export_access(&project_id,id).map_err(failed)?;
+                row["identity"]=json!(guard.identity().map_err(failed)?);
+            }
+            Ok(json!(roots))
+        }
+        PipelineAction::ExportStart{project_id,chat_id,run_id,revision,step,root_id,root_identity,path}=>{
+            if actor!=Actor::Manual{return Err(failed("Export requires explicit owner authorization"));}
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            let scope=Scope{project_id,chat_id,job_id:run_id};
+            pipeline_chat(state,&scope.project_id,&scope.chat_id)?;
+            if !super::generation_jobs::valid_export_path(&path){return Err(failed("Choose a relative PNG path in an existing folder"));}
+            let _lease=super::workspace_locks::project_lease(&scope.project_id,false).map_err(failed)?;
+            let (admission,root)=state.projects.export_access(&scope.project_id,&root_id).map_err(failed)?;
+            if root.identity().map_err(failed)?!=root_identity{return Err(failed("Project root changed; refresh the destination before confirming"));}
+            let relative=std::path::Path::new(&path);
+            let target=root.resolve(relative,false).map_err(failed)?;
+            if !target.parent().is_some_and(|p|p.is_dir()){return Err(failed("Choose an existing destination directory"));}
+            match std::fs::symlink_metadata(&target){
+                Ok(_)=>return Err(failed("Export never overwrites an existing file")),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(failed(e)),
+            }
+            let (image_id,bytes)=state.generation_jobs.pipeline_export_prepare(&scope,revision,&step).map_err(failed)?;
+            let attempt=state.generation_jobs.pipeline_export_begin(&scope,revision,step.clone(),root_id,path.clone(),root_identity,image_id).map_err(failed)?;
+            let check=||{
+                admission.check()?;
+                if !state.projects.permissions_for(&scope.project_id,&admission)?.file_mutation{return Err(std::io::Error::other("File mutation revoked"));}
+                Ok(())
+            };
+            let result=root.create_binary(std::path::Path::new(&path),&bytes,32*1024*1024,check);
+            let row=state.generation_jobs.pipeline_export_finish(&scope,step,attempt,result.is_ok()).map_err(failed)?;
+            if let Err(error)=result{return Err(failed(format!("Export failed; inspect destination before retrying: {error}")));}
+            Ok(row)
         }
         PipelineAction::WorkTargets{project_id,chat_id}=>{
             if actor!=Actor::Manual{return Err(failed("Work is owner-controlled"));}
@@ -1676,7 +1721,7 @@ fn generation_tools()->Vec<Value>{
     image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
     vec![
-        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal, Agent summary or PNG artifact inputs, Select, Review and Agent steps; Work requires explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
+        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal, Agent summary or PNG artifact inputs, Select, Review, Export and Agent steps; Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance.clone()}),
         json!({"name":"pipeline_agent_begin","description":"Claim an owner-armed ready Agent inspect step targeted at orchestrator. Returns the instruction, exact candidate image references, dependency summaries and attempt. Inspect actual pixels if present. No project edits or work tools for this step; return a bounded summary or reject.","inputSchema":advance.clone()}),

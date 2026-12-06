@@ -223,6 +223,61 @@ impl Root {
     #[cfg(not(any(unix,windows)))]
     pub(crate) fn delete_entry(&self,_:&Path,_:bool,_:Option<&[u8]>,_:u64,_:impl Fn()->io::Result<()>)->io::Result<()>{Err(denied("Guarded deletion unavailable on this OS"))}
 
+    /// Owner-directed binary publication, not a model write primitive.
+    /// No overwrites; the selected parent must already exist.
+    pub fn create_binary(&self,relative:&Path,bytes:&[u8],limit:u64,check_access:impl Fn()->io::Result<()>)->io::Result<()>{
+        if bytes.is_empty()||bytes.len() as u64>limit{return Err(denied("Invalid binary export size"));}
+        let target=self.resolve(relative,false)?;
+        let parent=target.parent().ok_or_else(||denied("Missing export parent"))?;
+        if !parent.is_dir(){return Err(denied("Choose an existing destination directory"));}
+        check_access()?;
+        #[cfg(unix)]
+        {
+            // Existing descriptor-based no-clobber publication.
+            self.replace(relative,bytes,None,limit,&check_access)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::{io::Write,os::windows::fs::OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+            // Pin root and each directory through publication, withholding
+            // FILE_SHARE_DELETE so cooperating and ordinary rename/delete
+            // operations cannot swap the selected directory chain.
+            let mut pins=Vec::new();
+            let pin=|path:&Path|->io::Result<fs::File>{
+                let handle=fs::OpenOptions::new().read(true).share_mode(3)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+                check_handle(&handle,&self.handle)?;
+                if !handle.metadata()?.is_dir(){return Err(denied("Export parent is not a directory"));}
+                Ok(handle)
+            };
+            let mut path=self.path.clone();
+            let root=pin(&path)?;
+            if !same_identity(&root,&self.handle)?{return Err(denied("Export root changed"));}
+            pins.push(root);
+            for part in parent.strip_prefix(&self.path).map_err(|_|denied("Export path escaped root"))?.components(){
+                path.push(part);pins.push(pin(&path)?);
+            }
+            if self.resolve(relative,false)?!=target{return Err(denied("Export path changed"));}
+            match fs::symlink_metadata(&target){
+                Ok(_)=>return Err(io::Error::new(io::ErrorKind::AlreadyExists,"Export never overwrites an existing file")),
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e),
+            }
+            let mut temp=tempfile::Builder::new().prefix(".lyra-export-").tempfile_in(parent)?;
+            temp.write_all(bytes)?;temp.as_file().sync_all()?;
+            check_handle(temp.as_file(),&self.handle)?;
+            check_access()?;self.check()?;
+            if self.resolve(relative,false)?!=target{return Err(denied("Export path changed"));}
+            // persist_noclobber publishes without replacing an existing entry.
+            temp.persist_noclobber(&target).map_err(|e|e.error)?;
+            drop(pins);
+        }
+        #[cfg(not(any(unix,windows)))]
+        return Err(denied("Binary export unavailable on this OS"));
+        self.check()?;check_access()
+    }
+
     pub fn read(&self, relative: &Path, limit: u64) -> io::Result<(PathBuf, Vec<u8>)> {
         let target = self.resolve(relative, false)?;
         #[cfg(unix)]
@@ -354,6 +409,33 @@ fn same_identity(a: &fs::File, b: &fs::File) -> io::Result<bool> {
 #[cfg(test)]
 mod exclusive_creation_tests {
     use super::*;
+
+    #[test]
+    fn binary_export_keeps_original_bytes_and_never_clobbers(){
+        let temp=tempfile::tempdir().unwrap();
+        let directory=temp.path().canonicalize().unwrap();
+        let root=Root::capture(&directory).unwrap();
+        fs::create_dir(directory.join("assets")).unwrap();
+        let path=Path::new("assets/frame.png");
+        let bytes=b"\x89PNG\r\n\x1a\noriginal";
+        root.create_binary(path,bytes,1024,||Ok(())).unwrap();
+        assert_eq!(root.read(path,1024).unwrap().1,bytes);
+        assert!(root.create_binary(path,b"different",1024,||Ok(())).is_err());
+        assert_eq!(fs::read(directory.join(path)).unwrap(),bytes);
+        assert!(root.create_binary(Path::new("../escape.png"),bytes,1024,||Ok(())).is_err());
+        assert!(root.create_binary(Path::new("missing/frame.png"),bytes,1024,||Ok(())).is_err());
+        assert!(!directory.join("missing").exists());
+        assert!(root.create_binary(Path::new("assets/large.png"),bytes,1,||Ok(())).is_err());
+        assert!(root.create_binary(Path::new("assets/revoked.png"),bytes,1024,||Err(denied("revoked"))).is_err());
+        assert!(!directory.join("assets/revoked.png").exists());
+        #[cfg(unix)]
+        {
+            let outside=tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(),directory.join("alias")).unwrap();
+            assert!(root.create_binary(Path::new("alias/escape.png"),bytes,1024,||Ok(())).is_err());
+            assert!(!outside.path().join("escape.png").exists());
+        }
+    }
 
     #[test]
     fn new_child_is_exclusive_and_cannot_escape_parent() {

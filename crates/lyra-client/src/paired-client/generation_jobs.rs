@@ -1,6 +1,6 @@
 //! Client-owned generation receipts and verified image downloads. The owner
 //! creates a chat-scoped receipt before dispatch. Never replay an uncertain
-//! attempt or switch its pinned connection. No direct writes into projects.
+//! attempt or switch its pinned connection. Project export is a separate owner action.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read},path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::{Handle,Outcome,Request,GenerationSubmission,GenerationReference,GENERATION_REFERENCE_MAX_BYTES,GENERATION_REFERENCE_MAX_COUNT,GENERATION_CHUNK_BYTES};
@@ -14,11 +14,19 @@ const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
 const MAX_IMAGE:usize=32*1024*1024;
 const MAX_BATCH:usize=64*1024*1024;
+const MAX_EXPORT:usize=32*1024*1024;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const CLEANUP_LIMIT:Duration=Duration::from_secs(300);
 
 fn invalid(s:impl ToString)->io::Error{io::Error::other(s.to_string())}
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+pub(super) fn valid_export_path(path:&str)->bool{
+    !path.is_empty()&&path.len()<=512&&path.ends_with(".png")&&path.split('/').all(|part|{
+        !part.is_empty()&&part.len()<=128&&!part.starts_with('.')&&!part.ends_with(['.',' '])
+            &&part.chars().all(|c|!c.is_control()&&!matches!(c,'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*'))
+            &&!matches!(part.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),"CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9"|"CONIN$"|"CONOUT$")
+    })
+}
 fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64}
 
 #[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
@@ -132,7 +140,7 @@ impl Store{
         for p in saved.pipelines.values_mut(){
             if p.auto{p.auto=false;p.auto_error=Some("Client restarted; enable auto advance again".into());changed=true;}
             let r=p.replay()?;
-            if r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!((&s.action,r.run.state(&s.id)),(gp::Action::Agent{access:gp::AgentAccess::Inspect,..},Some(gp::State::Running{..})))){
+            if r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!((&s.action,r.run.state(&s.id)),(gp::Action::Agent{access:gp::AgentAccess::Inspect,..}|gp::Action::Export{..},Some(gp::State::Running{..})))){
                 // Reserve one journal entry for this reset, even at the
                 // normal transition limit. Old attempts can never be reused.
                 p.events.push(PipelineEvent::RevokeDecisions);
@@ -176,7 +184,7 @@ impl Store{
         }
         for p in live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&chats.is_none_or(|c|c.contains(&p.scope.chat_id))){
             let r=p.replay()?;
-            if r.run.plan().steps.iter().any(|s|matches!((&s.action,r.run.state(&s.id)),(gp::Action::Agent{..},Some(gp::State::Running{..})))){return Err(invalid("Stop active pipeline agent before archiving"));}
+            if r.run.plan().steps.iter().any(|s|matches!((&s.action,r.run.state(&s.id)),(gp::Action::Agent{..}|gp::Action::Export{..},Some(gp::State::Running{..})))){return Err(invalid("Stop active pipeline stage before archiving"));}
         }
         Ok(())
     }
@@ -582,6 +590,9 @@ enum PipelineEvent{
     WorkFinish{step:String,attempt:u32,summary:String},
     WorkFailed{step:String,attempt:u32},
     WorkReplay{step:String},
+    ExportBegin{step:String,root_id:String,path:String,root_identity:String,image_id:String},
+    ExportFinish{step:String,attempt:u32},
+    ExportFailed{step:String,attempt:u32},
     AgentFinish{step:String,attempt:u32,result:AgentResult},
     AgentFailed{step:String,attempt:u32},
     AgentReset,
@@ -635,6 +646,7 @@ struct Replay{
     run:gp::Run,
     jobs:BTreeMap<String,(String,u32)>,
     work:BTreeMap<String,(String,u32,AgentWorker)>,
+    exports:BTreeMap<String,(u32,String,String,String,String)>,
 }
 impl PipelineRecord{
     fn validate(&self)->io::Result<()>{
@@ -649,10 +661,10 @@ impl PipelineRecord{
         for step in &self.plan.steps{
             match &step.action{
                 gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>{},
-                gp::Action::Select{..}|gp::Action::Review{..}=>{},
+                gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
-                _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review, Inspect and owner-confirmed Worker Work")),
+                _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review, Export, Inspect and owner-confirmed Worker Work")),
             }
         }
         // Suggested plan modes are inert. Only an owner transition enables
@@ -673,6 +685,7 @@ impl PipelineRecord{
         let mut jobs=BTreeMap::<String,(String,u32)>::new();
         let mut ids=BTreeSet::new();
         let mut work=BTreeMap::new();
+        let mut exports=BTreeMap::new();
         for event in &self.events{
             match event{
                 PipelineEvent::Begin{step,source,catalog,job_id}=>{
@@ -741,18 +754,43 @@ impl PipelineRecord{
                     run.fail(step,*attempt,"Work did not complete successfully. Project effects are not rolled back; inspect before replay.".into()).map_err(invalid)?;
                 }
                 PipelineEvent::WorkReplay{step}=>run.authorize_replay(step).map_err(invalid)?,
+                PipelineEvent::ExportBegin{step,root_id,path,root_identity,image_id}=>{
+                    if !valid_export_path(path)||root_id.is_empty()||root_id.len()>128||root_identity.is_empty()||root_identity.len()>256
+                        ||run.plan().steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))||run.decision_ticket(&s.id).is_some()){
+                        return Err(invalid("Invalid export dispatch"));
+                    }
+                    let (attempt,artifact)=run.begin_export(step).map_err(invalid)?;
+                    if artifact.0!=*image_id||!hex(image_id,64){return Err(invalid("Invalid export artifact"));}
+                    exports.insert(step.clone(),(attempt,root_id.clone(),path.clone(),root_identity.clone(),image_id.clone()));
+                }
+                PipelineEvent::ExportFinish{step,attempt}=>{
+                    let (a,root,path,_,id)=exports.get(step).ok_or_else(||invalid("Missing export attempt"))?;
+                    if a!=attempt{return Err(invalid("Stale export attempt"));}
+                    run.complete_export(step,*attempt,format!("Original PNG exported to approved root {root}, relative path {path}, SHA256 {id}")).map_err(invalid)?;
+                }
+                PipelineEvent::ExportFailed{step,attempt}=>{
+                    if !exports.get(step).is_some_and(|(a,..)|a==attempt){return Err(invalid("Stale export attempt"));}
+                    run.fail(step,*attempt,"Export failed or was interrupted. Inspect destination; no files are rolled back.".into()).map_err(invalid)?;
+                }
                 PipelineEvent::AgentFinish{step,attempt,result}=>match result{
                     AgentResult::Complete{summary}=>run.complete_agent(step,*attempt,summary.clone(),vec![]).map_err(invalid)?,
                     AgentResult::Reject{feedback}=>run.agent_requests_changes(step,*attempt,feedback.clone()).map_err(invalid)?,
                 },
                 PipelineEvent::AgentFailed{step,attempt}=>run.fail(step,*attempt,"Agent attempt revoked or failed; explicit retry required".into()).map_err(invalid)?,
                 PipelineEvent::AgentReset=>Self::reset_agents(&mut run)?,
-                PipelineEvent::RevokeDecisions=>{run.revoke_decisions();Self::reset_agents(&mut run)?;},
+                PipelineEvent::RevokeDecisions=>{
+                    run.revoke_decisions();Self::reset_agents(&mut run)?;
+                    for (step,(attempt,..)) in &exports{
+                        if run.state(step)==Some(&gp::State::Running{attempt:*attempt}){
+                            run.fail(step,*attempt,"Client restarted during export. Inspect destination before retry.".into()).map_err(invalid)?;
+                        }
+                    }
+                },
                 PipelineEvent::Pause=>{run.pause();Self::reset_agents(&mut run)?;},
                 PipelineEvent::Resume=>run.resume().map_err(invalid)?,
             }
         }
-        Ok(Replay{run,jobs,work})
+        Ok(Replay{run,jobs,work,exports})
     }
     fn reset_agents(run:&mut gp::Run)->io::Result<()>{
         let running=run.plan().steps.iter().filter_map(|s|match (&s.action,run.state(&s.id)){
@@ -830,18 +868,19 @@ impl PipelineRecord{
                     let mut seen=BTreeSet::new();
                     from.iter().filter_map(|id|match replay.run.state(id){Some(gp::State::Succeeded(items))=>Some(items),_=>None}).flatten().filter(|a|seen.insert(a.0.clone())).filter_map(|a|outputs.get(&a.0).cloned()).collect::<Vec<_>>()
                 },
-                gp::Action::Select{from,..}|gp::Action::Review{from}=>match replay.run.state(from){
+                gp::Action::Select{from,..}|gp::Action::Review{from}|gp::Action::Export{from}=>match replay.run.state(from){
                     Some(gp::State::Succeeded(items))=>items.iter().filter_map(|a|outputs.get(&a.0).cloned()).collect::<Vec<_>>(),
                     _=>vec![],
                 },
                 _=>vec![],
             };
-            let is_ready=ready.iter().any(|r|match r{gp::Ready::Generate(id)|gp::Ready::Select(id)|gp::Ready::Review(id)|gp::Ready::Agent(id)=>id==&s.id,_=>false});
+            let is_ready=ready.iter().any(|r|match r{gp::Ready::Generate(id)|gp::Ready::Select(id)|gp::Ready::Review(id)|gp::Ready::Agent(id)|gp::Ready::Export(id)=>id==&s.id,_=>false});
             let (kind,min,max)=match &s.action{
                 gp::Action::Generate{..}=>("generate",0,0),
                 gp::Action::Select{min,max,..}=>("select",*min,*max),
                 gp::Action::Review{..}=>("review",0,0),
                 gp::Action::Agent{..}=>("agent",0,0),
+                gp::Action::Export{..}=>("export",1,1),
                 _=>("unsupported",0,0),
             };
             let history=self.events.iter().filter_map(|event|match event{
@@ -851,6 +890,7 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "export_target":if state=="running"||state=="succeeded"||state=="failed"{replay.exports.get(&s.id).map(|(_,root,path,_,image)|json!({"root_id":root,"path":path,"image_id":image}))}else{None},
                 "work_request":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(id,_,_)|id)}else{None},
                 "work_worker":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(_,_,w)|w)}else{None},
                 "agent_summary":if state=="succeeded"{replay.run.versions(&s.id).last().and_then(|v|v.summary.as_ref())}else{None},
@@ -950,7 +990,7 @@ impl Store{
             let ready=r.run.ready();
             // A ready human gate takes precedence over any independent
             // generation branch. Never silently approve or select.
-            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Agent(_)))||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){continue;}
+            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Agent(_)|gp::Ready::Export(_)))||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){continue;}
             for step in ready{
                 let gp::Ready::Generate(step)=step else{continue;};
                 let (_,node)=p.ready_source(&step)?;
@@ -1076,6 +1116,48 @@ impl Store{
     // The owner route keeps CONVERSATION_ADMISSION across journal commit and
     // queue enqueue. Reconciliation uses that same lock; missing jobs are
     // never submitted again.
+    /// Resolve exactly one immutable original from the current successful
+    /// dependency, not a caller-provided digest or arbitrary path. Persist
+    /// the owner-approved destination before any filesystem mutation.
+    pub(super) fn pipeline_export_prepare(&self,scope:&Scope,revision:usize,step:&str)->io::Result<(String,Vec<u8>)>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let p=Self::pipeline_record(&live,scope,revision)?;
+        if p.events.len()>=MAX_PIPELINE_EVENTS-2{return Err(invalid("Not enough journal capacity for export"));}
+        let (_,artifact)=p.replay()?.run.begin_export(step).map_err(invalid)?;
+        let view=p.view(&live.saved.receipts)?;
+        let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing export step"))?;
+        let candidates=row["candidates"].as_array().filter(|a|a.len()==1).ok_or_else(||invalid("Select one export PNG"))?;
+        let c=&candidates[0];
+        let id=artifact.0;
+        if c["asset"]["id"]!=id||!hex(&id,64){return Err(invalid("Export artifact mismatch"));}
+        c["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
+            .filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==scope.chat_id&&r.state==State::Succeeded&&r.image_assets.iter().any(|a|a.id()==id))
+            .ok_or_else(||invalid("Original export receipt unavailable"))?;
+        let (mime,bytes)=media_store::read_asset(&self.base,&scope.project_id,&id)?;
+        if mime!="image/png"||bytes.len()>MAX_EXPORT||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Export original PNG invalid"));}
+        Ok((id,bytes))
+    }
+    pub(super) fn pipeline_export_begin(&self,scope:&Scope,revision:usize,step:String,root_id:String,path:String,root_identity:String,image_id:String)->io::Result<u32>{
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let mut p=Self::pipeline_record(&live,scope,revision)?.clone();
+        if p.events.len()>=MAX_PIPELINE_EVENTS-2{return Err(invalid("Not enough journal capacity for export"));}
+        p.append(PipelineEvent::ExportBegin{step:step.clone(),root_id,path,root_identity,image_id})?;
+        let r=p.replay()?;
+        let (attempt,..)=r.exports.get(&step).ok_or_else(||invalid("Missing export attempt"))?;
+        let attempt=*attempt;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)?;
+        Ok(attempt)
+    }
+    pub(super) fn pipeline_export_finish(&self,scope:&Scope,step:String,attempt:u32,success:bool)->io::Result<Value>{
+        let mut live=self.lock()?;
+        let mut p=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope).ok_or_else(||invalid("Unknown pipeline"))?.clone();
+        let event=if success{PipelineEvent::ExportFinish{step,attempt}}else{p.auto=false;p.auto_error=Some("Export failed. Inspect destination; no automatic retry.".into());PipelineEvent::ExportFailed{step,attempt}};
+        p.append(event)?;
+        let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p.clone());self.update(&mut live,next)?;
+        p.view(&live.saved.receipts)
+    }
     pub(super) fn pipeline_work_prepare(&self,scope:&Scope,revision:usize,step:&str)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
@@ -1156,7 +1238,7 @@ impl Store{
             let r=p.replay()?;
             if r.run.paused()||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!(r.run.state(&s.id),
                 Some(gp::State::Running{..}|gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){continue;}
-            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_))){continue;}
+            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Export(_))){continue;}
             for ready in r.run.ready(){
                 let gp::Ready::Agent(step)=ready else{continue};
                 let Some(s)=r.run.plan().steps.iter().find(|s|s.id==step) else{continue};
@@ -1244,6 +1326,7 @@ impl Store{
             let r=p.replay()?;
             if r.run.paused()||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!(r.run.state(&s.id),
                 Some(gp::State::Running{..}|gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){continue;}
+            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Export(_))){continue;}
             for ready in r.run.ready(){
                 let step=match ready{gp::Ready::Select(s)|gp::Ready::Review(s)=>s,_=>continue};
                 if r.run.decision_mode(&step)==Some(gp::DecisionMode::Lyra){return Ok(Some((p.scope.clone(),p.events.len(),step)));}
@@ -1525,6 +1608,48 @@ mod pipeline_tests{
         assert_eq!(after.inputs["prompt"],"Revised generated prompt");
         assert_eq!(before.inputs["prompt"],"Original generated prompt");
     }
+    #[test]
+    fn pipeline_export_uses_original_and_recovery_never_replays(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps.truncate(2);
+        plan.steps.push(gp::Step{id:"save".into(),label:"Save".into(),after:vec![],action:gp::Action::Export{from:"choose".into()}});
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:true,auto_error:None};
+        let bytes=b"\x89PNG\r\n\x1a\nmock";
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset]};
+        {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record);store.update(&mut live,next).unwrap();}
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        let (actual,original)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        assert_eq!(actual,id);assert_eq!(original,bytes);
+        for bad in ["../escape.png","C:/file.png","/absolute.png",".git/file.png","a//b.png","a/CON.png","a/b.jpg"]{assert!(!valid_export_path(bad));}
+        assert!(valid_export_path("assets/frame.png"));
+        assert!(store.pipeline_export_begin(&scope,3,"save".into(),"primary".into(),"../escape.png".into(),"identity".into(),id.clone()).is_err());
+        let attempt=store.pipeline_export_begin(&scope,3,"save".into(),"primary".into(),"assets/frame.png".into(),"identity".into(),id.clone()).unwrap();
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        let row=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0].clone();
+        assert_eq!(row["steps"][2]["state"],"failed");
+        assert_eq!(row["auto"],false);
+        assert!(store.pipeline_export_finish(&scope,"save".into(),attempt,true).is_err());
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        store.pipeline_decide(&scope,revision,PipelineDecision::Pause).unwrap();
+        let row=store.pipeline_decide(&scope,revision+1,PipelineDecision::Retry{step:"save".into()}).unwrap();
+        assert_eq!(row["steps"][2]["state"],"replay_required");
+        store.pipeline_decide(&scope,revision+2,PipelineDecision::WorkReplay{step:"save".into()}).unwrap();
+        store.pipeline_decide(&scope,revision+3,PipelineDecision::Resume).unwrap();
+        let next=store.pipeline_export_begin(&scope,revision+4,"save".into(),"primary".into(),"assets/frame2.png".into(),"identity".into(),id.clone()).unwrap();
+        let row=store.pipeline_export_finish(&scope,"save".into(),next,true).unwrap();
+        assert_eq!(row["steps"][2]["state"],"succeeded");
+        assert_eq!(row["steps"][2]["images"],json!([id]));
+        assert_eq!(row["steps"][2]["export_target"]["path"],"assets/frame2.png");
+    }
+
     #[test]
     fn guarded_work_reconciles_exact_attempt_and_requires_explicit_replay(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();

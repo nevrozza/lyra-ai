@@ -583,6 +583,21 @@ impl Live {
         Ok((admission,root,guard,entry.profile.permissions))
     }
 
+    /// Local owner export does not require granting a model or external API.
+    /// It does require the same current file-mutation permission and pinned root.
+    pub(super) fn export_access(&self,project:&str,root_id:&str)->io::Result<(super::node_access::Admission,remote_fs::Root)>{
+        let _local=self.local.lock().expect("local projects");
+        let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        if !entry.profile.permissions.file_mutation{return Err(invalid("Project file mutation is disabled"));}
+        let guard=if root_id=="primary"{entry.guard.duplicate(&entry.profile.root)?}else{
+            let extra=entry.additional_roots.iter().find(|r|r.id==root_id).ok_or_else(||invalid("Unknown approved export root"))?;
+            extra.guard.duplicate(&extra.root)?
+        };
+        admission.check()?;Ok((admission,guard))
+    }
+
     /// Capture additional roots under the same epoch as the provider grant.
     pub(super) fn additional_roots(&self,project:&str,admission:&super::node_access::Admission)->io::Result<Arc<Vec<PinnedRoot>>>{
         let _local=self.local.lock().expect("local projects");
