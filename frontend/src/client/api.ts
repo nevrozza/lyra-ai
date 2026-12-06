@@ -101,10 +101,11 @@ type SaveHandle={createWritable:()=>Promise<WritableStream<Uint8Array>>};
 type SavePicker=(options:{suggestedName:string})=>Promise<SaveHandle>;
 export async function downloadGenerationFile(scope:GenerationImageScope,asset:GenerationFileAsset){
  const extension=artifactExtension(asset);
- if(!extension||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024||!/^[a-f0-9]{64}$/.test(asset.id))throw new Error('Некорректный артефакт.');
+ if(!extension||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||!/^[a-f0-9]{64}$/.test(asset.id))throw new Error('Некорректный артефакт.');
  const name=asset.id+'.'+extension;
  const picker=(window as Window&{showSaveFilePicker?:SavePicker}).showSaveFilePicker;
  let handle:SaveHandle|undefined;
+ if(!picker&&asset.byte_size>32*1024*1024)throw new Error('Для скачивания большого файла используй браузер с прямым сохранением на диск или экспорт в проект.');
  // Invoke before network awaits while the user's click is still active.
  if(picker){
   try{handle=await picker.call(window,{suggestedName:name});}
