@@ -28,6 +28,9 @@ pub struct Plan {
     pub label: String,
     /// Topological order, not a requirement to execute independent jobs in order.
     pub steps: Vec<Step>,
+    /// Proposed defaults; the trusted owner/runner authorizes automatic modes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decision_modes: BTreeMap<String, DecisionMode>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,6 +74,38 @@ pub enum Action {
     Edit {
         from: String,
     },
+}
+
+/// Control of creative decisions, not execution or permission approvals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionMode {
+    #[default]
+    Manual,
+    Orchestrator,
+    Lyra,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionKind {
+    Select { min: usize, max: usize },
+    Review,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionTicket {
+    pub step: String,
+    pub attempt: u32,
+    pub mode: DecisionMode,
+    pub kind: DecisionKind,
+    pub artifacts: Vec<Artifact>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Select(Vec<Artifact>),
+    Approve,
+    RequestChanges(String),
 }
 
 /// Resolve the actual model through existing project routing and grants.
@@ -136,6 +171,10 @@ impl Plan {
             || !bounded_text(&self.label, 256) || self.steps.is_empty() || self.steps.len() > MAX_STEPS
             || serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > MAX_PLAN {
             return Err("Invalid pipeline plan".into());
+        }
+        if self.decision_modes.len() > MAX_STEPS || self.decision_modes.keys().any(|id|
+            !self.steps.iter().any(|s| &s.id == id && matches!(&s.action, Action::Select { .. } | Action::Review { .. }))) {
+            return Err("Invalid pipeline decision mode target".into());
         }
         let mut seen = BTreeSet::new();
         for step in &self.steps {
@@ -209,6 +248,8 @@ pub enum ResultOrigin {
     AgentCompleted { target: AgentTarget },
     Selected,
     Approved,
+    AutoSelected(DecisionMode),
+    AutoApproved(DecisionMode),
     Edited(Editor),
     PassedThrough,
     Restored { version: usize },
@@ -258,6 +299,8 @@ pub struct Run {
     versions: BTreeMap<String, Vec<ResultVersion>>,
     intervention: Option<Intervention>,
     dispatched_work: BTreeSet<String>,
+    decision_modes: BTreeMap<String, DecisionMode>,
+    decisions: BTreeMap<String, DecisionTicket>,
 }
 
 fn valid_artifacts(artifacts: &[Artifact]) -> bool {
@@ -270,7 +313,7 @@ impl Run {
     pub fn new(plan: Plan) -> Result<Self, String> {
         plan.validate()?;
         let states = plan.steps.iter().map(|s| (s.id.clone(), State::Pending)).collect();
-        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None, dispatched_work: BTreeSet::new() })
+        Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None, dispatched_work: BTreeSet::new(), decision_modes: BTreeMap::new(), decisions: BTreeMap::new() })
     }
 
     pub fn state(&self, id: &str) -> Option<&State> { self.states.get(id) }
@@ -307,7 +350,7 @@ impl Run {
     }
 
     pub fn ready(&self) -> Vec<Ready> {
-        self.plan.steps.iter().filter(|step| self.is_ready(step)).map(|step| match &step.action {
+        self.plan.steps.iter().filter(|step| self.is_ready(step) && !self.decisions.contains_key(&step.id)).map(|step| match &step.action {
             Action::Generate { .. } => Ready::Generate(step.id.clone()),
             Action::Agent { .. } => Ready::Agent(step.id.clone()),
             Action::Select { .. } => Ready::Select(step.id.clone()),
@@ -466,35 +509,121 @@ impl Run {
         Ok(())
     }
 
-    /// The future runner must verify an explicit user action before invoking
-    /// any human gate transition; model output alone is not consent.
-    pub fn select(&mut self, id: &str, chosen: Vec<Artifact>) -> Result<(), String> {
-        let step = self.step(id)?;
-        if !self.is_ready(step) { return Err("Pipeline selection is not ready".into()); }
-        let Action::Select { from, min, max } = &step.action else { return Err("Not a selection step".into()); };
-        if !valid_artifacts(&chosen) || !(*min..=*max).contains(&chosen.len())
-            || chosen.iter().any(|a| !self.artifacts(from).is_ok_and(|items| items.contains(a))) {
-            return Err("Invalid pipeline selection".into());
+    pub fn decision_mode(&self, id: &str) -> Option<DecisionMode> {
+        let step = self.step(id).ok()?;
+        if !matches!(&step.action, Action::Select { .. } | Action::Review { .. }) { return None; }
+        Some(self.decision_modes.get(id).copied().unwrap_or_default())
+    }
+
+    /// The plan's suggestion does not activate automation. A trusted owner
+    /// action or existing owner-approved policy must set each actual mode.
+    /// Changing mode revokes a pending callback, including on manual takeover.
+    pub fn set_decision_mode(&mut self, id: &str, mode: DecisionMode) -> Result<(), String> {
+        let current = self.decision_mode(id).ok_or("Not a pipeline decision gate")?;
+        if self.state(id) != Some(&State::Pending) { return Err("Decision gate is not pending".into()); }
+        if current != mode {
+            self.decisions.remove(id);
+            self.decision_modes.insert(id.into(), mode);
         }
-        self.publish(id, chosen, ResultOrigin::Selected)
+        Ok(())
+    }
+
+    pub fn proposed_decision_mode(&self, id: &str) -> Option<DecisionMode> {
+        self.decision_mode(id)?;
+        Some(self.plan.decision_modes.get(id).copied().unwrap_or_default())
+    }
+
+    /// The caller authenticates the selected orchestrator or routed worker
+    /// and binds the ticket to the run/chat/actual agent identity. Lyra mode
+    /// delegates to an existing authorized worker; it is not a random choice.
+    /// No manual approval of permissions can be delegated via these modes.
+    pub fn begin_decision(&mut self, id: &str, actor: DecisionMode) -> Result<DecisionTicket, String> {
+        let step = self.step(id)?;
+        if !self.is_ready(step) || self.decisions.contains_key(id) || self.decision_mode(id) != Some(actor) {
+            return Err("Pipeline decision is not available to this actor".into());
+        }
+        let (from, kind) = match &step.action {
+            Action::Select { from, min, max } => (from, DecisionKind::Select { min: *min, max: *max }),
+            Action::Review { from } => (from, DecisionKind::Review),
+            _ => return Err("Not a pipeline decision gate".into()),
+        };
+        let artifacts = self.artifacts(from)?.to_vec();
+        if !valid_artifacts(&artifacts) { return Err("Decision requires artifact output".into()); }
+        let attempt = self.next_attempt;
+        self.next_attempt = attempt.checked_add(1).ok_or("Pipeline attempt limit reached")?;
+        let ticket = DecisionTicket { step: id.into(), attempt, mode: actor, kind, artifacts };
+        self.decisions.insert(id.into(), ticket.clone());
+        Ok(ticket)
+    }
+
+    pub fn cancel_decision(&mut self, id: &str, attempt: u32, actor: DecisionMode) -> Result<(), String> {
+        self.check_decision(id, attempt, actor)?;
+        self.decisions.remove(id);
+        Ok(())
+    }
+
+    fn check_decision(&self, id: &str, attempt: u32, actor: DecisionMode) -> Result<(), String> {
+        if self.decision_mode(id) != Some(actor) || !self.is_ready(self.step(id)?)
+            || !self.decisions.get(id).is_some_and(|ticket| ticket.attempt == attempt && ticket.mode == actor) {
+            return Err("Stale or unauthorized pipeline decision".into());
+        }
+        Ok(())
+    }
+
+    /// Accept only a typed decision from the currently assigned actor.
+    /// A failed validation leaves the ticket available for correction.
+    pub fn decide(&mut self, id: &str, attempt: u32, actor: DecisionMode, decision: Decision) -> Result<(), String> {
+        self.check_decision(id, attempt, actor)?;
+        self.apply_decision(id, actor, decision)?;
+        self.decisions.remove(id);
+        Ok(())
+    }
+
+    fn apply_decision(&mut self, id: &str, actor: DecisionMode, decision: Decision) -> Result<(), String> {
+        let step = self.step(id)?;
+        if !self.is_ready(step) { return Err("Pipeline decision is not ready".into()); }
+        match (&step.action, decision) {
+            (Action::Select { from, min, max }, Decision::Select(chosen)) => {
+                if !valid_artifacts(&chosen) || !(*min..=*max).contains(&chosen.len())
+                    || chosen.iter().any(|a| !self.artifacts(from).is_ok_and(|items| items.contains(a))) {
+                    return Err("Invalid pipeline selection".into());
+                }
+                let origin = if actor == DecisionMode::Manual { ResultOrigin::Selected } else { ResultOrigin::AutoSelected(actor) };
+                self.publish(id, chosen, origin)
+            }
+            (Action::Review { from }, Decision::Approve) => {
+                let approved = self.artifacts(from)?.to_vec();
+                if !valid_artifacts(&approved) { return Err("Review requires artifact output".into()); }
+                let origin = if actor == DecisionMode::Manual { ResultOrigin::Approved } else { ResultOrigin::AutoApproved(actor) };
+                self.publish(id, approved, origin)
+            }
+            (Action::Review { .. }, Decision::RequestChanges(feedback)) if bounded_text(&feedback, 8192) => {
+                self.states.insert(id.into(), State::ChangesRequested(feedback));
+                Ok(())
+            }
+            _ => Err("Invalid pipeline decision".into()),
+        }
+    }
+
+    // Compatibility helpers for synchronous trusted owner actions. The chat
+    // runner should use tickets for asynchronous UI and agent callbacks.
+    fn manual_decision(&mut self, id: &str, decision: Decision) -> Result<(), String> {
+        if self.decision_mode(id) != Some(DecisionMode::Manual) || self.decisions.contains_key(id) {
+            return Err("Manual decision is not available".into());
+        }
+        self.apply_decision(id, DecisionMode::Manual, decision)
+    }
+
+    pub fn select(&mut self, id: &str, chosen: Vec<Artifact>) -> Result<(), String> {
+        self.manual_decision(id, Decision::Select(chosen))
     }
 
     pub fn approve(&mut self, id: &str) -> Result<(), String> {
-        let step = self.step(id)?;
-        if !self.is_ready(step) { return Err("Pipeline review is not ready".into()); }
-        let Action::Review { from } = &step.action else { return Err("Not a review step".into()); };
-        let approved = self.artifacts(from)?.to_vec();
-        if !valid_artifacts(&approved) { return Err("Review requires artifact output".into()); }
-        self.publish(id, approved, ResultOrigin::Approved)
+        self.manual_decision(id, Decision::Approve)
     }
 
     pub fn request_changes(&mut self, id: &str, feedback: String) -> Result<(), String> {
-        let step = self.step(id)?;
-        if !self.is_ready(step) || !matches!(&step.action, Action::Review { .. }) || !bounded_text(&feedback, 8192) {
-            return Err("Invalid pipeline review feedback".into());
-        }
-        self.states.insert(id.into(), State::ChangesRequested(feedback));
-        Ok(())
+        self.manual_decision(id, Decision::RequestChanges(feedback))
     }
 
     /// Begin a planned edit checkpoint or intervene at a completed generation/edit
@@ -519,6 +648,7 @@ impl Run {
         let attempt = self.next_attempt;
         self.next_attempt = attempt.checked_add(1).ok_or("Pipeline attempt limit reached")?;
         let edit = Intervention { step: id.into(), attempt, editor, original };
+        for step in self.affected(id) { self.decisions.remove(&step); }
         self.intervention = Some(edit.clone());
         Ok(edit)
     }
@@ -606,6 +736,7 @@ impl Run {
     }
 
     fn invalidate(&mut self, id: String) {
+        self.decisions.remove(&id);
         let state = if self.dispatched_work.contains(&id) { State::ReplayRequired } else { State::Pending };
         self.states.insert(id, state);
     }
@@ -839,6 +970,60 @@ mod tests {
         let job = run.begin_agent("check").unwrap();
         run.complete_agent("check", job.attempt, "OK".into(), vec![]).unwrap();
         assert!(run.approve("review").is_err());
+    }
+
+    #[test]
+    fn delegated_decisions_can_be_taken_over_and_old_callbacks_are_rejected() {
+        let mut p = plan();
+        p.decision_modes.insert("choose".into(), DecisionMode::Orchestrator);
+        let mut run = Run::new(p).unwrap();
+        assert_eq!(run.proposed_decision_mode("choose"), Some(DecisionMode::Orchestrator));
+        assert_eq!(run.decision_mode("choose"), Some(DecisionMode::Manual));
+        run.set_decision_mode("choose", DecisionMode::Orchestrator).unwrap();
+        let catalog = catalog();
+        let job = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", job.attempt, items(&["a","b"])).unwrap();
+        assert!(run.select("choose", items(&["a"])).is_err());
+        assert!(run.begin_decision("choose", DecisionMode::Lyra).is_err());
+        let ticket = run.begin_decision("choose", DecisionMode::Orchestrator).unwrap();
+        assert_eq!(ticket.artifacts, items(&["a","b"]));
+        assert!(run.ready().is_empty());
+        assert!(run.decide("choose", ticket.attempt, DecisionMode::Orchestrator, Decision::Select(items(&["outside"]))).is_err());
+        run.set_decision_mode("choose", DecisionMode::Manual).unwrap();
+        let manual = run.begin_decision("choose", DecisionMode::Manual).unwrap();
+        assert!(run.decide("choose", ticket.attempt, DecisionMode::Orchestrator, Decision::Select(items(&["a"]))).is_err());
+        run.decide("choose", manual.attempt, DecisionMode::Manual, Decision::Select(items(&["b"]))).unwrap();
+        let views = run.begin("views", "images", &catalog).unwrap();
+        run.complete("views", views.attempt, items(&["front"])).unwrap();
+        run.set_decision_mode("review", DecisionMode::Lyra).unwrap();
+        let old = run.begin_decision("review", DecisionMode::Lyra).unwrap();
+        let edit = run.begin_intervention("views", Editor::User).unwrap();
+        run.cancel_intervention(edit.attempt).unwrap();
+        assert!(run.decide("review", old.attempt, DecisionMode::Lyra, Decision::Approve).is_err());
+        let next = run.begin_decision("review", DecisionMode::Lyra).unwrap();
+        run.decide("review", next.attempt, DecisionMode::Lyra, Decision::Approve).unwrap();
+        assert_eq!(run.versions("review")[0].origin, ResultOrigin::AutoApproved(DecisionMode::Lyra));
+        assert!(run.begin("mesh", "geometry", &catalog).is_ok());
+    }
+
+    #[test]
+    fn automatic_choice_is_versioned_and_retry_revokes_pending_decisions() {
+        let mut run = Run::new(plan()).unwrap();
+        let catalog = catalog();
+        run.set_decision_mode("choose", DecisionMode::Orchestrator).unwrap();
+        let job = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", job.attempt, items(&["a"])).unwrap();
+        let old = run.begin_decision("choose", DecisionMode::Orchestrator).unwrap();
+        run.retry("concepts").unwrap();
+        let job = run.begin("concepts", "images", &catalog).unwrap();
+        run.complete("concepts", job.attempt, items(&["a"])).unwrap();
+        assert!(run.decide("choose", old.attempt, DecisionMode::Orchestrator, Decision::Select(items(&["a"]))).is_err());
+        let next = run.begin_decision("choose", DecisionMode::Orchestrator).unwrap();
+        run.decide("choose", next.attempt, DecisionMode::Orchestrator, Decision::Select(items(&["a"]))).unwrap();
+        assert_eq!(run.versions("choose")[0].origin, ResultOrigin::AutoSelected(DecisionMode::Orchestrator));
+        let mut p = plan();
+        p.decision_modes.insert("mesh".into(), DecisionMode::Lyra);
+        assert!(p.validate().is_err());
     }
 
     #[test]

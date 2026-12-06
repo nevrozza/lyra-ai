@@ -81,6 +81,31 @@ structured chat actions, not executable model text. Manual prompts and
 orchestrator proposals use the same validated plan. A separate node editor is
 optional; JSON definitions can be imported and reused without a graphical editor.
 
+### Widget decision control
+
+Use three owner-selectable creative decision modes: Orchestrator (the chat
+orchestrator decides), Lyra (the existing project router assigns an authorized
+worker), Manual (the user decides). Prefer Orchestrator in new automatic
+widget drafts; existing explicit human gates default to Manual. Template JSON
+may propose per-gate defaults, but importing an agent-generated plan does not
+activate automatic control without an owner-approved policy. The UI can switch
+a pending gate to Manual or another authorized mode without changing the model
+selected for the chat. The runner must authenticate the actual agent identity,
+check visual/tool capabilities and bind callbacks to chat/run/gate/attempt.
+If no suitable agent is available or its verdict fails, surface the problem
+and offer manual control; never silently approve or choose a random result.
+
+Decision tickets snapshot the candidate artifact identities. Taking over,
+changing mode, retrying upstream work or beginning an upstream intervention
+revokes old tickets; stale results cannot advance the pipeline. Persist the
+current mode and decision provenance. Automatic creative approval is NOT
+approval of MCP permissions, external API access, project writes, cost or
+replaying previously dispatched work. Draft editing and generation submission
+must also be mediated by the same chat widget coordinator. Do not expose UI
+DOM controls directly to models: give them typed actions on authorized widgets.
+The protocol currently implements selection/review gate transitions only;
+widget draft controls, routing and UI remain runner integration work.
+
 ### Ordinary agent steps
 
 A pipeline may include an `agent` step that uses the existing Client agent
