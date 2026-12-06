@@ -1431,7 +1431,7 @@ impl Store{
     pub(super) fn pipeline_external_edit(&self,scope:&Scope,revision:usize,step:&str,version:usize,image_id:&str,data:&str)->io::Result<Value>{
         if data.len()>MAX_IMAGE.div_ceil(3)*4{return Err(invalid("Edited PNG exceeds 32 MiB"));}
         let bytes=STANDARD.decode(data).map_err(invalid)?;
-        if bytes.len()>MAX_IMAGE||!bytes.starts_with(b"\\x89PNG\\r\\n\\x1a\\n"){return Err(invalid("Import a PNG image (up to 32 MiB)"));}
+        if bytes.len()>MAX_IMAGE||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){return Err(invalid("Import a PNG image (up to 32 MiB)"));}
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
@@ -1766,7 +1766,7 @@ mod pipeline_tests{
         assert_eq!(store.pipeline_generation_version(&scope,"concepts",1).unwrap()["job_id"],first);
         assert!(store.pipeline_auto_next().unwrap().is_none());
         let revision=row["revision"].as_u64().unwrap() as usize;
-        let changed=b"\\x89PNG\\r\\n\\x1a\\nedited";
+        let changed=b"\x89PNG\r\n\x1a\nedited";
         let encoded=STANDARD.encode(changed);
         assert!(store.pipeline_external_edit(&scope,revision-1,"concepts",1,&id,&encoded).is_err());
         assert!(store.pipeline_external_edit(&scope,revision,"concepts",0,&id,&encoded).is_err());
