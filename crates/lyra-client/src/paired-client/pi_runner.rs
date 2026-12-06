@@ -444,6 +444,7 @@ struct TurnGuard{
     // of effectful calls to reject ambiguous exact replays across rounds.
     effectful:BTreeSet<(String,[u8;32])>,
     rejected_replays:BTreeSet<String>,
+    batch_rejection:Option<&'static str>,
     pending:BTreeMap<String,(String,Value)>,
     code_parent:Option<(String,usize)>,
     finished:bool,
@@ -495,6 +496,23 @@ pub(super) fn settled_tool_rejection(error:&io::Error)->bool{
     error.get_ref().is_some_and(|e|e.is::<SettledToolRejection>())
 }
 #[derive(Debug)]
+struct IncompleteAgentOutcome;
+impl std::fmt::Display for IncompleteAgentOutcome{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Pi exited without a terminal agent outcome")}
+}
+impl std::error::Error for IncompleteAgentOutcome{}
+#[derive(Debug)]
+pub(super) struct SettledWorkerFailure(pub(super) String);
+impl std::fmt::Display for SettledWorkerFailure{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"{}; worker cleanup confirmed, no uncertain effects. Continue the chat with remaining work.",self.0)
+    }
+}
+impl std::error::Error for SettledWorkerFailure{}
+pub(super) fn settled_worker_failure(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<SettledWorkerFailure>())
+}
+#[derive(Debug)]
 pub(super) struct SettledApiFailure(pub(super) String);
 impl std::fmt::Display for SettledApiFailure{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
@@ -524,6 +542,7 @@ impl TurnGuard{
         self.rounds=self.rounds.checked_add(1).ok_or_else(||invalid("Pi round identity overflow"))?;
         self.assistant_confirmed=false;
         self.rejected_replays.clear();
+        self.batch_rejection=None;
         Ok(())
     }
     fn assistant(&mut self,message:&Value,cap:Capabilities)->io::Result<()>{
@@ -562,22 +581,25 @@ impl TurnGuard{
             _=>return Err(invalid("Unconfirmed Pi tool round: missing or unsuccessful assistant outcome")),
         }
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
-        if batch.len()!=1&&has(&["finish_task","call_mcp_tool","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
-            return Err(reject_batch("Completion, MCP, native checks and Code Mode require separate tool rounds"))
-        }
-        if has(&["prepare_write"])&&has(&["write","edit"]){
-            return Err(reject_batch("prepare_write must precede mutation generation in a separate round"))
-        }
+        // Valid but incorrectly grouped calls receive individual no-execution
+        // results. Do not execute *any* member of an invalid batch.
+        self.batch_rejection=if batch.len()!=1&&has(&["finish_task","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
+            Some("Completion, native checks and Code Mode require separate tool rounds; retry only the necessary calls separately")
+        }else if has(&["prepare_write"])&&has(&["write","edit"]){
+            Some("prepare_write must precede mutation generation in a separate round; wait for its result before generating write/edit")
+        }else{None};
         self.assistant_confirmed=true;
-        self.effectful.extend(effects);
-        self.rejected_replays=replays;
+        if self.batch_rejection.is_none(){
+            self.effectful.extend(effects);
+            self.rejected_replays=replays;
+        }
         self.pending=batch;
         Ok(())
     }
     // The parent is confirmed like any other model tool call. Keep it pending
     // until Pi reports the terminal event, and authorize only bounded read RPCs.
     fn begin_code(&mut self,args:&Value)->io::Result<()>{
-        if self.finished||self.code_parent.is_some()||self.pending.len()!=1{
+        if self.finished||self.batch_rejection.is_some()||self.code_parent.is_some()||self.pending.len()!=1{
             return Err(invalid("Code Mode requires one confirmed standalone tool call"));
         }
         let id=args["id"].as_str().filter(|s|call_id(s)).ok_or_else(||invalid("Invalid Code Mode parent"))?;
@@ -625,7 +647,9 @@ impl TurnGuard{
                 (id,name)
             }
             Some("lyra:finish-task")=>{
-                let (id,(name,_))=self.pending.iter().next().filter(|_|self.pending.len()==1)
+                let (id,(name,_))=if self.batch_rejection.is_some(){
+                    self.pending.iter().find(|(_, (name,expected))|name=="finish_task"&&expected==&args)
+                }else{self.pending.iter().next().filter(|_|self.pending.len()==1)}
                     .ok_or_else(||invalid("No confirmed finish_task call"))?;
                 if name!="finish_task"{return Err(invalid("Unexpected completion request"))}
                 (id.clone(),name.clone())
@@ -655,7 +679,7 @@ impl TurnGuard{
         }
         let (name,args)=self.pending.remove(id).expect("matched pending tool");
         let replay=self.rejected_replays.remove(id);
-        if !replay&&effectful_tool(&name){
+        if self.batch_rejection.is_none()&&!replay&&effectful_tool(&name){
             self.effectful.remove(&(id.to_owned(),effect_fingerprint(&name,&args)?));
         }
         Ok(true)
@@ -691,6 +715,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
     let mut execution_usage=serde_json::Map::new();
     let mut possible_effects=false;
     let mut uncertain_effects=false;
+    let mut effect_in_flight=false;
     let mut tool_loop=ToolLoop::default();
     let mut thinking_loop=TextLoop::default();let mut text_loop=TextLoop::default();
     let mut argument_started:BTreeMap<usize,std::time::Instant>=BTreeMap::new();
@@ -762,6 +787,16 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     (spec.check)()?;
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     let result=if event["title"]=="lyra:code-start"{
+                        if let Some(reason)=guard.batch_rejection{
+                            let parent=args["id"].as_str().ok_or_else(||invalid("Invalid Code Mode parent"))?;
+                            if args.as_object().map_or(true,|o|o.len()!=2)||guard.pending.get(parent)!=Some(&("lyra_codemode".to_owned(),json!({"code":args["code"]}))){
+                                return Err(invalid("Code Mode source differs from confirmed assistant call"))
+                            }
+                            // The SDK emits a terminal error for this rejected
+                            // parent; no nested read capability is opened.
+                            lyra_workspace::pi_process::rpc_reply(process.stdin(),id,json!({"ok":false,"message":reason})).await.map_err(invalid)?;
+                            continue
+                        }
                         guard.begin_code(&args)?;
                         if let Some(row)=out.ui_tools.iter_mut().find(|row|row["round"]==json!(guard.rounds)&&row["call_id"]==args["id"]){
                             row["phase"]=json!("executing");
@@ -801,10 +836,14 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     if let Some(i)=preview_index{out.ui_tools[i]["phase"]=json!("executing");publish(&out);}
                     // Only a read-only history can be classified as an ordinary
                     // idle failure after confirmed process/transport cleanup.
-                    possible_effects|=!replay_rejected&&effectful_tool(&name);
+                    let prior_possible_effects=possible_effects;
+                    effect_in_flight=guard.batch_rejection.is_none()&&!replay_rejected&&effectful_tool(&name);
+                    possible_effects|=effect_in_flight;
                     out.watchdog=None;out.phase=Some("executing_tool");publish(&out);
                     let executing_since=std::time::Instant::now();
-                    let mut result=if replay_rejected{
+                    let mut result=if let Some(reason)=guard.batch_rejection{
+                        json!({"ok":false,"error":"INVALID_TOOL_ROUND","message":format!("Not executed: {reason}"),"mutation_applied":false})
+                    }else if replay_rejected{
                         json!({"ok":false,"error":"REPEATED_TOOL_CALL","message":"Repeated effectful call with the same provider ID and arguments was not executed.","guidance":"Inspect the previous tool result and current file state. Do not replay the old mutation or external action. Continue only with a corrected, necessary operation.","mutation_applied":false})
                     }else if name=="read_image_quality"{
                         let mut arguments=args.clone();
@@ -826,7 +865,10 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     // A returned guarded file success or an explicit no-write
                     // rejection has a known result. External tools/checks remain
                     // conservative because a return does not prove their effects.
-                    uncertain_effects|=!replay_rejected&&effectful_tool(&name)&&(!file_mutation(&name)||(result["ok"]!=true&&result["mutation_applied"]!=false));
+                    let rejected_before_execution=(file_mutation(&name)||name=="call_mcp_tool")&&result["ok"]!=true&&result["mutation_applied"]==false;
+                    if rejected_before_execution{possible_effects=prior_possible_effects;}
+                    uncertain_effects|=effect_in_flight&&!rejected_before_execution&&(!file_mutation(&name)||result["ok"]!=true);
+                    effect_in_flight=false;
                     if spec.stop.load(Ordering::Acquire){return Err(io::Error::other(StopRequested))}
                     (spec.check)()?;
                     // Capture originals before the Pi transport's smaller budget.
@@ -865,7 +907,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                             let (output,clipped)=preview_text(&names,4096);row["result"]=json!(if clipped{format!("{output}\n…")}else{output.to_owned()});
                         }else if name=="list_mcp_tools"&&result["ok"]!=true{
                             row["result"]=json!("MCP catalog unavailable; check the server status in Client settings");
-                        }else if file_preview(&name)||name=="terminal_exec"&&result["ok"]!=true{
+                        }else if file_preview(&name)||(result["ok"]!=true&&(name=="terminal_exec"||name=="call_mcp_tool"||guard.batch_rejection.is_some())){
                             let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
                             let (output,clipped)=preview_text(output,4096);
                             if !output.is_empty(){row["result"]=json!(if clipped{format!("{output}\n… (вывод сокращён)")}else{output.to_owned()});}
@@ -974,7 +1016,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
             }
         }
         guard.settled()?;
-        if !ended||guard.rounds==0||!matches!(out.finish_reason.as_deref(),Some("stop"|"length")){return Err(invalid("Pi exited without a terminal agent outcome"))}
+        if !ended||guard.rounds==0||!matches!(out.finish_reason.as_deref(),Some("stop"|"length")){return Err(io::Error::other(IncompleteAgentOutcome))}
         Ok(())
     }.await;
     if let Err(error)=result{
@@ -994,6 +1036,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
             }
         }
         if spec.history.is_some(){run.commit_history()?;}
+        let uncertain_effects=uncertain_effects||effect_in_flight;
         if stop_requested(&error)&&!uncertain_effects{return Err(io::Error::other(SettledCancellation))}
         if idle&&!possible_effects{return Err(io::Error::other(pi_broker::SettledIdle))}
         if api_target&&(api_failure||idle)&&!uncertain_effects&&guard.pending.is_empty()&&guard.code_parent.is_none(){
@@ -1003,6 +1046,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
         if looping&&!uncertain_effects{return Err(io::Error::other(SettledLoop))}
         if !uncertain_effects&&error.get_ref().is_some_and(|e|e.is::<RejectedToolBatch>()){
             return Err(io::Error::other(SettledToolRejection(error.to_string())))
+        }
+        if cap.work&&!uncertain_effects&&(!possible_effects||error.get_ref().is_some_and(|e|e.is::<IncompleteAgentOutcome>())){
+            return Err(io::Error::other(SettledWorkerFailure(error.to_string())))
         }
         return Err(error);
     }
@@ -1444,11 +1490,20 @@ mod tests{
         let cap=Capabilities{work:true,mcp:true,..Default::default()};
         let mut g=TurnGuard::default();g.start_round().unwrap();
         let mixed=tool_turn(vec![tool_call("p","prepare_write",json!({"path":"a","intent":"create"})),tool_call("w","write",json!({"path":"a","content":"x"}))]);
-        assert!(g.assistant(&mixed,cap).is_err());
+        g.assistant(&mixed,cap).unwrap();
+        assert!(g.batch_rejection.is_some());
+        assert_eq!(g.authorize(&tool_rpc("p","prepare_write",json!({"path":"a","intent":"create"}))).unwrap().0,"prepare_write");
+        assert_eq!(g.authorize(&tool_rpc("w","write",json!({"path":"a","content":"x"}))).unwrap().0,"write");
+        g.start_round().unwrap();
         let write=tool_turn(vec![tool_call("w","write",json!({"path":"a","content":"x"}))]);
         assert!(g.assistant(&write,Capabilities{review:true,..cap}).is_err());
         let finish=tool_call("f","finish_task",json!({"status":"completed","summary":"done"}));
-        assert!(g.assistant(&tool_turn(vec![finish.clone(),tool_call("r","read",json!({"path":"a"}))]),cap).is_err());
+        g.assistant(&tool_turn(vec![finish.clone(),tool_call("r","read",json!({"path":"a"}))]),cap).unwrap();
+        assert!(g.batch_rejection.is_some());
+        g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap();
+        g.authorize(&tool_rpc("r","read",json!({"path":"a"}))).unwrap();
+        assert!(!g.finished);
+        g.start_round().unwrap();
         g.assistant(&tool_turn(vec![finish]),cap).unwrap();
         assert_eq!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":json!({"status":"completed","summary":"done"}).to_string()})).unwrap(),("finish_task".to_owned(),false));
         g.finished=true;
@@ -1457,6 +1512,16 @@ mod tests{
             assert!(g.authorize(&tool_rpc("late",name,json!({"path":"a"}))).is_err());
         }
         assert!(g.authorize(&json!({"title":"lyra:finish-task","placeholder":"{}"})).is_err());
+    }
+    #[test]fn mcp_can_share_a_confirmed_round_and_mixed_completion_is_recoverable(){
+        let cap=Capabilities{work:true,mcp:true,..Default::default()};
+        let mut g=TurnGuard::default();g.start_round().unwrap();
+        let args=json!({"server":"game","name":"read","arguments":{}});
+        g.assistant(&tool_turn(vec![tool_call("m","call_mcp_tool",args.clone()),tool_call("r","read",json!({"path":"a"}))]),cap).unwrap();
+        assert!(g.batch_rejection.is_none());
+        g.authorize(&tool_rpc("m","call_mcp_tool",args)).unwrap();
+        g.authorize(&tool_rpc("r","read",json!({"path":"a"}))).unwrap();
+        g.start_round().unwrap();
     }
     #[test]fn client_inference_can_exceed_all_previous_call_limits(){
         let cap=Capabilities{work:true,..Default::default()};
@@ -1491,7 +1556,13 @@ mod tests{
         let start=json!({"id":"c","code":args["code"]});
         let read=json!({"id":"c","tool":"read","arguments":{"path":"a"}});
         assert!(g.nested_code_read(&read).is_err());
-        assert!(g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args.clone()),tool_call("w","write",json!({}))]),cap).is_err());
+        g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args.clone()),tool_call("w","write",json!({}))]),cap).unwrap();
+        assert!(g.batch_rejection.is_some());
+        assert!(g.begin_code(&start).is_err());
+        g.authorize(&tool_rpc("w","write",json!({}))).unwrap();
+        assert!(g.begin_code(&start).is_err()); // still rejected after sibling settles
+        assert!(g.skipped_tool(&json!({"toolCallId":"c","toolName":"lyra_codemode","isError":true})).unwrap());
+        g.start_round().unwrap();
         g.assistant(&tool_turn(vec![tool_call("c","lyra_codemode",args)]),cap).unwrap();
         assert!(g.begin_code(&json!({"id":"c","code":"changed"})).is_err());
         g.begin_code(&start).unwrap();

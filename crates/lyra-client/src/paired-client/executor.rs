@@ -122,6 +122,7 @@ fn finish_local(queue:&Queue,id:&str,node:&str,adapter:&str,result:Result<io::Re
         Ok(Err(error)) if super::pi_runner::settled_cancellation(&error)=>queue.record_cancelled(id,node),
         Ok(Err(error)) if super::pi_runner::settled_loop(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"model_loop"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_runner::settled_tool_rejection(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"invalid_tool_batch"}),Some(error.to_string())),
+        Ok(Err(error)) if super::pi_runner::settled_worker_failure(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"worker_failed"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_runner::settled_api_failure(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"api_inference_failed"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_broker::settled_idle(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_idle"}),Some(error.to_string())),
         Ok(Err(error)) if super::pi_broker::settled_wire_limit(&error)=>queue.record_api(id,node,false,json!({"adapter":adapter,"reason":"inference_wire_limit"}),Some(error.to_string())),
@@ -169,6 +170,20 @@ mod tests{
         finish_local(&q,&work.id,&n,"api",Ok(Err(io::Error::other(super::super::pi_runner::SettledApiFailure("API connection lost".into()))))).unwrap();
         assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],"failed");
         let next=serde_json::from_value(json!({"client_project_id":p,"batch_id":"continue","tasks":[{"key":"b","node_id":n,"name":"B","model":"test","prompt":"Remaining work"}]})).unwrap();
+        q.enqueue_allowed(next,|_|true).unwrap();
+        assert!(q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().is_some());
+    }
+    #[test]fn incomplete_read_only_worker_does_not_lock_project(){
+        let d=tempfile::tempdir().unwrap();let q=Queue::open(d.path()).unwrap();
+        let p="a".repeat(32);let n=format!("pc:{}","b".repeat(64));
+        let input=serde_json::from_value(json!({"client_project_id":p,"batch_id":"read-only","tasks":[{"key":"a","node_id":n,"name":"A","model":"test","prompt":"Describe image"}]})).unwrap();
+        q.enqueue_allowed(input,|_|true).unwrap();
+        let projects=std::collections::BTreeSet::from([p.clone()]);
+        let models=["test".into()];
+        let work=q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().unwrap();
+        finish_local(&q,&work.id,&n,"pi",Ok(Err(io::Error::other(super::super::pi_runner::SettledWorkerFailure("Pi exited without a terminal agent outcome".into()))))).unwrap();
+        assert_eq!(q.snapshot(Some(&p),None,false)[0]["tasks"][0]["status"],"failed");
+        let next=serde_json::from_value(json!({"client_project_id":p,"batch_id":"next","tasks":[{"key":"b","node_id":n,"name":"B","model":"test","prompt":"Continue"}]})).unwrap();
         q.enqueue_allowed(next,|_|true).unwrap();
         assert!(q.claim_pi(&n,&projects,&models,|_,_|true).unwrap().is_some());
     }

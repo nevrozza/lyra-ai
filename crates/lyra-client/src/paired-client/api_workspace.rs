@@ -419,7 +419,7 @@ impl ProjectTools<'_,'_>{
             // catalog is a normal tool error, not an uncertain worker crash.
             let result=match result{
                 Ok(value)=>value,
-                Err(error) if name=="list_mcp_tools"=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
+                Err(error) if name=="list_mcp_tools"||crate::mcp_runtime::not_executed(&error)=>return Ok(json!({"ok":false,"message":error.to_string(),"mutation_applied":false})),
                 Err(error)=>return Err(error),
             };
             if serde_json::to_vec(&result)?.len()>if name=="list_mcp_tools"{47*1024}else{lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024+64*1024}{
