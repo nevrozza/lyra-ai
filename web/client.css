@@ -511,3 +511,19 @@
 .client-chat-mcp-approval pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;}
 .client-chat-mcp-approval .react-composer-actions{justify-content:flex-end;flex-wrap:wrap;}
 .mcp-servers-body .settings-actions{flex-wrap:wrap;justify-content:flex-end;}
+
+/* Owner decisions stay distinct from execution status. */
+.client-approval-center-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:none;min-height:32px;padding:5px 8px;}
+.client-approval-count{font-size:.75rem;font-variant-numeric:tabular-nums;color:#e5a84c;}
+.client-approval-center-dialog{width:min(720px,calc(100vw - 24px));}
+.client-approval-center-dialog .settings-row{min-width:0;flex-wrap:wrap;}
+.client-approval-center-dialog .settings-info{min-width:0;overflow-wrap:anywhere;}
+.client-approval-center-dialog .settings-actions{flex-wrap:wrap;}
+.client-tree-approval{color:#e5a84c;display:inline-flex;align-items:center;flex:none;}
+.client-approval-receipts{display:grid;gap:4px;margin:6px 0 12px;min-width:0;}
+.client-approval-receipt{display:flex;align-items:center;gap:8px;min-width:0;padding:7px 10px;border:1px solid var(--line-subtle);border-radius:8px;font-size:.8rem;}
+.client-approval-receipt>div{flex:1;min-width:0;display:grid;gap:3px;overflow-wrap:anywhere;}
+.client-approval-receipt-icon{font-size:1rem;color:var(--muted);flex:none;}
+.client-approval-receipt[data-decision="allow"] .client-approval-receipt-icon{color:#84ba78;}
+.client-approval-receipt[data-decision="deny"] .client-approval-receipt-icon{color:#dd8585;}
+.client-approval-receipt time{flex:none;font-variant-numeric:tabular-nums;}
