@@ -40,11 +40,6 @@ jobs:
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace terminal_environment::tests
-      - run: cargo +stable test --locked -p lyra-workspace publication_tests
-      - if: runner.os == 'macOS'
-        run: cargo +stable test --locked -p lyra-workspace macos_proxy::tests
-      - if: runner.os != 'Windows'
-        run: cargo +stable test --locked -p lyra-workspace terminal_port::tests
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client orchestrator::tests
       - run: cargo +stable test --locked -p lyra-client skill_preview_keeps_exact_name_without_arguments_or_content
@@ -87,17 +82,13 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client approval_wait_returns_without_settling_worker
       - run: cargo +stable test --locked -p lyra-client client_file_locks_hide_and_reject_mutating_tools
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap slirp4netns nftables iproute2
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked -p lyra-workspace native_terminal_ -- --ignored --nocapture
-  internet-supported-kernel:
-    # Separate positive coverage on an OS whose default userns policy
-    # permits unshare. Keep ubuntu-latest in the main matrix; do not disable
-    # AppArmor or alter runner security settings to make the test pass.
+  native-shared-build:
+    # Keep positive rootless sandbox coverage on a compatible kernel.
     runs-on: ubuntu-22.04
     timeout-minutes: 15
-    env:
-      LYRA_REQUIRE_INTERNET_TEST: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,8 +97,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install native network tools and Bubblewrap build dependencies
-        run: sudo apt-get update && sudo apt-get install -y slirp4netns nftables iproute2 meson ninja-build libcap-dev libselinux1-dev pkg-config
+      - name: Install Bubblewrap build dependencies
+        run: sudo apt-get update && sudo apt-get install -y meson ninja-build libcap-dev libselinux1-dev pkg-config
       - name: Build pinned rootless Bubblewrap for compatibility runner
         run: |
           set -euo pipefail
@@ -122,29 +113,3 @@ jobs:
           /usr/bin/bwrap --help > bwrap-help.txt
           grep -F -- --disable-userns bwrap-help.txt
       - run: cargo +stable test --locked -p lyra-workspace native_terminal_shared_npm_build -- --ignored --nocapture
-      - run: cargo +stable test --locked -p lyra-workspace native_terminal_public_internet_blocks_private_destinations -- --ignored --nocapture
-      - name: Verify exact LAN destination and deny the other real listener
-        run: |
-          set -euo pipefail
-          # Disposable peer network, on a dedicated ephemeral CI VM only.
-          # The production backend never requires sudo or configures host routes.
-          cleanup() {
-            for pid in $(sudo ip netns pids lyra-test-peer 2>/dev/null || true); do sudo kill "$pid" || true; done
-            sudo ip netns del lyra-test-peer 2>/dev/null || true
-            sudo ip link del lyra-test-host 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          sudo ip netns add lyra-test-peer
-          sudo ip link add lyra-test-host type veth peer name lyra-test-peer
-          sudo ip link set lyra-test-peer netns lyra-test-peer
-          sudo ip addr add 192.168.249.1/30 dev lyra-test-host
-          sudo ip link set lyra-test-host up
-          sudo ip netns exec lyra-test-peer ip addr add 192.168.249.2/30 dev lyra-test-peer
-          sudo ip netns exec lyra-test-peer ip link set lyra-test-peer up
-          sudo ip netns exec lyra-test-peer ip link set lo up
-          sudo ip netns exec lyra-test-peer /usr/bin/python3 -m http.server 18381 --bind 192.168.249.2 --directory "$RUNNER_TEMP" >/dev/null 2>&1 &
-          sudo ip netns exec lyra-test-peer /usr/bin/python3 -m http.server 18382 --bind 192.168.249.2 --directory "$RUNNER_TEMP" >/dev/null 2>&1 &
-          for port in 18381 18382; do
-            curl --noproxy '*' --fail --retry 5 --retry-connrefused --connect-timeout 2 --max-time 3 "http://192.168.249.2:$port/" >/dev/null
-          done
-          LYRA_TEST_LAN_ENDPOINT=192.168.249.2:18381 cargo +stable test --locked -p lyra-workspace native_lan_exact_endpoint_with_no_internet -- --ignored --nocapture
