@@ -166,7 +166,7 @@ export default async function (pi) {
             ...(clientSkills ? [["load_skill","Read an enabled Client skill manifest or relative UTF-8 package resource. Offset is a byte position; use next_offset to continue. No binary copies or script execution.",Type.Object({name:Type.String(),resource:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0}))})],["search_skills","Search enabled Client skills by relevance (BM25, Russian or English). Returns names and descriptions; use load_skill to read instructions.",Type.Object({query:Type.String({minLength:1,maxLength:2048})})]] : []),
             ...(clientMcp ? [
                 ["list_mcp_tools","List live tools from owner-verified Client MCP servers. Keeps the same server session throughout Work. After a tool changes toolsets, list again before calling newly enabled tools. For large catalogs use optional server and offset=next_offset until null. Complete argument schemas are returned.",Type.Object({server:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0,maximum:8192}))})],
-                ["call_mcp_tool","Invoke one currently advertised external Client MCP tool or resource operation with exact arguments on the same live session; follows the configured access policy. After changing toolsets, refresh with list_mcp_tools. Do not retry or bypass project restrictions.",Type.Object({server:Type.String(),name:Type.String(),arguments:Type.Record(Type.String(),Type.Unknown())})],
+                ["call_mcp_tool","Invoke one currently advertised external Client MCP tool or resource operation with exact arguments on the same live session; follows the configured access policy. Newly enabled tools can be called when known; use list_mcp_tools to discover current names and schemas. Do not retry denied or uncertain calls or bypass project restrictions.",Type.Object({server:Type.String(),name:Type.String(),arguments:Type.Record(Type.String(),Type.Unknown())})],
             ] : []),
             ...(prepareWrite ? [["prepare_write", "Before generating mutation content, reserve this exact file for the current session and validate the read version. Read first for edit/replace; list parent for create. No file is changed. Wait for success in a separate call, then call write/edit directly. File remains reserved until session ends.", Type.Object({ path, intent: Type.Union([Type.Literal("create"), Type.Literal("edit"), Type.Literal("replace")]) })]] : []),
             ...(!review ? [
@@ -207,7 +207,9 @@ export default async function (pi) {
                     const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
                     if (typeof CodemodeSandbox !== "function") throw new Error("Installed Pi has no compatible QuickJS runtime");
                     const started = await ctx.ui.input("lyra:code-start", JSON.stringify({ id, code }), { signal });
-                    if (started === undefined || !JSON.parse(started).ok) throw new Error("Code Mode admission rejected");
+                    if (started === undefined) throw new Error("Code Mode admission rejected");
+                    const admission = JSON.parse(started);
+                    if (!admission.ok) throw new Error(admission.message || "Code Mode admission rejected");
                     let busy = false;
                     let calls = 0;
                     const read = async (tool, args, callSignal) => {

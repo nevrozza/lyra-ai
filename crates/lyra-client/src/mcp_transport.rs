@@ -279,7 +279,12 @@ fn invoke(server:&Server,expected:&Value,args:Value,cancelled:&dyn Fn()->bool,au
     let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
     invoke_connected(&mut connection,expected,args,end,cancelled,authorize)
 }
+#[cfg(test)]
 pub(super) fn invoke_connected(connection:&mut Connection,expected:&Value,args:Value,end:Instant,cancelled:&dyn Fn()->bool,authorize:&dyn Fn()->io::Result<()>)->io::Result<Value>{
+    let mut dispatched=false;
+    invoke_connected_tracked(connection,expected,args,end,cancelled,authorize,&mut dispatched)
+}
+pub(super) fn invoke_connected_tracked(connection:&mut Connection,expected:&Value,args:Value,end:Instant,cancelled:&dyn Fn()->bool,authorize:&dyn Fn()->io::Result<()>,dispatched:&mut bool)->io::Result<Value>{
     let tools=connection.tools(end,cancelled)?;
     if !tools.iter().any(|tool|tool==expected){return Err(error("MCP tool changed or disappeared; refresh the catalog before a new call"))}
     // Check the exact saved configuration and approval immediately before the
@@ -293,8 +298,10 @@ pub(super) fn invoke_connected(connection:&mut Connection,expected:&Value,args:V
             args.as_object().is_some_and(|v|v.is_empty()||v.len()==1&&v.get("cursor").and_then(Value::as_str).is_some_and(|s|s.len()<=2048))
         };
         if !valid{return Err(error("Invalid MCP resource arguments"))}
+        *dispatched=true;
         connection.rpc(name,args,end,cancelled)?
     }else{
+        *dispatched=true;
         connection.rpc("tools/call",json!({"name":name,"arguments":args}),end,cancelled)
             .map_err(|_|error("MCP_CALL_UNCERTAIN: tool may have executed; do not retry automatically"))?
     };

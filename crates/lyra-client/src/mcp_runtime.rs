@@ -10,8 +10,17 @@ const MAX_SERVERS:usize=16;
 const MAX_CONTEXT:usize=32*1024;
 const MAX_TOTAL_CALLS:usize=1024;
 fn invalid(s:&str)->io::Error{io::Error::other(s)}
+#[derive(Debug)]
+struct NotExecuted(String);
+impl std::fmt::Display for NotExecuted{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}
+}
+impl std::error::Error for NotExecuted{}
+pub(super) fn not_executed(error:&io::Error)->bool{
+    error.get_ref().is_some_and(|e|e.is::<NotExecuted>())
+}
 #[derive(Clone)]
-struct Verified{revision:String,tools:Vec<Value>,summary:Value}
+struct Verified{revision:String,summary:Value}
 #[derive(Default)]
 struct State{epoch:u64,servers:BTreeMap<String,Verified>}
 #[derive(Default)]
@@ -54,7 +63,7 @@ impl Broker{
             Err(error)=>{
                 let mut state=self.state.lock().expect("MCP catalog lock");
                 if state.epoch==epoch&&!stopped()&&(state.servers.len()<MAX_SERVERS||state.servers.contains_key(name)){
-                    state.servers.insert(name.to_owned(),Verified{revision:revision.into(),tools:Vec::new(),summary:json!({"name":name,"tools":[],"exposed":0,"error":error.to_string(),"note":"Verification failed"})});
+                    state.servers.insert(name.to_owned(),Verified{revision:revision.into(),summary:json!({"name":name,"tools":[],"exposed":0,"error":error.to_string(),"note":"Verification failed"})});
                 }
                 return Err(error)
             }
@@ -66,7 +75,7 @@ impl Broker{
         if state.servers.len()>=MAX_SERVERS&&!state.servers.contains_key(name){return Err(invalid("Verified MCP server limit reached"))}
         let summary=json!({"name":name,"tools":tools.iter().map(|tool|json!({"name":tool["name"],"exposed":exposed(&server,tool["name"].as_str().unwrap_or_default())})).collect::<Vec<_>>(),
             "exposed":direct.len(),"access":server.access,"note":"Verified on Client; calls follow the owner-selected server access policy."});
-        state.servers.insert(name.to_owned(),Verified{revision:revision.into(),tools:direct,summary:summary.clone()});
+        state.servers.insert(name.to_owned(),Verified{revision:revision.into(),summary:summary.clone()});
         Ok(summary)
     }
     pub(super) fn probe_all(&self,store:&Store,stopped:&(dyn Fn()->bool+Sync)){
@@ -95,9 +104,9 @@ impl Broker{
         for (name,server) in config.mcp_servers{
             let row=if !server.enabled||server.access==AccessMode::Disabled{
                 format!("{name}: отключён")
-            }else if let Some(tools)=run.and_then(|r|r.entries.get(&name)){
-                let names=tools.iter().filter_map(|tool|tool["name"].as_str()).take(24).collect::<Vec<_>>();
-                format!("{name}: {} доступно ({})",tools.len(),names.join(", "))
+            }else if run.is_some_and(|r|r.servers.contains(&name)&&!r.closed){
+                // Startup diagnostics are not a live tool allowlist.
+                format!("{name}: доступен; актуальные инструменты через list_mcp_tools")
             }else if let Some(v)=state.servers.get(&name).filter(|v|v.revision==revision){
                 if v.summary["error"].is_string(){format!("{name}: ошибка проверки")}else{format!("{name}: нет доступных инструментов в этом Work")}
             }else{format!("{name}: не проверен / проверяется")};
@@ -112,48 +121,59 @@ impl Broker{
     pub(super) fn snapshot(&self,store:&Store)->io::Result<Run>{
         let revision=mcp_settings::revision(&load(store)?);
         let state=self.state.lock().expect("MCP catalog lock");
-        let entries=state.servers.iter().filter(|(_,v)|v.revision==revision&&!v.tools.is_empty()).map(|(name,v)|(name.clone(),v.tools.clone())).collect();
-        Ok(Run{epoch:state.epoch,revision,entries,connections:BTreeMap::new(),dirty:true,seen:BTreeSet::new(),repeatable:BTreeSet::new(),calls:BTreeMap::new(),total_calls:0,closed:false})
+        // Admit verified servers, even if they initially expose zero tools.
+        // Dynamic capabilities are discovered on the actual Work connection.
+        let servers=state.servers.iter().filter(|(_,v)|v.revision==revision&&v.summary["error"].is_null()).map(|(name,_)|name.clone()).collect();
+        Ok(Run{epoch:state.epoch,revision,servers,page:None,connections:BTreeMap::new(),seen:BTreeSet::new(),repeatable:BTreeSet::new(),calls:BTreeMap::new(),total_calls:0,closed:false})
     }
 }
 pub(super) struct Run{
-    epoch:u64,revision:String,entries:BTreeMap<String,Vec<Value>>,
-    connections:BTreeMap<String,mcp_transport::Connection>,dirty:bool,seen:BTreeSet<String>,repeatable:BTreeSet<String>,calls:BTreeMap<String,usize>,total_calls:usize,closed:bool,
+    epoch:u64,revision:String,servers:BTreeSet<String>,
+    // Only a transient presentation snapshot for pagination, never admission.
+    page:Option<(Option<String>,Vec<(String,Value)>)>,
+    connections:BTreeMap<String,mcp_transport::Connection>,seen:BTreeSet<String>,repeatable:BTreeSet<String>,calls:BTreeMap<String,usize>,total_calls:usize,closed:bool,
 }
 impl Run{
-    pub(super) fn available(&self)->bool{!self.entries.is_empty()&&!self.closed}
+    pub(super) fn available(&self)->bool{!self.servers.is_empty()&&!self.closed}
     fn check(&self,broker:&Broker,store:&Store)->io::Result<()>{
         if self.closed||!broker.current(self.epoch)||mcp_settings::revision(&load(store)?)!=self.revision{
             return Err(invalid("MCP run is closed or configuration changed; start a new Work run after verification"))
         }
         Ok(())
     }
+    fn live_tools(&mut self,broker:&Broker,store:&Store,name:&str,check_access:&dyn Fn()->io::Result<()>)->io::Result<Vec<Value>>{
+        self.check(broker,store)?;check_access()?;
+        if !self.servers.contains(name){return Err(invalid("MCP server is not verified for this run"))}
+        let server=selected(store,&self.revision,name)?;
+        let epoch=self.epoch;
+        let cancelled=||!broker.current(epoch)||check_access().is_err();
+        let end=mcp_transport::deadline(&server);
+        let result=(||{
+            if !self.connections.contains_key(name){
+                self.connections.insert(name.to_owned(),mcp_transport::Connection::open(&server,end,&cancelled)?);
+            }
+            self.connections.get_mut(name).ok_or_else(||invalid("MCP connection unavailable"))?.tools(end,&cancelled)
+        })();
+        // Do not silently reconnect a failed live session: it may have state.
+        let tools=match result{Ok(tools)=>tools,Err(error)=>{self.closed=true;self.connections.clear();return Err(error)}};
+        self.check(broker,store)?;check_access()?;
+        Ok(tools.into_iter().filter(|tool|exposed(&server,tool["name"].as_str().unwrap_or_default())).collect())
+    }
     pub(super) fn catalog(&mut self,broker:&Broker,store:&Store,request:&Value,check_access:&dyn Fn()->io::Result<()>)->io::Result<Value>{
         self.check(broker,store)?;check_access()?;
-        let filter=request["server"].as_str();
-        if filter.is_some_and(|name|!self.entries.contains_key(name)){return Err(invalid("MCP server is not verified for this run"))}
+        let filter=request["server"].as_str().map(str::to_owned);
+        if filter.as_ref().is_some_and(|name|!self.servers.contains(name)){return Err(invalid("MCP server is not verified for this run"))}
         let offset=request["offset"].as_u64().unwrap_or(0) as usize;
-        // A fresh list starts a new discovery snapshot. Pagination reads
-        // that same snapshot; each call also invalidates it.
-        if self.dirty||offset==0{
-            let epoch=self.epoch;
-            let cancelled=||!broker.current(epoch)||check_access().is_err();
-            for name in self.entries.keys().filter(|n|filter.is_none_or(|f|f==n.as_str())).cloned().collect::<Vec<_>>(){
-                let server=selected(store,&self.revision,&name)?;
-                let end=mcp_transport::deadline(&server);
-                let result=(||{
-                    if !self.connections.contains_key(&name){
-                        self.connections.insert(name.clone(),mcp_transport::Connection::open(&server,end,&cancelled)?);
-                    }
-                    self.connections.get_mut(&name).ok_or_else(||invalid("MCP connection unavailable"))?.tools(end,&cancelled)
-                })();
-                let tools=match result{Ok(tools)=>tools,Err(error)=>{self.closed=true;self.connections.clear();return Err(error)}};
-                self.entries.insert(name,tools.into_iter().filter(|tool|exposed(&server,tool["name"].as_str().unwrap_or_default())).collect());
+        if offset==0{
+            let mut rows=Vec::new();
+            for name in self.servers.iter().filter(|n|filter.as_ref().is_none_or(|f|f==*n)).cloned().collect::<Vec<_>>(){
+                for tool in self.live_tools(broker,store,&name,check_access)?{rows.push((name.clone(),tool));}
             }
-            self.dirty=false;
+            self.page=Some((filter.clone(),rows));
         }
+        let (_,all)=self.page.as_ref().filter(|(f,_)|f==&filter).ok_or_else(||invalid("MCP listing expired; start at offset 0"))?;
+        if offset>all.len(){return Err(invalid("Invalid MCP listing offset"))}
         check_access()?;self.check(broker,store)?;
-        let all=self.entries.iter().filter(|(n,_)|filter.is_none_or(|f|f==n.as_str())).flat_map(|(n,tools)|tools.iter().map(move|t|(n,t))).collect::<Vec<_>>();
         let mut rows:BTreeMap<&str,Vec<&Value>>=BTreeMap::new();let mut size=0usize;let mut next=offset;
         for (name,tool) in all.iter().skip(offset){
             let bytes=serde_json::to_vec(tool)?.len()+name.len()+64;
@@ -163,33 +183,42 @@ impl Run{
         }
         Ok(json!({"servers":rows.iter().map(|(name,tools)|json!({"name":name,"tools":tools})).collect::<Vec<_>>(),
             "next_offset":(next<all.len()).then_some(next),"omitted":next<all.len(),"total":all.len(),
-            "note":"Live session catalog. After any tool call, list again to discover enabled/disabled tools. Use server and next_offset to page complete schemas. Each invocation follows its server access policy. Never replay denied or uncertain calls."}))
+            "note":"Live session tools. List again to discover newly enabled tools; calls independently verify the live server. Use server and next_offset to page complete schemas. Never replay denied or uncertain calls."}))
     }
     pub(super) fn call(&mut self,broker:&Broker,store:&Store,root:&Path,scope:&TerminalScope,request:&Value,check_access:&dyn Fn()->io::Result<()>)->io::Result<Value>{
+        let mut dispatched=false;
+        self.page=None;
+        let result=self.call_inner(broker,store,root,scope,request,check_access,&mut dispatched);
+        match result{
+            Err(error) if !dispatched=>Err(io::Error::other(NotExecuted(error.to_string()))),
+            other=>other,
+        }
+    }
+    fn call_inner(&mut self,broker:&Broker,store:&Store,root:&Path,scope:&TerminalScope,request:&Value,check_access:&dyn Fn()->io::Result<()>,dispatched:&mut bool)->io::Result<Value>{
         check_access()?;self.check(broker,store)?;
         let name=request["server"].as_str().filter(|s|server_name(s)).ok_or_else(||invalid("Invalid MCP server name"))?;
         let tool=request["name"].as_str().filter(|s|!s.is_empty()&&s.len()<=128).ok_or_else(||invalid("Invalid MCP tool name"))?;
         let args=request.get("arguments").filter(|v|v.is_object()).cloned().ok_or_else(||invalid("Expected MCP arguments object"))?;
         let server=selected(store,&self.revision,name)?;
+        if !exposed(&server,tool){return Err(invalid("MCP tool is not exposed"))}
         if serde_json::to_vec(&args)?.len()>server.args_limit(){return Err(invalid("MCP arguments exceed configured limit"))}
-        let expected=self.entries.get(name).and_then(|tools|tools.iter().find(|t|t["name"]==tool)).cloned().ok_or_else(||invalid("MCP tool not in this run's verified catalog"))?;
+        if self.total_calls>=MAX_TOTAL_CALLS||self.calls.get(name).copied().unwrap_or(0)>=server.calls_limit(){return Err(invalid("MCP call limit reached"))}
+        // The live server is the authority on current tools, not the startup
+        // probe or a previous list_mcp_tools response.
+        let expected=self.live_tools(broker,store,name,check_access)?.into_iter().find(|t|t["name"]==tool)
+            .ok_or_else(||invalid("MCP_TOOL_NOT_FOUND: tool is not available on the live server; use list_mcp_tools and choose an available tool"))?;
         let key=serde_json::to_string(&json!([name,tool,args]))?;
-        let count=self.calls.entry(name.to_owned()).or_default();
-        if self.total_calls>=MAX_TOTAL_CALLS||*count>=server.calls_limit(){return Err(invalid("MCP call limit reached"))}
-        // An explicitly read-only hint permits intentional repeated reads,
-        // never automatic replay of a failed/uncertain invocation.
         let read_only=expected["annotations"]["readOnlyHint"]==true&&expected["annotations"]["destructiveHint"]!=true;
         if !self.seen.insert(key.clone())&&!(read_only&&self.repeatable.remove(&key)){return Err(invalid("Repeated potentially effectful or unsuccessful MCP call; do not retry"))}
-        *count+=1;self.total_calls+=1;
-        let result=self.invoke(broker,store,root,scope,name,tool,&expected,args,check_access);
+        *self.calls.entry(name.to_owned()).or_default()+=1;self.total_calls+=1;
+        let result=self.invoke(broker,store,root,scope,name,tool,&expected,args,check_access,dispatched);
         if read_only&&result.as_ref().is_ok_and(|v|v["result"]["is_error"]==false&&v["result"]["result_omitted"]!=true){self.repeatable.insert(key);}
-        self.dirty=true;
-        // Any interrupted or refused invocation closes this run's MCP capability.
-        // This is intentional: the model cannot rephrase a denied/uncertain call.
+        // Refused or interrupted approved invocations still close the MCP
+        // capability; a missing tool before approval does not.
         if result.is_err(){self.closed=true;self.connections.clear();}
         result
     }
-    fn invoke(&mut self,broker:&Broker,store:&Store,root:&Path,scope:&TerminalScope,name:&str,tool:&str,expected:&Value,args:Value,check_access:&dyn Fn()->io::Result<()>)->io::Result<Value>{
+    fn invoke(&mut self,broker:&Broker,store:&Store,root:&Path,scope:&TerminalScope,name:&str,tool:&str,expected:&Value,args:Value,check_access:&dyn Fn()->io::Result<()>,dispatched:&mut bool)->io::Result<Value>{
         let server=selected(store,&self.revision,name)?;
         if !exposed(&server,tool){return Err(invalid("MCP tool is not exposed"))}
         let summary=serde_json::to_string(&json!({"server":name,"tool":tool,"arguments":args}))?;
@@ -222,9 +251,9 @@ impl Run{
             self.connections.insert(name.to_owned(),mcp_transport::Connection::open(&server,end,&cancelled)?);
         }
         let connection=self.connections.get_mut(name).ok_or_else(||invalid("MCP connection unavailable"))?;
-        let result=mcp_transport::invoke_connected(connection,expected,args,end,&cancelled,&check)?;
+        let result=mcp_transport::invoke_connected_tracked(connection,expected,args,end,&cancelled,&check,dispatched)?;
         check().map_err(|_|invalid("MCP_CALL_UNCERTAIN: call returned after cancellation or permission change; inspect external state, do not replay"))?;
-        Ok(json!({"server":name,"name":tool,"result":result,"catalog_refresh_required":true}))
+        Ok(json!({"server":name,"name":tool,"result":result,"catalog_refresh_required":false}))
     }
 }
 #[cfg(test)]
