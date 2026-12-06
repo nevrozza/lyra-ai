@@ -82,7 +82,7 @@ export function McpServers(){
         </>}
       </QueryState>
       {(action.error||probe.error||error)&&<p className="settings-feedback" data-error="true">{error||action.error||probe.error}</p>}
-      {checkedName&&online&&!denied&&<Dialog title={'Инструменты · '+checkedName} onClose={()=>setCheckedName(undefined)}>
+      {checkedName&&online&&!denied&&<Dialog title={'Инструменты · '+checkedName} busy={false} onClose={()=>setCheckedName(undefined)}>
         {results[checkedName]&&!results[checkedName].error?<><p className="secondary">Доступно {results[checkedName].exposed} из {results[checkedName].tools.length}</p><div className="react-editor-body">{results[checkedName].tools.map(tool=><div key={tool.name} className="client-item-title"><code style={{overflowWrap:'anywhere'}}>{tool.name}</code><span className="secondary">{tool.exposed?'Доступен':'Скрыт'}</span></div>)}</div></>:<p className="secondary">Актуальная проверка недоступна. Проверь сервер снова.</p>}
         <footer><button type="button" className="unload" onClick={()=>setCheckedName(undefined)}>Закрыть</button></footer>
       </Dialog>}
