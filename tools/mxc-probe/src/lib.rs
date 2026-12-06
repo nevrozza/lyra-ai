@@ -29,6 +29,12 @@ pub struct LaunchSpec {
     pub timeout_ms: u32,
     #[serde(default)]
     pub internet: bool,
+    #[serde(default)]
+    pub environment: Vec<(String,String)>,
+    #[serde(default)]
+    pub read_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub private_roots: Vec<PathBuf>,
 }
 
 pub fn path_string(path: &Path) -> Result<String> {
@@ -96,6 +102,7 @@ pub fn build_request(system: &Path, roots: &[PathBuf], scratch: &Path, command: 
     if overlap(&system, &scratch) { return Err("Scratch overlaps SystemRoot".into()); }
     let cwd = scoped[0].clone();
     let mut config = ProcessContainerConfig::default();
+    config.capabilities=vec!["registryRead".into()];
     let mut ui = ProcessContainerUi::default();
     ui.isolation = ProcessContainerUiIsolation::Desktop;
     config.ui = Some(ui);
@@ -148,6 +155,44 @@ pub fn launch_request(spec: &LaunchSpec) -> Result<ContainerRequest> {
         $succeeded = $?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (!$succeeded) {{ exit 1 }}",
         spec.script
     );
-    build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
-        spec.writable, spec.timeout_ms, spec.internet)
+    let mut request=build_request(&system, &spec.roots, &spec.scratch, encoded_powershell(&powershell, &script),
+        spec.writable, spec.timeout_ms, spec.internet)?;
+    let fs=request.filesystem.as_mut().ok_or("Missing filesystem policy")?;
+    let env=request.environment.as_mut().ok_or("Missing workload environment")?;
+    if spec.read_roots.len()>128 || spec.environment.len()>128 || spec.private_roots.len()>8{
+        return Err("Oversized MXC environment policy".into());
+    }
+    let private=spec.private_roots.iter().map(|p|directory(p)).collect::<Result<Vec<_>>>()?;
+    let system=directory(&system)?;
+    for root in &spec.read_roots{
+        let root=directory(root)?;
+        if private.iter().any(|p|overlap(p,&root)){return Err("Tool path overlaps private MXC state".into());}
+        // The system grant and already authorized project roots need no
+        // duplicate child grants. Never broaden a narrower project grant.
+        if fs.readonly_paths.iter().chain(&fs.readwrite_paths)
+            .any(|p|Path::new(&root.to_uppercase()).starts_with(Path::new(&p.to_uppercase()))){continue;}
+        if fs.readonly_paths.iter().chain(&fs.readwrite_paths).any(|p|overlap(p,&root)) || overlap(&system,&root){
+            return Err("Overlapping MXC read scope".into());
+        }
+        fs.readonly_paths.push(root);
+    }
+    // PSEC applies explicit denied paths ahead of implicit package ACLs.
+    // The existing command scratch is the one intentional writable child
+    // of Client data. Require native deny support, never fall back.
+    for root in private{
+        if spec.roots.iter().any(|p|path_string(p).map_or(true,|p|overlap(&root,&p))){return Err("Private root overlaps project".into());}
+        fs.denied_paths.push(root);
+    }
+    for (key,value) in &spec.environment{
+        let upper=key.to_ascii_uppercase();
+        if upper.is_empty() || upper.contains(['=','\0']) || value.contains('\0')
+            || ["TEMP","TMP","TMPDIR","SYSTEMROOT","WINDIR"].contains(&upper.as_str())
+            || upper.starts_with("LYRA_") || upper.starts_with("LD_") || upper.starts_with("DYLD_")
+            || ["KEY","TOKEN","SECRET","PASSWORD"].iter().any(|s|upper.contains(s)) {
+            continue;
+        }
+        env.retain(|(k,_)|!k.eq_ignore_ascii_case(key));
+        env.push((key.clone(),value.clone()));
+    }
+    Ok(request)
 }
