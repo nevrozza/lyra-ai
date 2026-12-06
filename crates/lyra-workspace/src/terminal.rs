@@ -1193,12 +1193,21 @@ mod tests {
         let expected=root.to_str().unwrap();
         let expected=expected.strip_prefix(r"\\?\").unwrap_or(expected);
         fs::write(root.join("host-result"),b"host").unwrap();
+        let private=data.path().canonicalize().unwrap().join("private-sentinel");
+        fs::write(&private,b"untouched").unwrap();
+        let private_text=private.to_str().unwrap();
+        let private_text=private_text.strip_prefix(r"\\?\").unwrap_or(private_text);
         let mut runtime=Runtime::new(data.path(),&root).unwrap();
         let policy=sandbox::Policy::project(&root).unwrap();
         let script=format!(r#"
 $ErrorActionPreference = 'Stop'
 if ((Get-Location).Path -ne '{}') {{ throw 'Wrong working directory' }}
 if ([IO.File]::ReadAllText((Join-Path (Get-Location).Path 'host-result')) -ne 'host') {{ throw 'Wrong original artifact' }}
+$private = '{}'
+$denied = $false
+try {{ [void][IO.File]::ReadAllText($private) }} catch {{ if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) {{ $denied = $true }} else {{ throw }} }}
+if (!$denied) {{ throw 'Private Client data readable' }}
+[IO.File]::WriteAllText((Join-Path $env:TEMP 'fixture'),'scratch')
 [Console]::WriteLine('ready')
 [Console]::Error.WriteLine('stderr-ready')
 $line = [Console]::ReadLine()
@@ -1206,7 +1215,7 @@ if ($line -ne 'model-input') {{ throw 'Input lost or startup gate leaked' }}
 [IO.File]::AppendAllText((Join-Path (Get-Location).Path 'host-result'),'-model')
 [Console]::WriteLine('done')
 exit 7
-"#,expected.replace('\'',"''"));
+"#,expected.replace('\'',"''"),private_text.replace('\'',"''"));
         let id=runtime.start_native(&script,&policy,Duration::from_secs(45),true).unwrap().id;
         manual_wait_stdout(&runtime,id,"ready").await;
         runtime.stdin(id,Some(b"model-input\n".to_vec())).unwrap();
@@ -1230,6 +1239,7 @@ throw 'Read-only mutation allowed'
         let s=manual_finished(&runtime,id).await;
         assert_eq!(s.exit_code,Some(0),"{s:?}; {:?}",runtime.read(id,Stream::Stderr,0,16384).await.unwrap());
         assert_eq!(fs::read(root.join("host-result")).unwrap(),b"host-model");
+        assert_eq!(fs::read(private).unwrap(),b"untouched");
     }
 
     // Pin the exact descendant process handle before stopping its session.
