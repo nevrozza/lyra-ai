@@ -11,6 +11,7 @@ pub mod pi_runtime;
 pub mod pi_process;
 pub mod remote_fs;
 pub mod sandbox;
+mod terminal_environment;
 #[cfg(windows)]
 mod mxc;
 #[cfg(target_os="macos")]
