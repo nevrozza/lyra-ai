@@ -14,7 +14,7 @@ const MAX_AGENTS:usize=48*1024;
 type Error=(StatusCode,String);
 fn failed(error:impl std::fmt::Display)->Error{(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
 fn invalid(message:&str)->io::Error{io::Error::other(message)}
-pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,vision_file:PathBuf,vision_models:Mutex<BTreeSet<(String,String)>>,requests:requests::Queue}
+pub(super) struct Settings{skills:skills::Store,mcp:mcp_settings::Store,pub(super) mcp_runtime:super::mcp_runtime::Broker,agents:PathBuf,code_mode_file:PathBuf,code_mode:Mutex<bool>,shared_caches_file:PathBuf,shared_caches:Mutex<bool>,vision_file:PathBuf,vision_models:Mutex<BTreeSet<(String,String)>>,requests:requests::Queue}
 static SETTINGS:OnceLock<Arc<Settings>>=OnceLock::new();
 pub(super) fn initialize(data:&Path)->io::Result<Arc<Settings>>{
     let settings=Arc::new(Settings::open(data)?);
@@ -37,6 +37,13 @@ impl Settings{
         let mut current=self.code_mode.lock().expect("Code Mode setting");
         if *current==enabled{return Ok(())}
         crate::storage::write_json(&self.code_mode_file,&enabled)?;
+        *current=enabled;Ok(())
+    }
+    pub(super) fn shared_caches_enabled(&self)->bool{*self.shared_caches.lock().expect("Shared caches setting")}
+    fn set_shared_caches(&self,enabled:bool)->io::Result<()>{
+        let mut current=self.shared_caches.lock().map_err(|_|invalid("Shared caches setting unavailable"))?;
+        if *current==enabled{return Ok(())}
+        crate::storage::write_json(&self.shared_caches_file,&enabled)?;
         *current=enabled;Ok(())
     }
     pub(super) fn vision_enabled(&self,node:&str,model:&str)->bool{
@@ -87,6 +94,12 @@ impl Settings{
             Err(e) if e.kind()==io::ErrorKind::NotFound=>true,
             Err(e)=>return Err(e),
         };
+        let shared_caches_file=data.join("terminal-shared-caches.json");
+        let shared_caches=match read_agents(&shared_caches_file){
+            Ok(text)=>serde_json::from_str::<bool>(&text)?,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>false,
+            Err(e)=>return Err(e),
+        };
         let vision_file=data.join("vision-models.json");
         let vision_models:BTreeSet<(String,String)>=match read_agents(&vision_file){
             Ok(text)=>serde_json::from_str(&text)?,
@@ -94,7 +107,7 @@ impl Settings{
             Err(e)=>return Err(e),
         };
         if vision_models.len()>512||vision_models.iter().any(|(node,model)|!valid_vision_key(node,model)){return Err(invalid("Invalid vision model settings"))}
-        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),vision_file,vision_models:Mutex::new(vision_models),requests:requests::Queue::default()})
+        Ok(Self{skills,mcp:mcp_settings::Store::new(data.join("mcp-servers.json")),mcp_runtime:super::mcp_runtime::Broker::default(),agents,code_mode_file,code_mode:Mutex::new(code_mode),shared_caches_file,shared_caches:Mutex::new(shared_caches),vision_file,vision_models:Mutex::new(vision_models),requests:requests::Queue::default()})
     }
 }
 #[test]
@@ -147,6 +160,7 @@ pub(super) fn routes()->Router<Arc<StateData>>{
         .route("/local/agent-tool-requests/{id}",get(requests::owner_details))
         .route("/local/skills",get(list).post(install))
         .route("/local/agents/code-mode",post(set_code_mode))
+        .route("/local/agents/shared-caches",post(set_shared_caches))
         .route("/local/agents/vision-model",post(set_vision_model))
         .route("/local/skills/enabled",post(enable))
         .route("/local/skills/remove",post(remove))
@@ -161,6 +175,10 @@ pub(super) fn routes()->Router<Arc<StateData>>{
 struct CodeModeInput{enabled:bool}
 async fn set_code_mode(State(state):State<Arc<StateData>>,Json(input):Json<CodeModeInput>)->Result<StatusCode,Error>{
     state.agent_settings.set_code_mode(input.enabled).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn set_shared_caches(State(state):State<Arc<StateData>>,Json(input):Json<CodeModeInput>)->Result<StatusCode,Error>{
+    state.agent_settings.set_shared_caches(input.enabled).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
