@@ -1067,6 +1067,30 @@ PY"#,ip=endpoint.ip(),port=endpoint.port(),other_port=other_port);
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn native_start_gate_does_not_consume_or_grant_model_stdin() {
+        let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        for payload in [None, Some(b"model-input".as_slice())] {
+            let mut command=Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+            command.args(["-NoLogo","-NoProfile","-NonInteractive","-Command",
+                "$s=[Console]::OpenStandardInput(); if($s.ReadByte() -ne 76){exit 9}; $r=[IO.StreamReader]::new($s); [Console]::Write($r.ReadToEnd()); exit 0"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            let mut child=command.spawn().unwrap();
+            let tree=process_tree::Tree::attach(&child).unwrap();
+            let stdin=child.stdin.take();
+            let (tx,rx)=mpsc::channel(2);
+            if let Some(bytes)=payload {tx.send(Some(bytes.to_vec())).await.unwrap();}
+            drop(tx);
+            let output=tokio::time::timeout(Duration::from_secs(10),async {
+                feed(stdin,rx,true).await.unwrap();
+                child.wait_with_output().await.unwrap()
+            }).await.unwrap();
+            drop(tree);
+            assert!(output.status.success(),"{:?}",output);
+            assert_eq!(output.stdout,payload.unwrap_or_default());
+        }
+    }
+
+    #[tokio::test]
     async fn unsupported_windows_native_sandbox_never_launches() {
         let data=tempfile::tempdir().unwrap();
         let project=tempfile::tempdir().unwrap();
