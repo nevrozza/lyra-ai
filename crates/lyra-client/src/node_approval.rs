@@ -26,6 +26,11 @@ fn route(mode:TerminalMode,stdin:bool)->io::Result<Route>{
 }
 const MAX_FILE: u64 = 64 * 1024;
 
+// Deserialize previous approval records without retaining a runtime port bridge.
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyPublication{address:std::net::Ipv4Addr,port:u16}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -44,7 +49,7 @@ pub(super) struct Request {
     timeout_secs: Option<u64>,
     #[serde(default)] workspace_writable:bool,
     #[serde(default)] isolated_network:bool,
-    #[serde(default)] publication:Option<lyra_workspace::sandbox::Publication>,
+    #[serde(default)] publication:Option<LegacyPublication>,
     #[serde(default)] internet:bool,
     #[serde(default)] network_access:bool,
     #[serde(default)] lan:Option<std::net::SocketAddrV4>,
