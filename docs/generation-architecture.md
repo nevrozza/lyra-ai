@@ -26,6 +26,32 @@ It is a test fixture, **not** an advertisement of installed capabilities.
   storage. Never execute arbitrary generated mappings automatically. Uploads
   use admitted opaque asset references, not local paths or remote URLs.
 
+## Registered ComfyUI operations
+
+The local Compute owner registers a JSON descriptor containing tab identity,
+generic operation schema, an API-format graph and explicit field-to-node
+input bindings. See [example descriptor](../crates/lyra-agent/fixtures/comfyui-workflow.json);
+the example checkpoint name must be replaced with an installed model.
+Registration requires a running configured ComfyUI for node/option inventory
+checks and explicit local owner approval. The operation revision is a SHA-256
+digest of its definition; replace/remove uses the previous exact revision.
+Registry changes are atomic and serialized with physical admission.
+
+The registered catalog is a configured inventory, not a live health guarantee.
+It is readable while the engine is stopped, and a fresh executor rechecks
+node/model inventory before submission. The first adapter supports PNG output
+and a reviewed set of scalar inputs to standard nodes (prompt, size, batch,
+seed, sampler settings and checkpoint choices). Arbitrary paths, graph links,
+custom-node inputs and asset upload bindings cannot be changed by remote
+callers. Owner-approved fixed graph content is trusted; node code is not
+sandboxed. This does not claim complete graph semantic validation: ComfyUI
+performs its own validation at submit time.
+
+The internal executor now takes operation ID, revision and input values, not
+raw graphs. It resolves the registry again after admission and rejects a
+removed or replaced revision. The local System panel imports or removes
+descriptors; no paired submission/catalog RPC or chat widget is wired yet.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An
@@ -248,7 +274,6 @@ uses coarse status and a fixed 30-minute job deadline. Text weights reload
 on the next normal inference; no automatic pin eviction, GPU memory
 estimation, concurrent generation, or instant provider interruption.
 External direct requests to local engines are not coordinated by Lyra.
-No production submission RPC is exposed: approved workflow registration,
-chat ownership, durable artifact transfer and widget integration are still
-required. Custom nodes remain owner-trusted Python code, not sandboxed.
+No production submission RPC is exposed: local workflow registration is implemented,
+but chat ownership, durable artifact transfer and widget integration are still required. Custom nodes remain owner-trusted Python code, not sandboxed.
 Installation/autostart and actual GPU integration tests remain outstanding.

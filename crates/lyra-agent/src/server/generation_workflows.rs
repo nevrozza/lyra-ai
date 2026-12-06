@@ -1,0 +1,360 @@
+//! Local owner-approved workflow definitions. Remote callers receive only
+//! the generic catalog, never the executable graph or arbitrary bindings.
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::PathBuf, sync::Arc};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use lyra_protocol::generation::{Catalog, Control, Operation, Tab, SCHEMA_VERSION};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use crate::comfyui::ComfyUi;
+use super::App;
+
+const MAX_FILE: usize = 4 * 1024 * 1024;
+const MAX_WORKFLOWS: usize = 32;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    node: String,
+    input: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workflow {
+    tab_id: String,
+    tab_label: String,
+    operation: Operation,
+    graph: Value,
+    bindings: BTreeMap<String, Binding>,
+}
+
+fn digest(value: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, value).as_ref().iter()
+        .map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join("")
+}
+
+impl Workflow {
+    fn revision(&self) -> Result<String, String> {
+        let mut content = self.clone();
+        content.operation.revision.clear();
+        Ok(digest(&serde_json::to_vec(&content).map_err(|e| e.to_string())?))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        Catalog { schema_version: SCHEMA_VERSION, tabs: vec![Tab {
+            id: self.tab_id.clone(), label: self.tab_label.clone(), operations: vec![self.operation.clone()],
+        }] }.validate()?;
+        ComfyUi::validate_graph(&self.graph)?;
+        if self.operation.revision != self.revision()? {
+            return Err("Workflow revision does not match approved definition".into());
+        }
+        // This release can retrieve saved PNG images only; other outputs and
+        // asset inputs will require their own staging and transport support.
+        if self.operation.output_media_types != ["image/png"] ||
+            !self.graph.as_object().is_some_and(|nodes| nodes.values().any(|node| node["class_type"] == "SaveImage")) {
+            return Err("Workflow must save PNG images through SaveImage".into());
+        }
+        if self.bindings.len() != self.operation.fields.len() {
+            return Err("Every exposed field must have exactly one binding".into());
+        }
+        let mut targets = BTreeSet::new();
+        for field in &self.operation.fields {
+            let binding = self.bindings.get(&field.id).ok_or("Missing workflow field binding")?;
+            if !targets.insert((&binding.node, &binding.input)) {
+                return Err("Duplicate workflow input target".into());
+            }
+            let node = self.graph.get(&binding.node).ok_or("Missing workflow node")?;
+            let class = node["class_type"].as_str().ok_or("Missing node class")?;
+            let value = node["inputs"].get(&binding.input).ok_or("Missing workflow node input")?;
+            // Fixed graphs are owner-trusted, but callers must not be able to
+            // turn an arbitrary custom-node string into a file path/command.
+            // Expand this reviewed parameter surface as new adapters arrive.
+            let permitted = match (class, binding.input.as_str(), &field.control) {
+                ("CLIPTextEncode", "text", Control::Text { .. }) => value.is_string(),
+                ("EmptyLatentImage", "width" | "height" | "batch_size", Control::Integer { .. }) => value.is_i64(),
+                ("KSampler", "seed" | "steps", Control::Integer { .. }) => value.is_i64() || value.is_u64(),
+                ("KSampler", "cfg" | "denoise", Control::Number { .. }) => value.is_number(),
+                ("KSampler", "sampler_name" | "scheduler", Control::Select { .. }) => value.is_string(),
+                ("CheckpointLoaderSimple", "ckpt_name", Control::Select { .. }) => value.is_string(),
+                _ => false,
+            };
+            if !permitted { return Err(format!("Unsupported mutable workflow field: {}", field.id)); }
+        }
+        Ok(())
+    }
+
+    fn bind(&self, values: &Map<String, Value>) -> Result<Value, String> {
+        self.validate()?;
+        let normalized = self.operation.normalize_inputs(values)?;
+        let mut graph = self.graph.clone();
+        for (field, value) in normalized {
+            let binding = self.bindings.get(&field).ok_or("Missing field binding")?;
+            let target = graph.get_mut(&binding.node)
+                .and_then(|node| node.get_mut("inputs"))
+                .and_then(|inputs| inputs.get_mut(&binding.input))
+                .ok_or("Missing approved graph target")?;
+            *target = value;
+        }
+        ComfyUi::validate_graph(&graph)?;
+        Ok(graph)
+    }
+
+    fn check_inventory(&self, inventory: &Value) -> Result<(), String> {
+        validate_inventory(&self.graph, inventory)?;
+        // Every selectable option must exist in the current inventory, not
+        // just the fixed default from the graph.
+        for field in &self.operation.fields {
+            let binding = &self.bindings[&field.id];
+            let class = self.graph[&binding.node]["class_type"].as_str().ok_or("Missing node class")?;
+            let spec = input_spec(inventory, class, &binding.input)?;
+            match &field.control {
+                Control::Select { choices } => {
+                    let allowed = spec.get(0).and_then(Value::as_array).ok_or("Expected live choice list")?;
+                    if choices.iter().any(|choice| !allowed.iter().any(|v| v.as_str() == Some(choice.value.as_str()))) {
+                        return Err(format!("Unavailable choice in workflow field: {}", field.id));
+                    }
+                }
+                Control::Integer { min, max } => check_bounds(spec, "INT", *min as f64, *max as f64)?,
+                Control::Number { min, max } => check_bounds(spec, "FLOAT", *min, *max)?,
+                Control::Text { .. } if spec.get(0).and_then(Value::as_str) == Some("STRING") => {},
+                _ => return Err(format!("Incompatible live workflow field: {}", field.id)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn input_spec<'a>(inventory: &'a Value, class: &str, name: &str) -> Result<&'a Value, String> {
+    let inputs = inventory.get(class).and_then(|node| node.get("input")).ok_or_else(|| format!("ComfyUI node unavailable: {class}"))?;
+    inputs.get("required").and_then(|v| v.get(name))
+        .or_else(|| inputs.get("optional").and_then(|v| v.get(name)))
+        .ok_or_else(|| format!("ComfyUI input unavailable: {class}.{name}"))
+}
+
+fn check_bounds(spec: &Value, kind: &str, min: f64, max: f64) -> Result<(), String> {
+    if spec.get(0).and_then(Value::as_str) != Some(kind) ||
+        spec.get(1).and_then(|v| v.get("min")).and_then(Value::as_f64).is_some_and(|bound| min < bound) ||
+        spec.get(1).and_then(|v| v.get("max")).and_then(Value::as_f64).is_some_and(|bound| max > bound) {
+        return Err("Workflow numeric field exceeds live node bounds".into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_inventory(graph: &Value, inventory: &Value) -> Result<(), String> {
+    ComfyUi::validate_graph(graph)?;
+    let nodes = graph.as_object().ok_or("Missing graph nodes")?;
+    for node in nodes.values() {
+        let class = node["class_type"].as_str().ok_or("Missing node class")?;
+        let definition = inventory.get(class).ok_or_else(|| format!("ComfyUI node unavailable: {class}"))?;
+        let inputs = node["inputs"].as_object().ok_or("Missing node inputs")?;
+        if let Some(required) = definition["input"]["required"].as_object() {
+            if required.keys().any(|name| !inputs.contains_key(name)) {
+                return Err(format!("Missing required input for ComfyUI node: {class}"));
+            }
+        }
+        for (name, value) in inputs {
+            let spec = input_spec(inventory, class, name)?;
+            if let Some(choices) = spec.get(0).and_then(Value::as_array) {
+                if !value.is_array() && !choices.contains(value) {
+                    return Err(format!("Unavailable ComfyUI model or option: {class}.{name}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    workflows: Vec<Workflow>,
+}
+
+impl Registry {
+    fn catalog(&self) -> Result<Catalog, String> {
+        if self.workflows.len() > MAX_WORKFLOWS { return Err("Too many registered workflows".into()); }
+        let mut tabs = BTreeMap::<String, Tab>::new();
+        for workflow in &self.workflows {
+            workflow.validate()?;
+            let tab = tabs.entry(workflow.tab_id.clone()).or_insert_with(|| Tab {
+                id: workflow.tab_id.clone(), label: workflow.tab_label.clone(), operations: Vec::new(),
+            });
+            if tab.label != workflow.tab_label { return Err("Conflicting generation tab labels".into()); }
+            tab.operations.push(workflow.operation.clone());
+        }
+        let catalog = Catalog { schema_version: SCHEMA_VERSION, tabs: tabs.into_values().collect() };
+        catalog.validate()?;
+        Ok(catalog)
+    }
+}
+
+pub(super) struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub(super) fn new(path: PathBuf) -> Self { Self { path } }
+
+    fn load(&self) -> Result<Registry, String> {
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_FILE { return Err("Workflow registry too large".into()); }
+        let registry: Registry = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        registry.catalog()?;
+        Ok(registry)
+    }
+
+    pub(super) fn catalog(&self) -> Result<Catalog, String> { self.load()?.catalog() }
+
+    // Mutations are serialized by the shared Compute admission guard.
+    fn persist(&self, registry: &Registry) -> Result<(), String> {
+        registry.catalog()?;
+        if serde_json::to_vec(registry).map_err(|e| e.to_string())?.len() > MAX_FILE {
+            return Err("Workflow registry too large".into());
+        }
+        lyra_workspace::storage::write_json(&self.path, registry).map_err(|e| e.to_string())
+    }
+
+    fn register(&self, mut workflow: Workflow, expected_revision: Option<String>, inventory: &Value) -> Result<(), String> {
+        workflow.operation.revision = workflow.revision()?;
+        workflow.validate()?;
+        workflow.check_inventory(inventory)?;
+        let mut registry = self.load()?;
+        let old = registry.workflows.iter().position(|w| w.operation.id == workflow.operation.id);
+        match old {
+            Some(index) if expected_revision.as_deref() == Some(registry.workflows[index].operation.revision.as_str()) => {
+                registry.workflows[index] = workflow;
+            }
+            None if expected_revision.is_none() => registry.workflows.push(workflow),
+            _ => return Err("Workflow changed; refresh the registry before replacing".into()),
+        }
+        self.persist(&registry)
+    }
+
+    fn remove(&self, id: &str, revision: &str) -> Result<(), String> {
+        let mut registry = self.load()?;
+        let index = registry.workflows.iter().position(|w| w.operation.id == id && w.operation.revision == revision)
+            .ok_or("Workflow revision unavailable")?;
+        registry.workflows.remove(index);
+        self.persist(&registry)
+    }
+
+    pub(super) fn prepare(&self, id: &str, revision: &str, values: &Map<String, Value>) -> Result<Value, String> {
+        let registry = self.load()?;
+        let workflow = registry.workflows.iter().find(|w| w.operation.id == id && w.operation.revision == revision)
+            .ok_or("Registered workflow revision unavailable")?;
+        workflow.bind(values)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+    Register { workflow: Workflow, expected_revision: Option<String> },
+    Remove { id: String, revision: String },
+}
+
+type HttpError = (StatusCode, String);
+fn internal(error: impl std::fmt::Display) -> HttpError { (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()) }
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new().route("/local/generation-workflows", get(read).post(change))
+}
+
+async fn read(State(app): State<Arc<App>>) -> Result<Json<Catalog>, HttpError> {
+    tokio::task::spawn_blocking(move || app.generation_workflows.catalog())
+        .await.map_err(internal)?.map(Json).map_err(internal)
+}
+
+async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Result<StatusCode, HttpError> {
+    // Local owner only via local_only. No remote graph registration route.
+    tokio::spawn(async move {
+        let _admission = app.context_admission.try_lock()
+            .map_err(|_| (StatusCode::CONFLICT, "Compute is busy".into()))?;
+        if app.task.borrow().busy() || app.other_scope_busy() {
+            return Err((StatusCode::CONFLICT, "Wait for active work before changing workflows".into()));
+        }
+        let store = app.clone();
+        tokio::task::spawn_blocking(move || {
+            if store.task.borrow().closed() { return Err("Compute is stopping".into()); }
+            match change {
+                Change::Register { workflow, expected_revision } => {
+                    // Start the configured ComfyUI in the local System panel
+                    // to verify installed nodes/models without running a graph.
+                    let client = store.comfyui_service.generation_client()
+                        .map_err(|_| "Start ComfyUI in System before registering a workflow".to_owned())?;
+                    client.health()?;
+                    let inventory = client.object_info()?;
+                    store.generation_workflows.register(workflow, expected_revision, &inventory)
+                }
+                Change::Remove { id, revision } => store.generation_workflows.remove(&id, &revision),
+            }
+        }).await.map_err(internal)?.map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        Ok(StatusCode::NO_CONTENT)
+    }).await.map_err(internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn workflow() -> Workflow {
+        serde_json::from_str(include_str!("../../fixtures/comfyui-workflow.json")).unwrap()
+    }
+
+    fn inventory() -> Value {
+        json!({
+            "CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["example.safetensors"]]}}},
+            "CLIPTextEncode":{"input":{"required":{"text":["STRING"],"clip":["CLIP"]}}},
+            "EmptyLatentImage":{"input":{"required":{"width":["INT",{"min":16,"max":4096}],"height":["INT",{"min":16,"max":4096}],"batch_size":["INT",{"min":1,"max":64}]}}},
+            "KSampler":{"input":{"required":{"model":["MODEL"],"positive":["CONDITIONING"],"negative":["CONDITIONING"],"latent_image":["LATENT"],"seed":["INT",{"min":0}],"steps":["INT",{"min":1,"max":10000}],"cfg":["FLOAT",{"min":0,"max":100}],"sampler_name":[["euler"]],"scheduler":[["normal"]],"denoise":["FLOAT",{"min":0,"max":1}]}}},
+            "VAEDecode":{"input":{"required":{"samples":["LATENT"],"vae":["VAE"]}}},
+            "SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING"]}}}
+        })
+    }
+
+    #[test]
+    fn registry_persists_catalog_binds_only_approved_parameters_and_rejects_stale_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workflows.json"));
+        assert!(store.catalog().unwrap().tabs.is_empty());
+        store.register(workflow(), None, &inventory()).unwrap();
+        let catalog = store.catalog().unwrap();
+        let op = &catalog.tabs[0].operations[0];
+        let revision = op.revision.clone();
+        let graph = store.prepare(&op.id, &revision, json!({"prompt":"tree"}).as_object().unwrap()).unwrap();
+        assert_eq!(graph["2"]["inputs"]["text"], "tree");
+        assert_eq!(graph["7"]["inputs"]["filename_prefix"], "Lyra");
+        assert!(store.prepare(&op.id, &revision, json!({"prompt":"tree","filename_prefix":"x"}).as_object().unwrap()).is_err());
+        assert!(store.register(workflow(), None, &inventory()).is_err());
+        let mut changed = workflow();
+        changed.operation.label = "New label".into();
+        store.register(changed, Some(revision.clone()), &inventory()).unwrap();
+        assert!(store.prepare(&op.id, &revision, json!({"prompt":"tree"}).as_object().unwrap()).is_err());
+        let new_revision = store.catalog().unwrap().tabs[0].operations[0].revision.clone();
+        assert_ne!(revision, new_revision);
+        assert!(store.remove(&op.id, &revision).is_err());
+        store.remove(&op.id, &new_revision).unwrap();
+        assert!(store.catalog().unwrap().tabs.is_empty());
+    }
+
+    #[test]
+    fn registration_rejects_unavailable_model_and_unreviewed_mutable_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workflows.json"));
+        let mut invalid = workflow();
+        invalid.graph["1"]["inputs"]["ckpt_name"] = json!("missing.safetensors");
+        assert!(store.register(invalid, None, &inventory()).is_err());
+        let mut invalid = workflow();
+        invalid.bindings.get_mut("prompt").unwrap().node = "7".into();
+        invalid.bindings.get_mut("prompt").unwrap().input = "filename_prefix".into();
+        assert!(store.register(invalid, None, &inventory()).is_err());
+        assert!(store.catalog().unwrap().tabs.is_empty());
+    }
+}

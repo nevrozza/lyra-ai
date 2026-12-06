@@ -1,6 +1,7 @@
 mod inference_admission;
 mod comfyui_service;
 mod generation_runtime;
+mod generation_workflows;
 mod executable_picker;
 mod ai_settings;
 mod assets;
@@ -68,6 +69,7 @@ struct Shared {
     strata_models: Arc<rustingstrata::Models>,
     ollama_service: Arc<ollama_service::Service>,
     comfyui_service: comfyui_service::Service,
+    generation_workflows: generation_workflows::Store,
 }
 
 impl std::ops::Deref for App {
@@ -196,6 +198,7 @@ fn dashboard_api_routes() -> axum::Router<Arc<App>> {
         .merge(models::routes())
         .merge(ollama_service::routes())
         .merge(comfyui_service::routes())
+        .merge(generation_workflows::routes())
         .merge(engine_startup::routes())
         .merge(rustingstrata::routes())
         .merge(ai_settings::routes())
@@ -218,6 +221,7 @@ impl Shared {
             strata_models: Arc::new(rustingstrata::Models::new(data.to_path_buf())),
             ollama_service: Arc::new(ollama_service::Service::new(data.to_path_buf())),
             comfyui_service: comfyui_service::Service::new(data),
+            generation_workflows: generation_workflows::Store::new(data.join("settings/generation-workflows.json")),
         }))
     }
 
