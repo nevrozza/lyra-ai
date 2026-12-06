@@ -38,7 +38,7 @@ impl Permissions {
         self.terminal_lan.filter(|e|lyra_workspace::sandbox::lan_endpoint_valid(*e))
     }
     pub(super) fn terminal_internet_available(self,review:bool)->bool{
-        self.terminal.available()&&!review&&self.terminal_internet&&lyra_workspace::sandbox::internet_available()
+        self.terminal.available()&&!review&&self.terminal_internet&&lyra_workspace::sandbox::host_network_available()
     }
     pub(super) fn terminal_publish_address(self,review:bool)->Option<std::net::Ipv4Addr>{
         if !self.terminal_network_available(review)||!lyra_workspace::sandbox::publication_available(){return None}
@@ -98,7 +98,7 @@ mod tests {
         let mut p=Permissions{terminal:TerminalMode::Sandbox,file_write:true,file_delete:true,terminal_root_approved:true,terminal_long_commands:false,terminal_isolated_network:false,terminal_publish_address:None,terminal_internet:false,terminal_lan:None};
         assert!(!p.terminal_internet_available(false));
         p.terminal_internet=true;
-        assert_eq!(p.terminal_internet_available(false),lyra_workspace::sandbox::internet_available());
+        assert_eq!(p.terminal_internet_available(false),lyra_workspace::sandbox::host_network_available());
         assert!(!p.terminal_internet_available(true));
         p.terminal=TerminalMode::Disabled;
         assert!(!p.terminal_internet_available(false));
