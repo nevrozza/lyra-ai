@@ -185,7 +185,7 @@ pub(super) fn begin_terminal(workspace:&Path,additional_project_roots:&[PathBuf]
     if review&&(workspace_writable||isolated_network||publication.is_some()||internet||lan.is_some()){return Err(invalid("Review cannot grant writable terminal access"))}
     if publication.is_some()&&(internet||lan.is_some()){return Err(invalid("Internet and publication cannot be combined"))}
     if publication.is_some()&&!isolated_network{return Err(invalid("Publication requires an isolated network"))}
-    begin_inner(workspace,script,backend,&[],additional_project_roots,review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,publication,internet,lan,terminal_route(mode,stdin_allowed,publication.is_some()||internet||lan.is_some())?,Some(scope),check_access)
+    begin_inner(workspace,script,backend,&[],additional_project_roots,review,stdin_allowed,Some(timeout_secs),workspace_writable,isolated_network,publication,internet,lan,terminal_route(mode,stdin_allowed,publication.is_some()||lan.is_some())?,Some(scope),check_access)
 }
 fn begin_inner(workspace:&Path,script:&str,backend:&str,output_dirs:&[PathBuf],additional_project_roots:&[PathBuf],review:bool,stdin_allowed:bool,timeout_secs:Option<u64>,workspace_writable:bool,isolated_network:bool,publication:Option<lyra_workspace::sandbox::Publication>,internet:bool,lan:Option<std::net::SocketAddrV4>,route:Route,scope:Option<&TerminalScope>,
     check_access:impl Fn()->io::Result<()>) -> io::Result<Pending> {
