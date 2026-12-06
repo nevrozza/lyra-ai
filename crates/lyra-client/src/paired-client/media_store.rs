@@ -3,7 +3,7 @@
 //! tool results are captured. The timeline holds references, not image bytes.
 //! Model capability discovery and garbage collection remain separate.
 //! Never evict referenced assets here.
-use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Write},path::{Path,PathBuf},sync::Mutex,time::{Duration,SystemTime}};
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::Mutex,time::{Duration,SystemTime}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
@@ -25,6 +25,8 @@ pub(crate) struct ImageAsset{
 
 impl ImageAsset{
     pub(crate) fn id(&self)->&str{&self.id}
+    pub(crate) fn byte_size(&self)->usize{self.byte_size}
+    pub(crate) fn media_type(&self)->&str{&self.mime_type}
     pub(crate) fn valid(&self)->bool{
         hex_identity(&self.id,64)&&matches!(self.mime_type.as_str(),"image/png"|"image/jpeg"|"image/webp"|"image/gif")&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)
     }
@@ -42,6 +44,7 @@ pub(crate) struct FileAsset{
 impl FileAsset{
     pub(crate) fn id(&self)->&str{&self.id}
     pub(crate) fn media_type(&self)->&str{&self.mime_type}
+    pub(crate) fn byte_size(&self)->usize{self.byte_size}
     pub(crate) fn extension(&self)->&str{self.extension.as_deref().or_else(||lyra_protocol::generation::legacy_artifact_extension(&self.mime_type)).unwrap_or("")}
     pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.mime_type!="image/png"&&lyra_protocol::generation::artifact_format(&self.mime_type,self.extension())&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)}
 }
@@ -223,6 +226,81 @@ fn store_generated_bytes(base:&Path,project:&str,declared:&str,bytes:&[u8])->io:
     Ok(asset)
 }
 
+/// A download is an inert, quota-accounted pending file, not yet a
+/// generation receipt. The only publication path is a verified commit.
+pub(crate) enum GeneratedAsset{Image(ImageAsset),File(FileAsset)}
+impl GeneratedAsset{
+    fn new(id:&str,media:&str,extension:&str,byte_size:usize)->Self{
+        if media=="image/png"{
+            Self::Image(ImageAsset{id:id.into(),mime_type:media.into(),byte_size})
+        }else{
+            Self::File(FileAsset{id:id.into(),mime_type:media.into(),byte_size,extension:Some(extension.into())})
+        }
+    }
+}
+const GENERATION_PENDING_PREFIX:&str=".pending-generation-";
+const GENERATION_PENDING_RANDOM:usize=16;
+fn generation_pending_name(name:&str)->bool{
+    name.strip_prefix(GENERATION_PENDING_PREFIX).is_some_and(|s|s.len()==GENERATION_PENDING_RANDOM&&s.bytes().all(|b|b.is_ascii_alphanumeric()))
+}
+pub(crate) enum GenerationDownload{Existing(GeneratedAsset),Pending(PendingGeneration)}
+pub(crate) struct PendingGeneration{
+    pending:tempfile::NamedTempFile,
+    target:PathBuf,
+    id:String,
+    media:String,
+    extension:String,
+    byte_size:usize,
+}
+impl PendingGeneration{
+    pub(crate) fn file(&self)->io::Result<fs::File>{self.pending.as_file().try_clone()}
+    pub(crate) fn commit(mut self)->io::Result<GeneratedAsset>{
+        // Re-read the completed file before making it visible to history.
+        verify_generation_file(self.pending.as_file_mut(),&self.id,&self.media,self.byte_size)?;
+        self.pending.as_file().sync_all()?;
+        let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+        match checked_file(&self.target){
+            Ok(_)=>{
+                let mut existing=fs::File::open(&self.target)?;
+                verify_generation_file(&mut existing,&self.id,&self.media,self.byte_size)?;
+            }
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                self.pending.persist_noclobber(&self.target).map_err(|e|e.error)?;
+            }
+            Err(e)=>return Err(e),
+        }
+        Ok(GeneratedAsset::new(&self.id,&self.media,&self.extension,self.byte_size))
+    }
+}
+pub(crate) fn begin_generation_download(base:&Path,project:&str,id:&str,media:&str,extension:&str,byte_size:usize)->io::Result<GenerationDownload>{
+    if !hex_identity(project,32)||!hex_identity(id,64)||!lyra_protocol::generation::artifact_format(media,extension)||!(1..=MAX_IMAGE_BYTES).contains(&byte_size){
+        return Err(invalid("Invalid download manifest"));
+    }
+    let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
+    let root=crate::private_child(base,"media")?;
+    let directory=crate::private_child(&root,project)?;
+    let target=directory.join(id);
+    match checked_file(&target){
+        Ok(_)=>{
+            let mut file=fs::File::open(&target)?;
+            verify_generation_file(&mut file,id,media,byte_size)?;
+            return Ok(GenerationDownload::Existing(GeneratedAsset::new(id,media,extension,byte_size)));
+        }
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let mut total=byte_size as u64;let mut count=1usize;
+    for entry in fs::read_dir(&directory)?{
+        total=total.saturating_add(checked_file(&entry?.path())?.len());count+=1;
+        if count>MAX_PROJECT_IMAGES||total>MAX_PROJECT_BYTES{return Err(invalid("Project media storage quota reached"));}
+    }
+    let pending=tempfile::Builder::new().prefix(GENERATION_PENDING_PREFIX).rand_bytes(GENERATION_PENDING_RANDOM).tempfile_in(&directory)?;
+    // Reserve logical quota immediately, including concurrent downloads.
+    // The filesystem may allocate physical blocks only when written.
+    pending.as_file().set_len(byte_size as u64)?;
+    Ok(GenerationDownload::Pending(PendingGeneration{pending,target,id:id.into(),media:media.into(),extension:extension.into(),byte_size}))
+}
+
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PortableImage{asset:ImageAsset,data:String}
@@ -300,8 +378,8 @@ fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<
     let media=mime(&bytes).ok_or_else(||invalid("Invalid image signature"))?;
     Ok((media,bytes))
 }
-fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
-    use std::io::Read;
+/// Open only a manifest-owned, private blob, with no arbitrary path input.
+fn open_blob_at(base:&Path,project:&str,id:&str)->io::Result<fs::File>{
     if !hex_identity(project,32)||!hex_identity(id,64){return Err(invalid("Invalid image asset identity"))}
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
     let root=base.join("media");
@@ -311,12 +389,56 @@ fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
     let path=directory.join(id);
     let meta=checked_file(&path)?;
     if meta.len()>MAX_IMAGE_BYTES as u64{return Err(invalid("Oversized image asset"))}
+    let file=fs::File::open(&path)?;
+    if file.metadata()?.len()!=meta.len(){return Err(invalid("Media asset changed while opening"));}
+    Ok(file)
+}
+fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
+    let file=open_blob_at(base,project,id)?;
+    let len=file.metadata()?.len();
     let mut bytes=Vec::new();
-    fs::File::open(&path)?.take(MAX_IMAGE_BYTES as u64+1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64!=meta.len()||format!("{:x}",Sha256::digest(&bytes))!=id{
+    file.take(MAX_IMAGE_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64!=len||format!("{:x}",Sha256::digest(&bytes))!=id{
         return Err(invalid("Image asset integrity check failed"))
     }
     Ok(bytes)
+}
+/// Verify a generation blob without allocating its entire payload. The
+/// returned handle is rewound and remains pinned for the upload.
+pub(crate) fn open_generation_blob(base:&Path,project:&str,id:&str,media:&str,extension:&str,byte_size:usize)->io::Result<fs::File>{
+    if !lyra_protocol::generation::artifact_format(media,extension)||!(1..=MAX_IMAGE_BYTES).contains(&byte_size){return Err(invalid("Invalid generated asset manifest"));}
+    let mut file=match open_blob_at(base,project,id){
+        Err(e) if e.kind()==io::ErrorKind::NotFound&&media=="image/png"=>{
+            let legacy=base.join("projects");checked_directory(&legacy)?;
+            open_blob_at(&legacy,project,id)?
+        }
+        result=>result?,
+    };
+    verify_generation_file(&mut file,id,media,byte_size)?;
+    Ok(file)
+}
+fn verify_generation_file(file:&mut fs::File,id:&str,media:&str,byte_size:usize)->io::Result<()>{
+    if file.metadata()?.len()!=byte_size as u64||!(1..=MAX_IMAGE_BYTES).contains(&byte_size)||!hex_identity(id,64){return Err(invalid("Generated asset length or identity mismatch"));}
+    file.seek(SeekFrom::Start(0))?;
+    if media=="image/png"{
+        let mut header=[0u8;8];file.read_exact(&mut header)?;
+        if mime(&header)!=Some("image/png"){return Err(invalid("Invalid generated PNG"));}
+    }else if media==lyra_protocol::generation::GLB_MEDIA_TYPE&&!lyra_protocol::generation::valid_glb_reader(&mut *file,byte_size as u64){
+        return Err(invalid("Invalid generated GLB"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest=Sha256::new();
+    let mut buffer=vec![0u8;lyra_protocol::client_link::GENERATION_CHUNK_BYTES];
+    let mut count=0usize;
+    loop{
+        let n=file.read(&mut buffer)?;
+        if n==0{break;}
+        count=count.checked_add(n).filter(|n|*n<=byte_size).ok_or_else(||invalid("Generated asset length changed"))?;
+        digest.update(&buffer[..n]);
+    }
+    if count!=byte_size||format!("{:x}",digest.finalize())!=id{return Err(invalid("Generated asset integrity check failed"));}
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
 }
 
 /// Collect only at startup while Client owns its process-wide lock,
@@ -357,8 +479,10 @@ fn candidates_at(base:&Path,now:SystemTime,out:&mut Vec<OrphanCandidate>)->io::R
         for file in fs::read_dir(entry.path())?{
             let file=file?;
             let id=file.file_name().to_string_lossy().into_owned();
-            // Never delete unknown names or follow linked/reparse candidates.
-            if !hex_identity(&id,64){continue}
+            // Only our content-addressed blobs or strictly recognized
+            // interrupted generation downloads are eligible for cleanup.
+            // Startup owns the process lock; no pending download is live.
+            if !hex_identity(&id,64)&&!generation_pending_name(&id){continue}
             let meta=checked_file(&file.path())?;
             if now.duration_since(meta.modified()?).is_ok_and(|age|age>=ORPHAN_GRACE){
                 out.push(OrphanCandidate{project:project.clone(),id,path:file.path(),bytes:meta.len()});
@@ -517,6 +641,47 @@ mod tests{
     const PROJECT:&str="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+    #[test]
+    fn streamed_download_is_private_until_verified_and_reuses_identical_blob(){
+        let base=tempfile::tempdir().unwrap();
+        let bytes=b"opaque motion bytes";
+        let id=format!("{:x}",Sha256::digest(bytes));
+        let begin=||begin_generation_download(base.path(),PROJECT,&id,"application/x-motion","motion",bytes.len());
+        let target=base.path().join("media").join(PROJECT).join(&id);
+        let GenerationDownload::Pending(pending)=begin().unwrap() else{panic!("new download")};
+        let staged=pending.pending.path().to_owned();
+        assert_eq!(fs::metadata(&staged).unwrap().len(),bytes.len() as u64);
+        assert!(!target.exists());
+        pending.file().unwrap().write_all(b"wrong").unwrap();
+        assert!(pending.commit().is_err());assert!(!target.exists());assert!(!staged.exists());
+        let GenerationDownload::Pending(pending)=begin().unwrap() else{panic!("new download")};
+        let mut writer=pending.file().unwrap();writer.write_all(&bytes[..5]).unwrap();writer.write_all(&bytes[5..]).unwrap();drop(writer);
+        assert!(!target.exists());
+        let GeneratedAsset::File(asset)=pending.commit().unwrap() else{panic!("file asset")};
+        assert_eq!(asset.id(),id);assert_eq!(asset.extension(),"motion");assert_eq!(asset.byte_size(),bytes.len());
+        assert_eq!(read_generated_file(base.path(),PROJECT,&asset).unwrap(),bytes);
+        let mut reader=open_generation_blob(base.path(),PROJECT,&id,asset.media_type(),asset.extension(),asset.byte_size()).unwrap();
+        let mut actual=Vec::new();reader.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);drop(reader);
+        assert!(matches!(begin().unwrap(),GenerationDownload::Existing(GeneratedAsset::File(_))));
+        assert!(open_generation_blob(base.path(),OTHER,&id,asset.media_type(),asset.extension(),asset.byte_size()).is_err());
+        assert!(open_generation_blob(base.path(),PROJECT,&id,asset.media_type(),asset.extension(),asset.byte_size()+1).is_err());
+        fs::write(&target,vec![0;bytes.len()]).unwrap();assert!(begin().is_err());
+    }
+    #[test]
+    fn interrupted_generation_download_can_be_cleaned_without_deleting_unknown_files(){
+        let base=tempfile::tempdir().unwrap();
+        let id="a".repeat(64);
+        let GenerationDownload::Pending(pending)=begin_generation_download(base.path(),PROJECT,&id,"application/x-motion","motion",1024).unwrap() else{panic!("pending")};
+        let pending_path=pending.pending.path().to_owned();
+        // Simulate process death by persisting only the random pending name.
+        let (file,_)=pending.pending.keep().unwrap();drop(file);
+        let directory=pending_path.parent().unwrap();
+        let unknown=directory.join(".pending-generation-unrecognized");
+        fs::write(&unknown,b"keep").unwrap();
+        let later=SystemTime::now()+ORPHAN_GRACE+Duration::from_secs(60);
+        let report=prune_at_startup(base.path(),later,|_|Ok(MediaReferences::new())).unwrap();
+        assert_eq!(report.removed,1);assert!(!pending_path.exists());assert!(unknown.exists());
+    }
     #[test]
     fn portable_images_preserve_exact_bytes_and_reject_corruption(){
         let base=tempfile::tempdir().unwrap();

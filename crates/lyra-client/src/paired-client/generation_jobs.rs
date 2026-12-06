@@ -10,7 +10,7 @@ use sha2::{Digest,Sha256};
 use tokio::sync::watch;
 use crate::pi_runner::media_store::{self,ImageAsset,FileAsset,MediaReferences};
 
-struct InputReference{id:String,format:ReferenceFormat,bytes:Vec<u8>}
+struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
 const MAX_IMAGE:usize=32*1024*1024;
@@ -558,40 +558,63 @@ async fn call(handle:&Handle,request:Request)->io::Result<Value>{
     match handle.call(request,RPC_TIMEOUT).await?{Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(invalid(e))}
 }
 async fn download(store:&Store,scope:&Scope,handle:&Handle,v:&Value)->io::Result<(Vec<ImageAsset>,Vec<FileAsset>)>{
+    use tokio::io::AsyncWriteExt;
+    use media_store::{GeneratedAsset,GenerationDownload};
     let artifacts=manifest(v)?;
     let mut assets=Vec::new();let mut models=Vec::new();
     for a in artifacts{
-        let mut bytes=Vec::with_capacity(a.byte_size);
-        while bytes.len()<a.byte_size{
-            let value=call(handle,scope.read(a.artifact,bytes.len() as u64)).await?;
-            bytes.extend(chunk(&value,&a,bytes.len())?);
-        }
-        if format!("{:x}",Sha256::digest(&bytes))!=a.sha256{return Err(invalid("Generated image hash mismatch"));}
         let base=store.base.clone();let project=scope.project_id.clone();
-        if a.media_type!="image/png"{
-            let extension=lyra_protocol::generation::filename_extension(&a.filename).ok_or_else(||invalid("Missing file extension"))?.to_owned();
-            let media=a.media_type.clone();
-            let asset=tokio::task::spawn_blocking(move||media_store::save_generated_file(&base,&project,&media,&extension,&bytes)).await.map_err(invalid)??;
-            if asset.id()!=a.sha256{return Err(invalid("Stored model hash mismatch"));}
-            models.push(asset);
-        }else{
-            let asset=tokio::task::spawn_blocking(move||media_store::save_generated_image(&base,&project,&bytes)).await.map_err(invalid)??;
-            if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}
-            assets.push(asset);
+        let extension=lyra_protocol::generation::filename_extension(&a.filename).ok_or_else(||invalid("Missing file extension"))?.to_owned();
+        let id=a.sha256.clone();let media=a.media_type.clone();let size=a.byte_size;
+        let download=tokio::task::spawn_blocking(move||media_store::begin_generation_download(&base,&project,&id,&media,&extension,size)).await.map_err(invalid)??;
+        let asset=match download{
+            GenerationDownload::Existing(asset)=>asset,
+            GenerationDownload::Pending(pending)=>{
+                let mut file=tokio::fs::File::from_std(pending.file()?);
+                let mut offset=0usize;
+                let mut digest=Sha256::new();
+                while offset<a.byte_size{
+                    let value=call(handle,scope.read(a.artifact,offset as u64)).await?;
+                    let bytes=chunk(&value,&a,offset)?;
+                    file.write_all(&bytes).await?;
+                    digest.update(&bytes);offset+=bytes.len();
+                }
+                file.flush().await?;
+                // Drop the duplicated writer before Windows publication.
+                drop(file.into_std().await);
+                if format!("{:x}",digest.finalize())!=a.sha256{return Err(invalid("Generated artifact hash mismatch"));}
+                tokio::task::spawn_blocking(move||pending.commit()).await.map_err(invalid)??
+            }
+        };
+        match asset{
+            GeneratedAsset::Image(asset)=>{if asset.id()!=a.sha256{return Err(invalid("Stored image hash mismatch"));}assets.push(asset);}
+            GeneratedAsset::File(asset)=>{if asset.id()!=a.sha256{return Err(invalid("Stored file hash mismatch"));}models.push(asset);}
         }
     }
     Ok((assets,models))
 }
 async fn upload_reference_chunks(handle:&Handle,scope:&Scope,references:&[InputReference],stop:&watch::Receiver<bool>)->io::Result<()>{
+    use tokio::io::AsyncReadExt;
+    let mut buffer=vec![0u8;GENERATION_CHUNK_BYTES];
     for (index,reference) in references.iter().enumerate(){
-        for (i,chunk) in reference.bytes.chunks(GENERATION_CHUNK_BYTES).enumerate(){
+        let mut file=tokio::fs::File::from_std(reference.file.try_clone()?);
+        let mut digest=Sha256::new();
+        let mut offset=0usize;
+        while offset<reference.byte_size{
             if *stop.borrow(){return Err(invalid("Reference upload cancelled"));}
-            let offset=i*GENERATION_CHUNK_BYTES;
+            let count=(reference.byte_size-offset).min(buffer.len());
+            let chunk=&mut buffer[..count];
+            file.read_exact(chunk).await?;
+            digest.update(&*chunk);
             let response=call(handle,Request::GenerationUploadChunk{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),
-                index:index as u32,offset:offset as u64,data:STANDARD.encode(chunk)}).await?;
+                index:index as u32,offset:offset as u64,data:STANDARD.encode(&*chunk)}).await?;
             if response["index"].as_u64()!=Some(index as u64)||response["next_offset"].as_u64()!=Some((offset+chunk.len()) as u64){
                 return Err(invalid("Invalid reference upload chunk acknowledgement"));
             }
+            offset+=count;
+        }
+        if file.read(&mut buffer[..1]).await?!=0||format!("{:x}",digest.finalize())!=reference.id{
+            return Err(invalid("Reference changed during upload"));
         }
     }
     Ok(())
@@ -601,17 +624,17 @@ async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&H
     let request=if references.is_empty(){Request::GenerationStart{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission}}else{
         let caps=call(handle,Request::GenerationCapabilities{project_id:scope.project_id.clone()}).await?;
         if *stop.borrow(){return store.finish(scope,State::Cancelled,"cancelled",None,vec![]);}
-        let total=references.iter().map(|r|r.bytes.len()).sum::<usize>();
+        let total=references.iter().map(|r|r.byte_size).sum::<usize>();
         if caps["reference_upload"]["version"]==1{
             let limits=&caps["reference_upload"];
             if limits["chunk_bytes"].as_u64()!=Some(GENERATION_CHUNK_BYTES as u64)
                 ||limits["max_count"].as_u64().is_none_or(|n|references.len() as u64>n)
                 ||limits["max_total_bytes"].as_u64().is_none_or(|n|total as u64>n)
-                ||limits["max_file_bytes"].as_u64().is_none_or(|n|references.iter().any(|r|r.bytes.len() as u64>n)){
+                ||limits["max_file_bytes"].as_u64().is_none_or(|n|references.iter().any(|r|r.byte_size as u64>n)){
                 return store.finish(scope,State::Failed,"rejected",Some("Compute reference upload limits exceeded or incompatible protocol".into()),vec![]);
             }
             store.phase(scope,"uploading")?;
-            let manifest=references.iter().map(|r|ReferenceManifest{id:r.id.clone(),format:r.format.clone(),byte_size:r.bytes.len()}).collect();
+            let manifest=references.iter().map(|r|ReferenceManifest{id:r.id.clone(),format:r.format.clone(),byte_size:r.byte_size}).collect();
             let begin=Request::GenerationUploadBegin{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission,references:manifest};
             match handle.call(begin,RPC_TIMEOUT).await?{
                 Outcome::Error(e)=>return store.finish(scope,State::Failed,"rejected",Some(e),vec![]),
@@ -631,7 +654,15 @@ async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&H
             if caps["generation_references"]!=true||references.len()>GENERATION_REFERENCE_MAX_COUNT||total>GENERATION_REFERENCE_MAX_BYTES{
                 return store.finish(scope,State::Failed,"rejected",Some("Update Compute to support larger or more numerous artifact references".into()),vec![]);
             }
-            let references=references.into_iter().map(|r|GenerationReference{id:r.id,data:STANDARD.encode(r.bytes),format:if r.format==ReferenceFormat::png(){None}else{Some(r.format)}}).collect();
+            let mut inline=Vec::with_capacity(references.len());
+            for r in references{
+                use tokio::io::AsyncReadExt;
+                let mut bytes=Vec::new();
+                tokio::fs::File::from_std(r.file).take(r.byte_size as u64+1).read_to_end(&mut bytes).await?;
+                if bytes.len()!=r.byte_size||format!("{:x}",Sha256::digest(&bytes))!=r.id{return Err(invalid("Reference changed before legacy upload"));}
+                inline.push(GenerationReference{id:r.id,data:STANDARD.encode(bytes),format:if r.format==ReferenceFormat::png(){None}else{Some(r.format)}});
+            }
+            let references=inline;
             Request::GenerationStartWithReferences{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:scope.job_id.clone(),submission,references}
         }
     };
@@ -704,10 +735,33 @@ mod tests{
             let _=host.recv().await;
         });
         let (_tx,stop)=watch::channel(false);
-        let references=vec![InputReference{id:"a".repeat(64),format:ReferenceFormat::png(),bytes}];
+        let mut file=tempfile::tempfile().unwrap();
+        use std::io::{Write,Seek};
+        file.write_all(&bytes).unwrap();file.rewind().unwrap();
+        let references=vec![InputReference{id:format!("{:x}",Sha256::digest(&bytes)),format:ReferenceFormat::png(),byte_size:bytes.len(),file}];
         upload_reference_chunks(&handle,&scope,&references,&stop).await.unwrap();
         handle.close();
         worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn mutated_reference_is_rejected_before_commit(){
+        let (client,host)=tokio::io::duplex(128*1024);
+        let mut host=Link::start(Role::Compute,host);
+        let client=Link::start(Role::Client,client);let handle=client.handle();
+        let worker=tokio::spawn(async move{
+            let (req,reply)=host.recv().await.unwrap().into_parts();
+            let Request::GenerationUploadChunk{index,data,..}=req else{panic!("expected chunk")};
+            let len=STANDARD.decode(data).unwrap().len();
+            reply.send(Outcome::Ok(json!({"index":index,"next_offset":len}))).unwrap();
+            let _=host.recv().await;
+        });
+        let mut file=tempfile::tempfile().unwrap();
+        use std::io::{Write,Seek};
+        file.write_all(b"changed").unwrap();file.rewind().unwrap();
+        let references=vec![InputReference{id:format!("{:x}",Sha256::digest(b"original")),format:ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()},byte_size:7,file}];
+        let (_tx,stop)=watch::channel(false);
+        assert!(upload_reference_chunks(&handle,&scope(),&references,&stop).await.is_err());
+        handle.close();worker.await.unwrap();
     }
     #[tokio::test]
     async fn job_is_persisted_and_verified_before_remote_release(){
@@ -1356,27 +1410,28 @@ impl Store{
             if result.len()>=GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many artifact references"));}
             // Resolve only exact successful child receipts in this run;
             // hashes from arbitrary project media or another run are not enough.
-            let mut found:Option<(ReferenceFormat,Vec<u8>)>=None;
+            let mut found:Option<(ReferenceFormat,usize)>=None;
             for receipt in record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
                 .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded){
                 let candidate=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
-                    Some((ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},media_store::read_generated_file(&self.base,&record.scope.project_id,asset)?))
-                }else if receipt.image_assets.iter().any(|a|a.id()==id){
-                    let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,id)?;
-                    if mime!="image/png"{return Err(invalid("Reference image is not PNG"));}
-                    Some((ReferenceFormat::png(),bytes))
+                    if !asset.valid(){return Err(invalid("Invalid source artifact manifest"));}
+                    Some((ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size()))
+                }else if let Some(asset)=receipt.image_assets.iter().find(|a|a.id()==id){
+                    if !asset.valid()||asset.media_type()!="image/png"{return Err(invalid("Reference image is not PNG"));}
+                    Some((ReferenceFormat::png(),asset.byte_size()))
                 }else{None};
                 if let Some(candidate)=candidate{
-                    if let Some((format,_))=&found{
-                        if format!=&candidate.0{return Err(invalid("Conflicting reference format declarations"));}
+                    if let Some(previous)=&found{
+                        if previous!=&candidate{return Err(invalid("Conflicting reference format declarations"));}
                     }else{found=Some(candidate);}
                 }
             }
-            let (format,bytes)=found.ok_or_else(||invalid("Reference not owned by pipeline"))?;
-            if !media_types.contains(&format.media_type)||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Incompatible reference media type or digest"));}
-            if bytes.len()>GENERATION_UPLOAD_MAX_FILE{return Err(invalid("Reference file exceeds transfer limit"));}
-            total=total.checked_add(bytes.len()).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed transfer budget"))?;
-            result.insert(id.to_owned(),InputReference{id:id.to_owned(),format,bytes});
+            let (format,byte_size)=found.ok_or_else(||invalid("Reference not owned by pipeline"))?;
+            if !media_types.contains(&format.media_type){return Err(invalid("Incompatible reference media type"));}
+            if byte_size>GENERATION_UPLOAD_MAX_FILE{return Err(invalid("Reference file exceeds transfer limit"));}
+            total=total.checked_add(byte_size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed transfer budget"))?;
+            let file=media_store::open_generation_blob(&self.base,&record.scope.project_id,id,&format.media_type,&format.extension,byte_size)?;
+            result.insert(id.to_owned(),InputReference{id:id.to_owned(),format,byte_size,file});
             }
         }
         Ok(result.into_values().collect())
@@ -1810,12 +1865,14 @@ impl Store{
         let (receipt,ids)=Self::historical_generation(live,record,step,version)?;
         let mut total=0usize;
         for id in ids{
-            let bytes=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){media_store::read_generated_file(&self.base,&record.scope.project_id,asset)?}else{
-                let (mime,bytes)=media_store::read_asset(&self.base,&record.scope.project_id,&id)?;
-                if mime!="image/png"{return Err(invalid("Historical image is not PNG"));}bytes
+            let (format,size)=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
+                (ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size())
+            }else{
+                let asset=receipt.image_assets.iter().find(|a|a.id()==id&&a.media_type()=="image/png").ok_or_else(||invalid("Missing historical PNG manifest"))?;
+                (ReferenceFormat::png(),asset.byte_size())
             };
-            total=total.checked_add(bytes.len()).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Historical image budget exceeded"))?;
-            if bytes.len()>MAX_IMAGE||format!("{:x}",Sha256::digest(&bytes))!=id{return Err(invalid("Historical original artifact is invalid"));}
+            total=total.checked_add(size).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Historical artifact budget exceeded"))?;
+            media_store::open_generation_blob(&self.base,&record.scope.project_id,&id,&format.media_type,&format.extension,size)?;
         }
         Ok(())
     }
@@ -2070,7 +2127,7 @@ mod pipeline_tests{
         receipt.scope.chat_id=scope.chat_id.clone();
         {let mut live=store.lock().unwrap();live.saved.receipts.insert(job,receipt);}
         let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
-        assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(refs[0].bytes,bytes);
+        assert_eq!(refs.len(),1);assert_eq!(refs[0].id,id);assert_eq!(refs[0].byte_size,bytes.len());let mut actual=Vec::new();(&refs[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
         let wrong=json!({"reference":["f".repeat(64)]});
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
     }
@@ -2142,7 +2199,7 @@ mod pipeline_tests{
         target.fields.last_mut().unwrap().control=lyra_protocol::generation::Control::Assets{media_types:vec![mime.into()],max_count:1};
         let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
         assert_eq!(refs[0].format,ReferenceFormat{media_type:mime.into(),extension:"motion".into()});
-        assert_eq!(refs[0].bytes,bytes);
+        assert_eq!(refs[0].byte_size,bytes.len());let mut actual=Vec::new();(&refs[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
         let (actual,original,extension)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
         assert_eq!(actual,id);assert_eq!(original,bytes);assert_eq!(extension,"motion");
         assert!(valid_export_path("assets/walk.motion"));assert!(!valid_export_path("../walk.motion"));
