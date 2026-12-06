@@ -192,6 +192,25 @@ tool, so pixels do not enter its persisted tool transcript. No generated
 reference uploads to ComfyUI, automatic review loop, or native pipeline
 runner are introduced in this change.
 
+## Editable generation drafts
+
+A draft is a durable chat receipt with a stable identity, definition and
+monotonic draft revision; it does not dispatch. Manual and orchestrator
+controllers can edit and launch only their own exact draft revision.
+The local owner alone can switch controller or discard a draft. Switching
+increments the revision, so old agent calls cannot launch after takeover
+or handback. Discard retains a cancelled tombstone. A start freezes the
+definition in the existing receipt and uses the same generation worker.
+All execution checks remain in place. Direct starts cannot consume drafts.
+
+The inline card provides owner takeover, handback, editing and start.
+The manual form can save a draft instead of running it. The orchestrator
+uses the four generation_draft MCP calls. No automatic third-party worker
+routing is added: Lyra mode needs the native pipeline runner. Active jobs
+remain immutable; use cancel and create a new job rather than editing
+running provider inputs. This is single-operation draft control, not the
+native pipeline live-edit UI. No automatic agent notification on handback.
+
 ## Inline chat widgets
 
 - A manual widget is inserted from the chat composer (generation action). An

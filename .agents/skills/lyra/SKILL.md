@@ -136,3 +136,5 @@ job_id). Start with preview, request high/original when necessary. Delegate
 saved images to a Vision worker via `send_chat_message.image_refs` using
 chat_id, job_id and image_id instead of message_id. Image IDs alone are not
 pixels; verify actual delivery. Use existing permissions for project work.
+
+For editable generation use `generation_draft_create`, `generation_draft_read`, `generation_draft_update`, and `generation_draft_start`. Pass the exact current draft_revision. If the owner takes manual control, stop editing or launching that draft; wait for explicit handback. Do not circumvent takeover by starting a duplicate job. A draft is not execution or completion evidence.
