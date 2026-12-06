@@ -376,6 +376,28 @@ mod tests {
         assert!(service.check_reference_sizes([3*MIB,2*MIB]).is_err());
     }
 
+    #[test]
+    fn large_artifact_budgets_are_opt_in_and_bounded(){
+        let mut settings=Settings::default();
+        assert_eq!(settings.output_limits,OutputLimits{max_file_mib:32,max_total_mib:64});
+        assert_eq!(settings.reference_limits.max_file_mib,32);
+        settings.reference_limits.max_file_mib=256;
+        settings.reference_limits.max_total_mib=512;
+        settings.output_limits=OutputLimits{max_file_mib:256,max_total_mib:512};
+        assert!(settings.reference_limits.validate().is_ok());
+        assert!(settings.output_limits.validate().is_ok());
+        assert!(settings.reference_limits.check([256*MIB,256*MIB]).is_ok());
+        assert!(settings.reference_limits.check([256*MIB,256*MIB,1]).is_err());
+        let dir=tempfile::tempdir().unwrap();
+        let service=Service::new(dir.path());
+        service.save(settings.clone()).unwrap();
+        assert_eq!(service.output_limits().unwrap(),(256*MIB,512*MIB));
+        let cap=service.reference_upload_capability().unwrap();
+        assert_eq!(cap["max_file_bytes"],256*MIB);
+        settings.output_limits.max_total_mib=513;
+        assert!(service.save(settings).is_err());
+    }
+
     fn setup(dir: &Path) -> Settings {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
         fs::write(&python, "").unwrap();
