@@ -1971,6 +1971,37 @@ mod pipeline_tests{
         assert!(store.pipeline_references(&record,"refine",wrong.as_object().unwrap(),&target).is_err());
     }
     #[test]
+    fn arbitrary_file_reference_and_export_use_declared_format(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(2);
+        plan.steps.push(gp::Step{id:"refine".into(),label:"Refine".into(),after:vec![],action:gp::Action::Generate{
+            source:"images".into(),operation:"image.reference".into(),revision:"e".repeat(64),inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"choose".into()})])}});
+        plan.steps.push(gp::Step{id:"save".into(),label:"Save".into(),after:vec![],action:gp::Action::Export{from:"choose".into()}});
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        let bytes=b"opaque motion format";
+        let mime="application/vnd.example.motion+binary";
+        let asset=media_store::save_generated_file(dir.path(),&scope.project_id,mime,"motion",bytes).unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        let mut cat=catalog();cat.tabs[0].operations[0].output_media_types=vec![mime.into()];
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![],file_assets:vec![asset]};
+        {let mut live=store.lock().unwrap();let mut next=live.saved.clone();next.receipts.insert(job,receipt);next.pipelines.insert(scope.job_id.clone(),record.clone());store.update(&mut live,next).unwrap();}
+        let values=json!({"reference":[id]});let mut target=catalog().tabs[0].operations[0].clone();
+        target.fields.push(serde_json::from_value(json!({"id":"reference","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}})).unwrap());
+        assert!(store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).is_err());
+        target.fields.last_mut().unwrap().control=lyra_protocol::generation::Control::Assets{media_types:vec![mime.into()],max_count:1};
+        let refs=store.pipeline_references(&record,"refine",values.as_object().unwrap(),&target).unwrap();
+        assert_eq!(refs[0].effective_format(),ReferenceFormat{media_type:mime.into(),extension:"motion".into()});
+        assert_eq!(STANDARD.decode(&refs[0].data).unwrap(),bytes);
+        let (actual,original,extension)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
+        assert_eq!(actual,id);assert_eq!(original,bytes);assert_eq!(extension,"motion");
+        assert!(valid_export_path("assets/walk.motion"));assert!(!valid_export_path("../walk.motion"));
+    }
+
+    #[test]
     fn pipeline_summary_binding_replays_the_successful_text_version(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();
