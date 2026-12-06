@@ -19,6 +19,8 @@ struct Binding {
     input: String,
     #[serde(default,skip_serializing_if="is_false")]
     owner_reviewed:bool,
+    #[serde(default,skip_serializing_if="is_false")]
+    asset_list_json:bool,
 }
 fn is_false(value:&bool)->bool{!*value}
 
@@ -37,6 +39,14 @@ impl OutputBinding{
         fn token(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))}
         token(&self.node)&&token(&self.history_key)
     }
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedOutputBinding{
+    node:String,
+    history_key:String,
+    extension:String,
+    media_type:String,
 }
 #[derive(Clone,Debug)]
 pub(super) struct OutputSpec{
@@ -60,6 +70,8 @@ struct Workflow {
     bindings: BTreeMap<String, Binding>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     output:Option<OutputBinding>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    outputs:Vec<TypedOutputBinding>,
 }
 
 fn digest(value: &[u8]) -> String {
@@ -74,6 +86,25 @@ impl Workflow {
         Ok(digest(&serde_json::to_vec(&content).map_err(|e| e.to_string())?))
     }
 
+    fn output_specs(&self)->Result<Vec<OutputSpec>,String>{
+        if !self.outputs.is_empty(){
+            if self.output.is_some()||self.outputs.len()>32{return Err("Use either output or outputs (up to 32 bindings)".into());}
+            let mut types=BTreeSet::new();let mut slots=BTreeSet::new();let mut result=Vec::new();
+            for output in &self.outputs{
+                let binding=OutputBinding{node:output.node.clone(),history_key:output.history_key.clone(),extension:Some(output.extension.clone())};
+                if !binding.valid()||self.graph.get(&output.node).is_none()||
+                    !lyra_protocol::generation::artifact_format(&output.media_type,&output.extension)||
+                    !slots.insert((output.node.clone(),output.history_key.clone())){
+                    return Err("Invalid or duplicate declared output slot".into());
+                }
+                types.insert(output.media_type.clone());
+                result.push(OutputSpec{media_type:output.media_type.clone(),node:Some(output.node.clone()),history_key:output.history_key.clone(),registered:None,extension:output.extension.clone()});
+            }
+            if types!=self.operation.output_media_types.iter().cloned().collect::<BTreeSet<_>>(){return Err("Output bindings must match the advertised media types".into());}
+            return Ok(result);
+        }
+        self.output_spec().map(|one|vec![one])
+    }
     fn output_spec(&self)->Result<OutputSpec,String>{
         let kind=match self.operation.output_media_types.as_slice(){
             [kind] if lyra_protocol::generation::artifact_media_type(kind)=>kind,
@@ -93,7 +124,7 @@ impl Workflow {
         }
         Ok(OutputSpec{media_type:kind.clone(),node:None,history_key:key.into(),registered:None,extension:extension.into()})
     }
-    fn needs_owner_review(&self)->bool{self.output.is_some()||self.bindings.values().any(|b|b.owner_reviewed)}
+    fn needs_owner_review(&self)->bool{self.output.is_some()||!self.outputs.is_empty()||self.bindings.values().any(|b|b.owner_reviewed)}
     fn validate(&self) -> Result<(), String> {
         Catalog { schema_version: SCHEMA_VERSION, tabs: vec![Tab {
             id: self.tab_id.clone(), label: self.tab_label.clone(), operations: vec![self.operation.clone()],
@@ -102,7 +133,7 @@ impl Workflow {
         if self.operation.revision != self.revision()? {
             return Err("Workflow revision does not match approved definition".into());
         }
-        self.output_spec()?;
+        self.output_specs()?;
         if self.bindings.len() != self.operation.fields.len() {
             return Err("Every exposed field must have exactly one binding".into());
         }
@@ -118,6 +149,9 @@ impl Workflow {
             // Fixed graphs are owner-trusted, but callers must not be able to
             // turn an arbitrary custom-node string into a file path/command.
             // Expand this reviewed parameter surface as new adapters arrive.
+            if binding.asset_list_json&&(!binding.owner_reviewed||!matches!(&field.control,Control::Assets{..})){
+                return Err("JSON asset lists require an owner-reviewed asset field".into());
+            }
             let permitted = if binding.owner_reviewed {
                 // A local owner deliberately approves this exact mutable input.
                 // Scalar values only; no graph edges or arbitrary file bindings.
@@ -126,7 +160,7 @@ impl Workflow {
                     Control::Integer{..}=>value.is_i64()||value.is_u64(),
                     Control::Number{..}=>value.is_number(),
                     Control::Boolean=>value.is_boolean(),
-                    Control::Assets{media_types,max_count}=>*max_count==1&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
+                    Control::Assets{media_types,max_count}=>(*max_count==1||binding.asset_list_json)&&*max_count<=lyra_protocol::client_link::GENERATION_REFERENCE_MAX_COUNT as u32&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
                 }
             }else{match (class, binding.input.as_str(), &field.control) {
                 ("CLIPTextEncode", "text", Control::Text { .. }) => value.is_string(),
@@ -150,16 +184,20 @@ impl Workflow {
         let mut graph = self.graph.clone();
         let mut used=BTreeSet::new();
         for (field, mut value) in normalized {
-            if let Some(Control::Assets{media_types,..})=self.operation.fields.iter().find(|f|f.id==field).map(|f|&f.control){
-                let id=value.as_array().filter(|a|a.len()==1).and_then(|a|a[0].as_str()).ok_or("Exactly one artifact reference required per staged input")?;
-                let format=references.get(id).ok_or("Missing admitted reference bytes")?;
-                if !format.valid()||!media_types.contains(&format.media_type)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
-                    return Err("Incompatible staged artifact reference".into());
-                }
-                used.insert(id.to_owned());
-                value=Value::String(format!("{id}.{}",format.extension));
-            }
             let binding = self.bindings.get(&field).ok_or("Missing field binding")?;
+            if let Some(Control::Assets{media_types,max_count})=self.operation.fields.iter().find(|f|f.id==field).map(|f|&f.control){
+                let ids=value.as_array().filter(|a|!a.is_empty()&&a.len()<=*max_count as usize&&(binding.asset_list_json||a.len()==1)).ok_or("Invalid staged artifact count")?;
+                let mut names=Vec::new();
+                for item in ids{
+                    let id=item.as_str().ok_or("Invalid artifact identity")?;
+                    let format=references.get(id).ok_or("Missing admitted reference bytes")?;
+                    if !format.valid()||!media_types.contains(&format.media_type)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+                        return Err("Incompatible staged artifact reference".into());
+                    }
+                    used.insert(id.to_owned());names.push(format!("{id}.{}",format.extension));
+                }
+                value=Value::String(if binding.asset_list_json{serde_json::to_string(&names).map_err(|e|e.to_string())?}else{names.remove(0)});
+            }
             let target = graph.get_mut(&binding.node)
                 .and_then(|node| node.get_mut("inputs"))
                 .and_then(|inputs| inputs.get_mut(&binding.input))
@@ -177,9 +215,11 @@ impl Workflow {
         let placeholders=self.operation.fields.iter().filter(|f|matches!(&f.control,Control::Assets{..}))
             .map(|f|{let b=&self.bindings[&f.id];(b.node.clone(),b.input.clone())}).collect::<BTreeSet<_>>();
         validate_inventory_inner(&self.graph, inventory,&placeholders)?;
-        if let Some(output)=&self.output{
-            let class=self.graph[&output.node]["class_type"].as_str().ok_or("Missing output node class")?;
-            if inventory[class]["output_node"]!=true{return Err("Declared output must be a live ComfyUI output node".into());}
+        for output in self.output_specs()?{
+            if let Some(node)=output.node{
+                let class=self.graph[&node]["class_type"].as_str().ok_or("Missing output node class")?;
+                if inventory[class]["output_node"]!=true{return Err("Declared output must be a live ComfyUI output node".into());}
+            }
         }
         // Every selectable option must exist in the current inventory, not
         // just the fixed default from the graph.
@@ -198,7 +238,8 @@ impl Workflow {
                 Control::Number { min, max } => check_bounds(spec, "FLOAT", *min, *max)?,
                 Control::Text { .. } if spec.get(0).and_then(Value::as_str) == Some("STRING") => {},
                 Control::Boolean if spec.get(0).and_then(Value::as_str)==Some("BOOLEAN")=>{},
-                Control::Assets { .. } if (binding.owner_reviewed||class=="LoadImage"&&binding.input=="image")&&(spec.get(0).is_some_and(Value::is_array)||spec.get(0).and_then(Value::as_str)==Some("STRING")) => {},
+                Control::Assets { .. } if binding.asset_list_json&&spec.get(0).and_then(Value::as_str)==Some("STRING")=>{},
+                Control::Assets { .. } if !binding.asset_list_json&&(binding.owner_reviewed||class=="LoadImage"&&binding.input=="image")&&(spec.get(0).is_some_and(Value::is_array)||spec.get(0).and_then(Value::as_str)==Some("STRING")) => {},
                 _ => return Err(format!("Incompatible live workflow field: {}", field.id)),
             }
         }
@@ -352,11 +393,11 @@ impl Store {
         self.persist(&registry)
     }
 
-    pub(super) fn output_spec(&self,id:&str,revision:&str)->Result<OutputSpec,String>{
+    pub(super) fn output_specs(&self,id:&str,revision:&str)->Result<Vec<OutputSpec>,String>{
         let registry=self.load()?;
-        let mut output=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?.output_spec()?;
-        output.registered=Some((id.into(),revision.into()));
-        Ok(output)
+        let mut outputs=registry.workflows.iter().find(|w|w.operation.id==id&&w.operation.revision==revision).ok_or("Registered workflow revision unavailable")?.output_specs()?;
+        for output in &mut outputs{output.registered=Some((id.into(),revision.into()));}
+        Ok(outputs)
     }
     pub(super) fn check_live_registration(&self,id:&str,revision:&str,inventory:&Value)->Result<(),String>{
         let registry=self.load()?;
@@ -548,7 +589,7 @@ mod tests {
         w.output.as_mut().unwrap().extension=Some("motion".into());
         store.register(w,None,&inv,true).unwrap();
         let catalog=store.catalog().unwrap();let op=&catalog.tabs[0].operations[0];
-        let output=store.output_spec(&op.id,&op.revision).unwrap();
+        let output=store.output_specs(&op.id,&op.revision).unwrap().remove(0);
         assert_eq!(output.node.as_deref(),Some("7"));assert_eq!(output.history_key,"generated_meshes");assert_eq!(output.extension,"motion");assert_eq!(output.media_type,"application/x-custom-motion");
         assert!(store.check_live_registration(&op.id,&op.revision,&inv).is_ok());
         inv["CustomSave"]["output_node"]=json!(false);
