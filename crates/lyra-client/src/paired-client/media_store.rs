@@ -642,6 +642,47 @@ mod tests{
     const OTHER:&str="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
+    fn streamed_download_is_private_until_verified_and_reuses_identical_blob(){
+        let base=tempfile::tempdir().unwrap();
+        let bytes=b"opaque motion bytes";
+        let id=format!("{:x}",Sha256::digest(bytes));
+        let begin=||begin_generation_download(base.path(),PROJECT,&id,"application/x-motion","motion",bytes.len());
+        let target=base.path().join("media").join(PROJECT).join(&id);
+        let GenerationDownload::Pending(pending)=begin().unwrap() else{panic!("new download")};
+        let staged=pending.pending.path().to_owned();
+        assert_eq!(fs::metadata(&staged).unwrap().len(),bytes.len() as u64);
+        assert!(!target.exists());
+        pending.file().unwrap().write_all(b"wrong").unwrap();
+        assert!(pending.commit().is_err());assert!(!target.exists());assert!(!staged.exists());
+        let GenerationDownload::Pending(pending)=begin().unwrap() else{panic!("new download")};
+        let mut writer=pending.file().unwrap();writer.write_all(&bytes[..5]).unwrap();writer.write_all(&bytes[5..]).unwrap();drop(writer);
+        assert!(!target.exists());
+        let GeneratedAsset::File(asset)=pending.commit().unwrap() else{panic!("file asset")};
+        assert_eq!(asset.id(),id);assert_eq!(asset.extension(),"motion");assert_eq!(asset.byte_size(),bytes.len());
+        assert_eq!(read_generated_file(base.path(),PROJECT,&asset).unwrap(),bytes);
+        let mut reader=open_generation_blob(base.path(),PROJECT,&id,asset.media_type(),asset.extension(),asset.byte_size()).unwrap();
+        let mut actual=Vec::new();reader.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);drop(reader);
+        assert!(matches!(begin().unwrap(),GenerationDownload::Existing(GeneratedAsset::File(_))));
+        assert!(open_generation_blob(base.path(),OTHER,&id,asset.media_type(),asset.extension(),asset.byte_size()).is_err());
+        assert!(open_generation_blob(base.path(),PROJECT,&id,asset.media_type(),asset.extension(),asset.byte_size()+1).is_err());
+        fs::write(&target,vec![0;bytes.len()]).unwrap();assert!(begin().is_err());
+    }
+    #[test]
+    fn interrupted_generation_download_can_be_cleaned_without_deleting_unknown_files(){
+        let base=tempfile::tempdir().unwrap();
+        let id="a".repeat(64);
+        let GenerationDownload::Pending(pending)=begin_generation_download(base.path(),PROJECT,&id,"application/x-motion","motion",1024).unwrap() else{panic!("pending")};
+        let pending_path=pending.pending.path().to_owned();
+        // Simulate process death by persisting only the random pending name.
+        let (file,_)=pending.pending.keep().unwrap();drop(file);
+        let directory=pending_path.parent().unwrap();
+        let unknown=directory.join(".pending-generation-unrecognized");
+        fs::write(&unknown,b"keep").unwrap();
+        let later=SystemTime::now()+ORPHAN_GRACE+Duration::from_secs(60);
+        let report=prune_at_startup(base.path(),later,|_|Ok(MediaReferences::new())).unwrap();
+        assert_eq!(report.removed,1);assert!(!pending_path.exists());assert!(unknown.exists());
+    }
+    #[test]
     fn portable_images_preserve_exact_bytes_and_reject_corruption(){
         let base=tempfile::tempdir().unwrap();
         let a=store(base.path(),PROJECT,"image/png",PNG).unwrap();
