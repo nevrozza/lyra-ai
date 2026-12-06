@@ -9,7 +9,7 @@ use serde::{Deserialize,Serialize};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
 
-const MAX_IMAGE_BYTES:usize=32*1024*1024;
+const MAX_IMAGE_BYTES:usize=lyra_protocol::generation::ARTIFACT_MAX_PREVIEW;
 const MAX_PROJECT_BYTES:u64=512*1024*1024;
 const MAX_PROJECT_IMAGES:usize=4096;
 const MAX_RESULT_IMAGES:usize=32;
@@ -46,16 +46,18 @@ impl FileAsset{
     pub(crate) fn media_type(&self)->&str{&self.mime_type}
     pub(crate) fn byte_size(&self)->usize{self.byte_size}
     pub(crate) fn extension(&self)->&str{self.extension.as_deref().or_else(||lyra_protocol::generation::legacy_artifact_extension(&self.mime_type)).unwrap_or("")}
-    pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.mime_type!="image/png"&&lyra_protocol::generation::artifact_format(&self.mime_type,self.extension())&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)}
+    pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.mime_type!="image/png"&&lyra_protocol::generation::artifact_format(&self.mime_type,self.extension())&&lyra_protocol::generation::artifact_size_valid(&self.mime_type,self.byte_size)}
 }
 pub(crate) fn save_generated_file(base:&Path,project:&str,media:&str,extension:&str,bytes:&[u8])->io::Result<FileAsset>{
     if media=="image/png"||!lyra_protocol::generation::artifact_format(media,extension)||!lyra_protocol::generation::valid_artifact_bytes(media,bytes){return Err(invalid("Invalid generated file"));}
     let stored=store_generated_bytes(base,project,media,bytes)?;
     Ok(FileAsset{id:stored.id,mime_type:stored.mime_type,byte_size:stored.byte_size,extension:Some(extension.into())})
 }
+#[cfg(test)]
 pub(crate) fn read_generated_file(base:&Path,project:&str,asset:&FileAsset)->io::Result<Vec<u8>>{
     if !asset.valid(){return Err(invalid("Invalid saved file manifest"));}
-    let bytes=read_blob_at(base,project,asset.id())?;
+    let mut bytes=Vec::new();
+    open_generation_blob(base,project,asset.id(),asset.media_type(),asset.extension(),asset.byte_size())?.read_to_end(&mut bytes)?;
     if bytes.len()!=asset.byte_size||!lyra_protocol::generation::valid_artifact_bytes(asset.media_type(),&bytes){return Err(invalid("Invalid saved artifact bytes"));}
     Ok(bytes)
 }
@@ -273,7 +275,7 @@ impl PendingGeneration{
     }
 }
 pub(crate) fn begin_generation_download(base:&Path,project:&str,id:&str,media:&str,extension:&str,byte_size:usize)->io::Result<GenerationDownload>{
-    if !hex_identity(project,32)||!hex_identity(id,64)||!lyra_protocol::generation::artifact_format(media,extension)||!(1..=MAX_IMAGE_BYTES).contains(&byte_size){
+    if !hex_identity(project,32)||!hex_identity(id,64)||!lyra_protocol::generation::artifact_format(media,extension)||!lyra_protocol::generation::artifact_size_valid(media,byte_size){
         return Err(invalid("Invalid download manifest"));
     }
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
@@ -404,7 +406,7 @@ fn open_blob_at(base:&Path,project:&str,id:&str)->io::Result<fs::File>{
     for path in [&root,&directory]{checked_directory(path)?;}
     let path=directory.join(id);
     let meta=checked_file(&path)?;
-    if meta.len()>MAX_IMAGE_BYTES as u64{return Err(invalid("Oversized image asset"))}
+    if meta.len()>lyra_protocol::generation::ARTIFACT_MAX_FILE as u64{return Err(invalid("Oversized media asset"))}
     let file=fs::File::open(&path)?;
     if file.metadata()?.len()!=meta.len(){return Err(invalid("Media asset changed while opening"));}
     Ok(file)
@@ -412,6 +414,7 @@ fn open_blob_at(base:&Path,project:&str,id:&str)->io::Result<fs::File>{
 fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
     let file=open_blob_at(base,project,id)?;
     let len=file.metadata()?.len();
+    if len>MAX_IMAGE_BYTES as u64{return Err(invalid("Oversized buffered image asset"));}
     let mut bytes=Vec::new();
     file.take(MAX_IMAGE_BYTES as u64+1).read_to_end(&mut bytes)?;
     if bytes.len() as u64!=len||format!("{:x}",Sha256::digest(&bytes))!=id{
@@ -422,7 +425,7 @@ fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
 /// Verify a generation blob without allocating its entire payload. The
 /// returned handle is rewound and remains pinned for the upload.
 pub(crate) fn open_generation_blob(base:&Path,project:&str,id:&str,media:&str,extension:&str,byte_size:usize)->io::Result<fs::File>{
-    if !lyra_protocol::generation::artifact_format(media,extension)||!(1..=MAX_IMAGE_BYTES).contains(&byte_size){return Err(invalid("Invalid generated asset manifest"));}
+    if !lyra_protocol::generation::artifact_format(media,extension)||!lyra_protocol::generation::artifact_size_valid(media,byte_size){return Err(invalid("Invalid generated asset manifest"));}
     let mut file=match open_blob_at(base,project,id){
         Err(e) if e.kind()==io::ErrorKind::NotFound&&media=="image/png"=>{
             let legacy=base.join("projects");checked_directory(&legacy)?;
@@ -434,7 +437,7 @@ pub(crate) fn open_generation_blob(base:&Path,project:&str,id:&str,media:&str,ex
     Ok(file)
 }
 fn verify_generation_file(file:&mut fs::File,id:&str,media:&str,byte_size:usize)->io::Result<()>{
-    if file.metadata()?.len()!=byte_size as u64||!(1..=MAX_IMAGE_BYTES).contains(&byte_size)||!hex_identity(id,64){return Err(invalid("Generated asset length or identity mismatch"));}
+    if file.metadata()?.len()!=byte_size as u64||!lyra_protocol::generation::artifact_size_valid(media,byte_size)||!hex_identity(id,64){return Err(invalid("Generated asset length or identity mismatch"));}
     file.seek(SeekFrom::Start(0))?;
     if media=="image/png"{
         let mut header=[0u8;8];file.read_exact(&mut header)?;
