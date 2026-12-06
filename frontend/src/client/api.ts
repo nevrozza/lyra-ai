@@ -51,15 +51,17 @@ export async function clientOwnerRequest<T>(path:string,{body,signal,etag}:{body
   const text=await response.text();
   return {data:(text?JSON.parse(text):undefined) as T,etag:response.headers.get('ETag')};
 }
-async function ownerResponse(path:string,{body,signal,etag}:{body?:unknown;signal?:AbortSignal;etag?:string}):Promise<Response>{
-  const post=body!==undefined;
+async function ownerResponse(path:string,{body,signal,etag,binary,query}:{body?:unknown;signal?:AbortSignal;etag?:string;binary?:File;query?:URLSearchParams}):Promise<Response>{
+  const post=body!==undefined||binary!==undefined;
+  if(binary&&(path!=='/local/generation-pipeline/edit-stream'||body!==undefined))throw new Error('Некорректная загрузка файла.');
+  if(query&&(!binary||path!=='/local/generation-pipeline/edit-stream'))throw new Error('Некорректные параметры загрузки.');
   if(import.meta.env.DEV||!ownerToken)throw new ApiError(403,'Открой Lyra Client и войди с кодом из трея.');
   if(!clientPathAllowed(path,post))throw new ApiError(403,'Запрос не разрешён интерфейсом Lyra Client: '+(post?'POST ':'GET ')+path);
   const requestToken=ownerToken;
   const headers:Record<string,string>={Authorization:'Bearer '+requestToken};
-  if(post)headers['Content-Type']='application/json';
+  if(post)headers['Content-Type']=binary?'application/octet-stream':'application/json';
   if(etag)headers['If-Match']=etag;
-  const response=await fetch(path,{method:post?'POST':'GET',headers,body:post?JSON.stringify(body):undefined,signal,redirect:'error',cache:'no-store'});
+  const response=await fetch(path+(query?'?'+query.toString():''),{method:post?'POST':'GET',headers,body:binary??(post?JSON.stringify(body):undefined),signal,redirect:'error',cache:'no-store'});
   if(response.status===401&&ownerToken===requestToken){
     clearCredential(requestToken);
     ownerToken=null;
@@ -84,13 +86,47 @@ export function artifactExtension(asset:GenerationFileAsset|undefined):string{
  if(!/^[a-z0-9]{1,16}$/.test(ext))return '';
  return ext;
 }
+export async function uploadGenerationEdit<T>(metadata:Record<string,unknown>,file:File):Promise<T>{
+ const query=new URLSearchParams();
+ for(const key of ['project_id','chat_id','run_id','revision','step','version','image_id','extension']){
+  const value=metadata[key];
+  if(typeof value!=='string'&&typeof value!=='number')throw new Error('Некорректные параметры импорта.');
+  query.set(key,String(value));
+ }
+ query.set('byte_size',String(file.size));
+ const response=await ownerResponse('/local/generation-pipeline/edit-stream',{binary:file,query});
+ return await response.json() as T;
+}
+type SaveHandle={createWritable:()=>Promise<WritableStream<Uint8Array>>};
+type SavePicker=(options:{suggestedName:string})=>Promise<SaveHandle>;
 export async function downloadGenerationFile(scope:GenerationImageScope,asset:GenerationFileAsset){
  const extension=artifactExtension(asset);
  if(!extension||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<=0||asset.byte_size>32*1024*1024||!/^[a-f0-9]{64}$/.test(asset.id))throw new Error('Некорректный артефакт.');
- const response=await ownerResponse('/local/generation-file',{body:{...scope,image_id:asset.id}});
- if(response.headers.get('content-type')!=='application/octet-stream')throw new Error('Некорректный ответ при скачивании.');
- const bytes=await response.arrayBuffer();
- if(bytes.byteLength!==asset.byte_size)throw new Error('Размер артефакта изменился.');
- const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
- const link=document.createElement('a');link.href=url;link.download=asset.id+'.'+extension;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ const name=asset.id+'.'+extension;
+ const picker=(window as Window&{showSaveFilePicker?:SavePicker}).showSaveFilePicker;
+ let handle:SaveHandle|undefined;
+ // Invoke before network awaits while the user's click is still active.
+ if(picker){
+  try{handle=await picker.call(window,{suggestedName:name});}
+  catch(e){if(e instanceof DOMException&&e.name==='AbortError')return;throw e;}
+ }
+ const response=await ownerResponse('/local/generation-download',{body:{...scope,image_id:asset.id,image:asset.mime_type==='image/png'}});
+ if(response.headers.get('content-type')!=='application/octet-stream'||Number(response.headers.get('content-length'))!==asset.byte_size||!response.body){
+  await response.body?.cancel();throw new Error('Некорректный ответ при скачивании.');
+ }
+ if(handle){
+  let count=0;
+  const verify=new TransformStream<Uint8Array,Uint8Array>({
+   transform(chunk,controller){count+=chunk.byteLength;if(count>asset.byte_size)throw new Error('Размер артефакта изменился.');controller.enqueue(chunk);},
+   flush(){if(count!==asset.byte_size)throw new Error('Неполный файл.');}
+  });
+  const writable=await handle.createWritable();
+  await response.body.pipeThrough(verify).pipeTo(writable);
+ }else{
+  // Browsers without a file picker keep the bounded legacy Blob fallback.
+  const blob=await response.blob();
+  if(blob.size!==asset.byte_size)throw new Error('Размер артефакта изменился.');
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
 }
