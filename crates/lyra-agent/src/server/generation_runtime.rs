@@ -409,6 +409,18 @@ mod tests {
     fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
 
     #[test]
+    fn staged_directory_is_private_owned_and_disk_check_fails_closed(){
+        let dir=reference_directory().unwrap();
+        assert!(check_reference_disk_space(dir.path(),0).is_ok());
+        assert!(check_reference_disk_space(&dir.path().join("missing"),0).is_err());
+        let path=dir.path().to_owned();
+        assert!(reference_file(&path,"../escape",&ReferenceFormat::png()).is_err());
+        let id="a".repeat(64);
+        let file=reference_file(&path,&id,&ReferenceFormat::png()).unwrap();
+        assert!(reference_file(&path,&id,&ReferenceFormat::png()).is_err());
+        drop(file);drop(dir);assert!(!path.exists());
+    }
+    #[test]
     fn reference_transport_verifies_content_identity_and_bounded_dimensions(){
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII=").unwrap();
         let make=|bytes:&[u8]|GenerationReference{id:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),data:STANDARD.encode(bytes),format:None};
