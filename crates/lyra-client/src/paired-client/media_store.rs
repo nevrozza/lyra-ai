@@ -3,7 +3,7 @@
 //! tool results are captured. The timeline holds references, not image bytes.
 //! Model capability discovery and garbage collection remain separate.
 //! Never evict referenced assets here.
-use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Write},path::{Path,PathBuf},sync::Mutex,time::{Duration,SystemTime}};
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::Mutex,time::{Duration,SystemTime}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
@@ -25,6 +25,8 @@ pub(crate) struct ImageAsset{
 
 impl ImageAsset{
     pub(crate) fn id(&self)->&str{&self.id}
+    pub(crate) fn byte_size(&self)->usize{self.byte_size}
+    pub(crate) fn media_type(&self)->&str{&self.mime_type}
     pub(crate) fn valid(&self)->bool{
         hex_identity(&self.id,64)&&matches!(self.mime_type.as_str(),"image/png"|"image/jpeg"|"image/webp"|"image/gif")&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)
     }
@@ -42,6 +44,7 @@ pub(crate) struct FileAsset{
 impl FileAsset{
     pub(crate) fn id(&self)->&str{&self.id}
     pub(crate) fn media_type(&self)->&str{&self.mime_type}
+    pub(crate) fn byte_size(&self)->usize{self.byte_size}
     pub(crate) fn extension(&self)->&str{self.extension.as_deref().or_else(||lyra_protocol::generation::legacy_artifact_extension(&self.mime_type)).unwrap_or("")}
     pub(crate) fn valid(&self)->bool{hex_identity(self.id(),64)&&self.mime_type!="image/png"&&lyra_protocol::generation::artifact_format(&self.mime_type,self.extension())&&(1..=MAX_IMAGE_BYTES).contains(&self.byte_size)}
 }
@@ -300,8 +303,8 @@ fn read_asset_at(base:&Path,project:&str,id:&str)->io::Result<(&'static str,Vec<
     let media=mime(&bytes).ok_or_else(||invalid("Invalid image signature"))?;
     Ok((media,bytes))
 }
-fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
-    use std::io::Read;
+/// Open only a manifest-owned, private blob, with no arbitrary path input.
+fn open_blob_at(base:&Path,project:&str,id:&str)->io::Result<fs::File>{
     if !hex_identity(project,32)||!hex_identity(id,64){return Err(invalid("Invalid image asset identity"))}
     let _guard=WRITE_LOCK.lock().map_err(|_|invalid("Media store unavailable"))?;
     let root=base.join("media");
@@ -311,12 +314,56 @@ fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
     let path=directory.join(id);
     let meta=checked_file(&path)?;
     if meta.len()>MAX_IMAGE_BYTES as u64{return Err(invalid("Oversized image asset"))}
+    let file=fs::File::open(&path)?;
+    if file.metadata()?.len()!=meta.len(){return Err(invalid("Media asset changed while opening"));}
+    Ok(file)
+}
+fn read_blob_at(base:&Path,project:&str,id:&str)->io::Result<Vec<u8>>{
+    let file=open_blob_at(base,project,id)?;
+    let len=file.metadata()?.len();
     let mut bytes=Vec::new();
-    fs::File::open(&path)?.take(MAX_IMAGE_BYTES as u64+1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64!=meta.len()||format!("{:x}",Sha256::digest(&bytes))!=id{
+    file.take(MAX_IMAGE_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64!=len||format!("{:x}",Sha256::digest(&bytes))!=id{
         return Err(invalid("Image asset integrity check failed"))
     }
     Ok(bytes)
+}
+/// Verify a generation blob without allocating its entire payload. The
+/// returned handle is rewound and remains pinned for the upload.
+pub(crate) fn open_generation_blob(base:&Path,project:&str,id:&str,media:&str,extension:&str,byte_size:usize)->io::Result<fs::File>{
+    if !lyra_protocol::generation::artifact_format(media,extension)||!(1..=MAX_IMAGE_BYTES).contains(&byte_size){return Err(invalid("Invalid generated asset manifest"));}
+    let mut file=match open_blob_at(base,project,id){
+        Err(e) if e.kind()==io::ErrorKind::NotFound&&media=="image/png"=>{
+            let legacy=base.join("projects");checked_directory(&legacy)?;
+            open_blob_at(&legacy,project,id)?
+        }
+        result=>result?,
+    };
+    verify_generation_file(&mut file,id,media,byte_size)?;
+    Ok(file)
+}
+fn verify_generation_file(file:&mut fs::File,id:&str,media:&str,byte_size:usize)->io::Result<()>{
+    if file.metadata()?.len()!=byte_size as u64||!(1..=MAX_IMAGE_BYTES).contains(&byte_size)||!hex_identity(id,64){return Err(invalid("Generated asset length or identity mismatch"));}
+    file.seek(SeekFrom::Start(0))?;
+    if media=="image/png"{
+        let mut header=[0u8;8];file.read_exact(&mut header)?;
+        if mime(&header)!=Some("image/png"){return Err(invalid("Invalid generated PNG"));}
+    }else if media==lyra_protocol::generation::GLB_MEDIA_TYPE&&!lyra_protocol::generation::valid_glb_reader(&mut *file,byte_size as u64){
+        return Err(invalid("Invalid generated GLB"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest=Sha256::new();
+    let mut buffer=vec![0u8;lyra_protocol::client_link::GENERATION_CHUNK_BYTES];
+    let mut count=0usize;
+    loop{
+        let n=file.read(&mut buffer)?;
+        if n==0{break;}
+        count=count.checked_add(n).filter(|n|*n<=byte_size).ok_or_else(||invalid("Generated asset length changed"))?;
+        digest.update(&buffer[..n]);
+    }
+    if count!=byte_size||format!("{:x}",digest.finalize())!=id{return Err(invalid("Generated asset integrity check failed"));}
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
 }
 
 /// Collect only at startup while Client owns its process-wide lock,
