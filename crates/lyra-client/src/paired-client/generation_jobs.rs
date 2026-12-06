@@ -2175,7 +2175,13 @@ mod pipeline_tests{
         let changed=b"new motion";let encoded=STANDARD.encode(changed);
         assert!(store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,None).is_err());
         assert!(store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,Some("png")).is_err());
-        let row=store.pipeline_external_edit(&scope,4,"concepts",0,&file_id,&encoded,Some("motion")).unwrap();
+        let mut staged=tempfile::tempfile().unwrap();
+        use std::io::Write;
+        staged.write_all(changed).unwrap();
+        let digest=format!("{:x}",Sha256::digest(changed));
+        assert!(store.pipeline_external_edit_staged(&scope,3,"concepts",0,&file_id,staged.try_clone().unwrap(),changed.len(),digest.clone(),Some("motion")).is_err());
+        assert!(store.pipeline_external_edit_staged(&scope,4,"concepts",0,&file_id,staged.try_clone().unwrap(),changed.len(),"f".repeat(64),Some("motion")).is_err());
+        let row=store.pipeline_external_edit_staged(&scope,4,"concepts",0,&file_id,staged,changed.len(),digest,Some("motion")).unwrap();
         let changed_id=format!("{:x}",Sha256::digest(changed));
         assert_eq!(row["steps"][0]["images"],json!([image_id,changed_id]));
         assert_eq!(row["steps"][1]["state"],"pending");
@@ -2184,6 +2190,10 @@ mod pipeline_tests{
         assert_eq!(preview["files"][0]["mime_type"],"application/x-motion");
         assert_eq!(preview["files"][0]["extension"],"motion");
         assert_eq!(store.read_file(&child,&file_id).unwrap(),b"old motion");
+        let (mut original,size)=store.open_download(&child,&file_id,false).unwrap();
+        let mut read=Vec::new();original.read_to_end(&mut read).unwrap();assert_eq!(size,read.len());assert_eq!(read,b"old motion");
+        assert!(store.open_download(&scope,&file_id,false).is_err());
+        assert!(store.open_download(&child,&file_id,true).is_err());
         let new_scope=Scope{job_id:preview["job_id"].as_str().unwrap().into(),..child};
         assert_eq!(store.read_file(&new_scope,&changed_id).unwrap(),changed);
         drop(store);let store=Store::open(dir.path()).unwrap();
