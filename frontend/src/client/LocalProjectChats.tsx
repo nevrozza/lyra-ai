@@ -354,7 +354,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
          {t.approval_receipts.map((receipt,index)=><div className="client-approval-receipt" key={receipt.id+':'+index} data-decision={receipt.decision}>
           <span className="client-approval-receipt-icon" aria-hidden="true">{receipt.decision==='allow'?'✓':receipt.decision==='deny'?'×':'↗'}</span>
           <div><strong>{receipt.decision==='allow'?'Вызов разрешён':receipt.decision==='deny'?'Вызов отклонён':receipt.decision==='escalate'?'Передан пользователю':'Решение записано'}</strong><span className="secondary">MCP · {receipt.server} · {receipt.tool} · {receipt.actor==='owner'?'Пользователь':'Оркестратор'}</span></div>
-          <time className="secondary" dateTime={Number.isFinite(receipt.recorded_at)?new Date(receipt.recorded_at*1000).toISOString():undefined}>{Number.isFinite(receipt.recorded_at)?new Date(receipt.recorded_at*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):''}</time>
+          <time className="secondary" dateTime={Number.isFinite(receipt.recorded_at)&&Math.abs(receipt.recorded_at)<=8640000000000?new Date(receipt.recorded_at*1000).toISOString():undefined}>{Number.isFinite(receipt.recorded_at)?new Date(receipt.recorded_at*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):''}</time>
          </div>)}
         </div>}
         {!live&&(t.ui_partial_text||t.ui_partial_reasoning)&&<HistoryMessage id={t.request_id+':interrupted-output'} message={{role:'assistant',text:t.ui_partial_text??'',thinking:t.ui_partial_reasoning,model:t.model}} labels={labelsForModel}/>}
