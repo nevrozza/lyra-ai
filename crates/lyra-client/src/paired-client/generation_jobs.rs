@@ -286,7 +286,7 @@ impl Receipt{
 }
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Saved{receipts:BTreeMap<String,Receipt>,#[serde(default)] pipelines:BTreeMap<String,PipelineRecord>,#[serde(default)] templates:BTreeMap<String,PipelineTemplate>,#[serde(default)] template_projects:BTreeMap<String,BTreeSet<String>>}
+struct Saved{receipts:BTreeMap<String,Receipt>,#[serde(default)] pipelines:BTreeMap<String,PipelineRecord>,#[serde(default)] templates:BTreeMap<String,PipelineTemplate>}
 const MAX_TEMPLATES:usize=64;
 const MAX_TEMPLATE_BYTES:usize=4*1024*1024;
 #[derive(Clone,Debug,Deserialize,Serialize)]
@@ -331,12 +331,6 @@ pub(super) struct Store{
     path:PathBuf,
     live:Mutex<Live>,
 }
-fn validate_template_projects(saved:&Saved)->io::Result<()>{
-    if saved.template_projects.iter().any(|(id,projects)|!saved.templates.contains_key(id)||projects.len()>128||projects.iter().any(|p|!hex(p,32))){
-        return Err(invalid("Invalid pipeline template project access"));
-    }
-    Ok(())
-}
 fn load(path:&Path)->io::Result<Saved>{
     let file=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Saved::default()),Err(e)=>return Err(e)};
     let mut bytes=Vec::new();
@@ -352,12 +346,10 @@ fn load(path:&Path)->io::Result<Saved>{
         p.replay()?;
     }
     validate_templates(&saved.templates)?;
-    validate_template_projects(&saved)?;
     Ok(saved)
 }
 fn persist(path:&Path,saved:&Saved)->io::Result<()>{
     validate_templates(&saved.templates)?;
-    validate_template_projects(saved)?;
     if saved.receipts.len()>MAX_RECEIPTS||saved.pipelines.len()>MAX_PIPELINES||serde_json::to_vec(saved).map_err(invalid)?.len()>MAX_STORE_BYTES{
         return Err(invalid("Generation history quota reached; delete unused archived conversations"));
     }
@@ -1604,38 +1596,23 @@ impl Store{
         let t=live.saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))?;
         serde_json::to_value(t).map_err(invalid)
     }
-    pub(super) fn pipeline_project_templates(&self,project:&str)->io::Result<Value>{
+    /// Library discovery exposes definitions only, not project data or grants.
+    pub(super) fn pipeline_library_catalog(&self)->io::Result<Value>{
         let live=self.lock()?;
-        let rows=live.saved.templates.iter().filter(|(id,_)|live.saved.template_projects.get(*id).is_some_and(|p|p.contains(project)))
+        let mut rows=live.saved.templates.iter()
             .map(|(id,t)|json!({"id":id,"label":t.plan.label,"steps":t.plan.steps.len(),"inputs":t.plan.composition_inputs(),"outputs":t.plan.composition_outputs()})).collect::<Vec<_>>();
+        rows.sort_by(|a,b|a["label"].as_str().cmp(&b["label"].as_str()).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
         Ok(json!(rows))
     }
-    fn shared_template<'a>(saved:&'a Saved,project:&str,id:&str)->io::Result<&'a PipelineTemplate>{
-        if !saved.template_projects.get(id).is_some_and(|p|p.contains(project)){return Err(invalid("Template not shared with this project"));}
-        saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))
-    }
-    pub(super) fn pipeline_project_template_read(&self,project:&str,id:&str)->io::Result<Value>{
-        let live=self.lock()?;
-        serde_json::to_value(Self::shared_template(&live.saved,project,id)?).map_err(invalid)
-    }
-    pub(super) fn pipeline_project_template_compose(&self,project:&str,left:&str,right:&str,link:gp::CompositionLink,id:&str,label:&str)->io::Result<Value>{
+    pub(super) fn pipeline_library_preview(&self,left:&str,right:&str,link:gp::CompositionLink,id:&str,label:&str)->io::Result<Value>{
         if !hex(id,32){return Err(invalid("Invalid composed plan identity"));}
         let live=self.lock()?;
-        let first=Self::shared_template(&live.saved,project,left)?;
-        let second=Self::shared_template(&live.saved,project,right)?;
+        let first=live.saved.templates.get(left).ok_or_else(||invalid("Unknown first pipeline template"))?;
+        let second=live.saved.templates.get(right).ok_or_else(||invalid("Unknown second pipeline template"))?;
         let (mut plan,_)=first.plan.compose(&second.plan,&link,id,label).map_err(invalid)?;
         plan.id=id.into();
         let template=PipelineTemplate{schema_version:1,plan};template.validate()?;
         serde_json::to_value(template).map_err(invalid)
-    }
-    pub(super) fn pipeline_template_share(&self,id:&str,project:&str,enabled:bool)->io::Result<Value>{
-        let mut live=self.lock()?;
-        if live.closing||!hex(project,32)||!live.saved.templates.contains_key(id){return Err(invalid("Invalid template access request"));}
-        let mut next=live.saved.clone();
-        if enabled{next.template_projects.entry(id.into()).or_default().insert(project.into());}
-        else if let Some(projects)=next.template_projects.get_mut(id){projects.remove(project);}
-        self.update(&mut live,next)?;
-        Ok(json!({"ok":true,"shared":enabled}))
     }
     pub(super) fn pipeline_template_ports(&self,id:&str)->io::Result<Value>{
         let live=self.lock()?;
@@ -1719,7 +1696,7 @@ impl Store{
         let mut live=self.lock()?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut next=live.saved.clone();
-        if next.templates.remove(id).is_some(){next.template_projects.remove(id);self.update(&mut live,next)?;}
+        if next.templates.remove(id).is_some(){self.update(&mut live,next)?;}
         Ok(json!({"ok":true}))
     }
     /// One candidate per tick; no scheduler state is entrusted to a browser.
@@ -2590,7 +2567,7 @@ mod pipeline_tests{
         assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(unsafe_template).unwrap()).is_err());
     }
     #[test]
-    fn composed_library_and_live_append_preserve_receipts_and_project_sharing(){
+    fn composed_library_and_live_append_preserve_receipts_without_extra_permissions(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();plan.steps.truncate(2);
         plan.decision_modes.clear();
@@ -2612,12 +2589,13 @@ mod pipeline_tests{
         store.pipeline_template_import(left_id.clone(),PipelineTemplate{schema_version:1,plan:plan.clone()}).unwrap();
         store.pipeline_template_import(right_id.clone(),PipelineTemplate{schema_version:1,plan:right.clone()}).unwrap();
         let link=gp::CompositionLink{from:"choose".into(),to:"concepts".into(),field:"reference".into()};
-        assert!(store.pipeline_project_templates(&scope.project_id).unwrap().as_array().unwrap().is_empty());
-        store.pipeline_template_share(&left_id,&scope.project_id,true).unwrap();
-        assert!(store.pipeline_project_template_read(&"f".repeat(32),&left_id).is_err());
-        assert!(store.pipeline_project_template_compose(&scope.project_id,&left_id,&right_id,link.clone(),&composed_id,"Combined").is_err());
-        store.pipeline_template_share(&right_id,&scope.project_id,true).unwrap();
-        let preview=store.pipeline_project_template_compose(&scope.project_id,&left_id,&right_id,link.clone(),&composed_id,"Combined").unwrap();
+        assert_eq!(store.pipeline_library_catalog().unwrap().as_array().unwrap().len(),2);
+        let definition=store.pipeline_template_read(&left_id).unwrap();
+        assert_eq!(definition["plan"]["label"],plan.label);
+        assert!(definition.get("sources").is_none());
+        assert!(definition.get("scope").is_none());
+        assert!(store.pipeline_library_preview(&left_id,&"f".repeat(32),link.clone(),&composed_id,"Combined").is_err());
+        let preview=store.pipeline_library_preview(&left_id,&right_id,link.clone(),&composed_id,"Combined").unwrap();
         assert_eq!(preview["plan"]["modules"].as_array().unwrap().len(),2);
         assert!(store.pipeline_template_read(&composed_id).is_err());
         store.pipeline_template_compose(composed_id.clone(),&left_id,&right_id,link.clone(),"Combined".into()).unwrap();
@@ -2651,13 +2629,12 @@ mod pipeline_tests{
         let graph=store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new").unwrap().unwrap();
         assert_eq!(graph["assets"][&id]["job_id"],job);
         assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
-        store.pipeline_template_share(&left_id,&scope.project_id,false).unwrap();
-        assert!(store.pipeline_project_template_read(&scope.project_id,&left_id).is_err());
         store.pipeline_template_delete(&right_id).unwrap();
         drop(store);
         let store=Store::open(dir.path()).unwrap();
         assert_eq!(store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new").unwrap().unwrap(),graph);
-        assert!(store.pipeline_project_templates(&scope.project_id).unwrap().as_array().unwrap().is_empty());
+        assert_eq!(store.pipeline_library_catalog().unwrap().as_array().unwrap().len(),2);
+        assert!(store.pipeline_template_read(&right_id).is_err());
     }
     #[test]
     fn portable_library_snapshots_current_plan_without_execution_state(){
