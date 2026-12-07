@@ -144,7 +144,9 @@ fn execute_outputs(
         if images.len()+outputs.len()>64{return Err("Too many generated artifacts".into());}
         for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
-        let result=client.download_artifact(&output,&output_spec.media_type,(max_total-bytes).min(max_file),||cancelled()||Instant::now()>=deadline);
+        let timeout=deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(120));
+        if timeout.is_zero(){return Err(Failure::Deadline.message().into());}
+        let result=client.download_artifact(&output,&output_spec.media_type,(max_total-bytes).min(max_file),timeout,||cancelled()||Instant::now()>=deadline);
         if cancelled(){return Ok(Outcome::Cancelled);}
         if Instant::now()>=deadline{return Err(Failure::Deadline.message().into());}
         let image=at(Failure::OutputTransfer,result)?;
@@ -248,7 +250,12 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             let checked=at(Failure::LiveGraph,super::generation_workflows::Store::check_live_installed(&graph,&inventory))?;
             if &checked.revision!=revision{return Err(Failure::LiveGraph.message().into())}
             let bound=at(Failure::ReferenceBinding,checked.bind(&formats))?;
-            at(Failure::LiveGraph,super::generation_workflows::validate_inventory(&bound,&inventory))?;
+            // Validate actual staged filenames and the selected dynamic input
+            // schemas with the same validator used for the original graph.
+            let mut bound_envelope=checked.graph.clone();
+            bound_envelope["nodes"]=bound.clone();
+            bound_envelope.as_object_mut().ok_or("Missing installed graph envelope")?.remove("assets");
+            at(Failure::LiveGraph,super::generation_workflows::Store::check_live_installed(&bound_envelope,&inventory))?;
             bound
         }else if restricted {
             at(Failure::LiveGraph,super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory)))?.into_graph()
