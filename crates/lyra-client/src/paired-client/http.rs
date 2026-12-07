@@ -1048,6 +1048,9 @@ async fn binary_edit_body_is_bounded_and_hashes_exact_bytes(){
 enum PipelineLibraryAction{
     List,
     Read{id:String},
+    Ports{id:String},
+    Compose{id:String,left:String,right:String,link:lyra_protocol::generation_pipeline::CompositionLink,label:String},
+    Append{project_id:String,chat_id:String,run_id:String,revision:usize,template_id:String,link:lyra_protocol::generation_pipeline::CompositionLink,label:String,sources:std::collections::BTreeMap<String,String>},
     Save{project_id:String,chat_id:String,run_id:String,revision:usize,id:String,label:String},
     Import{id:String,template:super::generation_jobs::PipelineTemplate},
     Delete{id:String},
@@ -1058,6 +1061,13 @@ async fn pipeline_library(State(state):State<Shared>,Json(input):Json<PipelineLi
     match input{
         PipelineLibraryAction::List=>store.pipeline_template_list(),
         PipelineLibraryAction::Read{id}=>store.pipeline_template_read(&id),
+        PipelineLibraryAction::Ports{id}=>store.pipeline_template_ports(&id),
+        PipelineLibraryAction::Compose{id,left,right,link,label}=>store.pipeline_template_compose(id,&left,&right,link,label),
+        PipelineLibraryAction::Append{project_id,chat_id,run_id,revision,template_id,link,label,sources}=>{
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            pipeline_chat(&state,&project_id,&chat_id)?;
+            store.pipeline_append_template(&super::generation_jobs::Scope{project_id,chat_id,job_id:run_id},revision,&template_id,link,label,sources)
+        },
         PipelineLibraryAction::Import{id,template}=>store.pipeline_template_import(id,template),
         PipelineLibraryAction::Delete{id}=>store.pipeline_template_delete(&id),
         PipelineLibraryAction::Save{project_id,chat_id,run_id,revision,id,label}=>{
@@ -1974,7 +1984,7 @@ fn generation_tools()->Vec<Value>{
     image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
     vec![
-        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. For autonomous installed-node graphs, include portable graph_templates in the plan; no Compute operation registration is needed. Each Generate references the matching template operation ID/revision. Expose user-editable prompts, project-file references and variation controls as fields; never hide user input inside graph constants. Owner can configure/repeat directly in the card, with historical results preserved. At dispatch, Client resolves actual artifact origins and Compute validates the resolved graph. Supports registered Generate, Select, Review, Export and Agent steps; Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
+        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. For autonomous installed-node graphs, include portable graph_templates in the plan; no Compute operation registration is needed. Each Generate references the matching template operation ID/revision. Expose user-editable prompts, project-file references and variation controls as fields; never hide user input inside graph constants. Owner can configure/repeat directly in the card, with historical results preserved. The owner library can combine typed portable templates and append a module to an idle run from a completed output. For a manually constructed composite plan, modules is an optional ordered partition [{label,steps:[step IDs]}]; connect modules using existing Artifacts or Summary bindings. Never invent library template IDs or imply this launches any job. At dispatch, Client resolves actual artifact origins and Compute validates the resolved graph. Supports registered Generate, Select, Review, Export and Agent steps; Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance.clone()}),
         json!({"name":"pipeline_agent_begin","description":"Claim an owner-armed ready Agent inspect step targeted at orchestrator. Returns the instruction, exact candidate image references, dependency summaries and attempt. Inspect actual pixels if present. No project edits or work tools for this step; return a bounded summary or reject.","inputSchema":advance.clone()}),
