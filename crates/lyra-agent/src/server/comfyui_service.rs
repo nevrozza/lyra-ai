@@ -204,6 +204,19 @@ struct GenerationProcess{
 fn can_reuse(old:&GenerationProcess,scope:&GenerationScope,restricted:bool,installed:bool,same_input_mode:bool)->bool{
     old.reuse!=ReuseMode::Cold&&old.scope.same(scope)&&old.restricted==restricted&&old.installed==installed&&same_input_mode
 }
+fn rotate_output_slot(slot:&Path,archive:&Path)->Result<(),String>{
+    // Archive is a fresh empty directory under the same output base.
+    fs::remove_dir(archive).map_err(|e|e.to_string())?;
+    fs::rename(slot,archive).map_err(|e|e.to_string())?;
+    let mut builder=fs::DirBuilder::new();
+    #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(slot).map_err(|e|e.to_string())?;
+    Ok(())
+}
+fn rotate_input_slot(previous:&Path,next:&Path)->Result<(),String>{
+    fs::remove_dir_all(previous).map_err(|e|e.to_string())?;
+    fs::rename(next,previous).map_err(|e|e.to_string())
+}
 struct Running {
     generation:Option<GenerationProcess>,
     child: ManagedChild,
@@ -428,17 +441,11 @@ impl Service {
                 // Keep the managed marker on every error path, so the caller
                 // can still terminate the process and verify cleanup.
                 drop(root);
-                fs::remove_dir(&output).map_err(|e|e.to_string())?;
-                fs::rename(&slot,&output).map_err(|e|e.to_string())?;
-                let mut builder=fs::DirBuilder::new();
-                #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
-                builder.create(&slot).map_err(|e|e.to_string())?;
+                rotate_output_slot(&slot,&output)?;
                 if let (Some(previous),Some(next))=(&run._input,&input){
                     // Staged filenames are content-addressed. Replace all
                     // previous input files, including normalized variants.
-                    let path=previous.path();
-                    fs::remove_dir_all(path).map_err(|e|e.to_string())?;
-                    fs::rename(next.path(),path).map_err(|e|e.to_string())?;
+                    rotate_input_slot(previous.path(),next.path())?;
                 }
                 let root=lyra_workspace::remote_fs::Root::capture(&slot).map_err(|e|e.to_string())?;
                 let retained=root.duplicate(&slot).map_err(|e|e.to_string())?;
@@ -597,6 +604,24 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generation_reuse_rotates_private_files_without_losing_previous_outputs(){
+        let base=tempfile::tempdir().unwrap();
+        let slot=base.path().join("slot");let archive=base.path().join("archive");
+        fs::create_dir(&slot).unwrap();fs::create_dir(&archive).unwrap();
+        fs::write(slot.join("old.png"),b"old").unwrap();
+        rotate_output_slot(&slot,&archive).unwrap();
+        assert_eq!(fs::read(archive.join("old.png")).unwrap(),b"old");
+        assert_eq!(fs::read_dir(&slot).unwrap().count(),0);
+        let previous=tempfile::tempdir_in(base.path()).unwrap();
+        let next=tempfile::tempdir_in(base.path()).unwrap();
+        fs::write(previous.path().join("old-ref.png"),b"old").unwrap();
+        fs::write(next.path().join("new-ref.png"),b"new").unwrap();
+        rotate_input_slot(previous.path(),next.path()).unwrap();
+        assert!(!previous.path().join("old-ref.png").exists());
+        assert_eq!(fs::read(previous.path().join("new-ref.png")).unwrap(),b"new");
+        drop(next);assert!(previous.path().join("new-ref.png").exists());
+    }
     #[test]
     fn generation_reuse_requires_same_epoch_chat_policy_and_safe_cache_mode(){
         let scope=GenerationScope{epoch:Arc::new(()),project:"project".into(),chat:"chat".into()};
