@@ -77,6 +77,66 @@ fn apply_documentation(plan:&gp::Plan,step:&str,inputs:&mut serde_json::Map<Stri
     *inputs=op.normalize_inputs(inputs).map_err(invalid)?;
     Ok(())
 }
+fn image_format(path:&str,types:&[String])->Option<ReferenceFormat>{
+    lyra_protocol::generation::reference_format_for_filename(path,types).filter(|f|f.media_type.starts_with("image/"))
+}
+fn collect_live_images(root:&lyra_workspace::remote_fs::Root,path:&str,types:&[String],depth:usize,visited:&mut usize,files:&mut BTreeSet<String>,check:&impl Fn()->io::Result<()>)->io::Result<()>{
+    if depth>8||!gp::valid_documentation_path(path)||!super::api_workspace::validate_path(path,false){return Err(invalid("Invalid image reference path or folder depth"));}
+    check()?;
+    if let Ok(directory)=root.resolve(Path::new(path),true){
+        if directory.is_dir(){
+            for entry in fs::read_dir(&directory)?{
+                *visited+=1;if *visited>4096{return Err(invalid("Image reference folder too large"));}
+                check()?;let entry=entry?;
+                let Some(name)=entry.file_name().to_str().map(str::to_owned) else{continue};
+                let child=format!("{path}/{name}");
+                if !gp::valid_documentation_path(&child){continue}
+                let ty=entry.file_type()?;
+                if ty.is_symlink(){continue}
+                if ty.is_dir()||ty.is_file()&&image_format(&child,types).is_some(){collect_live_images(root,&child,types,depth+1,visited,files,check)?;}
+            }
+            root.check()?;check()?;
+            if root.resolve(Path::new(path),true)?!=directory{return Err(invalid("Image reference folder changed"));}
+            return Ok(())
+        }
+    }
+    if image_format(path,types).is_none(){return Err(invalid("Reference image format is not supported by this workflow"));}
+    root.open_read(Path::new(path))?;
+    files.insert(path.into());
+    if files.len()>GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many reference files; select a smaller folder"));}
+    Ok(())
+}
+fn read_live_images(root:&lyra_workspace::remote_fs::Root,paths:&[String],types:&[String],check:impl Fn()->io::Result<()>)->io::Result<Vec<gp::ProjectFileReference>>{
+    let mut files=BTreeSet::new();let mut visited=0usize;
+    for path in paths{
+        let mut selected=BTreeSet::new();
+        collect_live_images(root,path,types,0,&mut visited,&mut selected,&check)?;
+        if selected.is_empty(){return Err(invalid(format!("No compatible images in reference path: {path}")));}
+        files.extend(selected);
+        if files.len()>GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many reference files; select fewer files"));}
+    }
+    if files.is_empty(){return Err(invalid("No compatible images found in reference paths"));}
+    let mut pins=Vec::new();let mut seen=BTreeSet::new();let mut total=0usize;
+    for path in files{
+        let format=image_format(&path,types).ok_or_else(||invalid("Invalid reference image format"))?;
+        let source=lyra_protocol::client_link::ProjectGraphAsset{root_id:"primary".into(),path,format};
+        let reference=snapshot_project_file(root,&source,GENERATION_UPLOAD_MAX_FILE.min(GENERATION_UPLOAD_MAX_BYTES.saturating_sub(total)),&check)?;
+        total+=reference.byte_size;
+        if seen.insert(reference.id.clone()){pins.push(gp::ProjectFileReference{asset_id:reference.id,source});}
+    }
+    root.check()?;check()?;Ok(pins)
+}
+fn project_live_images(plan:&gp::Plan,step:&str,project:&str,node:&str,projects:Option<&super::projects::Live>)->io::Result<Vec<gp::ProjectFileReference>>{
+    let paths=plan.reference_paths(step);
+    if paths.is_empty(){return Ok(vec![])}
+    let projects=projects.ok_or_else(||invalid("Project reference access unavailable"))?;
+    let field=plan.dynamic_reference_field(step).ok_or_else(||invalid("Shared image input unavailable"))?;
+    let gp::Action::Generate{operation,revision,..}=&plan.steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown step"))?.action else{return Err(invalid("Not a Generate stage"));};
+    let Some(lyra_protocol::generation::Control::Assets{media_types,..})=plan.operation_schema(operation,revision).and_then(|op|op.fields.iter().find(|f|f.id==field)).map(|f|&f.control) else{return Err(invalid("Shared image field unavailable"));};
+    let _lease=super::workspace_locks::project_lease(project,false)?;
+    let (admission,_,root,_)=projects.compute_work_access(project,node)?;
+    read_live_images(&root,paths,media_types,||admission.check())
+}
 struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
 
 fn snapshot_project_file(root:&lyra_workspace::remote_fs::Root,source:&lyra_protocol::client_link::ProjectGraphAsset,limit:usize,check:impl Fn()->io::Result<()>)->io::Result<InputReference>{
@@ -1221,7 +1281,7 @@ const MAX_PIPELINE_EVENTS:usize=512;
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum PipelineEvent{
-    Begin{step:String,source:String,catalog:Catalog,job_id:String},
+    Begin{step:String,source:String,catalog:Catalog,job_id:String,#[serde(default,skip_serializing_if="Vec::is_empty")]dynamic:Vec<gp::ProjectFileReference>},
     TerminalBegin{step:String,job_id:String},
     Complete{step:String,attempt:u32,images:Vec<String>},
     Fail{step:String,attempt:u32,error:String},
@@ -1359,12 +1419,12 @@ impl PipelineRecord{
         for event in &self.events{
             if discarded{return Err(invalid("Discarded generation cannot be revived"));}
             match event{
-                PipelineEvent::Begin{step,source,catalog,job_id}=>{
+                PipelineEvent::Begin{step,source,catalog,job_id,dynamic}=>{
                     if !hex(job_id,32)||!ids.insert(job_id.clone())
                         ||run.plan().steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))||run.decision_ticket(&s.id).is_some()){
                         return Err(invalid("Invalid or overlapping pipeline attempt"));
                     }
-                    let d=run.begin(step,source,catalog).map_err(invalid)?;
+                    let d=run.begin_with_references(step,source,catalog,dynamic).map_err(invalid)?;
                     jobs.insert(step.clone(),(job_id.clone(),d.attempt));
                 }
                 PipelineEvent::TerminalBegin{step,job_id}=>{
@@ -1652,7 +1712,7 @@ impl PipelineRecord{
         let done=rows.iter().all(|r|r["state"]=="succeeded");
         Ok(json!({"scope":self.scope,"actor":self.actor,"label":replay.run.plan().label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
-            "done":done,"steps":rows,"documentation":replay.run.plan().documentation,"shared":replay.run.plan().shared,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
+            "done":done,"steps":rows,"documentation":replay.run.plan().documentation,"reference_paths":replay.run.plan().reference_paths,"shared":replay.run.plan().shared,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
     }
 }
 
@@ -1944,14 +2004,14 @@ impl Store{
     }
     /// Resolve a portable graph only from this run's current, successful
     /// artifact bindings. The resulting graph goes through Compute validation.
-    fn pipeline_template_graph(&self,record:&PipelineRecord,step:&str,docs:&str)->io::Result<Option<(Catalog,Value)>>{
+    fn pipeline_template_graph(&self,record:&PipelineRecord,step:&str,docs:&str,dynamic:&[gp::ProjectFileReference])->io::Result<Option<(Catalog,Value)>>{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision,inputs,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
         let Some(template)=replay.run.plan().graph_template(operation,revision) else{return Ok(None);};
         let template=template.clone();
         let catalog=template.catalog();
         let (source,_)=record.ready_source(step)?;
-        let mut dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let mut dispatch=record.replay()?.run.begin_with_references(step,&source,&catalog,dynamic).map_err(invalid)?;
         apply_documentation(replay.run.plan(),step,&mut dispatch.inputs,&template.operation,docs)?;
         let references=self.pipeline_references(record,step,&dispatch.inputs,&template.operation)?;
         let live=self.lock()?;
@@ -1959,8 +2019,8 @@ impl Store{
         // These pins were prepared by generation_reference_file or the owner
         // picker. At launch start_inner opens and hashes them again with the
         // current project/Compute grants; no arbitrary filename is submitted.
-        for binding in inputs.values(){
-            if let gp::Binding::ProjectFiles{files}=replay.run.plan().effective_binding(binding).map_err(invalid)?{
+        for (field,binding) in inputs{
+            if let gp::Binding::ProjectFiles{files}=replay.run.plan().effective_stage_binding(step,field,binding,dynamic).map_err(invalid)?{
                 for file in &files{
                     let value=serde_json::to_value(&file.source).map_err(invalid)?;
                     if assets.get(&file.asset_id).is_some_and(|old|old!=&value){return Err(invalid("Conflicting project reference identity"));}
@@ -2002,7 +2062,8 @@ impl Store{
         let replay=record.replay()?;
         let paths=replay.run.plan().documentation_paths(step);
         let docs=if paths.is_empty(){String::new()}else{project_documentation(projects.ok_or_else(||invalid("Project documentation access unavailable"))?,&scope.project_id,node,paths)?};
-        Ok(self.pipeline_template_graph(&record,step,&docs)?.map(|(_,graph)|graph))
+        let dynamic=project_live_images(replay.run.plan(),step,&scope.project_id,node,projects)?;
+        Ok(self.pipeline_template_graph(&record,step,&docs,&dynamic)?.map(|(_,graph)|graph))
     }
     pub(super) fn pipeline_documentation(&self,scope:&Scope,revision:usize,step:&str,node:&str,projects:&super::projects::Live)->io::Result<String>{
         let paths={let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;Self::pipeline_record(&live,scope,revision)?.replay()?.run.plan().documentation_paths(step).to_vec()};
@@ -2189,7 +2250,8 @@ impl Store{
         let replay=record.replay()?;
         let paths=replay.run.plan().documentation_paths(step);
         let docs=if paths.is_empty(){String::new()}else{project_documentation(projects.ok_or_else(||invalid("Project documentation access unavailable"))?,&scope.project_id,node,paths)?};
-        let template=self.pipeline_template_graph(&record,step,&docs)?;
+        let dynamic=project_live_images(replay.run.plan(),step,&scope.project_id,node,projects)?;
+        let template=self.pipeline_template_graph(&record,step,&docs,&dynamic)?;
         let (catalog,client_submission)=match (template,validated){
             (Some((catalog,expected)),Some((graph,revision))) if matches!(&transport,Transport::Compute(_))&&expected==graph=>{
                 (catalog,Some(GenerationSubmission::Client{graph,revision}))
@@ -2205,14 +2267,14 @@ impl Store{
             return Err(invalid("Declared reference count exceeds transport limit"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]};
-        let mut dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let mut dispatch=record.replay()?.run.begin_with_references(step,&source,&catalog,&dynamic).map_err(invalid)?;
         apply_documentation(replay.run.plan(),step,&mut dispatch.inputs,&op,&docs)?;
         // Installed graph submissions resolve their explicit receipt manifest
         // inside start_inner under the same lock as the durable child commit.
         let references=if client_submission.is_some(){vec![]}else{self.pipeline_references(&record,step,&dispatch.inputs,&op)?};
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
         let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        record.append(PipelineEvent::Begin{step:step.into(),source,catalog,job_id:job_id.clone()})?;
+        record.append(PipelineEvent::Begin{step:step.into(),source,catalog,job_id:job_id.clone(),dynamic})?;
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
         let submission=client_submission.unwrap_or(GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs});
         let anchor=record.after_sequence;
@@ -2840,6 +2902,37 @@ impl Store{
 mod pipeline_tests{
     use super::*;
     #[test]
+    fn pipeline_live_references_read_fresh_images_and_ignore_other_files(){
+        let dir=tempfile::tempdir().unwrap();
+        let base=dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("style/nested")).unwrap();
+        let bytes=b"\x89PNG\r\n\x1a\nreference";
+        fs::write(base.join("style/a.png"),bytes).unwrap();
+        fs::write(base.join("style/nested/b.png"),bytes).unwrap();
+        fs::write(base.join("style/rules.md"),"not an image").unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&base).unwrap();
+        let types=vec!["image/png".into()];
+        let paths=vec!["style".into(),"style/a.png".into()];
+        let first=read_live_images(&root,&paths,&types,||Ok(())).unwrap();
+        assert_eq!(first.len(),1);
+        assert_eq!(first[0].source.path,"style/a.png");
+        fs::write(base.join("style/nested/b.png"),b"\x89PNG\r\n\x1a\nupdated").unwrap();
+        let next=read_live_images(&root,&paths,&types,||Ok(())).unwrap();
+        assert_eq!(next.len(),2);
+        assert_eq!(next[0].asset_id,first[0].asset_id);
+        assert_ne!(next[0].asset_id,next[1].asset_id);
+        assert!(read_live_images(&root,&paths,&types,||Err(invalid("Revoked"))).is_err());
+        assert!(read_live_images(&root,&["style/missing.png".into()],&types,||Ok(())).is_err());
+        assert!(read_live_images(&root,&["../secret.png".into()],&types,||Ok(())).is_err());
+        #[cfg(unix)]{
+            let outside=tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("outside.png"),bytes).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("outside.png"),base.join("style/link.png")).unwrap();
+            assert!(read_live_images(&root,&["style/link.png".into()],&types,||Ok(())).is_err());
+        }
+    }
+
+    #[test]
     fn pipeline_documentation_reads_fresh_bounded_markdown_from_project(){
         let dir=tempfile::tempdir().unwrap();
         let base=dir.path().canonicalize().unwrap();
@@ -3064,7 +3157,7 @@ mod pipeline_tests{
         let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
         let id=asset.id().to_owned();let job="4".repeat(32);
         let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:template.catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:template.catalog(),job_id:job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
@@ -3367,7 +3460,7 @@ mod pipeline_tests{
         let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
         let id=asset.id().to_owned();let job="1".repeat(32);
         let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:template.catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:template.catalog(),job_id:job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
@@ -3415,7 +3508,7 @@ mod pipeline_tests{
         let bytes=b"\x89PNG\r\n\x1a\nmock";
         let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
         let id=asset.id().to_owned();let job="1".repeat(32);
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let values=json!({"reference":[id]});
@@ -3442,7 +3535,7 @@ mod pipeline_tests{
         let file=media_store::save_generated_file(dir.path(),&scope.project_id,"application/x-motion","motion",b"old motion").unwrap();
         let image_id=image.id().to_owned();let file_id=file.id().to_owned();let job="1".repeat(32);
         let mut cat=catalog();cat.tabs[0].operations[0].output_media_types=vec!["image/png".into(),"application/x-motion".into()];
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![image_id.clone(),file_id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![file_id.clone()]}).unwrap();
         record.append(PipelineEvent::Pause).unwrap();
@@ -3511,7 +3604,7 @@ mod pipeline_tests{
         let asset=media_store::save_generated_file(dir.path(),&scope.project_id,mime,"motion",bytes).unwrap();
         let id=asset.id().to_owned();let job="1".repeat(32);
         let mut cat=catalog();cat.tabs[0].operations[0].output_media_types=vec![mime.into()];
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:cat,job_id:job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
@@ -3609,13 +3702,13 @@ mod pipeline_tests{
         let original=b"\x89PNG\r\n\x1a\noriginal";
         let asset=media_store::save_generated_image(dir.path(),&scope.project_id,original).unwrap();
         let id=asset.id().to_owned();let first="1".repeat(32);let failed_job="2".repeat(32);
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:first.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:first.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Pause).unwrap();
         record.append(PipelineEvent::Retry{step:"concepts".into()}).unwrap();
         record.append(PipelineEvent::Resume).unwrap();
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:failed_job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:failed_job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Fail{step:"concepts".into(),attempt:2,error:"Failed".into()}).unwrap();
         record.append(PipelineEvent::Pause).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:first.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
@@ -3681,7 +3774,7 @@ mod pipeline_tests{
         let asset=media_store::save_generated_file(dir.path(),&scope.project_id,lyra_protocol::generation::GLB_MEDIA_TYPE,"glb",&bytes).unwrap();
         let id=asset.id().to_owned();let job="1".repeat(32);
         let mut catalog=catalog();catalog.tabs[0].operations[0].output_media_types=vec![lyra_protocol::generation::GLB_MEDIA_TYPE.into()];
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog,job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog,job_id:job.clone(),dynamic:vec![]}).unwrap();
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()};
         let receipt=Receipt{scope:child.clone(),node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
             submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![],file_assets:vec![asset]};
@@ -3725,7 +3818,7 @@ mod pipeline_tests{
         let bytes=b"\x89PNG\r\n\x1a\nmock";
         let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
         let id=asset.id().to_owned();let job="1".repeat(32);
-        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:job.clone(),dynamic:vec![]}).unwrap();
         record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
         record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
@@ -3859,7 +3952,7 @@ mod pipeline_tests{
             target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,instruction:"Inspect concept".into(),from:vec!["concepts".into()],output:gp::AgentOutput::PassThrough}});
         if let gp::Action::Select{from,..}=&mut plan.steps[2].action{*from="inspect".into();}
         let mut p=PipelineRecord{scope:scope(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:true,auto_error:None};
-        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32),dynamic:vec![]}).unwrap();
         p.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec!["a".repeat(64)]}).unwrap();
         p.append(PipelineEvent::AgentBegin{step:"inspect".into(),worker:Some(AgentWorker{node_id:"pc:test".into(),model:"vision".into()})}).unwrap();
         p.append(PipelineEvent::AgentFinish{step:"inspect".into(),attempt:2,result:AgentResult::Complete{summary:"Valid concept".into()}}).unwrap();
@@ -3876,7 +3969,7 @@ mod pipeline_tests{
         let mut independent=plan.steps[0].clone();independent.id="independent".into();
         plan.steps.insert(1,independent);
         let mut p=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:true,auto_error:None};
-        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:catalog(),job_id:"1".repeat(32),dynamic:vec![]}).unwrap();
         p.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec!["a".repeat(64)]}).unwrap();
         {
             let mut live=store.lock().unwrap();let mut next=live.saved.clone();
@@ -3884,7 +3977,7 @@ mod pipeline_tests{
         }
         // Independent Generate is ready, but the human selection takes priority.
         assert!(store.pipeline_auto_next().unwrap().is_none());
-        p.append(PipelineEvent::Begin{step:"independent".into(),source:"images".into(),catalog:catalog(),job_id:"2".repeat(32)}).unwrap();
+        p.append(PipelineEvent::Begin{step:"independent".into(),source:"images".into(),catalog:catalog(),job_id:"2".repeat(32),dynamic:vec![]}).unwrap();
         p.append(PipelineEvent::Complete{step:"independent".into(),attempt:2,images:vec!["b".repeat(64)]}).unwrap();
         p.append(PipelineEvent::Select{step:"choose".into(),images:vec!["a".repeat(64)]}).unwrap();
         p.append(PipelineEvent::Approve{step:"review".into()}).unwrap();

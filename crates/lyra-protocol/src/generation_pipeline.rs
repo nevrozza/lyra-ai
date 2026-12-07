@@ -46,6 +46,8 @@ pub struct Plan {
     /// Project-relative Markdown paths, designated once per consuming stage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub documentation: BTreeMap<String,Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reference_paths: BTreeMap<String,Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -516,6 +518,26 @@ impl Plan {
     pub fn documentation_paths(&self,step:&str)->&[String]{
         self.documentation.get(step).map(Vec::as_slice).unwrap_or_default()
     }
+    pub fn reference_paths(&self,step:&str)->&[String]{
+        self.reference_paths.get(step).map(Vec::as_slice).unwrap_or_default()
+    }
+    pub fn dynamic_reference_field(&self,step:&str)->Option<&str>{
+        let Action::Generate{operation,revision,inputs,..}=&self.steps.iter().find(|s|s.id==step)?.action else{return None};
+        let template=self.graph_template(operation,revision)?;
+        let mut fields=inputs.iter().filter(|(key,b)|matches!(b,Binding::SharedReferences{..})&&template.operation.fields.iter().any(|f|f.id.as_str()==key.as_str()&&matches!(&f.control,crate::generation::Control::Assets{media_types,..} if media_types.iter().any(|media|media.starts_with("image/"))))).map(|(key,_)|key.as_str());
+        let field=fields.next()?;if fields.next().is_some(){None}else{Some(field)}
+    }
+    pub fn effective_stage_binding(&self,step:&str,field:&str,binding:&Binding,dynamic:&[ProjectFileReference])->Result<Binding,String>{
+        let mut effective=self.effective_binding(binding)?;
+        if !self.reference_paths(step).is_empty()&&self.dynamic_reference_field(step)==Some(field){
+            let Binding::ProjectFiles{files}=&mut effective else{return Err("Invalid dynamic reference binding".into())};
+            for pin in dynamic{
+                if !pin.valid()||pin.source.root_id!="primary"||!valid_documentation_path(&pin.source.path)||!pin.source.format.media_type.starts_with("image/")||!self.reference_paths(step).iter().any(|path|pin.source.path==*path||pin.source.path.strip_prefix(path.as_str()).is_some_and(|rest|rest.starts_with('/'))){return Err("Invalid dynamic reference snapshot".into())}
+                if !files.iter().any(|old|old.asset_id==pin.asset_id){files.push(pin.clone());}
+            }
+        }
+        Ok(effective)
+    }
     pub fn documentation_field(&self,step:&str)->Option<&str>{
         let Action::Generate{inputs,..}=&self.steps.iter().find(|s|s.id==step)?.action else{return None};
         let mut fields=inputs.iter().filter(|(_,b)|matches!(b,Binding::SharedPrompt{..})).map(|(key,_)|key.as_str());
@@ -669,6 +691,7 @@ impl Plan {
             next.steps.push(copy);
         }
         for (id,paths) in &right.documentation{next.documentation.insert(ids[id].clone(),paths.clone());}
+        for (id,paths) in &right.reference_paths{next.reference_paths.insert(ids[id].clone(),paths.clone());}
         for (id,mode) in &right.decision_modes{next.decision_modes.insert(ids[id].clone(),*mode);}
         if next.modules.is_empty(){next.modules.push(PipelineModule{label:self.label.clone(),steps:self.steps.iter().map(|s|s.id.clone()).collect()});}
         if right.modules.is_empty(){next.modules.push(PipelineModule{label:right.label.clone(),steps:right.steps.iter().map(|s|ids[&s.id].clone()).collect()});}
@@ -711,6 +734,9 @@ impl Plan {
                 ||!self.steps.iter().any(|s|s.id==*id&&(self.documentation_field(id).is_some()
                     ||matches!(&s.action,Action::Agent{target:AgentTarget::Worker,..})))
         }){return Err("Documentation requires relative paths and a worker Agent or a Generate stage with one shared prompt field".into())}
+        if self.reference_paths.len()>MAX_STEPS||self.reference_paths.iter().any(|(id,paths)|paths.is_empty()||paths.len()>16||paths.iter().any(|p|!valid_documentation_path(p))||paths.iter().collect::<BTreeSet<_>>().len()!=paths.len()||self.dynamic_reference_field(id).is_none()){
+            return Err("Dynamic references require relative paths and one shared image input in a portable Generate stage".into())
+        }
         let mut template_ids = BTreeSet::new();
         if self.graph_templates.len() > MAX_STEPS { return Err("Too many graph templates".into()); }
         for template in &self.graph_templates {
@@ -1136,7 +1162,7 @@ impl Run {
         op.fields.iter().any(|field| {
             let effective=match inputs.get(&field.id).map(|b|self.plan.effective_binding(b)).transpose(){Ok(v)=>v,Err(_)=>return true};
             match effective.as_ref() {
-            Some(Binding::ProjectFiles { files }) => !template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
+            Some(Binding::ProjectFiles { files }) => !template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,max)|files.len()<=max&&(files.len()>=min||!self.plan.reference_paths(id).is_empty()&&self.plan.dynamic_reference_field(id)==Some(field.id.as_str()))),
             Some(Binding::Literal { value }) if field.required => value.is_null()
                 || value.as_str().is_some_and(|s| s.trim().is_empty()),
             None => template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,_)|min>0)||field.required && field.default.is_none(),
@@ -1172,6 +1198,10 @@ impl Run {
     /// The caller resolves the exact source's catalog and verifies all artifact
     /// ownership before dispatch. No fallback to a different source/revision.
     pub fn begin(&mut self, id: &str, source: &str, catalog: &crate::generation::Catalog) -> Result<Dispatch, String> {
+        self.begin_with_references(id,source,catalog,&[])
+    }
+    pub fn begin_with_references(&mut self,id:&str,source:&str,catalog:&crate::generation::Catalog,dynamic:&[ProjectFileReference])->Result<Dispatch,String>{
+        if self.plan.reference_paths(id).is_empty()!=dynamic.is_empty()||dynamic.len()>MAX_ARTIFACTS{return Err("Missing or unexpected dynamic reference snapshot".into())}
         if self.paused { return Err("Pipeline is paused".into()); }
         let step = self.step(id)?;
         if !self.is_ready(step) { return Err("Pipeline step is not ready".into()); }
@@ -1183,7 +1213,7 @@ impl Run {
         let op = catalog.operation(operation, revision).ok_or("Pipeline operation revision unavailable")?;
         let mut values = Map::new();
         for (key, binding) in inputs {
-            let effective=self.plan.effective_binding(binding)?;
+            let effective=self.plan.effective_stage_binding(id,key,binding,dynamic)?;
             let value = match &effective {
                 Binding::Literal { value } => {
                     // Asset values must come from trusted staged outputs, not
@@ -2060,6 +2090,33 @@ mod tests {
             "decision_modes":{"choose":"orchestrator"}
         })).unwrap()
     }
+    #[test]
+    fn pipeline_live_references_merge_and_validate_per_attempt(){
+        let mut p=composition_fixture("image/png");
+        let Action::Generate{inputs,..}=&mut p.steps[0].action else{panic!()};
+        inputs.insert("refs".into(),Binding::SharedReferences{extra:vec![]});
+        p.reference_paths.insert("generate".into(),vec!["style".into()]);
+        let pin:ProjectFileReference=serde_json::from_value(json!({"asset_id":"a".repeat(64),"source":{"root_id":"primary","path":"style/ref.png","format":{"media_type":"image/png","extension":"png"}}})).unwrap();
+        p.validate().unwrap();
+        let catalog=p.graph_templates[0].catalog();
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.begin("generate","compute",&catalog).is_err());
+        assert_eq!(run.begin_with_references("generate","compute",&catalog,&[pin.clone()]).unwrap().inputs["refs"],json!(["a".repeat(64)]));
+        let mut outside=pin.clone();outside.source.path="other/ref.png".into();
+        assert!(Run::new(p.clone()).unwrap().begin_with_references("generate","compute",&catalog,&[outside]).is_err());
+        p.shared.references=vec![pin.clone()];
+        let mut other=pin.clone();other.asset_id="b".repeat(64);
+        assert!(Run::new(p.clone()).unwrap().begin_with_references("generate","compute",&catalog,&[other]).is_err());
+        assert!(Run::new(p.clone()).unwrap().begin_with_references("generate","compute",&catalog,&[pin]).is_ok());
+        p.shared.references.clear();
+        let left=composition_fixture("image/png");
+        let mut right=left.clone();
+        let mut extra=p.steps[0].clone();extra.id="style".into();extra.after=vec!["review".into()];
+        right.steps.push(extra);right.reference_paths.insert("style".into(),vec!["style".into()]);
+        let (combined,_)=left.compose(&right,&CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()},"v2","Combined").unwrap();
+        assert_eq!(combined.reference_paths(combined.steps.last().unwrap().id.as_str()),&["style".to_string()]);
+    }
+
     #[test]
     fn pipeline_documentation_paths_survive_composition_without_new_permissions(){
         let left=composition_fixture("image/png");let mut right=composition_fixture("image/png");
