@@ -476,11 +476,15 @@ impl Plan {
             if inputs.values().any(|b|matches!(b,Binding::PreviousResult{..})||matches!(b,Binding::ProjectFiles{files} if !files.is_empty())))){
             return Err("Appended modules must be portable templates".into());
         }
+        if right.steps.iter().any(|s|matches!(&s.action,Action::Generate{operation,revision,..}
+            if right.graph_template(operation,revision).is_none()&&self.graph_templates.iter().any(|t|t.operation.id==*operation))){
+            return Err("Registered operation conflicts with an existing portable operation".into());
+        }
         let mut next=self.clone();
         let prefix=(0..=MAX_STEPS).map(|i|format!("module{i}-")).find(|p|{
-            !self.steps.iter().any(|s|s.id.starts_with(p))
-            &&!self.graph_templates.iter().any(|t|t.operation.id.starts_with(p))
-            &&!self.steps.iter().chain(right.steps.iter()).any(|s|matches!(&s.action,Action::Generate{source,operation,..} if source.starts_with(p)||operation.starts_with(p)))
+            !self.steps.iter().any(|s|s.id.starts_with(p.as_str()))
+            &&!self.graph_templates.iter().any(|t|t.operation.id.starts_with(p.as_str()))
+            &&!self.steps.iter().chain(right.steps.iter()).any(|s|matches!(&s.action,Action::Generate{source,operation,..} if source.starts_with(p.as_str())||operation.starts_with(p.as_str())))
         }).ok_or("No free module namespace")?;
         let ids:BTreeMap<_,_>=right.steps.iter().enumerate().map(|(i,s)|(s.id.clone(),format!("{prefix}s{i}"))).collect();
         let mut operations=BTreeMap::new();
@@ -503,14 +507,14 @@ impl Plan {
                     *source=sources.entry(source.clone()).or_insert_with(||format!("{prefix}source{index}")).clone();
                     if let Some(id)=operations.get(operation){*operation=id.clone();}
                     for binding in inputs.values_mut(){
-                        if let Binding::Artifacts{from}|Binding::Summary{from}=binding{*from=ids[from].clone();}
+                        if let Binding::Artifacts{from}|Binding::Summary{from}=binding{*from=ids[from.as_str()].clone();}
                     }
                     if step.id==link.to{
                         inputs.insert(link.field.clone(),if output.kind=="summary"{Binding::Summary{from:link.from.clone()}}else{Binding::Artifacts{from:link.from.clone()}});
                     }
                 },
                 Action::Agent{from,..}=>{*from=from.iter().map(|id|ids[id].clone()).collect();}
-                Action::Select{from,..}|Action::Review{from}|Action::Export{from}|Action::Edit{from}=>{*from=ids[from].clone();}
+                Action::Select{from,..}|Action::Review{from}|Action::Export{from}|Action::Edit{from}=>{*from=ids[from.as_str()].clone();}
             }
             next.steps.push(copy);
         }
@@ -748,6 +752,10 @@ impl Run {
     pub fn plan(&self) -> &Plan { &self.plan }
 
     pub fn previous_plans(&self) -> &[Plan] { &self.previous_plans }
+
+    pub fn initial_step(&self,id:&str)->Option<&Step>{
+        self.previous_plans.iter().chain(std::iter::once(&self.plan)).find_map(|p|p.steps.iter().find(|s|s.id==id))
+    }
 
     pub fn paused(&self) -> bool { self.paused }
 
