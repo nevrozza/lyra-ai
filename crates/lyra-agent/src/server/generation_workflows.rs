@@ -336,6 +336,7 @@ impl Store {
     // Discovery is read-only and never starts a ComfyUI process. Serialize
     // the initial fetch so concurrent catalog/validation requests do not
     // repeatedly enumerate the entire live inventory.
+    #[cfg(test)]
     pub(super) fn ensure_inventory(&self, fetch:impl FnOnce()->Result<Value,String>)->Result<(),String>{
         let mut inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         if inventory.is_none(){
