@@ -1561,7 +1561,7 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
-                "fixed_graph":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).filter(|t|t.fixed_graph).map(|t|&t.graph),_=>None},
+                "fixed_graph":matches!(&s.action,gp::Action::Generate{operation,revision,..} if replay.run.plan().graph_template(operation,revision).is_some_and(|t|t.fixed_graph)),
                 "initial_inputs":replay.run.initial_step(&s.id).and_then(|original|match &original.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None}),
                 "needs_inputs":replay.run.needs_inputs(&s.id),
                 "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().operation_schema(operation,revision).map(|o|o.fields.iter().filter(|f|replay.run.plan().graph_template(operation,revision).is_some()||!matches!(&f.control,lyra_protocol::generation::Control::Assets{..})).collect::<Vec<_>>()),_=>None},
@@ -2475,6 +2475,15 @@ impl Store{
         let actual=receipt.image_assets.iter().map(|a|a.id().to_owned()).chain(receipt.file_assets.iter().map(|a|a.id().to_owned())).filter(|id|seen.insert(id.clone())).collect::<Vec<_>>();
         if ids.is_empty()||ids!=actual{return Err(invalid("Historical image manifest mismatch"));}
         Ok((receipt,ids))
+    }
+    pub(super) fn pipeline_fixed_graph(&self,scope:&Scope,revision:usize,step:&str)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let record=Self::pipeline_record(&live,scope,revision)?;
+        let replay=record.replay()?;
+        let def=replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?;
+        let gp::Action::Generate{operation,revision,..}=&def.action else{return Err(invalid("Not a generation stage"));};
+        let template=replay.run.plan().graph_template(operation,revision).filter(|t|t.fixed_graph).ok_or_else(||invalid("Not an exact custom workflow"))?;
+        Ok(json!({"graph":template.graph}))
     }
     pub(super) fn pipeline_generation_version(&self,scope:&Scope,step:&str,version:usize)->io::Result<Value>{
         let live=self.lock()?;
