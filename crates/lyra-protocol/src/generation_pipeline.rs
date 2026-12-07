@@ -1610,6 +1610,57 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn quick_generation_uses_catalog_fields_and_typed_outputs(){
+        let catalog=catalog();
+        let op=catalog.operation("illustration.generate","1").unwrap().clone();
+        let p:Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"quick","revision":"v1","label":"Character",
+            "registered_operations":[op],
+            "steps":[{"id":"generate","label":"Generate","action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"literal","value":"Knight"}}}}]
+        })).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.composition_outputs()[0].media_types,vec!["image/png"]);
+        assert!(p.composition_inputs().iter().any(|port|port.field=="prompt"&&port.kind=="summary"));
+        let mut run=Run::new(p.clone()).unwrap();
+        let d=run.begin("generate","compute",&catalog).unwrap();
+        assert_eq!(d.inputs["prompt"],"Knight");assert_eq!(d.inputs["width"],1024);
+        run.complete("generate",d.attempt,items(&["first"])).unwrap();
+        run.pause();run.retry("generate").unwrap();run.resume().unwrap();
+        let d=run.begin("generate","compute",&catalog).unwrap();
+        run.complete("generate",d.attempt,items(&["second"])).unwrap();
+        assert_eq!(run.versions("generate").len(),2);
+        let right=composition_fixture("image/png");
+        let (combined,_)=p.compose(&right,&CompositionLink{from:"generate".into(),to:"generate".into(),field:"refs".into()},"v2","Combined").unwrap();
+        assert_eq!(combined.steps.len(),4);
+        assert_eq!(combined.registered_operations.len(),1);
+    }
+    #[test]
+    fn fixed_quick_graph_can_be_revised_without_losing_results(){
+        let graph=json!({"1":{"class_type":"SaveImage","inputs":{"filename_prefix":"before"}}});
+        let p:Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"quick","revision":"v1","label":"Custom",
+            "graph_templates":[{"fixed_graph":true,"graph":graph,"bindings":{},
+                "operation":{"id":"custom","revision":"v1","label":"Custom","fields":[],"output_media_types":["image/png"]}}],
+            "steps":[{"id":"generate","label":"Generate","action":{"kind":"generate","source":"compute","operation":"custom","revision":"v1","inputs":{}}}]
+        })).unwrap();
+        let t=p.graph_template("custom","v1").unwrap();
+        assert_eq!(t.materialize(&Map::new(),&Map::new()).unwrap(),graph);
+        let mut run=Run::new(p).unwrap();
+        let catalog=run.plan().graph_template("custom","v1").unwrap().catalog();
+        let d=run.begin("generate","compute",&catalog).unwrap();
+        run.complete("generate",d.attempt,items(&["first"])).unwrap();
+        run.pause();
+        let changed=json!({"1":{"class_type":"SaveImage","inputs":{"filename_prefix":"after"}}});
+        run.revise_fixed_graph("generate","v1","v2",changed.clone()).unwrap();
+        assert_eq!(run.versions("generate").len(),1);
+        assert_eq!(run.state("generate"),Some(&State::Pending));
+        assert_eq!(run.plan().graph_template("fixed-v2","v2").unwrap().materialize(&Map::new(),&Map::new()).unwrap(),changed);
+        assert_eq!(run.previous_plans()[0].graph_template("custom","v1").unwrap().graph,graph);
+        run.resume().unwrap();
+        assert!(run.ready().contains(&Ready::Generate("generate".into())));
+    }
+
+    #[test]
     fn portable_graph_prunes_only_unused_unbound_editor_nodes(){
         let mut template:GraphTemplate=serde_json::from_value(json!({
             "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
