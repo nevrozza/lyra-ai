@@ -20,6 +20,9 @@ use lyra_workspace::process_tree::ManagedChild;
 use crate::ollama;
 
 const PORT: u16 = 11434;
+// A short HTTP telemetry deadline is not a definitive TCP probe. Windows
+// loopback refusal can arrive later than the fast telemetry timeout.
+const ADMISSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 type HttpError = (StatusCode, String);
 
 pub(super) struct Service {
@@ -65,11 +68,29 @@ impl Service {
     // errors, including a starting process or a listening but unhealthy API.
     pub(super) fn benchmark_runners(&self) -> Result<Vec<ollama::Model>, String> {
         let mut child = self.child.lock().map_err(|error| error.to_string())?;
-        if let Some(models) = ollama::running_models() { return Ok(models); }
-        if Self::endpoint_is_stopped(&mut child)? {
-            Ok(Vec::new())
-        } else {
-            Err("Cannot verify Ollama runner state: local endpoint is starting, listening without a valid API response, or unreachable for an unknown reason".into())
+        let first_error=match ollama::running_models_checked(Duration::from_millis(800)){
+            Ok(models)=>return Ok(models),
+            Err(error)=>error,
+        };
+        let (managed_running,connection)=Self::endpoint_probe(&mut child,ADMISSION_PROBE_TIMEOUT)?;
+        if endpoint_stopped(managed_running,connection.as_ref().err().map(|e|e.kind())){
+            return Ok(Vec::new());
+        }
+        // A live but slow/starting endpoint is not an empty runner. Retry
+        // the HTTP API with an admission deadline, not a telemetry deadline.
+        match ollama::running_models_checked(ADMISSION_PROBE_TIMEOUT){
+            Ok(models)=>Ok(models),
+            Err(error)=>{
+                let (managed_running,connection)=Self::endpoint_probe(&mut child,ADMISSION_PROBE_TIMEOUT)?;
+                if endpoint_stopped(managed_running,connection.as_ref().err().map(|e|e.kind())){
+                    return Ok(Vec::new());
+                }
+                let socket=match connection{
+                    Ok(())=>"listening".to_owned(),
+                    Err(e)=>format!("{:?} (OS error {:?})",e.kind(),e.raw_os_error()),
+                };
+                Err(format!("Cannot verify Ollama runner state: managed={managed_running}, loopback={socket}; first probe: {first_error}; retry: {error}"))
+            }
         }
     }
 
@@ -79,14 +100,19 @@ impl Service {
     }
 
     fn endpoint_is_stopped(child: &mut Option<ManagedChild>) -> Result<bool, String> {
+        let (managed_running,connection)=Self::endpoint_probe(child,Duration::from_millis(800))?;
+        Ok(endpoint_stopped(managed_running, connection.err().map(|error| error.kind())))
+    }
+
+    fn endpoint_probe(child:&mut Option<ManagedChild>,timeout:Duration)->Result<(bool,std::io::Result<()>),String>{
         let managed_running = match child.as_mut() {
             Some(process) => process.try_wait().map_err(|error| error.to_string())?.is_none(),
             None => false,
         };
         let connection = TcpStream::connect_timeout(
-            &SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), Duration::from_millis(800),
-        );
-        Ok(endpoint_stopped(managed_running, connection.err().map(|error| error.kind())))
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)), timeout,
+        ).map(drop);
+        Ok((managed_running,connection))
     }
 
     pub(super) fn require_benchmark_empty(&self) -> Result<(), String> {
@@ -287,5 +313,18 @@ mod tests {
         assert!(!endpoint_stopped(false, Some(ErrorKind::TimedOut)));
         assert!(!endpoint_stopped(false, Some(ErrorKind::PermissionDenied)));
         assert!(!endpoint_stopped(false, None));
+    }
+
+    #[test]
+    fn stopped_loopback_listener_is_distinct_from_a_live_endpoint(){
+        let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let address=listener.local_addr().unwrap();
+        let connected=TcpStream::connect_timeout(&address,ADMISSION_PROBE_TIMEOUT);
+        assert!(connected.is_ok());
+        assert!(!endpoint_stopped(false,connected.err().map(|e|e.kind())));
+        drop(listener);
+        let refused=TcpStream::connect_timeout(&address,ADMISSION_PROBE_TIMEOUT);
+        assert_eq!(refused.err().map(|e|e.kind()),Some(ErrorKind::ConnectionRefused));
+        assert!(endpoint_stopped(false,Some(ErrorKind::ConnectionRefused)));
     }
 }
