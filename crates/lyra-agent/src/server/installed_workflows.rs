@@ -161,12 +161,13 @@ fn compatible(expected:&str,actual:&str)->bool{
     expected=="*"||actual=="*"||expected.split(',').any(|a|actual.split(',').any(|b|a.trim()==b.trim()))
 }
 pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String>{
-    if graph.as_object().is_none_or(|m|m.keys().any(|k|!matches!(k.as_str(),"policy"|"nodes"|"outputs"|"assets")))||graph["policy"]!=INSTALLED_GRAPH_POLICY{
+    if graph.as_object().is_none_or(|m|m.keys().any(|k|!matches!(k.as_str(),"policy"|"nodes"|"outputs"|"assets"|"normalizations")))||graph["policy"]!=INSTALLED_GRAPH_POLICY{
         return Err("Expected installed_nodes_v1 graph envelope".into())
     }
     let nodes=graph["nodes"].as_object().filter(|n|!n.is_empty()&&n.len()<=128).ok_or("Invalid installed graph node count")?;
     if serde_json::to_vec(graph).map_err(|e|e.to_string())?.len()>256*1024{return Err("Installed graph too large".into())}
     let sources=graph_asset_sources(graph)?;
+    lyra_protocol::client_link::graph_asset_normalizations(graph)?;
     let assets=sources.iter().map(|(id,source)|(id.clone(),source.format().clone())).collect::<BTreeMap<_,_>>();
     let requested:Vec<Output>=serde_json::from_value(graph["outputs"].clone()).map_err(|_|"Invalid installed graph output declarations")?;
     if requested.is_empty()||requested.len()>32{return Err("Declare one to 32 saved outputs".into())}
@@ -243,6 +244,7 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
 impl Checked{
     pub(in super::super) fn bind(&self,formats:&BTreeMap<String,ReferenceFormat>,raw:&Value)->Result<Value,String>{
         if &self.assets!=formats{return Err("Staged references differ from validated graph".into())}
+        let normalizations=lyra_protocol::client_link::graph_asset_normalizations(&self.graph)?;
         let mut nodes=self.graph["nodes"].clone();
         for node in nodes.as_object_mut().ok_or("Missing graph nodes")?.values_mut(){
             let class=node["class_type"].as_str().ok_or("Missing class type")?;
@@ -254,7 +256,7 @@ impl Checked{
                 if let Some(id)=asset_id(value){
                     let format=formats.get(id).ok_or("Missing staged reference")?;
                     let (spec,_)=expanded.get(field).copied().ok_or("Missing live input schema")?;
-                    let filename=format!("{id}.{}",format.extension);
+                    let filename=lyra_protocol::client_link::normalized_reference_name(id,format,normalizations.get(id).map(String::as_str))?;
                     // ComfyUI's 3D upload widget lists input/3d-relative assets.
                     // Select only a private staged alias actually advertised by
                     // the live node; never accept an arbitrary client path.
@@ -266,8 +268,8 @@ impl Checked{
                     let names=items.iter().map(|item|{
                         let id=item.as_str().ok_or("Invalid collection asset")?;
                         let format=formats.get(id).ok_or("Missing staged collection asset")?;
-                        Ok(format!("{id}.{}",format.extension))
-                    }).collect::<Result<Vec<_>,&str>>()?;
+                        lyra_protocol::client_link::normalized_reference_name(id,format,normalizations.get(id).map(String::as_str))
+                    }).collect::<Result<Vec<_>,String>>()?;
                     *value=json!(serde_json::to_string(&names).map_err(|e|e.to_string())?);
                 }
             }
