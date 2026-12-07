@@ -14,7 +14,10 @@ type PipelineModule={label:string;steps:string[]};
 type CompositionPort={step:string;label:string;kind:'artifacts'|'summary';media_types:string[];min?:number|null;max?:number|null};
 type CompositionInput=CompositionPort&{step_label:string;field:string};
 type CompositionPorts={inputs:CompositionInput[];outputs:CompositionPort[];sources:string[]};
-type TemplatePlan={label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string;instruction?:string;command?:string;inputs?:Record<string,InputBinding>}}[]};
+type SharedContext={prompt:string;references:ReferencePin[]};
+const emptyShared=():SharedContext=>({prompt:'',references:[]});
+const sharedConsumers=(steps:{action:{inputs?:Record<string,InputBinding>}}[],kind:string)=>steps.filter(s=>Object.values(s.action.inputs??{}).some(b=>b?.kind===kind));
+type TemplatePlan={shared?:SharedContext;label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string;instruction?:string;command?:string;inputs?:Record<string,InputBinding>}}[]};
 type TemplateFile={schema_version:1;plan:TemplatePlan};
 type TemplateRow={id:string;label:string;steps:number};
 const libraryPath='/local/generation-pipeline/library';
@@ -50,7 +53,9 @@ function DraftBlueprint({plan,disabled,onChange}:{plan:TemplatePlan;disabled:boo
    {typeof step.action.instruction==='string'&&<label className="generation-field">Инструкция<textarea rows={3} value={step.action.instruction} disabled={disabled} onChange={e=>updateAction(index,{instruction:e.target.value})}/></label>}
    {typeof step.action.command==='string'&&<label className="generation-field">Команда<textarea rows={3} value={step.action.command} disabled={disabled} onChange={e=>updateAction(index,{command:e.target.value})}/></label>}
    {Object.entries(step.action.inputs??{}).map(([field,binding])=>{
-    if(!binding||binding.kind!=='literal')return null;
+    if(binding?.kind==='shared_prompt')return <label key={field} className="generation-field">{field} · общий промпт<textarea rows={2} placeholder="Дополнение для этапа" value={binding.suffix??''} disabled={disabled} onChange={e=>updateAction(index,{inputs:{...step.action.inputs,[field]:{kind:'shared_prompt',suffix:e.target.value}}})}/></label>;
+     if(binding?.kind==='shared_references')return <small key={field} className="secondary">{field} · общие референсы</small>;
+     if(!binding||binding.kind!=='literal')return null;
     const value=binding.value;
     const change=(next:unknown)=>updateAction(index,{inputs:{...step.action.inputs,[field]:{...binding,value:next}}});
     return typeof value==='string'?<label key={field} className="generation-field">{field}<textarea rows={2} value={value} disabled={disabled} onChange={e=>change(e.target.value)}/></label>:typeof value==='boolean'?<label key={field}><input type="checkbox" checked={value} disabled={disabled} onChange={e=>change(e.target.checked)}/> {field}</label>:typeof value==='number'?<label key={field} className="generation-field">{field}<input type="number" step="any" value={value} disabled={disabled} onChange={e=>{if(e.target.value!==''&&Number.isFinite(e.target.valueAsNumber))change(e.target.valueAsNumber);}}/></label>:null;
@@ -72,7 +77,7 @@ type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;ass
 type ExportRoot={id:string;root:string;identity:string;named_folders?:{name:string;purpose:string;path:string}[]};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
 
-type InputBinding={kind:string;value?:unknown;from?:string;files?:ReferencePin[];version?:number;assets?:string[]};
+type InputBinding={kind:string;suffix?:string;extra?:ReferencePin[];value?:unknown;from?:string;files?:ReferencePin[];version?:number;assets?:string[]};
 type InputField={id:string;label:string;description?:string;required?:boolean;advanced?:boolean;default?:unknown;control:{kind:string;min?:number;max?:number;max_length?:number;multiline?:boolean;choices?:{label:string;value:string}[];media_types?:string[];max_count?:number}};
 type ReferenceRoots={roots:{id:string;root:string}[];named_folders:{name:string;purpose:string;root_id:string;path:string}[]};
 type ReferenceEntry={name:string;path:string;directory:boolean};
@@ -189,6 +194,31 @@ function randomInputs(step:Step,action:Step['action']):Step['action']{
  }
  return {...action,inputs};
 }
+function SharedContextEditor({value,project,chat,node,hasPrompt,hasReferences,disabled,onChange}:{value:SharedContext;project:string;chat:string;node:string;hasPrompt:boolean;hasReferences:boolean;disabled:boolean;onChange:(value:SharedContext)=>void}){
+ return <div className="generation-fields">
+  {hasPrompt&&<label className="generation-field">Общий промпт<textarea rows={4} maxLength={8192} value={value.prompt} disabled={disabled} onChange={e=>onChange({...value,prompt:e.target.value})}/></label>}
+  {hasReferences&&<><strong>Общие референсы</strong><ReferencePicker project={project} chat={chat} node={node} field={{id:'shared-references',label:'Референсы',control:{kind:'assets',media_types:['image/*'],max_count:64}}} minCount={0} files={value.references} disabled={disabled} onChange={references=>onChange({...value,references})}/></>}
+  <small className="secondary">Применяется только к этапам, использующим общий контекст. Собственные входы и результаты предыдущих этапов не заменяются.</small>
+ </div>;
+}
+function RunSharedEditor({run,disabled,onSave}:{run:Run;disabled:boolean;onSave:(shared:SharedContext)=>void}){
+ const value=run.shared??emptyShared();
+ const [draft,setDraft]=useState<SharedContext|null>(null);
+ const [revision,setRevision]=useState(run.revision);
+ const prompt=sharedConsumers(run.steps,'shared_prompt');
+ const references=sharedConsumers(run.steps,'shared_references') as Step[];
+ if(!prompt.length&&!references.length)return null;
+ const node=references.find(s=>s.source_node&&!s.source_node.startsWith('api:'))?.source_node??'';
+ return <div className="generation-details generation-fields">
+  <strong>Общий контекст</strong>
+  {draft?<><SharedContextEditor value={draft} project={run.scope.project_id} chat={run.scope.chat_id} node={node} hasPrompt={!!prompt.length} hasReferences={!!references.length} disabled={disabled||revision!==run.revision} onChange={setDraft}/>
+   {revision!==run.revision&&<small className="secondary">Пайплайн изменился. Открой редактирование заново.</small>}
+   <div className="generation-actions"><button type="button" className="unload" onClick={()=>setDraft(null)}>Отмена</button><button type="button" disabled={disabled||revision!==run.revision} onClick={()=>{onSave(draft);setDraft(null);}}>Сохранить</button></div></>:<>
+   {!!prompt.length&&<p style={{whiteSpace:'pre-wrap'}}>{value.prompt||'Промпт не задан'}</p>}
+   {!!references.length&&<small className="secondary">Референсы: {value.references.length}</small>}
+   <button type="button" className="unload" disabled={disabled} onClick={()=>{setRevision(run.revision);setDraft(value);}}>Изменить</button></>}
+ </div>;
+}
 function editableAction(step:Step):Step['action']{
  const action:Step['action']=JSON.parse(JSON.stringify(step.action));
  if(step.input_fields?.length){
@@ -206,7 +236,7 @@ function editableAction(step:Step):Step['action']{
  return action;
 }
 type Step={fixed_graph?:boolean;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
-type Run={discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
+type Run={shared?:SharedContext;discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -383,6 +413,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
  <div className="generation-body">
  {!compact&&<PipelineViewSwitch view={view} onChange={setView} disabled={pending||!!edit}/>}
+  {!readOnly&&<RunSharedEditor run={run} disabled={pending||run.running||!!edit} onSave={shared=>void act({action:'decide',decision:{kind:'configure_shared',shared}})}/>}
   {!readOnly&&run.draft_control_available&&<details className="generation-details"><summary>Управление черновиком</summary><div className="generation-fields"><div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={run.actor==='manual'} disabled={pending||run.actor==='manual'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'manual'}})}>Вручную</button><button type="button" className="unload" aria-pressed={run.actor==='orchestrator'} disabled={pending||run.actor==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'orchestrator'}})}>Оркестратор</button></div><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'discard_draft'}})}>Удалить черновик</button></div></details>}
  {!readOnly&&run.template_save_available!==false&&<details className="generation-details"><summary>Сохранение в библиотеку</summary><div className="generation-fields">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
@@ -526,8 +557,9 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
      const update=(b:InputBinding)=>setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:b}}}:null);
      const disabled=pending||run.running||edit.revision!==run.revision;
      return <div key={field} className="generation-field"><span>{definition?.label??field}{definition?.required?' *':''}</span>{definition?.description&&<small className="secondary">{definition.description}</small>}{step.asset_normalize_to?.[field]&&<small className="secondary">Автоконвертация на Compute → {step.asset_normalize_to[field]}</small>}
-      {control?.kind==='assets'&&definition&&!!step.generation_versions?.length&&<PreviousResultPicker key={field+':'+edit.revision} step={step} field={definition} binding={binding} receipts={receipts} disabled={disabled} onChange={update}/>}
-      {binding.kind==='previous_result'?<small className="secondary">Вход: версия {(binding.version??0)+1}, {binding.assets?.length??0} файлов</small>:binding.kind==='project_files'&&definition?<ReferencePicker project={scope.project_id} chat={scope.chat_id} node={step.source_node??''} field={definition} minCount={step.asset_min_counts?.[field]} files={binding.files??[]} disabled={disabled} onChange={files=>update({kind:'project_files',files})}/>:<>
+      {step.initial_inputs?.[field]?.kind?.startsWith('shared_')&&!binding.kind.startsWith('shared_')&&<button type="button" className="unload" disabled={disabled} onClick={()=>update(step.initial_inputs![field])}>Вернуть общий контекст</button>}
+       {control?.kind==='assets'&&definition&&!!step.generation_versions?.length&&<PreviousResultPicker key={field+':'+edit.revision} step={step} field={definition} binding={binding} receipts={receipts} disabled={disabled} onChange={update}/>}
+      {binding.kind==='shared_prompt'?<><small className="secondary">Общий промпт</small><textarea rows={2} placeholder="Дополнение для этапа" value={binding.suffix??''} disabled={disabled} onChange={e=>update({kind:'shared_prompt',suffix:e.target.value})}/><button type="button" className="unload" disabled={disabled} onClick={()=>update({kind:'literal',value:[run.shared?.prompt,binding.suffix].filter(Boolean).join('\n\n')})}>Свой промпт</button></>:binding.kind==='shared_references'&&definition?<><small className="secondary">Общие референсы · {run.shared?.references.length??0}</small><ReferencePicker project={scope.project_id} chat={scope.chat_id} node={step.source_node??''} field={definition} minCount={0} files={binding.extra??[]} disabled={disabled} onChange={extra=>update({kind:'shared_references',extra})}/><button type="button" className="unload" disabled={disabled} onClick={()=>update({kind:'project_files',files:binding.extra??[]})}>Свои референсы</button></>:binding.kind==='previous_result'?<small className="secondary">Вход: версия {(binding.version??0)+1}, {binding.assets?.length??0} файлов</small>:binding.kind==='project_files'&&definition?<ReferencePicker project={scope.project_id} chat={scope.chat_id} node={step.source_node??''} field={definition} minCount={step.asset_min_counts?.[field]} files={binding.files??[]} disabled={disabled} onChange={files=>update({kind:'project_files',files})}/>:<>
        {(binding.kind==='summary'||(binding.kind==='literal'&&(control?.kind==='text'||(!control&&typeof binding.value==='string'))))&&priorAgents.length>0&&<select aria-label={'Источник '+field} disabled={disabled} value={binding.kind==='summary'?binding.from??'':''} onChange={e=>{const from=e.target.value;const value=typeof binding.value==='string'?binding.value:(priorAgents.find(s=>s.id===binding.from)?.agent_summary??'');update(from?{kind:'summary',from}:{kind:'literal',value});}}><option value="">Вручную</option>{priorAgents.map(s=><option key={s.id} value={s.id}>Результат: {s.label}</option>)}</select>}
        {binding.kind==='artifacts'?<small className="secondary">Референс: {run.steps.find(s=>s.id===binding.from)?.label??binding.from} (артефакты предыдущего этапа)</small>:binding.kind==='summary'?<small className="secondary">Подставится актуальный успешный результат агента.</small>:control?.kind==='select'?<select disabled={disabled} value={String(binding.value??'')} onChange={e=>update({kind:'literal',value:e.target.value})}><option value="" disabled>Выбери значение</option>{control.choices?.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select>:control?.kind==='text'||typeof binding.value==='string'?<textarea rows={control?.multiline===false?1:3} maxLength={control?.max_length} disabled={disabled} value={String(binding.value??'')} onChange={e=>update({kind:'literal',value:e.target.value})}/>:control?.kind==='integer'||control?.kind==='number'||typeof binding.value==='number'?<input type="number" step={control?.kind==='integer'?1:'any'} min={control?.min} max={control?.max} disabled={disabled} value={typeof binding.value==='number'?binding.value:''} onChange={e=>update({kind:'literal',value:Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:null})}/>:control?.kind==='boolean'||typeof binding.value==='boolean'?<input type="checkbox" disabled={disabled} checked={binding.value===true} onChange={e=>update({kind:'literal',value:e.target.checked})}/>:<code>{JSON.stringify(binding.value)}</code>}
       </>}
@@ -668,7 +700,8 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
     </div></details>
    {notice&&<p className="secondary" role="status">{notice}</p>}
   </div></div>
-  {parsed&&<div className="generation-details generation-fields"><strong>{parsed.plan.label}</strong>{view==='blueprint'?<DraftBlueprint plan={parsed.plan} disabled={frozen} onChange={plan=>setRaw(JSON.stringify({...parsed!,plan},null,2))}/>:parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
+  {parsed&&<div className="generation-details generation-fields"><strong>{parsed.plan.label}</strong>
+    {(sharedConsumers(parsed.plan.steps,'shared_prompt').length>0||sharedConsumers(parsed.plan.steps,'shared_references').length>0)&&<div className="generation-details generation-fields"><strong>Общий контекст</strong><SharedContextEditor value={parsed.plan.shared??emptyShared()} project={project} chat={chat} node={sharedConsumers(parsed.plan.steps,'shared_references').map(s=>parsed!.sources[s.action.source??'']).find(n=>n&&!n.startsWith('api:'))??''} hasPrompt={!!sharedConsumers(parsed.plan.steps,'shared_prompt').length} hasReferences={!!sharedConsumers(parsed.plan.steps,'shared_references').length} disabled={frozen} onChange={shared=>setRaw(JSON.stringify({...parsed!,plan:{...parsed!.plan,shared}},null,2))}/></div>}{view==='blueprint'?<DraftBlueprint plan={parsed.plan} disabled={frozen} onChange={plan=>setRaw(JSON.stringify({...parsed!,plan},null,2))}/>:parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
    {!!sources.length&&<details className="generation-details" open={missing}><summary>Источники генерации{missing?' · требуется выбор':''}</summary><div className="generation-fields">
     {sources.map(source=><label key={source} className="generation-field">Источник · {source}<select value={parsed!.sources[source]??''} disabled={frozen} onChange={e=>setRaw(JSON.stringify({...parsed,sources:{...parsed!.sources,[source]:e.target.value}},null,2))}><option value="">Выбери Compute или API</option>{parsed!.sources[source]&&!nodes.some(n=>n.id===parsed!.sources[source])&&<option value={parsed!.sources[source]}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
    {parsed.plan.steps.filter(s=>s.action.kind==='generate'&&s.action.source&&parsed!.sources[s.action.source]?.startsWith('api:')).map(s=><button type="button" key={s.id} className="unload" disabled={frozen} onClick={()=>{if(window.confirm('Настроить этап '+s.label+' для GPT Image? Параметры прежнего workflow будут заменены; промпт сохранится.'))void configureCloud(s.id,s.action.source!);}}>Настроить API · {s.label}</button>)}
