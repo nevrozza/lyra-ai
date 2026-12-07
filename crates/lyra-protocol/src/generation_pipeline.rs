@@ -1179,6 +1179,60 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn interactive_graph_waits_for_owner_inputs_and_fans_out_scalar_controls() {
+        let template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256,"multiline":true}},
+                {"id":"seed","label":"Seed","required":true,"default":42,"control":{"kind":"integer","min":0,"max":100}},
+                {"id":"ref","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"Loader","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
+                "3":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
+                "4":{"class_type":"Save","inputs":{"images":["2",0]}}
+            },"outputs":[{"node":"4","media_type":"image/png","extension":"png"}]},
+            "bindings":{"ref":[{"node":"1","input":"image"}],"prompt":[{"node":"2","input":"prompt"},{"node":"3","input":"prompt"}],
+                "seed":[{"node":"2","input":"seed"}]},"randomize_fields":["seed"]
+        })).unwrap();
+        let mut p=plan();
+        p.steps.truncate(1);
+        p.decision_modes.clear();
+        let step=p.steps[0].id.clone();
+        let Action::Generate{operation,revision,inputs,..}=&mut p.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="v1".into();
+        *inputs=BTreeMap::from([("prompt".into(),Binding::Literal{value:json!("")}),("ref".into(),Binding::ProjectFiles{files:vec![]})]);
+        p.graph_templates=vec![template.clone()];
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.needs_inputs(&step));assert!(run.ready().is_empty());
+        let hash="a".repeat(64);
+        let source=json!({"root_id":"primary","path":"art/reference.png","format":{"media_type":"image/png","extension":"png"}});
+        let pin:ProjectFileReference=serde_json::from_value(json!({"asset_id":hash,"source":source})).unwrap();
+        let mut action=p.steps[0].action.clone();
+        let Action::Generate{inputs,source:alias,..}=&mut action else{panic!()};
+        inputs.insert("prompt".into(),Binding::Literal{value:json!("new concept")});
+        inputs.insert("ref".into(),Binding::ProjectFiles{files:vec![pin]});
+        let alias=alias.clone();
+        run.pause();run.revise_action(&step,&p.revision,"edited",action.clone()).unwrap();run.resume().unwrap();
+        assert!(!run.needs_inputs(&step));assert_eq!(run.ready(),vec![Ready::Generate(step.clone())]);
+        let dispatch=run.begin(&step,&alias,&template.catalog()).unwrap();
+        assert_eq!(dispatch.inputs["seed"],42);
+        let assets=json!({(hash.clone()):source});
+        let graph=template.materialize(&dispatch.inputs,assets.as_object().unwrap()).unwrap();
+        assert_eq!(graph["nodes"]["2"]["inputs"]["prompt"],"new concept");
+        assert_eq!(graph["nodes"]["3"]["inputs"]["prompt"],"new concept");
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":hash}));
+        assert_eq!(graph["assets"],assets);
+        let mut invalid_template=template.clone();invalid_template.randomize_fields=vec!["prompt".into()];
+        assert!(invalid_template.validate().is_err());
+        let Action::Generate{inputs,..}=&mut action else{panic!()};
+        let Some(Binding::ProjectFiles{files})=inputs.get_mut("ref") else{panic!()};
+        files[0].source.path="../private.png".into();
+        p.steps[0].action=action;
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
     fn portable_graph_materializes_ordered_asset_inputs_without_fixed_receipts() {
         let template: GraphTemplate=serde_json::from_value(json!({
             "operation":{"id":"mesh","revision":"v1","label":"Mesh","output_media_types":["model/gltf-binary"],"fields":[
