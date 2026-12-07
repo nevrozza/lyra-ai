@@ -221,6 +221,35 @@ pub(super) fn reference_file(directory:&std::path::Path,id:&str,format:&Referenc
     }
     std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(directory.join(format!("{id}.{}",format.extension))).map_err(|e|e.to_string())
 }
+/// The native 3D upload inventory enumerates input/3d, while other
+/// loaders still consume the root-relative staged name. Keep both names in
+/// the same job-owned directory (hard links avoid duplicating large GLBs).
+fn stage_3d_upload_aliases(directory:&std::path::Path,formats:&BTreeMap<String,ReferenceFormat>)->Result<(),String>{
+    for (id,format) in formats{
+        // ComfyUI's 3D input folder convention, independent of node class.
+        if !matches!(format.extension.as_str(),"glb"|"gltf"|"obj"|"fbx"|"stl"|"ply"|"spz"|"splat"|"ksplat"){continue}
+        if id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||!format.valid(){
+            return Err("Invalid 3D reference identity or format".into());
+        }
+        let filename=format!("{id}.{}",format.extension);
+        let source=directory.join(&filename);
+        let folder=directory.join("3d");
+        std::fs::create_dir_all(&folder).map_err(|e|e.to_string())?;
+        let target=folder.join(&filename);
+        if std::fs::hard_link(&source,&target).is_err(){
+            // Some staging volumes do not support hard links. Copy only
+            // inside the same private directory, never overwrite a file.
+            let mut input=File::open(&source).map_err(|e|e.to_string())?;
+            let size=input.metadata().map_err(|e|e.to_string())?.len();
+            check_reference_disk_space(directory,usize::try_from(size).map_err(|_|"Invalid staged file length")?)?;
+            let mut output=std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e|e.to_string())?;
+            if std::io::copy(&mut input,&mut output).map_err(|e|e.to_string())?!=size{
+                return Err("Incomplete 3D staging copy".into());
+            }
+        }
+    }
+    Ok(())
+}
 fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, installed_revision:Option<String>, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let has_references=!references.is_empty();
     let formats=references.formats.clone();
@@ -233,6 +262,10 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
         let input=if installed_revision.is_some()&&references.directory.is_none(){Some(reference_directory(&app.comfyui_service.generation_temp_base()?)?)}else{references.directory};
+        if installed_revision.is_some()&&!formats.is_empty(){
+            let directory=input.as_ref().ok_or("Missing staged reference directory")?;
+            at(Failure::ReferenceBinding,stage_3d_upload_aliases(directory.path(),&formats))?;
+        }
         let (output_path,root)=at(Failure::OutputStage,app.comfyui_service.generation_output_root())?;
         at(Failure::Startup,app.comfyui_service.start_with_directories(restricted,installed_revision.is_some(),input,Some(&output_path), || !stopped(app, cancel)))?;
         output_root=Some(root);
@@ -258,7 +291,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             if !at(Failure::Permission,app.comfyui_service.autonomous_enabled())?{return Err(Failure::Permission.message().into())}
             let checked=at(Failure::LiveGraph,super::generation_workflows::Store::check_live_installed(&graph,&inventory))?;
             if &checked.revision!=revision{return Err(Failure::LiveGraph.message().into())}
-            let bound=at(Failure::ReferenceBinding,checked.bind(&formats))?;
+            let bound=at(Failure::ReferenceBinding,checked.bind(&formats,&inventory))?;
             // Validate actual staged filenames and the selected dynamic input
             // schemas with the same validator used for the original graph.
             let mut bound_envelope=checked.graph.clone();
@@ -540,6 +573,23 @@ mod tests {
         ]);
         assert_eq!(execute_images(&client,graph(),||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap_err(),Failure::OutOfMemory.message());
         thread.join().unwrap();
+    }
+    #[test]
+    fn native_3d_upload_aliases_keep_original_staged_names(){
+        let base=tempfile::tempdir().unwrap();
+        let dir=reference_directory(base.path()).unwrap();
+        let id="a".repeat(64);
+        let image="b".repeat(64);
+        let mesh=ReferenceFormat{media_type:"model/gltf-binary".into(),extension:"glb".into()};
+        let formats=BTreeMap::from([(id.clone(),mesh),(image.clone(),ReferenceFormat::png())]);
+        let filename=format!("{id}.glb");
+        std::fs::write(dir.path().join(&filename),b"staged mesh").unwrap();
+        std::fs::write(dir.path().join(format!("{image}.png")),b"staged image").unwrap();
+        stage_3d_upload_aliases(dir.path(),&formats).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(&filename)).unwrap(),b"staged mesh");
+        assert_eq!(std::fs::read(dir.path().join("3d").join(&filename)).unwrap(),b"staged mesh");
+        assert!(!dir.path().join("3d").join(format!("{image}.png")).exists());
+        assert!(stage_3d_upload_aliases(dir.path(),&formats).is_err());
     }
     #[test]
     fn staged_directory_is_private_owned_and_disk_check_fails_closed(){
