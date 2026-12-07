@@ -462,7 +462,7 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
             let state=app.task.borrow();
             if state.closed()||state.busy()||state.active_delegation_count()!=0||app.other_scope_busy(){return Err("Compute busy; retry inventory discovery when idle".into())}
         }
-        if let Ok(client)=app.comfyui_service.generation_client(){
+        if let Some(client)=app.comfyui_service.inventory_client()?{
             let store=app.clone();
             let result=tokio::task::spawn_blocking(move||store.generation_workflows.observe_inventory(&client.object_info()?)).await.map_err(|e|e.to_string())?;
             drop(admission);
