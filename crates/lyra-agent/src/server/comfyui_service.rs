@@ -53,6 +53,7 @@ struct Settings {
     python: Option<PathBuf>,
     directory: Option<PathBuf>,
     allow_paired_generation: bool,
+    allow_installed_node_graphs: bool,
     reference_limits:ReferenceLimits,
     output_limits:OutputLimits,
 }
@@ -214,6 +215,11 @@ impl Service {
         Ok(Settings::load(&self.settings).map_err(|e|e.to_string())?.allow_paired_generation)
     }
 
+    pub(super) fn autonomous_enabled(&self)->Result<bool,String>{
+        let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
+        Ok(settings.allow_paired_generation&&settings.allow_installed_node_graphs)
+    }
+
     pub(super) fn check_reference_sizes(&self,sizes:impl IntoIterator<Item=usize>)->Result<(),String>{
         Settings::load(&self.settings).map_err(|e|e.to_string())?.reference_limits.check(sizes)
     }
@@ -253,6 +259,9 @@ impl Service {
 
     pub(super) fn start_mode(&self, restricted: bool, allowed: impl Fn() -> bool) -> Result<(), String> {self.start_with_input(restricted,None,allowed)}
     pub(super) fn start_with_input(&self,restricted:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<(),String>{
+        self.start_with_policy(restricted,false,input,allowed)
+    }
+    pub(super) fn start_with_policy(&self,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<(),String>{
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if !allowed() { return Err("Compute завершает работу.".into()); }
@@ -262,6 +271,7 @@ impl Service {
         let address = socket.local_addr().map_err(|e| e.to_string())?;
         let mut command = settings.command(address.port())?;
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
+        else if installed { command.arg("--disable-api-nodes"); }
         if let Some(dir)=&input{command.arg("--input-directory").arg(dir.path());}
         let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
         let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
@@ -360,6 +370,7 @@ mod tests {
     fn reference_limits_are_backward_compatible_and_enforced(){
         let old:Settings=serde_json::from_str(r#"{"allow_paired_generation":true}"#).unwrap();
         assert_eq!(old.reference_limits,ReferenceLimits::default());
+        assert!(!old.allow_installed_node_graphs);
         let limits=ReferenceLimits{max_count:2,max_file_mib:3,max_total_mib:4};
         assert!(limits.check([MIB,3*MIB]).is_ok());
         assert!(limits.check([MIB,MIB,MIB]).is_err());
@@ -402,7 +413,7 @@ mod tests {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
         fs::write(&python, "").unwrap();
         fs::write(dir.join("main.py"), "").unwrap();
-        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }
+        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false,allow_installed_node_graphs:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }
     }
 
     #[test]
@@ -433,7 +444,7 @@ mod tests {
         assert_eq!(service.view().unwrap().status, "stopped");
         let settings = setup(dir.path());
         service.save(settings.clone()).unwrap();
-        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }).is_err());
+        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false,allow_installed_node_graphs:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }).is_err());
         assert_eq!(service.view().unwrap().settings, settings);
         assert!(service.start(|| false).is_err());
         service.stop().unwrap();

@@ -93,7 +93,7 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{
   try{
    if(new TextEncoder().encode(raw).length>256*1024)throw new Error('Workflow превышает 256 КиБ.');
    const v=await clientRequest<Validated>('/local/generation',{action:'validate',project_id:project,chat_id:chat,node_id:source,graph:JSON.parse(raw)});
-   if(!/^[a-f0-9]{64}$/.test(v.revision)||!v.graph||v.policy!=='checkpoint_png_v1')throw new Error('Неизвестный ответ проверки.');
+   if(!/^[a-f0-9]{64}$/.test(v.revision)||!v.graph||!['checkpoint_png_v1','installed_nodes_v1'].includes(v.policy))throw new Error('Неизвестный ответ проверки.');
    setChecked(v);
   }catch(e){setError(errorText(e));}finally{setPending(false);lock.current=false;}
  }

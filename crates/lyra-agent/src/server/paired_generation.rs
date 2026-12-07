@@ -153,11 +153,14 @@ impl Jobs{
     }
     pub(super) fn upload_begin(&mut self,app:&App,identity:Identity,submission:GenerationSubmission,references:Vec<ReferenceManifest>)->Result<Value,String>{
         if !valid_reference_upload(&references){return Err("Invalid reference upload manifest".into());}
-        let GenerationSubmission::Registered{operation_id,revision,values}=&submission else{return Err("Only registered workflows accept uploads".into());};
         let permit=self.reserve(app,&identity)?;
         let formats=references.iter().map(|r|(r.id.clone(),r.format.clone())).collect::<BTreeMap<_,_>>();
         // Reject incompatible or unregistered destinations before accepting bytes.
-        app.generation_workflows.prepare_references(operation_id,revision,values,&formats)?;
+        match &submission{
+            GenerationSubmission::Registered{operation_id,revision,values}=>{app.generation_workflows.prepare_references(operation_id,revision,values,&formats)?;},
+            GenerationSubmission::Client{graph,revision} if lyra_protocol::client_link::installed_graph(graph)=>{generation_runtime::validate_installed_submission(app,graph,revision,&formats)?;},
+            _=>return Err("Graph cannot receive references".into()),
+        }
         app.comfyui_service.check_reference_sizes(references.iter().map(|r|r.byte_size))?;
         let directory=generation_runtime::reference_directory()?;
         generation_runtime::check_reference_disk_space(directory.path(),references.iter().map(|r|r.byte_size).sum())?;
@@ -207,7 +210,9 @@ impl Jobs{
                 generation_runtime::spawn_registered_images(app.clone(),operation_id,revision,values,rx,progress_tx)?,
             GenerationSubmission::Client{graph,revision} if references.is_empty()=>
                 generation_runtime::spawn_client_images(app.clone(),graph,revision,rx,progress_tx)?,
-            _=>return Err("Client graphs cannot receive references".into()),
+            GenerationSubmission::Client{graph,revision} if lyra_protocol::client_link::installed_graph(&graph)=>
+                generation_runtime::spawn_client_references(app.clone(),graph,revision,references,rx,progress_tx)?,
+            _=>return Err("Restricted client graphs cannot receive references".into()),
         };
         let (tx,result)=oneshot::channel();
         let worker_permit=permit.clone();

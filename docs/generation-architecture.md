@@ -722,3 +722,22 @@ External editing now sends the selected File as a raw authenticated binary POST,
 ### Larger disk-backed artifacts
 
 The shared generation protocol now bounds disk-backed opaque files at 256 MiB/file and 512 MiB per generation or reference batch. The maximum count remains 64. PNG preview/inline paths retain the 32 MiB individual ceiling; the legacy reference request remains four files/8 MiB total, and legacy Base64 external edits remain 32 MiB. Compute owner settings retain existing values by default and can raise input limits or configure output limits independently up to the shared ceilings. Runtime checks both configured and format/transport safety ceilings. Client manifest validation, storage, typed references, project export and streamed owner edits use the shared disk-backed ceilings. Old peers must retain conservative output settings until both applications are upgraded. Browser downloads above 32 MiB require direct file saving or project export; previews remain bounded. The existing 512 MiB per-project media quota is still independently enforced, including historical versions and pending files. Larger persistent quotas and further resource accounting are separate follow-ups. No per-generator special cases or automatic deletion of referenced history.
+
+### Autonomous installed-node mode (owner opt-in)
+
+Compute's ComfyUI settings expose a single `allow_installed_node_graphs` opt-in, subordinate to paired generation. No per-node or per-graph registration is required. This is a trust decision for the locally installed Python packages, not OS or Python isolation. Only enable it for a trusted Compute and trusted paired clients. Built-in API nodes are disabled for the dedicated autonomous process; custom nodes themselves may still have the ordinary ComfyUI process privileges, including filesystem/network access. No automatic node installation is performed.
+
+When inventory is absent or older than ten minutes, authorized paired discovery can start a temporary managed ComfyUI process under the existing physical generation reservation, collect object_info, and stop it. Pinned/external text runners remain protected. The cached inventory is informational and live validation is repeated before dispatch. MCP capability discovery supports `query`, `offset`, and exact `classes` schema retrieval.
+
+Use the existing generation_validate/start/draft API with a graph envelope:
+```json
+{
+  "policy": "installed_nodes_v1",
+  "nodes": {
+    "1": {"class_type": "AnInstalledNode", "inputs": {}},
+    "2": {"class_type": "AnInstalledExporter", "inputs": {"mesh": ["1", 0]}}
+  },
+  "outputs": [{"node": "2", "extension": "glb", "media_type": "model/gltf-binary"}]
+}
+```
+Class names above are illustrative, not built-in adapters. Exact schemas and choices must come from the selected Compute. Optional output history_key selects a specific saved file list; omitted means select matching extension in the exact output node's successful history. For a previous generated file, add an assets map keyed by its actual SHA256 with chat_id, job_id and format (media_type, extension); put {"lyra_asset":"hash"} in the receiving input. Client resolves only exact completed receipts in the same project and uploads verified original bytes through the existing chunk transport. Compute binds private filenames only after manifest verification. Existing limits, project grants, revision checks and job idempotency remain active. Direct user-uploaded attachments and native pipeline temporary-graph stages are not added by this mode.

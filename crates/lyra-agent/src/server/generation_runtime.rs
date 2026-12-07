@@ -197,8 +197,9 @@ pub(super) fn reference_file(directory:&std::path::Path,id:&str,format:&Referenc
     }
     std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(directory.join(format!("{id}.{}",format.extension))).map_err(|e|e.to_string())
 }
-fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, installed_revision:Option<String>, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let has_references=!references.is_empty();
+    let formats=references.formats.clone();
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         app.comfyui_service.check_generation_start()?;
@@ -206,8 +207,8 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         release_text_models(app)?;
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
-        let input=references.directory;
-        app.comfyui_service.start_with_input(restricted,input, || !stopped(app, cancel))?;
+        let input=if installed_revision.is_some()&&references.directory.is_none(){Some(reference_directory()?)}else{references.directory};
+        app.comfyui_service.start_with_policy(restricted,installed_revision.is_some(),input, || !stopped(app, cancel))?;
         Ok::<_, String>(true)
     })();
     match prepared {
@@ -226,7 +227,14 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         };
         let inventory=client.object_info()?;
         if !restricted&&!has_references { app.generation_workflows.observe_inventory(&inventory)?; }
-        let graph=if restricted {
+        let graph=if let Some(revision)=&installed_revision{
+            if !app.comfyui_service.autonomous_enabled()?{return Err("Autonomous generation permission revoked".into())}
+            let checked=super::generation_workflows::Store::check_live_installed(&graph,&inventory)?;
+            if &checked.revision!=revision{return Err("Installed graph revision changed".into())}
+            let bound=checked.bind(&formats)?;
+            super::generation_workflows::validate_inventory(&bound,&inventory)?;
+            bound
+        }else if restricted {
             super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
         } else {
             if let Some((id,revision))=output_specs.first().and_then(|s|s.registered.as_ref()){
@@ -251,6 +259,53 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
     }
 }
 
+/// Discover inventory on demand even when the owner left ComfyUI stopped.
+ /// The independent task owns the physical reservation and always verifies cleanup.
+pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
+    if app.generation_workflows.has_inventory()?{return Ok(())}
+    tokio::spawn(async move{
+        let admission=app.context_admission.try_lock().map_err(|_|"Compute busy; retry inventory discovery when idle")?;
+        if app.generation_workflows.has_inventory()?{return Ok(())}
+        {
+            let state=app.task.borrow();
+            if state.closed()||state.busy()||state.active_delegation_count()!=0||app.other_scope_busy(){return Err("Compute busy; retry inventory discovery when idle".into())}
+        }
+        if let Ok(client)=app.comfyui_service.generation_client(){
+            let store=app.clone();
+            let result=tokio::task::spawn_blocking(move||store.generation_workflows.observe_inventory(&client.object_info()?)).await.map_err(|e|e.to_string())?;
+            drop(admission);
+            return result
+        }
+        if !app.comfyui_service.autonomous_enabled()?{return Err("Start ComfyUI on Compute or enable autonomous generation".into())}
+        if !app.task.send_if_modified(|state|state.begin_generation()){return Err("Compute busy".into())}
+        drop(admission);
+        let store=app.clone();
+        let worker=tokio::task::spawn_blocking(move||{
+            let mut started=false;
+            let result=(||{
+                store.comfyui_service.check_generation_start()?;
+                release_text_models(&store)?;
+                store.comfyui_service.start_with_policy(false,true,Some(reference_directory()?),||!store.task.borrow().closed())?;
+                started=true;
+                let deadline=Instant::now()+STARTUP_TIMEOUT;
+                loop{
+                    if store.task.borrow().closed(){return Err("Compute is stopping".into())}
+                    if Instant::now()>=deadline{return Err("ComfyUI inventory startup timed out".into())}
+                    let client=store.comfyui_service.generation_client()?;
+                    if client.health().is_ok(){return store.generation_workflows.observe_inventory(&client.object_info()?)}
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            })();
+            if !started{return (result,true)}
+            match store.comfyui_service.stop(){Ok(())=>(result,true),Err(e)=>(Err(format!("Inventory cleanup: {e}")),false)}
+        }).await;
+        let (result,clean)=worker.unwrap_or_else(|e|(Err(format!("Inventory worker failed: {e}")),false));
+        app.metrics.lock().await.invalidate();
+        app.task.send_modify(|state|state.finish_generation(clean));
+        result
+    }).await.map_err(|e|e.to_string())?
+}
+
 /// Spawn a supervised operation so dropping the caller's future cannot
 /// release admission while the blocking provider request is in flight.
 /// The caller must retain the cancellation sender for the life of the job.
@@ -258,7 +313,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
 /// chat ownership checks are implemented.
 enum Submission {
     Registered { operation:String, revision:String, values:Map<String,Value>,references:StagedReferences },
-    Client { graph:Value, revision:String },
+    Client { graph:Value, revision:String, references:StagedReferences },
 }
 impl Submission {
     fn prepare(&self,app:&App)->Result<Value,String>{
@@ -266,7 +321,12 @@ impl Submission {
             Self::Registered{operation,revision,values,references}=>{
                 if references.is_empty(){app.generation_workflows.prepare(operation,revision,values)}else{app.generation_workflows.prepare_references(operation,revision,values,&references.formats)}
             },
-            Self::Client{graph,revision}=>{
+            Self::Client{graph,revision,references}=>{
+                if lyra_protocol::client_link::installed_graph(graph){
+                    let checked=validate_installed_submission(app,graph,revision,&references.formats)?;
+                    return Ok(checked);
+                }
+                if !references.is_empty(){return Err("Restricted client graphs cannot receive references".into())}
                 let checked=app.generation_workflows.validate_client(graph)?;
                 if checked.revision()?!=*revision {return Err("Client workflow changed after validation".into());}
                 Ok(checked.into_graph())
@@ -338,7 +398,16 @@ pub(super) fn spawn_staged_references(app:Arc<App>,operation:String,revision:Str
 pub(super) fn spawn_client_images(
     app:Arc<App>,graph:Value,revision:String,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>,
 )->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
-    spawn_images(app,Submission::Client{graph,revision},cancel,progress)
+    spawn_client_references(app,graph,revision,StagedReferences::default(),cancel,progress)
+}
+pub(super) fn validate_installed_submission(app:&App,graph:&Value,revision:&str,formats:&BTreeMap<String,ReferenceFormat>)->Result<Value,String>{
+    if !app.comfyui_service.autonomous_enabled()?{return Err("Enable autonomous installed-node generation on Compute".into())}
+    let checked=app.generation_workflows.validate_installed(graph)?;
+    if checked.revision!=revision||&checked.assets!=formats{return Err("Installed graph revision or staged reference manifest changed".into())}
+    Ok(checked.graph)
+}
+pub(super) fn spawn_client_references(app:Arc<App>,graph:Value,revision:String,references:StagedReferences,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
+    spawn_images(app,Submission::Client{graph,revision,references},cancel,progress)
 }
 
 fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)
@@ -359,16 +428,18 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         let graph = submission.prepare(&app)?;
         let output_specs=match &submission{
             Submission::Registered{operation,revision,..}=>app.generation_workflows.output_specs(operation,revision)?,
+            Submission::Client{graph,..} if lyra_protocol::client_link::installed_graph(graph)=>app.generation_workflows.validate_installed(graph)?.outputs,
             Submission::Client{..}=>vec![super::generation_workflows::OutputSpec::legacy_png()],
         };
-        let restricted=matches!(submission,Submission::Client{..});
-        let references=match submission{Submission::Registered{references,..}=>references,_=>StagedReferences::default()};
+        let installed_revision=match &submission{Submission::Client{graph,revision,..} if lyra_protocol::client_link::installed_graph(graph)=>Some(revision.clone()),_=>None};
+        let restricted=matches!(&submission,Submission::Client{..})&&installed_revision.is_none();
+        let references=match submission{Submission::Registered{references,..}|Submission::Client{references,..}=>references};
         if !app.task.send_if_modified(|state| state.begin_generation()) {
             return Err("Compute is busy".into());
         }
         drop(admission);
         let store = app.clone();
-        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, output_specs, restricted, references, &cancel, &progress)).await;
+        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, output_specs, restricted, installed_revision, references, &cancel, &progress)).await;
         // A panic/failed worker does not prove process cleanup. Keep the
         // physical reservation fail-closed until local owner recovery.
         let (outcome, clean) = match result {

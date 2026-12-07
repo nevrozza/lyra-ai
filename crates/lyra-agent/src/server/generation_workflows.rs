@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use crate::comfyui::ComfyUi;
 use super::App;
+#[path="installed_workflows.rs"]
+mod installed_workflows;
 
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_WORKFLOWS: usize = 32;
@@ -313,30 +315,40 @@ impl Registry {
     }
 }
 
+struct Observed{
+    legacy:super::client_workflows::Inventory,
+    raw:Value,
+    observed_at:std::time::Instant,
+}
 pub(super) struct Store {
     path: PathBuf,
-    inventory: Mutex<Option<super::client_workflows::Inventory>>,
+    inventory: Mutex<Option<Observed>>,
 }
 
 impl Store {
     pub(super) fn new(path: PathBuf) -> Self { Self { path, inventory: Mutex::default() } }
 
     pub(super) fn observe_inventory(&self, raw: &Value) -> Result<(), String> {
-        *self.inventory.lock().map_err(|e|e.to_string())? = Some(super::client_workflows::Inventory::observe(raw));
+        *self.inventory.lock().map_err(|e|e.to_string())? = Some(Observed{legacy:super::client_workflows::Inventory::observe(raw),raw:raw.clone(),observed_at:std::time::Instant::now()});
         Ok(())
     }
 
     // Discovery is read-only and never starts a ComfyUI process. Serialize
     // the initial fetch so concurrent catalog/validation requests do not
     // repeatedly enumerate the entire live inventory.
+    #[cfg(test)]
     pub(super) fn ensure_inventory(&self, fetch:impl FnOnce()->Result<Value,String>)->Result<(),String>{
         let mut inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         if inventory.is_none(){
-            *inventory=Some(super::client_workflows::Inventory::observe(&fetch()?));
+            let raw=fetch()?;
+            *inventory=Some(Observed{legacy:super::client_workflows::Inventory::observe(&raw),raw,observed_at:std::time::Instant::now()});
         }
         Ok(())
     }
 
+    pub(super) fn has_inventory(&self)->Result<bool,String>{
+        Ok(self.inventory.lock().map_err(|e|e.to_string())?.as_ref().is_some_and(|i|i.observed_at.elapsed()<std::time::Duration::from_secs(600)))
+    }
     pub(super) fn clear_inventory(&self) {
         if let Ok(mut inventory)=self.inventory.lock(){*inventory=None;}
     }
@@ -345,13 +357,25 @@ impl Store {
         let catalog=self.catalog()?;
         let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         Ok(serde_json::json!({"catalog":catalog,"inventory_status":if inventory.is_some(){"last_observed"}else{"unknown"},
-            "inventory":*inventory,"client_graph_policy":"checkpoint_png_v1","generation_references":true,"reference_upload":reference_upload}))
+            "inventory":inventory.as_ref().map(|i|&i.legacy),"client_graph_policy":"checkpoint_png_v1","generation_references":true,"reference_upload":reference_upload}))
     }
 
     pub(super) fn validate_client(&self, graph:&Value)->Result<super::client_workflows::Checked,String>{
         let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         let inventory=inventory.as_ref().ok_or("Refresh ComfyUI inventory in Compute first")?;
-        super::client_workflows::validate(graph,inventory)
+        super::client_workflows::validate(graph,&inventory.legacy)
+    }
+
+    pub(super) fn installed_capabilities(&self)->Result<Value,String>{
+        let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
+        inventory.as_ref().map(|i|installed_workflows::inventory(&i.raw)).transpose().map(|v|v.unwrap_or(Value::Null))
+    }
+    pub(super) fn validate_installed(&self,graph:&Value)->Result<installed_workflows::Checked,String>{
+        let inventory=self.inventory.lock().map_err(|e|e.to_string())?;
+        installed_workflows::validate(graph,&inventory.as_ref().ok_or("Installed node inventory unavailable")?.raw)
+    }
+    pub(super) fn check_live_installed(graph:&Value,raw:&Value)->Result<installed_workflows::Checked,String>{
+        installed_workflows::validate(graph,raw)
     }
 
     fn load(&self) -> Result<Registry, String> {
@@ -450,7 +474,14 @@ async fn read(State(app): State<Arc<App>>) -> Result<Json<Catalog>, HttpError> {
 }
 
 async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>, HttpError> {
-    tokio::task::spawn_blocking(move || app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?))
+    tokio::task::spawn_blocking(move || {
+        let mut value=app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?)?;
+        if app.comfyui_service.autonomous_enabled()?{
+            value["client_graph_policy"]=serde_json::json!(lyra_protocol::client_link::INSTALLED_GRAPH_POLICY);
+            value["installed_nodes"]=app.generation_workflows.installed_capabilities()?;
+        }
+        Ok::<_,String>(value)
+    })
         .await.map_err(internal)?.map(Json).map_err(internal)
 }
 
