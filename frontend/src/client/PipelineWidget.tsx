@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {appendReferencePins,appendReferenceSources,moveReference,sameReference,type ReferenceSource,type ReferencePin} from './pipelineReferenceSelection';
 import {useQuery} from '@tanstack/react-query';
-import {pipelineModules} from './pipelineBlueprint';
+import {pipelineModules,chooseUnique,soleLocalSource} from './pipelineBlueprint';
 import {clientRequest,downloadGenerationFile,uploadGenerationEdit,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
@@ -257,13 +257,13 @@ function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved
  const rightPorts=useQuery({queryKey:[...libraryKey,'ports',right],queryFn:({signal})=>clientRequest<CompositionPorts>(libraryPath,{action:'ports',id:right},signal),enabled:!!right,retry:false});
  const outputs=(live?live.composition_outputs?.filter(p=>live.steps.some(s=>s.id===p.step&&s.state==='succeeded')):leftPorts.data?.outputs)??[];
  const eligible=outputs.filter(p=>(rightPorts.data?.inputs??[]).some(input=>compatiblePorts(p,input)));
- const output=from?eligible.find(p=>p.step===from):eligible.length===1?eligible[0]:undefined;
+ const output=chooseUnique(eligible,from,p=>p.step);
  const candidates=output?(rightPorts.data?.inputs??[]).filter(p=>compatiblePorts(output,p)):[];
- const input=to?candidates.find(p=>JSON.stringify([p.step,p.field])===to):candidates.length===1?candidates[0]:undefined;
+ const input=chooseUnique(candidates,to,p=>JSON.stringify([p.step,p.field]));
  const title=name.trim()||(leftLabel+' → '+(library.data?.find(t=>t.id===right)?.label??'')).slice(0,128);
  const nodes=generationSources(status,project);
  const sourceIds=rightPorts.data?.sources??[];
- const defaultSource=nodes.length===1&&!nodes[0].id.startsWith('api:')?nodes[0].id:'';
+ const defaultSource=soleLocalSource(nodes);
  const assigned=Object.fromEntries(sourceIds.map(id=>[id,assign[id]??defaultSource]));
  const missing=!!live&&sourceIds.some(id=>!nodes.some(n=>n.id===assigned[id]));
  const blocked=disabled||busy||!right||!output||!input||missing||leftPorts.isFetching||rightPorts.isFetching||leftPorts.isError||rightPorts.isError||(!live&&!leftId);
@@ -610,7 +610,7 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
  const frozen=disabled||pending||libraryBusy||!!id;
  const missing=!!parsed&&sources.some(source=>!parsed!.sources[source]);
  function useTemplate(template:TemplateFile,templateId:string){
-  const sole=nodes.length===1&&!nodes[0].id.startsWith('api:')?nodes[0].id:'';
+  const sole=soleLocalSource(nodes);
    const defaults=sole?Object.fromEntries(templateSources(template.plan).map(source=>[source,sole])):{};
    const draft=JSON.stringify({plan:template.plan,sources:defaults},null,2);setRaw(draft);setLoaded({id:templateId,raw:draft});setNotice('Проверь параметры перед созданием.'); 
  }
