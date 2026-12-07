@@ -3014,6 +3014,57 @@ mod pipeline_tests{
         assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
     }
     #[test]
+    fn terminal_child_is_persistent_and_chains_verified_output_into_generation(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.clear();plan.decision_modes.clear();plan.modules.clear();
+        let action=gp::Action::Terminal{command:"python -c 'print(1)'".into(),from:vec![],
+            outputs:vec![gp::TerminalOutput{name:"front.png".into(),media_type:"image/png".into()}],timeout_secs:300};
+        plan.steps.push(gp::Step{id:"render".into(),label:"Render".into(),after:vec![],action:action.clone()});
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Refine","fields":[
+                {"id":"reference","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"reference":"placeholder"}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"reference":[{"node":"1","input":"reference"}]}
+        })).unwrap();
+        plan.graph_templates=vec![template];
+        plan.steps.push(gp::Step{id:"refine".into(),label:"Refine".into(),after:vec![],action:gp::Action::Generate{
+            source:"images".into(),operation:"portable".into(),revision:"1".into(),
+            inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"render".into()})])}});
+        let node=sources["images"].clone();
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,b"\x89PNG\r\n\x1a\nterminal").unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        record.append(PipelineEvent::TerminalBegin{step:"render".into(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"render".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"local:terminal".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"terminal","revision":job,"action":action,"stdout_tail":"rendered","stderr_tail":""}),
+            after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],file_assets:vec![]};
+        assert!(receipt.valid());
+        {
+            let mut live=store.lock().unwrap();let mut next=live.saved.clone();
+            next.receipts.insert(job.clone(),receipt);next.pipelines.insert(scope.job_id.clone(),record);
+            store.update(&mut live,next).unwrap();
+        }
+        let rows=store.list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["pipeline_run_id"],scope.job_id);
+        let graph=store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node).unwrap().unwrap();
+        assert_eq!(graph["assets"][&id]["job_id"],job);
+        assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node).unwrap().unwrap(),graph);
+        let version=store.pipeline_generation_version(&scope,"render",0).unwrap();
+        assert_eq!(version["submission"]["stdout_tail"],"rendered");
+        let row=store.pipeline_decide(&scope,2,PipelineDecision::Repeat{step:"render".into()}).unwrap();
+        assert_eq!(row["steps"][0]["state"],"pending");
+        assert_eq!(row["steps"][1]["state"],"pending");
+        assert_eq!(row["steps"][0]["result_versions"],1);
+    }
+
+    #[test]
     fn previous_result_is_resolved_from_its_exact_child_and_not_a_standalone_card(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();plan.steps.truncate(2);
