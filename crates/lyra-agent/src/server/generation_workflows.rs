@@ -521,16 +521,14 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
             if store.task.borrow().closed() { return Err("Compute is stopping".into()); }
             match change {
                 Change::RefreshInventory => {
-                    let client=store.comfyui_service.generation_client()
-                        .map_err(|_|"Start ComfyUI in System before refreshing inventory".to_owned())?;
+                    let client=store.comfyui_service.inventory_client()?.ok_or("Start ComfyUI in System before refreshing inventory")?;
                     client.health()?;
                     store.generation_workflows.observe_inventory(&client.object_info()?)
                 }
                 Change::Register { workflow, expected_revision, confirm_owner_review } => {
                     // Start the configured ComfyUI in the local System panel
                     // to verify installed nodes/models without running a graph.
-                    let client = store.comfyui_service.generation_client()
-                        .map_err(|_| "Start ComfyUI in System before registering a workflow".to_owned())?;
+                    let client = store.comfyui_service.inventory_client()?.ok_or("Start ComfyUI in System before registering a workflow")?;
                     client.health()?;
                     let inventory = client.object_info()?;
                     store.generation_workflows.observe_inventory(&inventory)?;
