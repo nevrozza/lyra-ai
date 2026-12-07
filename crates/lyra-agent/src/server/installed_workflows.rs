@@ -237,7 +237,12 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
     }
     let mut done=BTreeSet::new();
     for sink in sinks{visit(sink,&edges,&mut BTreeSet::new(),&mut done)?;}
-    if done.len()!=nodes.len(){return Err("Disconnected installed graph nodes".into())}
+    if done.len()!=nodes.len(){
+        let disconnected=nodes.iter().filter(|(id,_)|!done.contains(id.as_str()))
+            .map(|(id,node)|format!("{} ({})",id,node["class_type"].as_str().unwrap_or("?")))
+            .collect::<Vec<_>>();
+        return Err(format!("Disconnected installed graph nodes: {}",disconnected.join(", ")));
+    }
     let revision=digest(&normalized)?;
     Ok(Checked{graph:normalized,revision,outputs,assets})
 }
@@ -393,6 +398,12 @@ mod tests{
         graph["nodes"]["1"]["inputs"]["viewport_state"]=json!({});
         graph["nodes"]["2"]["inputs"]["model_3d"]=json!({"lyra_asset":id});
         assert!(validate(&graph,&raw).is_err());
+    }
+    #[test]fn disconnected_nodes_report_their_ids_and_classes(){
+        let mut g=graph();
+        g["nodes"]["99"]=g["nodes"]["1"].clone();
+        let error=validate(&g,&raw()).err().expect("orphan should be rejected");
+        assert!(error.contains("99 (CustomLoader)"),"{error}");
     }
     #[test]fn rejects_unknown_nodes_fields_types_and_unavailable_models(){
         for (node,input,value) in [("1","image",json!({"lyra_asset":"b".repeat(64)})),("1","strength",json!(1000)),
