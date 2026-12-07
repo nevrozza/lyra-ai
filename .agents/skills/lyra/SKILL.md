@@ -148,6 +148,17 @@ meshes or batches. Use appropriate decimation and texture sizes to meet the
 owner-configured budget. A failed output download is not proof of a failed
 generation. Do not blindly replay a completed graph: first inspect the
 failure category and recover existing results if available.
+Use generation_export to publish any verified artifact from a successful
+generation receipt (including intermediate assets) into an existing directory
+under an approved project root. Provide the exact job_id, asset_id, root_id
+and destination-relative path with matching extension. It requires project
+file-mutation permission and never overwrites existing files. Do not copy
+binary data through model context or ask the owner to download a successful
+artifact manually. To inspect images use generation_read_image; to inspect
+a mesh or animation, export it and delegate inspection to an authorized worker.
+Only declared saved outputs are available, not arbitrary internal node tensors.
+For failed transfers inspect output_limits and the reported failure; do not
+automatically rerun a completed expensive graph.
 For existing project files (PNG references, meshes, animations, etc.), use
 generation_reference_file with the approved root_id, relative path, selected
 Compute node_id, project/chat IDs and explicit format. Use its returned
