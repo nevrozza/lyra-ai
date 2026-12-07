@@ -2322,6 +2322,74 @@ mod pipeline_tests{
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
     }
+    #[tokio::test]
+    async fn portable_pipeline_dispatches_with_empty_registered_catalog_and_resolves_selected_receipt(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(Store::open(dir.path()).unwrap());let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(2);
+        let node=sources["images"].clone();
+        let first:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable.concept","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"prompt":""}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}]}
+        })).unwrap();
+        let second:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable.mesh","revision":"1","label":"Mesh","fields":[
+                {"id":"reference","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["model/gltf-binary"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"LoadImage","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Mesh","inputs":{"image":["1",0]}},"3":{"class_type":"SaveMesh","inputs":{"mesh":["2",0]}}},
+                "outputs":[{"node":"3","extension":"glb","media_type":"model/gltf-binary"}]},
+            "bindings":{"reference":[{"node":"1","input":"image"}]}
+        })).unwrap();
+        if let gp::Action::Generate{operation,revision,..}=&mut plan.steps[0].action{
+            *operation=first.operation.id.clone();*revision=first.operation.revision.clone();
+        }
+        plan.steps.push(gp::Step{id:"mesh".into(),label:"Mesh".into(),after:vec![],action:gp::Action::Generate{
+            source:"images".into(),operation:second.operation.id.clone(),revision:second.operation.revision.clone(),
+            inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"choose".into()})])}});
+        plan.graph_templates=vec![first,second];
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        let graph=store.pipeline_graph(&scope,0,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"low-poly fantasy village character, neutral pose");
+        assert!(store.pipeline_graph(&scope,0,"mesh",Actor::Orchestrator,&node).is_err());
+        let (client,host)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
+        let expected=graph.clone();let revision="f".repeat(64);let expected_revision=revision.clone();
+        let bytes=b"\x89PNG\r\n\x1a\nmock".to_vec();let hash=format!("{:x}",Sha256::digest(&bytes));let selected=hash.clone();
+        let peer=tokio::spawn(async move{
+            let (req,reply)=host.recv().await.unwrap().into_parts();
+            let Request::GenerationStart{project_id,chat_id,job_id,submission:GenerationSubmission::Client{graph,revision}}=req else{panic!("expected portable client graph")};
+            assert_eq!(graph,expected);assert_eq!(revision,expected_revision);
+            reply.send(Outcome::Ok(json!({"project_id":project_id,"chat_id":chat_id,"job_id":job_id,"state":"succeeded","artifacts":[
+                {"artifact":0,"filename":"concept.png","media_type":"image/png","byte_size":bytes.len(),"sha256":hash}]}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRead{offset:0,..}));
+            reply.send(Outcome::Ok(json!({"artifact":0,"offset":0,"byte_size":bytes.len(),"data":STANDARD.encode(bytes),"eof":true}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRelease{..}));
+            reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
+            let _=host.recv().await;
+        });
+        let mut changed=graph.clone();changed["nodes"]["1"]["inputs"]["prompt"]=json!("different");
+        assert!(store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),changed,revision.clone()).is_err());
+        store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),graph,revision).unwrap();
+        tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        drop(client);peer.await.unwrap();
+        let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["revision"],2);assert_eq!(rows[0]["steps"][1]["ready"],true);
+        let job=rows[0]["steps"][0]["job_id"].as_str().unwrap().to_owned();
+        store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![selected.clone()]}).unwrap();
+        let graph=store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":selected}));
+        assert_eq!(graph["assets"][&selected]["job_id"],job);
+        assert!(store.pipeline_graph(&scope,2,"mesh",Actor::Orchestrator,&node).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
+    }
     #[test]
     fn pipeline_reference_resolution_requires_a_successful_child_receipt(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
