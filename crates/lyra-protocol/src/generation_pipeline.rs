@@ -1074,8 +1074,11 @@ impl Run {
     }
     pub fn complete(&mut self, id: &str, attempt: u32, artifacts: Vec<Artifact>) -> Result<(), String> {
         self.check_attempt(id, attempt)?;
-        if !matches!(&self.step(id)?.action, Action::Generate { .. } | Action::Terminal{..}) {
-            return Err("Not a pipeline generation step".into());
+        match &self.step(id)?.action{
+            Action::Generate{..}=>{},
+            Action::Terminal{outputs,..} if outputs.len()==artifacts.len()=>{},
+            Action::Terminal{..}=>return Err("Terminal result does not match declared output count".into()),
+            _=>return Err("Not a pipeline generation or terminal step".into()),
         }
         if !valid_artifacts(&artifacts) { return Err("Invalid pipeline artifacts".into()); }
         self.publish(id, artifacts, ResultOrigin::Generated)
@@ -1714,6 +1717,41 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad=template.clone();bad.graph["assets"]=assets;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn terminal_stage_waits_for_artifacts_and_preserves_history_on_retry(){
+        let mut p=composition_fixture("image/png");
+        p.steps.truncate(2);
+        p.steps.push(Step{id:"render".into(),label:"Render".into(),after:vec![],action:Action::Terminal{
+            command:"python -c 'print(1)'".into(),from:vec!["choose".into()],
+            outputs:vec![TerminalOutput{name:"front.png".into(),media_type:"image/png".into()}],timeout_secs:300}});
+        p.steps.push(Step{id:"verify".into(),label:"Verify".into(),after:vec![],action:Action::Review{from:"render".into()}});
+        p.validate().unwrap();
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.begin_terminal("render").is_err());
+        let d=run.begin("generate","compute",&p.graph_templates[0].catalog()).unwrap();
+        let a="a".repeat(64);let b="b".repeat(64);
+        run.complete("generate",d.attempt,items(&[&a])).unwrap();
+        run.select("choose",items(&[&a])).unwrap();
+        assert!(run.ready().contains(&Ready::Terminal("render".into())));
+        let attempt=run.begin_terminal("render").unwrap();
+        assert!(run.complete("render",attempt,items(&[&a,&b])).is_err());
+        run.complete("render",attempt,items(&[&b])).unwrap();
+        run.approve("verify").unwrap();
+        assert_eq!(run.versions("render")[0].artifacts,items(&[&b]));
+        run.retry("render").unwrap();
+        assert!(matches!(run.state("choose"),Some(State::Succeeded(_))));
+        assert_eq!(run.state("verify"),Some(&State::Pending));
+        assert_eq!(run.versions("render").len(),1);
+        let output=p.composition_outputs().into_iter().find(|p|p.step=="render").unwrap();
+        assert_eq!(output.media_types,vec!["image/png"]);assert_eq!(output.min,Some(1));
+        for name in ["../front.png","/front.png","a/b.png","CON.png","a.exe","a.png:stream","a..png"]{
+            let output=TerminalOutput{name:name.into(),media_type:"image/png".into()};
+            assert!(!terminal_definition_valid("echo test",&[],&[output],300),"{name}");
+        }
+        let outputs=vec![TerminalOutput{name:"front.png".into(),media_type:"image/png".into()},TerminalOutput{name:"FRONT.png".into(),media_type:"image/png".into()}];
+        assert!(!terminal_definition_valid("echo test",&[],&outputs,300));
     }
 
     fn composition_fixture(media:&str)->Plan{
