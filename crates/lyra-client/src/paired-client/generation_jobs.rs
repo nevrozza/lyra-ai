@@ -2528,6 +2528,17 @@ mod pipeline_tests{
         assert!(store.read_image(&child,&id).is_err());
         assert_eq!(store.read_file(&child,&id).unwrap(),bytes);
         assert!(store.read_file(&scope,&id).is_err());
+        let (source,size,extension)=store.open_export(&child,&id).unwrap();
+        assert_eq!(extension,"glb");assert_eq!(size,bytes.len());
+        let target=tempfile::tempdir().unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&target.path().canonicalize().unwrap()).unwrap();
+        root.create_binary_stream(Path::new("hero.glb"),source,size as u64,&id,MAX_EXPORT as u64,||Ok(())).unwrap();
+        assert_eq!(fs::read(target.path().join("hero.glb")).unwrap(),bytes);
+        let (source,size,_)=store.open_export(&child,&id).unwrap();
+        assert!(root.create_binary_stream(Path::new("hero.glb"),source,size as u64,&id,MAX_EXPORT as u64,||Ok(())).is_err());
+        assert!(store.open_export(&scope,&id).is_err());
+        assert!(store.open_export(&child,&"f".repeat(64)).is_err());
+
         store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let (actual,mut source,extension,size)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
         let mut original=Vec::new();source.read_to_end(&mut original).unwrap();assert_eq!(size,bytes.len());
