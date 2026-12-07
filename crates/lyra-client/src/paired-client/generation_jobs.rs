@@ -563,6 +563,20 @@ impl Store{
         self.image_asset(scope,id)?;
         media_store::read_asset(&self.base,&scope.project_id,id)
     }
+    /// Resolve a verified artifact from the exact successful receipt, not
+    /// an arbitrary disk path. The destination is separately authorized.
+    pub(super) fn open_export(&self,scope:&Scope,id:&str)->io::Result<(fs::File,usize,String)>{
+        let live=self.lock()?;
+        let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded)
+            .ok_or_else(||invalid("Unknown completed generation"))?;
+        let (format,size)=if let Some(asset)=r.image_assets.iter().find(|a|a.id()==id&&a.valid()&&a.media_type()=="image/png"){
+            (ReferenceFormat::png(),asset.byte_size())
+        }else if let Some(asset)=r.file_assets.iter().find(|a|a.id()==id&&a.valid()){
+            (ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size())
+        }else{return Err(invalid("Artifact not owned by this generation"))};
+        let file=media_store::open_generation_blob(&self.base,&scope.project_id,id,&format.media_type,&format.extension,size)?;
+        Ok((file,size,format.extension))
+    }
     pub(super) fn open_download(&self,scope:&Scope,id:&str,image:bool)->io::Result<(fs::File,usize)>{
         let live=self.lock()?;
         let r=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Succeeded).ok_or_else(||invalid("Unknown completed generation"))?;
@@ -2514,6 +2528,17 @@ mod pipeline_tests{
         assert!(store.read_image(&child,&id).is_err());
         assert_eq!(store.read_file(&child,&id).unwrap(),bytes);
         assert!(store.read_file(&scope,&id).is_err());
+        let (source,size,extension)=store.open_export(&child,&id).unwrap();
+        assert_eq!(extension,"glb");assert_eq!(size,bytes.len());
+        let target=tempfile::tempdir().unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&target.path().canonicalize().unwrap()).unwrap();
+        root.create_binary_stream(Path::new("hero.glb"),source,size as u64,&id,MAX_EXPORT as u64,||Ok(())).unwrap();
+        assert_eq!(fs::read(target.path().join("hero.glb")).unwrap(),bytes);
+        let (source,size,_)=store.open_export(&child,&id).unwrap();
+        assert!(root.create_binary_stream(Path::new("hero.glb"),source,size as u64,&id,MAX_EXPORT as u64,||Ok(())).is_err());
+        assert!(store.open_export(&scope,&id).is_err());
+        assert!(store.open_export(&child,&"f".repeat(64)).is_err());
+
         store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
         let (actual,mut source,extension,size)=store.pipeline_export_prepare(&scope,3,"save").unwrap();
         let mut original=Vec::new();source.read_to_end(&mut original).unwrap();assert_eq!(size,bytes.len());

@@ -71,6 +71,20 @@ impl ImageOutput {
     }
 
     pub fn filename(&self) -> &str { &self.filename }
+
+    /// Read only a history-declared file within the fresh, pinned job root.
+    /// No path supplied directly by the remote Client is accepted here.
+    pub(crate) fn stage_local(&self,root:&lyra_workspace::remote_fs::Root,media_type:&str,remaining:usize,interrupted:impl FnMut()->bool)->Result<Image,String>{
+        let max=remaining.min(lyra_protocol::generation::artifact_file_limit(media_type));
+        let relative=std::path::Path::new(&self.subfolder).join(&self.filename);
+        let (_,file)=root.open_read(&relative).map_err(|e|output_error(Failure::OutputStage,e))?;
+        let size=file.metadata().map_err(|e|output_error(Failure::OutputStage,e))?.len();
+        if size>max as u64{return Err(output_error(Failure::OutputLimit,format!("saved artifact {size} exceeds {max} bytes")))}
+        let image=stage_artifact(file,media_type,max,interrupted)?;
+        if image.byte_size as u64!=size{return Err(output_error(Failure::OutputRead,"saved artifact length changed"))}
+        root.check().map_err(|e|output_error(Failure::OutputStage,e))?;
+        Ok(image)
+    }
 }
 
 #[derive(Debug)]
@@ -340,6 +354,27 @@ impl ComfyUi {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_output_staging_respects_history_root_and_file_budget(){
+        let dir=tempfile::tempdir().unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&dir.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        let bytes=b"\x89PNG\r\n\x1a\nreference";
+        std::fs::write(dir.path().join("nested/result.png"),bytes).unwrap();
+        let out=ImageOutput::parse(&json!({"filename":"result.png","subfolder":"nested","type":"output"})).unwrap();
+        let mut staged=out.stage_local(&root,"image/png",1024,||false).unwrap();
+        let mut actual=Vec::new();staged.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
+        assert_eq!(out.stage_local(&root,"image/png",4,||false).unwrap_err(),Failure::OutputLimit.message());
+        assert!(ImageOutput::parse(&json!({"filename":"result.png","subfolder":"../","type":"output"})).is_err());
+        #[cfg(unix)]{
+            let outside=tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("secret.png"),bytes).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("secret.png"),dir.path().join("link.png")).unwrap();
+            let link=ImageOutput::parse(&json!({"filename":"link.png","subfolder":"","type":"output"})).unwrap();
+            assert!(link.stage_local(&root,"image/png",1024,||false).is_err());
+        }
+    }
+
     use super::*;
     use std::{io::Write, net::TcpListener};
 

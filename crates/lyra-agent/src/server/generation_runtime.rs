@@ -98,10 +98,10 @@ fn release_text_models(app: &App) -> Result<(), String> {
 
 #[cfg(test)]
 fn execute_images(client:&ComfyUi,graph:Value,cancelled:impl FnMut()->bool,progress:impl FnMut(Progress),deadline:Instant)->Result<Outcome,String>{
-    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],TEST_OUTPUT_LIMITS,cancelled,progress,deadline)
+    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],TEST_OUTPUT_LIMITS,None,cancelled,progress,deadline)
 }
 fn execute_outputs(
-    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], limits:(usize,usize), mut cancelled: impl FnMut() -> bool,
+    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], limits:(usize,usize), output_root:Option<&lyra_workspace::remote_fs::Root>, mut cancelled: impl FnMut() -> bool,
     mut progress: impl FnMut(Progress), deadline: Instant,
 ) -> Result<Outcome, String> {
     let (max_file,max_total)=limits;
@@ -146,7 +146,13 @@ fn execute_outputs(
         if cancelled() { return Ok(Outcome::Cancelled); }
         let timeout=deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(120));
         if timeout.is_zero(){return Err(Failure::Deadline.message().into());}
-        let result=client.download_artifact(&output,&output_spec.media_type,(max_total-bytes).min(max_file),timeout,||cancelled()||Instant::now()>=deadline);
+        let remaining=(max_total-bytes).min(max_file);
+        let interrupted=||cancelled()||Instant::now()>=deadline;
+        let result=if let Some(root)=output_root{
+            output.stage_local(root,&output_spec.media_type,remaining,interrupted)
+        }else{
+            client.download_artifact(&output,&output_spec.media_type,remaining,timeout,interrupted)
+        };
         if cancelled(){return Ok(Outcome::Cancelled);}
         if Instant::now()>=deadline{return Err(Failure::Deadline.message().into());}
         let image=at(Failure::OutputTransfer,result)?;
@@ -218,6 +224,7 @@ pub(super) fn reference_file(directory:&std::path::Path,id:&str,format:&Referenc
 fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, installed_revision:Option<String>, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let has_references=!references.is_empty();
     let formats=references.formats.clone();
+    let mut output_root=None;
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         at(Failure::Settings,app.comfyui_service.check_generation_start())?;
@@ -226,7 +233,9 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
         let input=if installed_revision.is_some()&&references.directory.is_none(){Some(reference_directory()?)}else{references.directory};
-        at(Failure::Startup,app.comfyui_service.start_with_policy(restricted,installed_revision.is_some(),input, || !stopped(app, cancel)))?;
+        let (output_path,root)=at(Failure::OutputStage,app.comfyui_service.generation_output_root())?;
+        at(Failure::Startup,app.comfyui_service.start_with_directories(restricted,installed_revision.is_some(),input,Some(&output_path), || !stopped(app, cancel)))?;
+        output_root=Some(root);
         Ok::<_, String>(true)
     })();
     match prepared {
@@ -266,7 +275,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             at(Failure::LiveGraph,super::generation_workflows::validate_inventory(&graph,&inventory))?;
             graph
         };
-        execute_outputs(&client, graph, &output_specs, at(Failure::Settings,app.comfyui_service.output_limits())?, || stopped(app, cancel),
+        execute_outputs(&client, graph, &output_specs, at(Failure::Settings,app.comfyui_service.output_limits())?, output_root.as_ref(), || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
     progress.send_replace(Progress::ReleasingGenerator);
@@ -601,7 +610,7 @@ mod tests {
         ]);
         let specs=vec![OutputSpec{media_type:"image/png".into(),node:Some("1".into()),history_key:"images".into(),registered:None,extension:"png".into()},
             OutputSpec{media_type:"application/x-motion".into(),node:Some("1".into()),history_key:"motions".into(),registered:None,extension:"motion".into()}];
-        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,TEST_OUTPUT_LIMITS,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
+        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,TEST_OUTPUT_LIMITS,None,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
         assert_eq!(files.len(),2);
         let mut actual=Vec::new();(&files[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,png);
         actual.clear();(&files[1].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,motion);

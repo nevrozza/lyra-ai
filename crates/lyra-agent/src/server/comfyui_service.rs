@@ -267,7 +267,24 @@ impl Service {
     pub(super) fn start_with_input(&self,restricted:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<(),String>{
         self.start_with_policy(restricted,false,input,allowed)
     }
+    /// Each generation owns a fresh output directory, retained in the ordinary
+    /// ComfyUI output tree for local inspection even after a transfer failure.
+    pub(super) fn generation_output_root(&self)->Result<(PathBuf,lyra_workspace::remote_fs::Root),String>{
+        let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
+        let directory=settings.directory.ok_or("ComfyUI directory not configured")?;
+        let base=directory.join("output");
+        fs::create_dir_all(&base).map_err(|e|e.to_string())?;
+        let base=base.canonicalize().map_err(|e|e.to_string())?;
+        let dir=tempfile::Builder::new().prefix("lyra-job-").tempdir_in(&base).map_err(|e|e.to_string())?;
+        let path=dir.path().canonicalize().map_err(|e|e.to_string())?;
+        let root=lyra_workspace::remote_fs::Root::capture(&path).map_err(|e|e.to_string())?;
+        let _retained=dir.keep();
+        Ok((path,root))
+    }
     pub(super) fn start_with_policy(&self,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<(),String>{
+        self.start_with_directories(restricted,installed,input,None,allowed)
+    }
+    pub(super) fn start_with_directories(&self,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,output:Option<&Path>,allowed:impl Fn()->bool)->Result<(),String>{
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if !allowed() { return Err("Compute завершает работу.".into()); }
@@ -279,6 +296,7 @@ impl Service {
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
         else if installed { command.arg("--disable-api-nodes"); }
         if let Some(dir)=&input{command.arg("--input-directory").arg(dir.path());}
+        if let Some(dir)=output{command.arg("--output-directory").arg(dir);}
         let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
         let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
         command.stdout(stdout).stderr(stderr);
