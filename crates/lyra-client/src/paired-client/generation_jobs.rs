@@ -179,7 +179,7 @@ impl Receipt{
             "operation_id":self.submission.get("operation_id"),"revision":self.submission["revision"],
             "kind":self.submission["kind"],"created_ms":self.created_ms,"updated_ms":self.updated_ms,
             "state":self.state,"draft_revision":self.draft_revision,"phase":self.phase,"cancel_requested":self.cancel_requested,
-            "error":self.error.as_ref().map(|_|"See Client generation card for diagnostic details"),
+            "error":self.error.as_deref().map(|error|lyra_protocol::generation::public_failure_message(error).unwrap_or("See Client generation card for diagnostic details")),
             "image_assets":self.image_assets,"file_assets":self.file_assets})
     }
     fn valid(&self)->bool{
@@ -776,7 +776,11 @@ async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&H
                 break;
             }
             Some("cancelled")=>{store.finish(scope,State::Cancelled,"cancelled",None,vec![])?;break;}
-            Some("failed")=>{store.finish(scope,State::Failed,"failed",Some("Generation failed; check Compute diagnostics".into()),vec![])?;break;}
+            Some("failed")=>{
+                let message=status["error"].as_str().and_then(lyra_protocol::generation::public_failure_message)
+                    .unwrap_or(lyra_protocol::generation::Failure::Unknown.message());
+                store.finish(scope,State::Failed,"failed",Some(message.into()),vec![])?;break;
+            }
             Some("unknown")=>{store.finish(scope,State::Unknown,"uncertain",Some("Compute could not verify the outcome".into()),vec![])?;break;}
             _=>return Err(invalid("Invalid Compute generation state")),
         }
@@ -873,6 +877,35 @@ mod tests{
         let (_tx,stop)=watch::channel(false);
         assert!(upload_reference_chunks(&handle,&scope(),&references,&stop).await.is_err());
         handle.close();worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn failed_job_preserves_safe_compute_diagnostic_for_owner_and_agent(){
+        use lyra_protocol::generation::Failure;
+        for (remote,expected) in [
+            (Failure::PinnedStrata.message(),Failure::PinnedStrata.message()),
+            ("private/path or arbitrary Python message",Failure::Unknown.message()),
+        ]{
+            let dir=tempfile::tempdir().unwrap();
+            let store=Arc::new(Store::open(dir.path()).unwrap());let s=scope();let host_scope=s.clone();
+            let (client,host)=tokio::io::duplex(128*1024);
+            let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
+            let peer=tokio::spawn(async move{
+                let (req,reply)=host.recv().await.unwrap().into_parts();
+                assert!(matches!(req,Request::GenerationStart{..}));
+                let mut v=status(&host_scope,"failed");v["error"]=json!(remote);
+                reply.send(Outcome::Ok(v)).unwrap();
+                let (req,reply)=host.recv().await.unwrap().into_parts();
+                assert!(matches!(req,Request::GenerationRelease{..}));
+                reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
+                let _=host.recv().await;
+            });
+            store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual,None).unwrap();
+            tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+            assert_eq!(store.list(&s.project_id,&s.chat_id).unwrap()[0]["error"],expected);
+            assert_eq!(store.agent_status(&s).unwrap()["error"],expected);
+            drop(client);peer.await.unwrap();
+            assert_eq!(Store::open(dir.path()).unwrap().agent_status(&s).unwrap()["error"],expected);
+        }
     }
     #[tokio::test]
     async fn job_is_persisted_and_verified_before_remote_release(){

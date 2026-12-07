@@ -3,6 +3,7 @@
 //! URL, path, custom-node installation, or global cancellation surface.
 use std::{fs::File,io::{Read,Seek,SeekFrom,Write},net::SocketAddr,time::Duration};
 use serde_json::{Value, json};
+use lyra_protocol::generation::Failure;
 
 const MAX_JSON: usize = 8 * 1024 * 1024;
  
@@ -157,6 +158,21 @@ fn history_state(entry: &Value) -> JobState {
     JobState::Unknown
 }
 
+fn history_failure(entry:&Value)->Failure{
+    let Some(messages)=entry["status"]["messages"].as_array()else{return Failure::Execution};
+    let Some(error)=messages.iter().rev().find(|m|m[0]=="execution_error") else{return Failure::Execution};
+    let exception=error[1]["exception_type"].as_str().unwrap_or("");
+    // Match only the exception type. Exception messages may contain paths,
+    // prompts, environment variables, or other local information.
+    match exception.rsplit('.').next().unwrap_or(""){
+        "OutOfMemoryError"|"MemoryError"=>Failure::OutOfMemory,
+        "ModuleNotFoundError"|"ImportError"=>Failure::MissingDependency,
+        "FileNotFoundError"=>Failure::MissingFile,
+        "TypeError"|"ValueError"|"KeyError"|"IndexError"=>Failure::InvalidInput,
+        _=>Failure::Execution,
+    }
+}
+
 impl ComfyUi {
     /// Only an owner-configured loopback IP and port. Never follow redirects
     /// or use proxy settings for the local backend.
@@ -234,12 +250,17 @@ impl ComfyUi {
     }
 
     pub fn state(&self, id: &PromptId) -> Result<JobState, String> {
+        self.state_diagnostic(id).map(|(state,_)|state)
+    }
+    pub(crate) fn state_diagnostic(&self,id:&PromptId)->Result<(JobState,Option<Failure>),String>{
         let queue = self.get("/queue")?;
-        if queue_contains(&queue, "queue_running", id)? { return Ok(JobState::Running); }
-        if queue_contains(&queue, "queue_pending", id)? { return Ok(JobState::Queued); }
+        if queue_contains(&queue, "queue_running", id)? { return Ok((JobState::Running,None)); }
+        if queue_contains(&queue, "queue_pending", id)? { return Ok((JobState::Queued,None)); }
         // Query history after queue to avoid a completion race.
         let history = self.history(id)?;
-        Ok(history.get(id.as_str()).map_or(JobState::Unknown, history_state))
+        let Some(entry)=history.get(id.as_str())else{return Ok((JobState::Unknown,None))};
+        let state=history_state(entry);
+        Ok((state,(state==JobState::Failed).then(||history_failure(entry))))
     }
 
     /// Delete only our own pending prompt. Running interruption is intentionally
@@ -415,6 +436,16 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[test]
+    fn history_diagnostic_uses_exception_type_not_private_message(){
+        for (ty,expected) in [("torch.OutOfMemoryError",Failure::OutOfMemory),
+            ("builtins.ModuleNotFoundError",Failure::MissingDependency),("FileNotFoundError",Failure::MissingFile),
+            ("ValueError",Failure::InvalidInput),("RuntimeError",Failure::Execution)]{
+            let entry=json!({"status":{"status_str":"error","messages":[["execution_error",{"exception_type":ty,"exception_message":"private/token","traceback":["secret"]}]]}});
+            assert_eq!(history_failure(&entry),expected);
+            assert!(!history_failure(&entry).message().contains("private"));
+        }
+    }
     #[test]
     fn history_distinguishes_failure_interrupt_and_success() {
         assert_eq!(history_state(&json!({"status":{"status_str":"error"}})), JobState::Failed);

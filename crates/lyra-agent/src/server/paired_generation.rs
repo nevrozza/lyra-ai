@@ -41,7 +41,7 @@ impl Artifact{
 enum Terminal{
     Completed(Vec<Artifact>),
     Cancelled,
-    Failed,
+    Failed(&'static str),
     Unknown,
 }
 impl Terminal{
@@ -50,7 +50,7 @@ impl Terminal{
             Self::Completed(artifacts)=>json!({"state":"succeeded","artifacts":artifacts.iter().enumerate()
                 .map(|(i,a)|a.manifest(i)).collect::<Vec<_>>()}),
             Self::Cancelled=>json!({"state":"cancelled"}),
-            Self::Failed=>json!({"state":"failed","error":"Generation failed; inspect Compute diagnostics"}),
+            Self::Failed(message)=>json!({"state":"failed","error":message}),
             Self::Unknown=>json!({"state":"unknown","error":"Generation outcome unknown; do not resubmit automatically"}),
         }
     }
@@ -224,7 +224,9 @@ impl Jobs{
                     // Do not leak local paths or upstream response details
                     // in the paired reply. Unknown outcomes are never replayed.
                     eprintln!("Paired generation failed: {error}");
-                    if app.task.borrow().generation_cleanup_required(){Terminal::Unknown}else{Terminal::Failed}
+                    if app.task.borrow().generation_cleanup_required(){Terminal::Unknown}else{
+                        Terminal::Failed(lyra_protocol::generation::public_failure_message(&error).unwrap_or(lyra_protocol::generation::Failure::Unknown.message()))
+                    }
                 }
                 Err(error)=>{eprintln!("Paired generation worker: {error}");Terminal::Unknown}
             };

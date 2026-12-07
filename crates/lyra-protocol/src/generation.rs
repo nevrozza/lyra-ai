@@ -6,6 +6,76 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Fixed, privacy-safe diagnostics across the Compute/Client/MCP boundary.
+/// Never forward arbitrary Python exception messages, paths or prompts.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Failure {
+    Admission, Permission, ManualComfyUi, Settings, PinnedOllama, PinnedStrata,
+    TextIsolation, Startup, StartupTimeout, ProcessExited, Inventory, LiveGraph,
+    ReferenceBinding, DiskSpace, Submit, PromptRejected, Poll, Execution,
+    OutOfMemory, MissingDependency, MissingFile, InvalidInput, Deadline,
+    UnknownHistory, OutputMissing, OutputInvalid, OutputTransfer, Cleanup,
+    ReferenceTransfer, Unknown,
+}
+impl Failure {
+    pub fn message(self)->&'static str{
+        match self{
+            Self::Admission=>"Generation admission failed: Compute is busy or unavailable.",
+            Self::Permission=>"Generation permission is disabled or was revoked.",
+            Self::ManualComfyUi=>"Generation preflight failed: stop the manually started ComfyUI in Compute; Lyra needs a dedicated process.",
+            Self::Settings=>"Generation preflight failed: check the ComfyUI Python and directory settings in Compute.",
+            Self::PinnedOllama=>"GPU preparation failed: an external or pinned Ollama runner is still loaded.",
+            Self::PinnedStrata=>"GPU preparation failed: RustingStrata is pinned; unpin it to permit generation.",
+            Self::TextIsolation=>"GPU preparation failed: Lyra could not release or verify the text-model runners.",
+            Self::Startup=>"ComfyUI startup failed: inspect the local process log in Compute.",
+            Self::StartupTimeout=>"ComfyUI did not become ready before the startup deadline.",
+            Self::ProcessExited=>"Managed ComfyUI exited before generation finished; inspect its local process log.",
+            Self::Inventory=>"ComfyUI started, but its live node inventory could not be retrieved.",
+            Self::LiveGraph=>"Live graph validation failed: installed node, model, input or revision no longer matches.",
+            Self::ReferenceBinding=>"Live reference binding failed: staged input or its manifest does not match the graph.",
+            Self::DiskSpace=>"Generation staging failed: insufficient free space or inaccessible temporary volume.",
+            Self::Submit=>"ComfyUI prompt submission failed; inspect Compute diagnostics.",
+            Self::PromptRejected=>"ComfyUI rejected the prompt at submission (native validation).",
+            Self::Poll=>"ComfyUI queue or history request failed during execution.",
+            Self::Execution=>"ComfyUI reported a node execution error; inspect the local process log.",
+            Self::OutOfMemory=>"ComfyUI reported an out-of-memory error during node execution.",
+            Self::MissingDependency=>"ComfyUI reported a missing Python dependency during node execution.",
+            Self::MissingFile=>"ComfyUI reported a missing file during node execution.",
+            Self::InvalidInput=>"ComfyUI reported invalid input or a type error during node execution.",
+            Self::Deadline=>"Generation exceeded its execution or artifact retrieval deadline.",
+            Self::UnknownHistory=>"ComfyUI lost the prompt from queue and history; do not replay automatically.",
+            Self::OutputMissing=>"Generation finished, but a declared saved output was missing from ComfyUI history.",
+            Self::OutputInvalid=>"ComfyUI returned an invalid output descriptor, format or container.",
+            Self::OutputTransfer=>"Generation finished, but artifact download or staging failed.",
+            Self::Cleanup=>"Compute could not verify generator cleanup; local recovery is required.",
+            Self::ReferenceTransfer=>"Generation reference upload failed or exceeded Compute limits.",
+            Self::Unknown=>"Generation failed; inspect Compute diagnostics.",
+        }
+    }
+    pub const ALL:&'static [Self]=&[
+        Self::Admission,Self::Permission,Self::ManualComfyUi,Self::Settings,Self::PinnedOllama,Self::PinnedStrata,
+        Self::TextIsolation,Self::Startup,Self::StartupTimeout,Self::ProcessExited,Self::Inventory,Self::LiveGraph,
+        Self::ReferenceBinding,Self::DiskSpace,Self::Submit,Self::PromptRejected,Self::Poll,Self::Execution,
+        Self::OutOfMemory,Self::MissingDependency,Self::MissingFile,Self::InvalidInput,Self::Deadline,
+        Self::UnknownHistory,Self::OutputMissing,Self::OutputInvalid,Self::OutputTransfer,Self::Cleanup,
+        Self::ReferenceTransfer,Self::Unknown,
+    ];
+}
+pub fn public_failure_message(error:&str)->Option<&'static str>{
+    Failure::ALL.iter().map(|f|f.message()).find(|message|*message==error)
+}
+
+#[cfg(test)]
+#[test]
+fn generation_failure_messages_allow_only_exact_public_diagnostics(){
+    for reason in Failure::ALL{
+        assert_eq!(public_failure_message(reason.message()),Some(reason.message()));
+        assert!(public_failure_message(&format!("{} private/path",reason.message())).is_none());
+    }
+    assert!(public_failure_message("private/token").is_none());
+}
+
 pub const GLB_MEDIA_TYPE:&str="model/gltf-binary";
 /// Wire-independent ceilings for disk-backed generation artifacts.
 pub const ARTIFACT_MAX_FILE:usize=256*1024*1024;
