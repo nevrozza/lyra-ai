@@ -1734,8 +1734,9 @@ impl Store{
             let ready=r.run.ready();
             // A ready human gate takes precedence over any independent
             // generation branch. Never silently approve or select.
-            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Agent(_)|gp::Ready::Export(_)|gp::Ready::Terminal(_)))||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){continue;}
+            if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Agent(_)|gp::Ready::Export(_)))||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){continue;}
             for step in ready{
+                if let gp::Ready::Terminal(step)=&step{return Ok(Some((p.scope.clone(),p.events.len(),step.clone(),p.actor)));}
                 let gp::Ready::Generate(step)=step else{continue;};
                 let (_,node)=p.ready_source(&step)?;
                 // Paid external generation never runs from auto advance.
@@ -1883,15 +1884,24 @@ impl Store{
         };
         Ok(self.pipeline_template_graph(&record,step)?.map(|(_,graph)|graph))
     }
-    /// A native terminal run is an owner-started, Client-only child receipt.
+    pub(super) fn pipeline_is_terminal(&self,scope:&Scope,revision:usize,step:&str,actor:Actor)->io::Result<bool>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let p=Self::pipeline_record(&live,scope,revision)?;
+        if actor==Actor::Orchestrator&&p.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
+        let replay=p.replay()?;
+        let def=replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown pipeline stage"))?;
+        Ok(matches!(&def.action,gp::Action::Terminal{..}))
+    }
+    /// A native terminal run is a Client-only child receipt using existing policy.
     /// Stage only verified artifacts from this exact run, never arbitrary paths.
-    pub(super) fn pipeline_terminal_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,projects:&super::projects::Live)->io::Result<Value>{
+    pub(super) fn pipeline_terminal_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,projects:&super::projects::Live)->io::Result<Value>{
         let (admission,permissions)=projects.pipeline_terminal_access(&scope.project_id)?;
         let backend=permissions.native_backend(crate::sandbox::backend).ok_or_else(||invalid("Native terminal unavailable or disabled"))?;
         let lease=super::workspace_locks::project_lease(&scope.project_id,false)?;
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing||live.active.len()>=4{return Err(invalid("Client stopping or generation slots busy"));}
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
         let mut replay=record.replay()?;
         if replay.run.plan().steps.iter().any(|s|matches!(replay.run.state(&s.id),Some(gp::State::Running{..}))||replay.run.decision_ticket(&s.id).is_some()){
             return Err(invalid("Wait for the current pipeline stage"));
@@ -1929,7 +1939,7 @@ impl Store{
         if live.saved.receipts.contains_key(&job_id)||live.saved.pipelines.contains_key(&job_id){return Err(invalid("Terminal receipt identity collision"));}
         record.append(PipelineEvent::TerminalBegin{step:step.into(),job_id:job_id.clone()})?;
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
-        let receipt=Receipt{scope:child.clone(),node_id:"local:terminal".into(),actor:Actor::Manual,draft_revision:0,
+        let receipt=Receipt{scope:child.clone(),node_id:"local:terminal".into(),actor,draft_revision:0,
             submission:json!({"kind":"terminal","revision":child.job_id,"action":action,"stdout_tail":"","stderr_tail":""}),
             after_sequence:record.after_sequence,created_ms:now(),updated_ms:now(),state:State::Active,phase:"terminal_preparing".into(),cancel_requested:false,error:None,image_assets:vec![],file_assets:vec![]};
         if !receipt.valid(){return Err(invalid("Invalid terminal receipt"));}
@@ -2522,8 +2532,8 @@ impl Store{
                 if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
                     return Err(invalid("Wait for the active stage before repeating"));
                 }
-                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Generate{..})){
-                    return Err(invalid("Only generation stages can be repeated directly"));
+                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Generate{..}|gp::Action::Terminal{..})){
+                    return Err(invalid("Only generation and terminal stages can be repeated directly"));
                 }
                 let paused=r.run.paused();
                 record.auto=false;record.auto_error=None;
