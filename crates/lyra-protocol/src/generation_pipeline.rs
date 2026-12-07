@@ -45,6 +45,9 @@ pub struct GraphTemplate {
     pub operation: crate::generation::Operation,
     pub graph: Value,
     pub bindings: BTreeMap<String, Vec<GraphInput>>,
+    /// Explicit integer controls that the owner can randomize, independent of node names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub randomize_fields: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,16 +89,21 @@ impl GraphTemplate {
             return Err("Graph template output media types differ from operation".into());
         }
         if self.bindings.len() != self.operation.fields.len() { return Err("Every graph field needs a binding".into()); }
+        if self.randomize_fields.iter().collect::<BTreeSet<_>>().len() != self.randomize_fields.len()
+            || self.randomize_fields.iter().any(|id| !self.operation.fields.iter().any(|f|
+                &f.id == id && matches!(&f.control, crate::generation::Control::Integer { .. }))) {
+            return Err("Randomize controls must be declared integer fields".into());
+        }
         let mut targets = BTreeSet::new();
         for field in &self.operation.fields {
             let bindings = self.bindings.get(&field.id).ok_or("Missing graph field binding")?;
             let count = match &field.control {
                 crate::generation::Control::Assets { max_count, .. } if field.required => *max_count as usize,
                 crate::generation::Control::Assets { .. } => return Err("Graph asset fields must be required".into()),
-                _ => 1,
+                _ => bindings.len(),
             };
-            if bindings.len() != count || count > crate::client_link::GENERATION_UPLOAD_MAX_COUNT {
-                return Err("Graph asset fields require one target per ordered artifact; scalar fields require one target".into());
+            if bindings.is_empty() || bindings.len() != count || count > crate::client_link::GENERATION_UPLOAD_MAX_COUNT {
+                return Err("Graph asset fields require one target per ordered artifact; scalar fields require bounded targets".into());
             }
             for target in bindings {
                 if !token(&target.node) || !bounded_text(&target.input, 256)
@@ -128,7 +136,7 @@ impl GraphTemplate {
                     assigned.push(serde_json::json!({"lyra_asset": id}));
                 }
                 assigned
-            } else { vec![value.clone()] };
+            } else { vec![value.clone(); targets.len()] };
             for (target, value) in targets.iter().zip(assigned) {
                 graph["nodes"][&target.node]["inputs"][&target.input] = value;
             }
@@ -255,9 +263,26 @@ pub enum AgentOutput {
 pub enum Binding {
     Literal { value: Value },
     Artifacts { from: String },
+    /// Approved project-relative source files, pinned to verified bytes.
+    /// Empty is an intentionally unconfigured owner input, not a path fallback.
+    ProjectFiles { files: Vec<ProjectFileReference> },
     /// Use the current successful Agent result's text, never an old result
     /// from an invalidated step. The destination must be a text field.
     Summary { from: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFileReference {
+    pub asset_id: String,
+    pub source: crate::client_link::ProjectGraphAsset,
+}
+
+impl ProjectFileReference {
+    pub fn valid(&self) -> bool {
+        self.asset_id.len() == 64 && self.asset_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && crate::client_link::valid_project_graph_file(&self.source)
+    }
 }
 
 impl Step {
@@ -321,7 +346,21 @@ impl Plan {
                     if template_ids.contains(operation.as_str()) && self.graph_template(operation, revision).is_none() {
                         return Err("Pipeline graph template revision unavailable".into());
                     }
-                    for binding in inputs.values() {
+                    for (field, binding) in inputs {
+                        if let Binding::ProjectFiles { files } = binding {
+                            let Some(template) = self.graph_template(operation, revision) else {
+                                return Err("Project file inputs require a portable graph template".into());
+                            };
+                            let Some(crate::generation::Control::Assets { media_types, max_count }) =
+                                template.operation.fields.iter().find(|f| f.id == *field).map(|f| &f.control) else {
+                                return Err("Project file binding requires an asset field".into());
+                            };
+                            if (!files.is_empty() && files.len() != *max_count as usize)
+                                || files.iter().any(|f| !f.valid() || !media_types.contains(&f.source.format.media_type))
+                                || files.iter().map(|f| &f.asset_id).collect::<BTreeSet<_>>().len() != files.len() {
+                                return Err("Invalid project file inputs or asset count".into());
+                            }
+                        }
                         if let Binding::Summary { from } = binding {
                             if !self.steps.iter().any(|s| s.id == *from && matches!(&s.action, Action::Agent { .. })) {
                                 return Err("Summary binding requires an earlier Agent step".into());
@@ -587,8 +626,23 @@ impl Run {
         self.intervention.as_ref().is_some_and(|edit| self.affected(&edit.step).contains(id))
     }
 
+    /// A portable stage may be created as a reusable form before required
+    /// owner inputs exist. It is not dispatchable until those are supplied.
+    pub fn needs_inputs(&self, id: &str) -> bool {
+        let Ok(step) = self.step(id) else { return false; };
+        let Action::Generate { operation, revision, inputs, .. } = &step.action else { return false; };
+        let Some(template) = self.plan.graph_template(operation, revision) else { return false; };
+        template.operation.fields.iter().any(|field| match inputs.get(&field.id) {
+            Some(Binding::ProjectFiles { files }) => files.is_empty(),
+            Some(Binding::Literal { value }) if field.required => value.is_null()
+                || value.as_str().is_some_and(|s| s.trim().is_empty()),
+            None => field.required && field.default.is_none(),
+            _ => false,
+        })
+    }
+
     fn is_ready(&self, step: &Step) -> bool {
-        !self.edit_blocks(&step.id) && matches!(self.state(&step.id), Some(State::Pending))
+        !self.needs_inputs(&step.id) && !self.edit_blocks(&step.id) && matches!(self.state(&step.id), Some(State::Pending))
             && step.dependencies().iter().all(|dep| matches!(self.state(dep), Some(State::Succeeded(_))))
     }
 
@@ -646,6 +700,17 @@ impl Run {
                     let summary = self.versions(from).last().and_then(|v| v.summary.as_ref())
                         .ok_or("Pipeline dependency has no text summary")?;
                     Value::String(summary.clone())
+                }
+                Binding::ProjectFiles { files } => {
+                    let Some(crate::generation::Control::Assets { media_types, max_count }) =
+                        op.fields.iter().find(|f| f.id == *key).map(|f| &f.control) else {
+                        return Err("Project files require an asset field".into());
+                    };
+                    if self.plan.graph_template(operation, revision).is_none() || files.len() != *max_count as usize
+                        || files.iter().any(|f| !f.valid() || !media_types.contains(&f.source.format.media_type)) {
+                        return Err("Select the required compatible project files first".into());
+                    }
+                    Value::Array(files.iter().map(|f| Value::String(f.asset_id.clone())).collect())
                 }
                 Binding::Artifacts { from } => {
                     if !op.fields.iter().any(|f| f.id == *key && matches!(&f.control, crate::generation::Control::Assets { .. })) {
@@ -1112,6 +1177,60 @@ mod tests {
         crate::generation::Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
+
+    #[test]
+    fn interactive_graph_waits_for_owner_inputs_and_fans_out_scalar_controls() {
+        let template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256,"multiline":true}},
+                {"id":"seed","label":"Seed","required":true,"default":42,"control":{"kind":"integer","min":0,"max":100}},
+                {"id":"ref","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"Loader","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
+                "3":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
+                "4":{"class_type":"Save","inputs":{"images":["2",0]}}
+            },"outputs":[{"node":"4","media_type":"image/png","extension":"png"}]},
+            "bindings":{"ref":[{"node":"1","input":"image"}],"prompt":[{"node":"2","input":"prompt"},{"node":"3","input":"prompt"}],
+                "seed":[{"node":"2","input":"seed"}]},"randomize_fields":["seed"]
+        })).unwrap();
+        let mut p=plan();
+        p.steps.truncate(1);
+        p.decision_modes.clear();
+        let step=p.steps[0].id.clone();
+        let Action::Generate{operation,revision,inputs,..}=&mut p.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="v1".into();
+        *inputs=BTreeMap::from([("prompt".into(),Binding::Literal{value:json!("")}),("ref".into(),Binding::ProjectFiles{files:vec![]})]);
+        p.graph_templates=vec![template.clone()];
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.needs_inputs(&step));assert!(run.ready().is_empty());
+        let hash="a".repeat(64);
+        let source=json!({"root_id":"primary","path":"art/reference.png","format":{"media_type":"image/png","extension":"png"}});
+        let pin:ProjectFileReference=serde_json::from_value(json!({"asset_id":hash,"source":source})).unwrap();
+        let mut action=p.steps[0].action.clone();
+        let Action::Generate{inputs,source:alias,..}=&mut action else{panic!()};
+        inputs.insert("prompt".into(),Binding::Literal{value:json!("new concept")});
+        inputs.insert("ref".into(),Binding::ProjectFiles{files:vec![pin]});
+        let alias=alias.clone();
+        run.pause();run.revise_action(&step,&p.revision,"edited",action.clone()).unwrap();run.resume().unwrap();
+        assert!(!run.needs_inputs(&step));assert_eq!(run.ready(),vec![Ready::Generate(step.clone())]);
+        let dispatch=run.begin(&step,&alias,&template.catalog()).unwrap();
+        assert_eq!(dispatch.inputs["seed"],42);
+        let assets=json!({(hash.clone()):source});
+        let graph=template.materialize(&dispatch.inputs,assets.as_object().unwrap()).unwrap();
+        assert_eq!(graph["nodes"]["2"]["inputs"]["prompt"],"new concept");
+        assert_eq!(graph["nodes"]["3"]["inputs"]["prompt"],"new concept");
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":hash}));
+        assert_eq!(graph["assets"],assets);
+        let mut invalid_template=template.clone();invalid_template.randomize_fields=vec!["prompt".into()];
+        assert!(invalid_template.validate().is_err());
+        let Action::Generate{inputs,..}=&mut action else{panic!()};
+        let Some(Binding::ProjectFiles{files})=inputs.get_mut("ref") else{panic!()};
+        files[0].source.path="../private.png".into();
+        p.steps[0].action=action;
+        assert!(p.validate().is_err());
+    }
 
     #[test]
     fn portable_graph_materializes_ordered_asset_inputs_without_fixed_receipts() {

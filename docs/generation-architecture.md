@@ -833,3 +833,32 @@ cloud dispatch of portable graphs. Owner-controlled selection/review gates,
 pause, retries, auto progression and library source remapping are unchanged.
 Graph templates are fixed for a plan; ordinary paused-step input edits
 continue to work. A different graph definition requires a new plan/template.
+
+
+### Interactive portable pipeline inputs
+
+Declare owner-editable inputs as operation fields with graph bindings. A scalar
+can fan out to multiple node inputs. An integer field explicitly listed in
+`randomize_fields` supports new variants without changing the prompt.
+A required blank text input or empty project-file selection blocks dispatch
+until configured. Owner edits and repeats atomically invalidate dependent
+stages and disarm automatic progression; historical outputs are retained.
+
+A portable Generate stage can bind an Assets field to
+`{"kind":"project_files","files":[]}`. The owner browses approved project
+roots or named folders and selects compatible files in loader-slot order.
+The count must match the graph's declared asset slots. The picker is not a
+recursive scan, does not admit new roots, and does not upload arbitrary
+outside-project files. A selection is pinned by digest and verified again
+at execution under current project grants. The portable library clears
+instance-specific file pins. Optional or variable-size reference sets
+require a graph definition that supports that behavior.
+
+A read-only Agent with completion output can supply a Generate text field
+via a Summary binding. The owner can request refinement of the last successful
+prompt using free-form feedback; the Client revises the Agent, invalidates
+dependent stages and rearms the existing automatic runner. Worker-target
+Agents can run through existing Lyra routing; orchestrator-target Agents still
+require an active MCP orchestrator. Manual Select/Review gates retain their
+configured decision mode. A previous generated batch can also be restored
+directly without inference, after receipt and artifact verification.

@@ -26,7 +26,87 @@ type GenerationVersion={index:number;job_id:string;definition_revision:string;re
 type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;assets:WorkImageAsset[];files?:GenerationFileAsset[]};
 type ExportRoot={id:string;root:string;identity:string;named_folders?:{name:string;purpose:string;path:string}[]};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
-type Step={source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,{kind:string;value?:unknown;from?:string}>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type ReferenceSource={root_id:string;path:string;format:{media_type:string;extension:string}};
+type ReferencePin={asset_id:string;source:ReferenceSource};
+type InputBinding={kind:string;value?:unknown;from?:string;files?:ReferencePin[]};
+type InputField={id:string;label:string;description?:string;required?:boolean;advanced?:boolean;default?:unknown;control:{kind:string;min?:number;max?:number;max_length?:number;multiline?:boolean;choices?:{label:string;value:string}[];media_types?:string[];max_count?:number}};
+type ReferenceRoots={roots:{id:string;root:string}[];named_folders:{name:string;purpose:string;root_id:string;path:string}[]};
+type ReferenceEntry={name:string;path:string;directory:boolean};
+const pipelinePath='/local/generation-pipeline';
+const referenceMime:Record<string,string>={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',bmp:'image/bmp',tif:'image/tiff',tiff:'image/tiff',glb:'model/gltf-binary',gltf:'model/gltf+json',obj:'model/obj',stl:'model/stl'};
+function referenceFormat(path:string,types:string[]){
+ const extension=path.split('.').pop()?.toLowerCase()??'';
+ if(!/^[a-z0-9]{1,16}$/.test(extension))return undefined;
+ const media_type=referenceMime[extension]??types.find(t=>t.split('/').pop()===extension);
+ return media_type&&types.includes(media_type)?{media_type,extension}:undefined;
+}
+function ReferencePicker({project,chat,node,field,files,disabled,onChange}:{project:string;chat:string;node:string;field:InputField;files:ReferencePin[];disabled:boolean;onChange:(files:ReferencePin[])=>void}){
+ const [open,setOpen]=useState(false),[root,setRoot]=useState('primary'),[folder,setFolder]=useState('');
+ const [chosen,setChosen]=useState<ReferenceSource[]>(files.map(f=>f.source)),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const limit=field.control.max_count??1,types=field.control.media_types??[];
+ const scope={project_id:project,chat_id:chat,node_id:node};
+ const roots=useQuery({queryKey:['pipeline-reference-roots',project,chat,node],queryFn:({signal})=>clientRequest<ReferenceRoots>(pipelinePath,{...scope,action:'reference_roots'},signal),enabled:open&&!!node,retry:false});
+ const entries=useQuery({queryKey:['pipeline-reference-browse',project,chat,node,root,folder],queryFn:({signal})=>clientRequest<ReferenceEntry[]>(pipelinePath,{...scope,action:'reference_browse',root_id:root,path:folder},signal),enabled:open&&!!node&&!!roots.data?.roots.some(r=>r.id===root),retry:false});
+ const same=(a:ReferenceSource,b:ReferenceSource)=>a.root_id===b.root_id&&a.path===b.path;
+ const candidates=(entries.data??[]).flatMap(e=>{const format=!e.directory&&referenceFormat(e.path,types);return format?[{root_id:root,path:e.path,format}]:[];});
+ async function apply(){
+  if(disabled||busy||chosen.length!==limit)return;
+  setBusy(true);setError('');
+  try{
+   const pins=await clientRequest<ReferencePin[]>(pipelinePath,{...scope,action:'reference_describe',sources:chosen});
+   onChange(pins);setOpen(false);
+  }catch(e){setError(err(e));}finally{setBusy(false);}
+ }
+ return <div className="generation-fields">
+  <small className="secondary">Файлы из разрешённых папок проекта · {files.length}/{limit}. Форматы: {types.join(', ')}</small>
+  {files.map(f=><small key={f.asset_id} style={{overflowWrap:'anywhere'}}>{f.source.path}</small>)}
+  {!open?<div className="generation-actions"><button type="button" className="unload" disabled={disabled||!node} onClick={()=>{setChosen(files.map(f=>f.source));setError('');setOpen(true);}}>Выбрать папку или файлы</button>{files.length>0&&<button type="button" className="unload" disabled={disabled} onClick={()=>onChange([])}>Очистить</button>}</div>:<>
+   <label className="generation-field">Корень проекта<select value={root} disabled={disabled||busy} onChange={e=>{setRoot(e.target.value);setFolder('');}}>{(roots.data?.roots??[]).map(r=><option key={r.id} value={r.id}>{r.root}</option>)}</select></label>
+   {!!roots.data?.named_folders.length&&<label className="generation-field">Именованная папка<select value="" disabled={disabled||busy} onChange={e=>{if(e.target.value){const [r,p]=JSON.parse(e.target.value) as [string,string];setRoot(r);setFolder(p==='.'?'':p);}}}><option value="">Перейти к папке</option>{roots.data.named_folders.map(f=><option key={f.root_id+':'+f.path+':'+f.name} value={JSON.stringify([f.root_id,f.path])}>{f.name} · {f.purpose}</option>)}</select></label>}
+   <div className="generation-source-status"><small style={{overflowWrap:'anywhere'}}>{folder||'Корень'}</small><button type="button" className="unload" disabled={disabled||busy||!folder} onClick={()=>setFolder(folder.split('/').slice(0,-1).join('/'))}>На уровень выше</button></div>
+   {roots.isError&&<p className="secondary">{err(roots.error)}</p>}{entries.isError&&<p className="secondary">{err(entries.error)}</p>}
+   {(entries.isFetching||roots.isFetching)&&<small className="secondary">Читаем папку…</small>}
+   <div style={{maxHeight:240,overflowY:'auto'}}>{(entries.data??[]).filter(e=>e.directory).map(e=><div key={e.path}><button type="button" className="unload" disabled={disabled||busy} onClick={()=>setFolder(e.path)}>📁 {e.name}</button></div>)}
+    {candidates.map(c=><label key={c.path} className="generation-field"><span><input type="checkbox" checked={chosen.some(x=>same(x,c))} disabled={disabled||busy||(!chosen.some(x=>same(x,c))&&chosen.length>=limit)} onChange={e=>setChosen(old=>e.target.checked?[...old,c]:old.filter(x=>!same(x,c)))}/> {c.path.split('/').pop()}</span></label>)}
+   </div>
+   <div className="generation-actions"><button type="button" className="unload" disabled={disabled||busy||!candidates.length||candidates.length>limit} onClick={()=>setChosen(candidates)}>Выбрать файлы этой папки ({candidates.length})</button></div>
+   {candidates.length>limit&&<small className="secondary">В папке больше файлов, чем входов в графе. Выбери нужные вручную.</small>}
+   {chosen.map((c,i)=><div className="generation-source-status" key={c.root_id+':'+c.path}><small style={{overflowWrap:'anywhere'}}>{i+1}. {c.path}</small><div className="generation-actions"><button type="button" className="unload" disabled={busy||disabled||i===0} onClick={()=>setChosen(old=>{const next=[...old];[next[i-1],next[i]]=[next[i],next[i-1]];return next;})}>↑</button><button type="button" className="unload" disabled={busy||disabled} onClick={()=>setChosen(old=>old.filter(x=>!same(x,c)))}>Убрать</button></div></div>)}
+   {error&&<p className="settings-feedback" data-error="true">{error}</p>}
+   <small className="secondary">Выбрано {chosen.length}/{limit}. Порядок соответствует входам графа. Выбор папки не рекурсивный.</small>
+   <div className="generation-actions"><button type="button" className="unload" disabled={busy} onClick={()=>setOpen(false)}>Отмена</button><button type="button" disabled={disabled||busy||chosen.length!==limit} onClick={()=>void apply()}>{busy?'Проверяем файлы…':'Применить выбор'}</button></div>
+  </>}
+ </div>;
+}
+function randomInputs(step:Step,action:Step['action']):Step['action']{
+ const inputs={...action.inputs};
+ for(const field of step.input_fields??[]){
+  const min=field.control.min,max=field.control.max;
+  if(!step.randomize_fields?.includes(field.id)||field.control.kind!=='integer'||min===undefined||max===undefined||min>=max)continue;
+  const previous=inputs[field.id]?.value??field.default;
+  let value=Math.min(max,Math.max(min,Math.floor(min+Math.random()*(max-min+1))));
+  if(value===previous)value=value===max?min:value+1;
+  inputs[field.id]={kind:'literal',value};
+ }
+ return {...action,inputs};
+}
+function editableAction(step:Step):Step['action']{
+ const action:Step['action']=JSON.parse(JSON.stringify(step.action));
+ if(step.input_fields?.length){
+  action.inputs={...action.inputs};
+  for(const field of step.input_fields){
+   if(action.inputs[field.id])continue;
+   if(field.control.kind==='assets')action.inputs[field.id]={kind:'project_files',files:[]};
+   else if(field.default!==undefined)action.inputs[field.id]={kind:'literal',value:field.default};
+   else if(field.required){
+    const c=field.control;
+    action.inputs[field.id]={kind:'literal',value:c.kind==='text'?'':c.kind==='boolean'?false:c.kind==='select'?c.choices?.[0]?.value??'':c.min??0};
+   }
+  }
+ }
+ return action;
+}
+type Step={needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -37,6 +117,7 @@ export function usePipelineRuns(project:string,chat:string|null,visible:boolean)
 export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
+ const [refinement,setRefinement]=useState<Record<string,string>>({});
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
  const [templateName,setTemplateName]=useState<string|null>(null),[savedTemplate,setSavedTemplate]=useState('');
  async function saveTemplate(){
@@ -59,7 +140,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    await downloadGenerationFile({project_id:scope.project_id,chat_id:scope.chat_id,job_id:job},asset);
   }catch(e){setError(err(e));}finally{setPending(false);}
  }
- async function act(payload:Record<string,unknown>,file?:File,asset?:GenerationFileAsset){
+ async function act(payload:Record<string,unknown>,file?:File,asset?:GenerationFileAsset,launchStep?:string){
   if(pending||readOnly)return;setPending(true);setError('');
   try{
    if(file){
@@ -71,6 +152,13 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    const next=file?await uploadGenerationEdit<Run>({...metadata,extension:artifactExtension(asset)},file):await clientRequest<Run>('/local/generation-pipeline',metadata);
    clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setEdit(null);setSelection({});
+   if(launchStep){
+    const stage=next.steps.find(s=>s.id===launchStep);
+    if(stage?.ready&&!next.paused&&!next.running&&!stage.source_node?.startsWith('api:')){
+     const launched=await clientRequest<Run>(pipelinePath,{...scope,revision:next.revision,action:'advance',step:launchStep});
+     clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===launched.scope.job_id?launched:r));
+    }
+   }
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
  }
  return <section className="generation-widget"><header className="generation-header"><div><strong>Пайплайн · {run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'} · {run.steps.filter(s=>s.state==='succeeded').length}/{run.steps.length} этапов</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':'Ожидает действия'}</span></header>
@@ -78,7 +166,7 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  {!readOnly&&<div className="generation-details">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
    <label className="generation-field">Название шаблона<input value={templateName} maxLength={128} disabled={pending} onChange={e=>setTemplateName(e.target.value)}/></label>
-   <small className="secondary">Сохраняются текущие определения этапов и параметры, без изображений, истории и привязки к Compute. Проверь промпты перед передачей шаблона другим людям.</small>
+   <small className="secondary">Сохраняются текущие определения этапов и параметры, без изображений, выбранных файлов проекта, истории и привязки к Compute. Проверь промпты перед передачей шаблона другим людям.</small>
    <div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>setTemplateName(null)}>Отмена</button><button type="button" disabled={pending||!templateName.trim()} onClick={()=>void saveTemplate()}>Сохранить</button></div>
   </div>}
   {savedTemplate&&<small className="secondary" role="status">{savedTemplate}</small>}
@@ -157,22 +245,51 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
        <details className="generation-details"><summary>Параметры исходной генерации</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(historical.data.submission,null,2)}</pre></details>
        <small className="secondary">Ревизия определения: {step.generation_versions.find(v=>v.index===history.version)?.definition_revision}</small>
        {!readOnly&&!step.generation_versions.find(v=>v.index===history.version)?.active&&<>
-        {!run.paused?<p className="secondary">Поставь пайплайн на паузу, чтобы восстановить версию.</p>:<button type="button" className="unload" disabled={pending||run.running} onClick={()=>{if(window.confirm('Восстановить этот результат без генерации? Текущие параметры workflow останутся прежними. Зависимые результаты станут неактуальны; изменения файлов не отменяются.'))void act({action:'decide',decision:{kind:'restore',step:step.id,version:history.version}});}}>Восстановить версию {history.version+1}</button>}
+        <button type="button" className="unload" disabled={pending||run.running} onClick={()=>{if(window.confirm('Восстановить этот набор без генерации? Текущие параметры workflow останутся прежними. Зависимые результаты станут неактуальны; изменения файлов не отменяются.'))void act({action:'decide',decision:{kind:'restore_direct',step:step.id,version:history.version}});}}>Использовать версию {history.version+1}</button>
        </>}
       </>}
      </>}
     </div>
    </div>}
-   {!readOnly&&run.paused&&(step.kind==='generate'||step.kind==='agent')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:JSON.parse(JSON.stringify(step.action))})}>Изменить параметры</button>}
-   {!readOnly&&run.paused&&['succeeded','failed','cancelled','changes_requested'].includes(step.state)&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап? Зависимые результаты станут неактуальны, прежние изображения сохранятся. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'retry',step:step.id}});}}>Повторить этап</button>}
-   {edit?.step===step.id&&run.paused&&!readOnly&&<div className="generation-fields">
-    {edit.action.kind==='agent'&&<label className="generation-field">Инструкция<textarea rows={4} value={edit.action.instruction??''} onChange={e=>{const instruction=e.target.value;setEdit(old=>old?{...old,action:{...old.action,instruction}}:null);}}/></label>}
-    {Object.entries(edit.action.inputs??{}).map(([field,binding])=><label key={field} className="generation-field"><span>{field}</span>{(binding.kind==='summary'||typeof binding.value==='string')&&priorAgents.length>0&&<select aria-label={'Источник '+field} value={binding.kind==='summary'?binding.from??'':''} onChange={e=>{const from=e.target.value;const value=typeof binding.value==='string'?binding.value:(priorAgents.find(s=>s.id===binding.from)?.agent_summary??'');setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:from?{kind:'summary',from}:{kind:'literal',value}}}}:null);}}><option value="">Вручную</option>{priorAgents.map(s=><option key={s.id} value={s.id}>Результат: {s.label}</option>)}</select>}{binding.kind==='artifacts'?<small className="secondary">Референс: {run.steps.find(s=>s.id===binding.from)?.label??binding.from} (совместимые артефакты в пределах лимита входа)</small>:binding.kind==='summary'?<small className="secondary">Подставится актуальный успешный результат агента. Разрешено только для текстовых полей workflow; Compute отклонит несовместимый тип.</small>:typeof binding.value==='string'?<textarea rows={3} value={binding.value} onChange={e=>{const value=e.target.value;setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:{kind:'literal',value}}}}:null);}}/>:typeof binding.value==='number'?<input type="number" step="any" value={binding.value} onChange={e=>{const value=e.target.valueAsNumber;if(Number.isFinite(value))setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:{kind:'literal',value}}}}:null);}}/>:typeof binding.value==='boolean'?<input type="checkbox" checked={binding.value} onChange={e=>{const value=e.target.checked;setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:{kind:'literal',value}}}}:null);}}/>:<code>{JSON.stringify(binding.value)}</code>}</label>)}
+   {step.kind==='generate'&&!readOnly&&!run.running&&!run.paused&&edit?.step!==step.id&&Object.entries(step.action.inputs??{}).filter(([field,b])=>b.kind==='summary'&&step.input_fields?.some(f=>f.id===field&&f.control.kind==='text')&&run.steps.some(a=>a.id===b.from&&a.kind==='agent'&&a.action.access==='inspect'&&a.action.output==='completion'&&a.state==='succeeded')).map(([field,b])=>{
+    const id=step.id+':'+field,agent=run.steps.find(a=>a.id===b.from);
+    return <details key={id} className="generation-details"><summary>Уточнить пожелания · {step.input_fields?.find(f=>f.id===field)?.label??field}</summary><div className="generation-fields">
+     <textarea rows={3} maxLength={8192} placeholder="Что нужно изменить в следующем варианте?" value={refinement[id]??''} disabled={pending} onChange={e=>setRefinement(old=>({...old,[id]:e.target.value}))}/>
+     <small className="secondary">{agent?.action.target==='orchestrator'?'Оркестратор должен обработать этот этап через MCP.':'Lyra переработает промпт через настроенный Agent-этап.'} Автопродвижение будет включено, предыдущие результаты сохранятся; ручные проверки останутся.</small>
+     <button type="button" disabled={pending||!refinement[id]?.trim()} onClick={()=>{if(window.confirm('Переработать промпт и включить автоматическое продвижение?'))void act({action:'decide',decision:{kind:'refine_prompt',step:step.id,field,feedback:refinement[id]}});}}>Переработать промпт и продолжить</button>
+    </div></details>;
+   })}
+   {step.kind==='generate'&&step.needs_inputs&&<p className="secondary">Заполни обязательные входы этапа перед запуском. Автопродвижение дождётся параметров.</p>}
+   {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&<div className="generation-fields">{step.input_fields.filter(f=>!f.advanced).map(f=>{
+    const b=step.action.inputs?.[f.id];const value=b?.kind==='literal'?b.value:f.default;
+    return <div key={f.id}><small className="secondary">{f.label}</small>{b?.kind==='project_files'?<div>{(b.files??[]).length}/{f.control.max_count} файлов</div>:b?.kind==='artifacts'||b?.kind==='summary'?<div>Из этапа: {run.steps.find(s=>s.id===b.from)?.label??b.from}</div>:<div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{typeof value==='boolean'?(value?'Да':'Нет'):value===undefined||value===null||value===''?'Не заполнено':String(value)}</div>}</div>;
+   })}</div>}
+   {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
+   {!readOnly&&!run.running&&step.kind==='generate'&&['succeeded','failed','cancelled'].includes(step.state)&&edit?.step!==step.id&&<div className="generation-actions">
+    <button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап с теми же параметрами? Старые результаты сохранятся, зависимые этапы станут неактуальными. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'repeat',step:step.id}},undefined,undefined,step.id);}}>Перегенерировать</button>
+    {!!step.randomize_fields?.length&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Получить новые варианты со случайными параметрами? Старые результаты сохранятся.'))void act({action:'decide',decision:{kind:'configure',step:step.id,action:randomInputs(step,editableAction(step))}},undefined,undefined,step.id);}}>Новые варианты</button>}
+   </div>}
+   {!readOnly&&run.paused&&step.kind!=='generate'&&['succeeded','failed','cancelled','changes_requested'].includes(step.state)&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап? Зависимые результаты станут неактуальны, прежние изображения сохранятся.'))void act({action:'decide',decision:{kind:'retry',step:step.id}});}}>Повторить этап</button>}
+   {edit?.step===step.id&&!readOnly&&<div className="generation-fields">
+    {edit.action.kind==='agent'&&<label className="generation-field">Инструкция / пожелания<textarea rows={4} value={edit.action.instruction??''} onChange={e=>{const instruction=e.target.value;setEdit(old=>old?{...old,action:{...old.action,instruction}}:null);}}/></label>}
+    {Object.entries(edit.action.inputs??{}).map(([field,binding])=>{
+     const definition=step.input_fields?.find(f=>f.id===field),control=definition?.control;
+     const update=(b:InputBinding)=>setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:b}}}:null);
+     const disabled=pending||run.running||edit.revision!==run.revision;
+     return <div key={field} className="generation-field"><span>{definition?.label??field}{definition?.required?' *':''}</span>{definition?.description&&<small className="secondary">{definition.description}</small>}
+      {binding.kind==='project_files'&&definition?<ReferencePicker project={scope.project_id} chat={scope.chat_id} node={step.source_node??''} field={definition} files={binding.files??[]} disabled={disabled} onChange={files=>update({kind:'project_files',files})}/>:<>
+       {(binding.kind==='summary'||(binding.kind==='literal'&&(control?.kind==='text'||(!control&&typeof binding.value==='string'))))&&priorAgents.length>0&&<select aria-label={'Источник '+field} disabled={disabled} value={binding.kind==='summary'?binding.from??'':''} onChange={e=>{const from=e.target.value;const value=typeof binding.value==='string'?binding.value:(priorAgents.find(s=>s.id===binding.from)?.agent_summary??'');update(from?{kind:'summary',from}:{kind:'literal',value});}}><option value="">Вручную</option>{priorAgents.map(s=><option key={s.id} value={s.id}>Результат: {s.label}</option>)}</select>}
+       {binding.kind==='artifacts'?<small className="secondary">Референс: {run.steps.find(s=>s.id===binding.from)?.label??binding.from} (артефакты предыдущего этапа)</small>:binding.kind==='summary'?<small className="secondary">Подставится актуальный успешный результат агента.</small>:control?.kind==='select'?<select disabled={disabled} value={String(binding.value??'')} onChange={e=>update({kind:'literal',value:e.target.value})}><option value="" disabled>Выбери значение</option>{control.choices?.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select>:control?.kind==='text'||typeof binding.value==='string'?<textarea rows={control?.multiline===false?1:3} maxLength={control?.max_length} disabled={disabled} value={String(binding.value??'')} onChange={e=>update({kind:'literal',value:e.target.value})}/>:control?.kind==='integer'||control?.kind==='number'||typeof binding.value==='number'?<input type="number" step={control?.kind==='integer'?1:'any'} min={control?.min} max={control?.max} disabled={disabled} value={typeof binding.value==='number'?binding.value:''} onChange={e=>update({kind:'literal',value:Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:null})}/>:control?.kind==='boolean'||typeof binding.value==='boolean'?<input type="checkbox" disabled={disabled} checked={binding.value===true} onChange={e=>update({kind:'literal',value:e.target.checked})}/>:<code>{JSON.stringify(binding.value)}</code>}
+      </>}
+     </div>;
+    })}
+    {!!step.randomize_fields?.length&&<button type="button" className="unload" disabled={pending||run.running} onClick={()=>setEdit(old=>old?{...old,action:randomInputs(step,old.action)}:null)}>Случайные параметры вариации</button>}
     {edit.revision!==run.revision&&<p className="secondary">Пайплайн изменился. Открой редактирование заново.</p>}
-    <div className="generation-actions"><button type="button" className="unload" onClick={()=>setEdit(null)}>Закрыть</button><button type="button" disabled={pending||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'revise',step:step.id,action:edit.action}})}>Сохранить параметры</button></div>
+    <small className="secondary">Изменения сохраняют старые результаты и отключают автопродвижение до твоего решения.</small>
+    <div className="generation-actions"><button type="button" className="unload" onClick={()=>setEdit(null)}>Закрыть</button><button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}})}>Сохранить параметры</button>{step.kind==='generate'&&!run.paused&&!step.source_node?.startsWith('api:')&&<button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}},undefined,undefined,step.id)}>Сохранить и запустить</button>}</div>
    </div>}
    {step.kind==='generate'&&step.source_node?.startsWith('api:')&&<p className="secondary">Внешний API · отправка промпта провайдеру, возможна оплата. Автопродвижение не запускает этот этап.</p>}
-   {step.ready&&!run.paused&&!readOnly&&step.kind==='generate'&&!run.running&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':'Запустить этап'}</button></div>}
+   {step.ready&&!run.paused&&!readOnly&&step.kind==='generate'&&!run.running&&edit?.step!==step.id&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':'Запустить этап'}</button></div>}
    {(step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&<div className="generation-fields">
     {step.candidates.map(c=><div key={c.asset.id}>
      {c.asset.mime_type!=='image/png'?<div className="generation-fields"><strong>{artifactExtension(c.asset).toUpperCase()} · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать оригинал</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>} 
