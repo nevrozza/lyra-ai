@@ -187,7 +187,7 @@ impl GenerationScope{
 }
 struct GenerationProcess{
     scope:GenerationScope,restricted:bool,installed:bool,reusable:bool,
-    output:PathBuf,root:lyra_workspace::remote_fs::Root,
+    output:PathBuf,root:Option<lyra_workspace::remote_fs::Root>,
 }
 fn can_reuse(old:&GenerationProcess,scope:&GenerationScope,restricted:bool,installed:bool,same_input_mode:bool)->bool{
     old.reusable&&old.scope.same(scope)&&old.restricted==restricted&&old.installed==installed&&same_input_mode
@@ -396,8 +396,9 @@ impl Service {
                 // Rotate only the dedicated, pinned output slot. Old outputs
                 // remain on the configured volume in a separate retained job dir.
                 // ComfyUI is idle and the physical reservation excludes peers.
-                old.root.check().map_err(|e|e.to_string())?;
+                old.root.as_ref().ok_or("Missing pinned output directory")?.check().map_err(|e|e.to_string())?;
                 let slot=old.output.clone();
+                drop(run.generation.as_mut().expect("managed process").root.take());
                 // Keep the managed marker on every error path, so the caller
                 // can still terminate the process and verify cleanup.
                 drop(root);
@@ -413,7 +414,7 @@ impl Service {
                 }
                 let root=lyra_workspace::remote_fs::Root::capture(&slot).map_err(|e|e.to_string())?;
                 let retained=root.duplicate(&slot).map_err(|e|e.to_string())?;
-                run.generation=Some(GenerationProcess{scope,restricted,installed,reusable:true,output:slot,root:retained});
+                run.generation=Some(GenerationProcess{scope,restricted,installed,reusable:true,output:slot,root:Some(retained)});
                 return Ok(root)
             }
             run.child.terminate_and_wait().map_err(|e|e.to_string())?;
@@ -426,7 +427,7 @@ impl Service {
         let reusable=settings.directory.as_ref().and_then(|dir|fs::read_to_string(dir.join("comfy/cli_args.py")).ok())
             .is_some_and(|text|text.contains("--force-output-rerun"));
         let retained=root.duplicate(&output).map_err(|e|e.to_string())?;
-        self.start_process(restricted,installed,input,Some(&output),Some(GenerationProcess{scope,restricted,installed,reusable,output:output.clone(),root:retained}),allowed)?;
+        self.start_process(restricted,installed,input,Some(&output),Some(GenerationProcess{scope,restricted,installed,reusable,output:output.clone(),root:Some(retained)}),allowed)?;
         Ok(root)
     }
     /// Called while admission is exclusive, before actual text model loading.
