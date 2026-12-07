@@ -129,7 +129,9 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const inlineApprovals=visible&&!archiveView&&!query.isError&&chat&&data?.chat_id===chatId
   ?(status?.approvals??[]).filter(a=>a.backend==='mcp'&&a.project_id===id&&!!a.task_id&&turns.some(t=>t.mode==='work'&&t.task_id===a.task_id&&(t.status==='running'||t.status==='stopping')))
   :[];
- const inlineApprovalKey=JSON.stringify(inlineApprovals.map(a=>a.id));
+ const terminalApprovalIds=visible&&!generationReadOnly&&!query.isError&&status?.workspace_access&&!project?.issue&&chat&&data?.chat_id===chatId&&!data.groups?.find(g=>g.id===chat.group_id)?.archived
+  ?status.approvals.filter(a=>!a.running&&a.backend!=='mcp'&&a.project_id===id&&pipelineRows.some(run=>run.steps.some(step=>step.kind==='terminal'&&step.job_id===a.task_id))).map(a=>a.id):[];
+ const inlineApprovalKey=JSON.stringify([...inlineApprovals.map(a=>a.id),...terminalApprovalIds]);
  useEffect(()=>{onInlineApprovals(JSON.parse(inlineApprovalKey));return()=>onInlineApprovals([]);},[inlineApprovalKey,onInlineApprovals]);
  const groups=data?.groups??[];
  const group=groups.find(g=>g.id===chat?.group_id);
