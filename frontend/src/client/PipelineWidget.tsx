@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {appendReferencePins,appendReferenceSources,moveReference,sameReference,type ReferenceSource,type ReferencePin} from './pipelineReferenceSelection';
 import {useQuery} from '@tanstack/react-query';
+import {pipelineModules} from './pipelineBlueprint';
 import {clientRequest,downloadGenerationFile,uploadGenerationEdit,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
@@ -25,16 +26,6 @@ function PipelineViewSwitch({view,onChange,disabled=false}:{view:PipelineView;on
   <button type="button" className="unload" aria-pressed={view==='list'} disabled={disabled} onClick={()=>onChange('list')}>Список</button>
   <button type="button" className="unload" aria-pressed={view==='blueprint'} disabled={disabled} onClick={()=>onChange('blueprint')}>Blueprint</button>
  </div>;
-}
-// Module boundaries are presentation metadata only. Never change plan order or dependencies.
-function pipelineModules<T extends {id:string}>(label:string,steps:T[],modules?:PipelineModule[]){
- const fallback=[{label,steps:steps.map((step,index)=>({step,index}))}];
- if(!Array.isArray(modules)||!modules.length)return fallback;
- if(modules.some(m=>!m||typeof m.label!=='string'||!Array.isArray(m.steps)||!m.steps.length))return fallback;
- const ids=modules.flatMap(m=>m.steps);
- if(ids.length!==steps.length||ids.some((id,i)=>id!==steps[i].id))return fallback;
- let index=0;
- return modules.map(m=>({label:m.label,steps:m.steps.map(()=>{const i=index++;return {step:steps[i],index:i};})}));
 }
 function BlueprintChain({children}:{children:ReactNode}){
  return <div className="generation-blueprint">{children}</div>;
@@ -397,7 +388,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   {savedTemplate&&<small className="secondary" role="status">{savedTemplate}</small>}
  </div>}
  {!readOnly&&!run.running&&!!run.composition_outputs?.some(p=>run.steps.some(s=>s.id===p.step&&s.state==='succeeded'))&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
-  <summary>Добавить этапы из библиотеки</summary>
+  <summary>{view==='blueprint'?'+ Добавить пайплайн':'Добавить этапы из библиотеки'}</summary>
   {composeOpen&&<PipelineComposer live={run} leftLabel={run.label} project={scope.project_id} status={status} disabled={pending||!!edit} view={view} onAppended={next=>{
    clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setComposeOpen(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});
@@ -585,6 +576,7 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
  const [composeOpen,setComposeOpen]=useState(false);
  const [view,setView]=useState<PipelineView>('list');
  const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
+ const selectedPreview=useQuery({queryKey:[...libraryKey,'blueprint',selected],queryFn:({signal})=>clientRequest<TemplateFile>(libraryPath,{action:'read',id:selected},signal),enabled:view==='blueprint'&&!!selected,retry:false});
  const nodes=generationSources(status,project);
  let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
  try{const value=JSON.parse(raw);if(typeof value?.plan?.label==='string'&&Array.isArray(value.plan.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&Object.values(value.sources).every(v=>typeof v==='string')&&value.plan.steps.every((s:unknown)=>{
@@ -652,9 +644,11 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
    <div className="generation-details"><strong>Шаблоны</strong><div className="generation-fields">
    <select aria-label="Шаблон генерации" value={selected} disabled={frozen} onChange={e=>setSelected(e.target.value)}><option value="">Выбери шаблон</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select>
    {library.isError&&<p className="secondary">{err(library.error)}</p>}
+   {view==='blueprint'&&selected&&selectedPreview.data&&<BlueprintChain>{pipelineModules(selectedPreview.data.plan.label,selectedPreview.data.plan.steps,selectedPreview.data.plan.modules).map((module,i)=><BlueprintNode key={module.steps[0]?.step.id??i} title={module.label} subtitle={module.steps.length+' этапов'}>{module.steps.map(({step,index})=><small className="secondary" key={step.id}>{index+1}. {step.label}</small>)}</BlueprintNode>)}</BlueprintChain>}
+   {view==='blueprint'&&selected&&selectedPreview.isError&&<p className="secondary">{err(selectedPreview.error)}</p>}
    <div className="generation-actions"><button type="button" disabled={frozen||!selected} onClick={()=>void libraryAction('read',selected)}>Использовать</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('export',selected)}>Экспорт JSON</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('delete',selected)}>Удалить</button></div>
    {selected&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
-    <summary>Соединить с другим шаблоном</summary>
+    <summary>{view==='blueprint'?'+ Добавить пайплайн':'Соединить с другим шаблоном'}</summary>
     {composeOpen&&<PipelineComposer key={selected} leftId={selected} leftLabel={library.data?.find(t=>t.id===selected)?.label??'Выбранный шаблон'} project={project} status={status} disabled={frozen} view={view} onSaved={row=>{setSelected(row.id);setComposeOpen(false);setNotice('Цепочка сохранена: '+row.label+'. Нажми «Использовать» или подключи следующий шаблон.');}}/>}
    </details>}
    <label className="generation-field">Импорт шаблона JSON<input type="file" accept=".json,application/json" disabled={frozen} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file)void importTemplate(file);}}/></label>
