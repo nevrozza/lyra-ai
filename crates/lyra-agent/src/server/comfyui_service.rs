@@ -397,8 +397,10 @@ impl Service {
                 // remain on the configured volume in a separate retained job dir.
                 // ComfyUI is idle and the physical reservation excludes peers.
                 old.root.check().map_err(|e|e.to_string())?;
-                let old=run.generation.take().expect("managed process");
-                let slot=old.output.clone();drop(old.root);drop(root);
+                let slot=old.output.clone();
+                // Keep the managed marker on every error path, so the caller
+                // can still terminate the process and verify cleanup.
+                drop(root);
                 fs::remove_dir(&output).map_err(|e|e.to_string())?;
                 fs::rename(&slot,&output).map_err(|e|e.to_string())?;
                 fs::create_dir(&slot).map_err(|e|e.to_string())?;
