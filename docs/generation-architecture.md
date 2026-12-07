@@ -862,3 +862,43 @@ Agents can run through existing Lyra routing; orchestrator-target Agents still
 require an active MCP orchestrator. Manual Select/Review gates retain their
 configured decision mode. A previous generated batch can also be restored
 directly without inference, after receipt and artifact verification.
+
+
+### Native input UX, variable collections and media normalization
+
+Fields marked `advanced: true` are grouped under a collapsed Additional
+section in the owner widget. The desktop launcher provides native file
+multi-selection and folder selection; the owner-only picker correlates the
+result with the launcher request, maps the selected paths to existing
+project roots, and pins bytes through the usual guarded reference reader.
+No new folder grant is created. The project browser remains a headless
+fallback. Folder selection reads direct compatible files, not subtrees.
+
+Portable graph templates can specify `asset_min_counts` per Assets field.
+Without it, ordinary slot bindings keep their old exact-count semantics.
+Variable trailing slots must actually be optional in the live loader schema
+and the graph must remain connected. `asset_lists` declares a field whose
+single STRING target accepts a JSON array of staged filenames; it defaults
+to minimum one when required, zero otherwise. The maximum defaults to the
+transport ceiling of 64 files; configured Compute limits and byte budgets
+still apply. Do not silently duplicate, truncate or invent assets.
+
+Asset input media constraints may be concrete MIME types or `image/*`,
+`audio/*`, `video/*`. These families are not artifact MIME types. A template
+can declare `asset_normalize_to: {field_id: "image/png"}` (or audio/wav,
+video/mp4). Client materializes a revision-bound normalization manifest over
+verified source digests. Compute preserves the original uploaded files and
+converts only private staged copies before resolving loader filenames and
+revalidating the graph. The original source format remains the upload
+contract. Already matching formats are passed through. Shared source
+references must agree on their normalization intent.
+
+Image conversion uses the configured ComfyUI Python/Pillow with an explicit
+raster decoder allowlist and 4096-pixel dimension bound; animated sources
+supply the first frame. Audio/video conversion uses an owner-installed
+FFmpeg found in absolute PATH directories, fixed demuxer/codec choices,
+restricted input pipes, private outputs and configured byte/time limits.
+Some codecs/containers require additional local support, and containers
+that cannot be read from a pipe can fail. The feature does not download
+executables or accept arbitrary shell commands. It is an input normalization
+facility, not yet a standalone conversion editor/export UI.
