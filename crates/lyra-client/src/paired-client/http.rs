@@ -1102,7 +1102,7 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             let (_,node)=state.generation_jobs.pipeline_source(&scope,revision,&step,actor).map_err(failed)?;
             if task_queue::api_node(&node){return Err(failed("Use the explicit owner cloud generation control")); }
             let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
-            let value=match handle.call(Rpc::GenerationCapabilities{project_id:scope.project_id.clone()},Duration::from_secs(30)).await.map_err(failed)?{
+            let value=match handle.call(Rpc::GenerationCapabilities{project_id:scope.project_id.clone()},Duration::from_secs(180)).await.map_err(failed)?{
                 Outcome::Ok(v)=>v,Outcome::Error(e)=>return Err(failed(e)),
             };
             if value["execution_enabled"]!=true{return Err(failed("Paired generation is disabled on Compute"));}
@@ -1380,13 +1380,13 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
                 return Ok(json!({"execution_enabled":row["needs_key"]!=true&&!catalog.tabs.is_empty(),"inventory_status":"external_api","catalog":catalog}));
             }
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
-            match handle.call(Rpc::GenerationCapabilities{project_id},Duration::from_secs(30)).await.map_err(failed)?{
+            match handle.call(Rpc::GenerationCapabilities{project_id},Duration::from_secs(180)).await.map_err(failed)?{
                 Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(failed(e)),
             }
         }
         GenerationAction::Validate{project_id,chat_id,node_id,graph}=>{
             let handle=generation_handle(&state,&project_id,&chat_id,&node_id)?;
-            match handle.call(Rpc::GenerationValidate{project_id,graph},Duration::from_secs(30)).await.map_err(failed)?{
+            match handle.call(Rpc::GenerationValidate{project_id,graph},Duration::from_secs(180)).await.map_err(failed)?{
                 Outcome::Ok(v)=>Ok(v),Outcome::Error(e)=>Err(failed(e)),
             }
         }
@@ -1864,7 +1864,7 @@ fn generation_tools()->Vec<Value>{
     let base=json!({"type":"object","properties":{"client_project_id":id,"chat_id":id},"required":["client_project_id","chat_id"],"additionalProperties":false});
     let mut node=base.clone();node["properties"]["node_id"]=json!({"type":"string","minLength":1,"maxLength":256});
     node["required"]=json!(["client_project_id","chat_id","node_id"]);
-    let mut validate=node.clone();validate["properties"]["graph"]=json!({"type":"object","description":"ComfyUI API-format graph; untrusted and checked by Compute"});
+    let mut validate=node.clone();validate["properties"]["graph"]=json!({"type":"object","description":"ComfyUI API-format graph or installed_nodes_v1 envelope {policy,nodes,outputs,assets}; checked by Compute"});
     validate["required"]=json!(["client_project_id","chat_id","node_id","graph"]);
     let mut job=base.clone();job["properties"]["job_id"]=id.clone();job["required"]=json!(["client_project_id","chat_id","job_id"]);
     let mut start=node.clone();start["properties"]["job_id"]=id;
@@ -1916,8 +1916,8 @@ fn generation_tools()->Vec<Value>{
         json!({"name":"pipeline_decision_begin","description":"Claim a ready Select or Review gate only when its actual owner-selected decision_mode is orchestrator. Returns the exact attempt and candidate image references. Inspect actual pixels with generation_read_image or read_orchestrator_image before deciding. Never infer visual quality from IDs.","inputSchema":advance}),
         json!({"name":"pipeline_decision_submit","description":"Submit a typed selection or review for the exact current gate attempt and pipeline revision. Only owner-delegated orchestrator gates accept this. Invalid selection, pause, takeover, restart and invalidated results reject stale decisions. Reject stops auto advance. Never bypass a revoked decision.","inputSchema":decide}),
         json!({"name":"pipeline_decision_cancel","description":"Release your pending decision attempt without approving or changing outputs. The owner can take control instead. Use the exact current revision and attempt.","inputSchema":claim}),
-        json!({"name":"generation_capabilities","description":"Discover registered workflows, sanitized model inventory and supported nodes on an authorized Compute for an existing project chat. Execution must be enabled by Compute owner.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"generation_validate","description":"Validate a temporary API-format workflow on selected Compute. Returns normalized graph and exact revision. Validation is not execution permission. Unsupported graphs are rejected; never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_capabilities","description":"Discover registered workflows and installed node schemas on authorized Compute. With installed_nodes_v1, Compute can start ComfyUI to discover inventory automatically. Execution requires owner opt-in.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_validate","description":"Validate a temporary graph. In installed_nodes_v1 submit {policy: installed_nodes_v1,nodes: API-format graph,outputs:[{node,extension,media_type,history_key?}],assets?:{sha256:{chat_id,job_id,format:{media_type,extension}}}}. Put {lyra_asset:sha256} in the loader input to stage a previous generation result. Omit history_key for automatic output discovery by extension. Returns normalized graph and revision. Never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
         json!({"name":"generation_draft_create","description":"Create a persistent visible editable draft without dispatching. Use the same submission schema as generation_start. Default controller is orchestrator. Inspect the returned draft_revision before update or start. Owner can take control.","inputSchema":start.clone()}),
         json!({"name":"generation_draft_read","description":"Read the current definition of an orchestrator-controlled draft. Fails if owner has taken control or it has already started.","inputSchema":job.clone(),"annotations":{"readOnlyHint":true}}),
