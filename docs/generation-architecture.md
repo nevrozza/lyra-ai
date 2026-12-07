@@ -902,3 +902,38 @@ Some codecs/containers require additional local support, and containers
 that cannot be read from a pipe can fail. The feature does not download
 executables or accept arbitrary shell commands. It is an input normalization
 facility, not yet a standalone conversion editor/export UI.
+
+
+### Compute-managed media collection loaders
+
+The Compute executable embeds the Python source of Lyra's collection nodes.
+At each non-restricted managed ComfyUI start it materializes the source into
+a fresh, process-owned directory under the configured generation temporary
+storage and supplies an additional custom_nodes search path using
+`--extra-model-paths-config`. No ComfyUI installation files are modified, no
+dependencies or third-party code are downloaded, and the directory lives
+only as long as the owned process. Restricted generation does not load it.
+The loaders require the job's private staged input directory, not arbitrary
+local paths. Inventory discovery reports the actually imported node classes
+and their list execution flags.
+
+- `LyraLoadImageList`: ordered IMAGE and inverse-alpha MASK lists; different
+  image sizes are preserved. Raster images are decoded on CPU, first frame.
+- `LyraLoadImageBatch`: one IMAGE/MASK tensor batch, same dimensions required.
+- `LyraLoadAudioList`: AUDIO list from PCM WAV, decoded sample budget.
+- `LyraLoadVideoList`: lazy VIDEO list from MP4, only registered when
+  ComfyUI's installed VIDEO API is available.
+
+All use the STRING input `files`, a JSON array of private staged filenames
+bound by `asset_lists` or `lyra_asset_list`. At least one file is required,
+and transport and decoded-resource budgets remain in force. A zero-reference
+workflow needs its own compatible branch. The list output maps compatible
+downstream nodes independently; a batch is a single tensor. Neither implies
+that a diffusion model jointly conditions on every reference. Verify that
+the actual downstream graph supports the intended semantics.
+
+Regression checks cover private source materialization, restricted-mode
+exclusion, real inventory metadata, path rejection and ordered collections.
+The Python test also exercises real tensor decoding when Pillow, NumPy and
+PyTorch are installed. Video registration in that test uses an API stub;
+a real ComfyUI run remains necessary for end-to-end verification.
