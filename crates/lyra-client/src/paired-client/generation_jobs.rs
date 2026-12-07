@@ -108,7 +108,13 @@ fn collect_live_images(root:&lyra_workspace::remote_fs::Root,path:&str,types:&[S
 }
 fn read_live_images(root:&lyra_workspace::remote_fs::Root,paths:&[String],types:&[String],check:impl Fn()->io::Result<()>)->io::Result<Vec<gp::ProjectFileReference>>{
     let mut files=BTreeSet::new();let mut visited=0usize;
-    for path in paths{collect_live_images(root,path,types,0,&mut visited,&mut files,&check)?;}
+    for path in paths{
+        let mut selected=BTreeSet::new();
+        collect_live_images(root,path,types,0,&mut visited,&mut selected,&check)?;
+        if selected.is_empty(){return Err(invalid(format!("No compatible images in reference path: {path}")));}
+        files.extend(selected);
+        if files.len()>GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many reference files; select fewer files"));}
+    }
     if files.is_empty(){return Err(invalid("No compatible images found in reference paths"));}
     let mut pins=Vec::new();let mut seen=BTreeSet::new();let mut total=0usize;
     for path in files{
