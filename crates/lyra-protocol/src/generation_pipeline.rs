@@ -1114,6 +1114,40 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn portable_graph_materializes_ordered_asset_inputs_without_fixed_receipts() {
+        let template: GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"mesh","revision":"v1","label":"Mesh","output_media_types":["model/gltf-binary"],"fields":[
+                {"id":"views","label":"Views","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":2}},
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"Loader","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Loader","inputs":{"image":"placeholder"}},
+                "3":{"class_type":"Mesh","inputs":{"a":["1",0],"b":["2",0],"prompt":""}},
+                "4":{"class_type":"Save","inputs":{"mesh":["3",0]},"_meta":{"title":"ignored"}}
+            },"outputs":[{"node":"4","media_type":"model/gltf-binary","extension":"glb"}]},
+            "bindings":{"views":[{"node":"1","input":"image"},{"node":"2","input":"image"}],"prompt":[{"node":"3","input":"prompt"}]}
+        })).unwrap();
+        let a="a".repeat(64);let b="b".repeat(64);
+        let source=json!({"chat_id":"c".repeat(32),"job_id":"d".repeat(32),"format":{"media_type":"image/png","extension":"png"}});
+        let assets=json!({(a.clone()):source,(b.clone()):source});
+        let values=json!({"views":[b,a],"prompt":"new prompt"});
+        let graph=template.materialize(values.as_object().unwrap(),assets.as_object().unwrap()).unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":b}));
+        assert_eq!(graph["nodes"]["2"]["inputs"]["image"],json!({"lyra_asset":a}));
+        assert_eq!(graph["nodes"]["3"]["inputs"]["prompt"],"new prompt");
+        assert!(graph["nodes"]["4"].get("_meta").is_none());
+        assert_eq!(graph["assets"],assets);
+        assert!(template.materialize(values.as_object().unwrap(),&Map::new()).is_err());
+        let wrong=json!({"views":[a],"prompt":"new prompt"});
+        assert!(template.materialize(wrong.as_object().unwrap(),assets.as_object().unwrap()).is_err());
+        let mut bad=template.clone();let duplicate=bad.bindings["views"][0].clone();bad.bindings.get_mut("views").unwrap()[1]=duplicate;
+        assert!(bad.validate().is_err());
+        let mut bad=template.clone();bad.graph["assets"]=assets;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
     fn generation_restore_keeps_definition_history_and_invalidates_only_descendants(){
         let mut p=plan();p.steps.truncate(1);p.decision_modes.clear();
         let source=p.steps[0].id.clone();
