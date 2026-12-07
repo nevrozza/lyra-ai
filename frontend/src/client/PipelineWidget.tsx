@@ -17,7 +17,7 @@ type CompositionPorts={inputs:CompositionInput[];outputs:CompositionPort[];sourc
 type SharedContext={prompt:string;references:ReferencePin[]};
 const sharedValue=(value?:Partial<SharedContext>):SharedContext=>({prompt:typeof value?.prompt==='string'?value.prompt:'',references:Array.isArray(value?.references)?value.references:[]});
 const sharedConsumers=<T extends {action:{inputs?:Record<string,InputBinding>}},>(steps:T[],kind:string)=>steps.filter(s=>Object.values(s.action.inputs??{}).some(b=>b?.kind===kind));
-type TemplatePlan={shared?:SharedContext;label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string;instruction?:string;command?:string;inputs?:Record<string,InputBinding>}}[]};
+type TemplatePlan={documentation?:Record<string,string[]>;shared?:SharedContext;label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;target?:string;source?:string;operation?:string;instruction?:string;command?:string;inputs?:Record<string,InputBinding>}}[]};
 type TemplateFile={schema_version:1;plan:TemplatePlan};
 type TemplateRow={id:string;label:string;steps:number};
 const libraryPath='/local/generation-pipeline/library';
@@ -38,6 +38,28 @@ function BlueprintNode({title,subtitle,children,open=false}:{title:string;subtit
   <summary><span className="generation-blueprint-dot" aria-hidden="true"/><span><strong>{title}</strong><small className="secondary">{subtitle}</small></span></summary>
   <div className="generation-fields generation-blueprint-content">{children}</div>
  </details>;
+}
+function DocumentationDraft({plan,disabled,onChange}:{plan:TemplatePlan;disabled:boolean;onChange:(plan:TemplatePlan)=>void}){
+ const [paths,setPaths]=useState(''),[target,setTarget]=useState(''),[error,setError]=useState('');
+ const eligible=plan.steps.filter(s=>s.action.kind==='agent'&&s.action.target==='worker'||s.action.kind==='generate'&&Object.values(s.action.inputs??{}).filter(b=>b?.kind==='shared_prompt').length===1);
+ const docs=plan.documentation??{};
+ const entries=Object.entries(docs).filter(([,values])=>Array.isArray(values)&&values.length);
+ if(!eligible.length&&!entries.length)return null;
+ function assign(){
+  const selected=[...new Set(paths.split('\n').map(p=>p.trim().replace(/\/$/,'')).filter(Boolean))];
+  if(!selected.length||selected.some(p=>p.length>512||p.includes('\\')||p.includes(':')||p.split('/').some(part=>!part||part.startsWith('.')||part.endsWith('.')||part.endsWith(' ')))){setError('Укажи относительные пути внутри проекта.');return;}
+  const stages=eligible.filter(s=>!target||s.id===target);
+  if(!stages.length){setError('Выбери доступный этап.');return;}
+  const documentation={...docs};
+  for(const step of stages){const values=[...new Set([...(documentation[step.id]??[]),...selected])];if(values.length>16){setError('Не более 16 путей на этап.');return;}documentation[step.id]=values;}
+  onChange({...plan,documentation});setPaths('');setError('');
+ }
+ return <details className="generation-details"><summary>Документация проекта{entries.length?' · '+entries.length+' этапов':''}</summary><div className="generation-fields">
+  {entries.map(([id,values])=><div key={id} className="generation-fields"><small className="secondary">{plan.steps.find(s=>s.id===id)?.label??id}</small>{values.map(path=><div key={path} className="generation-actions"><span>{path}</span><button type="button" className="unload" disabled={disabled} onClick={()=>{const documentation={...docs};const next=values.filter(p=>p!==path);if(next.length)documentation[id]=next;else delete documentation[id];onChange({...plan,documentation});}}>Убрать</button></div>)}</div>)}
+  {!!eligible.length&&<><label className="generation-field">Файлы или папки<textarea rows={2} placeholder="Путь к Markdown или папке, по одному на строку" value={paths} disabled={disabled} onChange={e=>{setPaths(e.target.value);setError('');}}/></label><label className="generation-field">Применять к<select value={target} disabled={disabled} onChange={e=>setTarget(e.target.value)}><option value="">Все подходящие этапы</option>{eligible.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}</select></label><button type="button" className="unload" disabled={disabled||!paths.trim()} onClick={assign}>Добавить документацию</button></>}
+  {error&&<small className="secondary" role="alert">{error}</small>}
+  <small className="secondary">Markdown из основной папки проекта читается заново перед выполнением этапа. Содержимое не сохраняется в шаблоне. Используй небольшие файлы (до 8 КиБ на этап).</small>
+ </div></details>;
 }
 function DraftBlueprint({plan,disabled,onChange}:{plan:TemplatePlan;disabled:boolean;onChange:(plan:TemplatePlan)=>void}){
  function updateStep(index:number,change:Partial<TemplatePlan['steps'][number]>){
@@ -236,7 +258,7 @@ function editableAction(step:Step):Step['action']{
  return action;
 }
 type Step={fixed_graph?:boolean;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
-type Run={shared?:SharedContext;discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
+type Run={documentation?:Record<string,string[]>;shared?:SharedContext;discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -414,7 +436,8 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
  <div className="generation-body">
  {!compact&&<PipelineViewSwitch view={view} onChange={setView} disabled={pending||!!edit}/>}
-  {!readOnly&&<RunSharedEditor run={run} disabled={pending||run.running||!!edit} onSave={shared=>act({action:'decide',decision:{kind:'configure_shared',shared}})}/>}
+  {!!Object.keys(run.documentation??{}).length&&<details className="generation-details"><summary>Документация проекта</summary><div className="generation-fields">{Object.entries(run.documentation??{}).map(([id,paths])=><div key={id}><strong>{run.steps.find(s=>s.id===id)?.label??id}</strong>{paths.map(path=><p className="secondary" key={path}>{path}</p>)}</div>)}<small className="secondary">Читается перед каждым новым выполнением назначенного этапа.</small></div></details>}
+   {!readOnly&&<RunSharedEditor run={run} disabled={pending||run.running||!!edit} onSave={shared=>act({action:'decide',decision:{kind:'configure_shared',shared}})}/>}
   {!readOnly&&run.draft_control_available&&<details className="generation-details"><summary>Управление черновиком</summary><div className="generation-fields"><div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={run.actor==='manual'} disabled={pending||run.actor==='manual'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'manual'}})}>Вручную</button><button type="button" className="unload" aria-pressed={run.actor==='orchestrator'} disabled={pending||run.actor==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'orchestrator'}})}>Оркестратор</button></div><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'discard_draft'}})}>Удалить черновик</button></div></details>}
  {!readOnly&&run.template_save_available!==false&&<details className="generation-details"><summary>Сохранение в библиотеку</summary><div className="generation-fields">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
@@ -702,6 +725,7 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
    {notice&&<p className="secondary" role="status">{notice}</p>}
   </div></div>
   {parsed&&<div className="generation-details generation-fields"><strong>{parsed.plan.label}</strong>
+    <DocumentationDraft plan={parsed.plan} disabled={frozen} onChange={plan=>setRaw(JSON.stringify({...parsed!,plan},null,2))}/>
     {(sharedConsumers(parsed.plan.steps,'shared_prompt').length>0||sharedConsumers(parsed.plan.steps,'shared_references').length>0)&&<div className="generation-details generation-fields"><strong>Общий контекст</strong><SharedContextEditor value={sharedValue(parsed.plan.shared)} project={project} chat={chat} node={sharedConsumers(parsed.plan.steps,'shared_references').map(s=>parsed!.sources[s.action.source??'']).find(n=>n&&!n.startsWith('api:'))??''} hasPrompt={!!sharedConsumers(parsed.plan.steps,'shared_prompt').length} hasReferences={!!sharedConsumers(parsed.plan.steps,'shared_references').length} disabled={frozen} onChange={shared=>setRaw(JSON.stringify({...parsed!,plan:{...parsed!.plan,shared}},null,2))}/></div>}{view==='blueprint'?<DraftBlueprint plan={parsed.plan} disabled={frozen} onChange={plan=>setRaw(JSON.stringify({...parsed!,plan},null,2))}/>:parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
    {!!sources.length&&<details className="generation-details" open={missing}><summary>Источники генерации{missing?' · требуется выбор':''}</summary><div className="generation-fields">
     {sources.map(source=><label key={source} className="generation-field">Источник · {source}<select value={parsed!.sources[source]??''} disabled={frozen} onChange={e=>setRaw(JSON.stringify({...parsed,sources:{...parsed!.sources,[source]:e.target.value}},null,2))}><option value="">Выбери Compute или API</option>{parsed!.sources[source]&&!nodes.some(n=>n.id===parsed!.sources[source])&&<option value={parsed!.sources[source]}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
