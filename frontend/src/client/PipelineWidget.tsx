@@ -257,7 +257,7 @@ function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved
 }
 export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly:boolean;receipts?:GenerationReceipt[];status?:Status}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
- const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
+ const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action'];graph?:string}|null>(null);
  const [refinement,setRefinement]=useState<Record<string,string>>({});
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
  const compact=run.steps.length===1&&run.steps[0].kind==='generate';
@@ -290,6 +290,15 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
     const extension=artifactExtension(asset);
     if(!extension||file.size<1)throw new Error('Выбери непустой файл исходного формата.');
     if(!file.name.toLowerCase().endsWith('.'+extension))throw new Error('Расширение должно совпадать с исходным: .'+extension);
+   }
+   if(payload.action==='decide'&&edit?.graph!==undefined&&(payload.decision as {kind?:string})?.kind==='configure'){
+    const stage=run.steps.find(s=>s.id===edit.step);
+    if(!stage?.source_node||stage.source_node.startsWith('api:'))throw new Error('Для проверки workflow нужен Compute.');
+    if(new TextEncoder().encode(edit.graph).length>256*1024)throw new Error('Workflow превышает 256 КиБ.');
+    const graph=JSON.parse(edit.graph);
+    const checked=await clientRequest<{graph:unknown;revision:string;policy:string}>('/local/generation',{action:'validate',project_id:scope.project_id,chat_id:scope.chat_id,node_id:stage.source_node,graph});
+    if(!checked.graph||!['checkpoint_png_v1','installed_nodes_v1'].includes(checked.policy)||! /^[a-f0-9]{64}$/.test(checked.revision))throw new Error('Неизвестный ответ проверки workflow.');
+    payload={action:'decide',decision:{kind:'configure_graph',step:edit.step,graph:checked.graph}};
    }
    const metadata={...scope,revision:run.revision,...payload};
    const next=file?await uploadGenerationEdit<Run>({...metadata,extension:artifactExtension(asset)},file):await clientRequest<Run>('/local/generation-pipeline',metadata);
@@ -433,7 +442,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    });
    return advanced?<details key="advanced-summary" className="generation-details"><summary>Дополнительно ({fields.length})</summary>{content}</details>:<div key="basic-summary" className="generation-fields">{content}</div>;
    })}</div>}
-   {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent'||step.kind==='terminal')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
+   {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent'||step.kind==='terminal')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step),...(step.fixed_graph!=null?{graph:JSON.stringify(step.fixed_graph,null,2)}:{})})}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
    {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='terminal')&&['succeeded','failed','cancelled'].includes(step.state)&&edit?.step!==step.id&&<div className="generation-actions">
     {!!step.generation_versions?.length&&step.input_fields?.some(f=>f.control.kind==='assets')&&<button type="button" className="unload" onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>Доработать результат</button>}
     <button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап с теми же параметрами? Старые результаты сохранятся, зависимые этапы станут неактуальными. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'repeat',step:step.id}},undefined,undefined,step.id);}}>{step.kind==='terminal'?'Повторить команду':'Перегенерировать'}</button>
@@ -441,6 +450,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    </div>}
    {!readOnly&&run.paused&&step.kind!=='generate'&&step.kind!=='terminal'&&['succeeded','failed','cancelled','changes_requested'].includes(step.state)&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап? Зависимые результаты станут неактуальны, прежние изображения сохранятся.'))void act({action:'decide',decision:{kind:'retry',step:step.id}});}}>Повторить этап</button>}
    {edit?.step===step.id&&!readOnly&&<div className="generation-fields">
+    {edit.graph!==undefined&&<label className="generation-field">Workflow JSON<textarea rows={8} spellCheck={false} disabled={pending||run.running} value={edit.graph} onChange={e=>{const graph=e.target.value;setEdit(old=>old?{...old,graph}:null);}}/><small className="secondary">При сохранении граф заново проверяется на Compute.</small></label>}
     {edit.action.kind==='terminal'&&<>
      <label className="generation-field">Команда<textarea rows={5} maxLength={4000} spellCheck={false} value={edit.action.command??''} onChange={e=>{const command=e.target.value;setEdit(old=>old?{...old,action:{...old.action,command}}:null);}}/></label>
      <label className="generation-field">Таймаут, сек.<input type="number" min={1} max={86400} value={edit.action.timeout_secs??300} onChange={e=>{const timeout_secs=Number(e.target.value);setEdit(old=>old?{...old,action:{...old.action,timeout_secs}}:null);}}/></label>
@@ -466,7 +476,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
     {!!step.randomize_fields?.length&&<button type="button" className="unload" disabled={pending||run.running} onClick={()=>setEdit(old=>old?{...old,action:randomInputs(step,old.action)}:null)}>Случайные параметры вариации</button>}
     {edit.revision!==run.revision&&<p className="secondary">Пайплайн изменился. Открой редактирование заново.</p>}
     <small className="secondary">Изменения сохраняют старые результаты и отключают автопродвижение до твоего решения.</small>
-    <div className="generation-actions"><button type="button" className="unload" onClick={()=>setEdit(null)}>Закрыть</button><button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}})}>Сохранить параметры</button>{(step.kind==='generate'||step.kind==='terminal')&&!run.paused&&!step.source_node?.startsWith('api:')&&<button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}},undefined,undefined,step.id)}>Сохранить и запустить</button>}</div>
+    <div className="generation-actions"><button type="button" className="unload" onClick={()=>setEdit(null)}>Закрыть</button><button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}})}>{edit.graph!==undefined?'Проверить и сохранить':'Сохранить параметры'}</button>{(step.kind==='generate'||step.kind==='terminal')&&!run.paused&&!step.source_node?.startsWith('api:')&&<button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}},undefined,undefined,step.id)}>Сохранить и запустить</button>}</div>
    </div>}
    {step.kind==='generate'&&step.source_node?.startsWith('api:')&&<p className="secondary">Внешний API · отправка промпта провайдеру, возможна оплата. Автопродвижение не запускает этот этап.</p>}
    {step.ready&&!run.paused&&!readOnly&&(step.kind==='generate'||step.kind==='terminal')&&!run.running&&edit?.step!==step.id&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':compact?'Сгенерировать':'Запустить этап'}</button></div>}
