@@ -108,6 +108,8 @@ jobs:
       - run: cargo +stable test --locked -p lyra-agent inventory_preserves_list_execution_semantics
       - run: cargo +stable test --locked -p lyra-agent color_widget_accepts_only_hex_rgb_literals
       - run: cargo +stable test --locked -p lyra-protocol previous_result_binding_is_version_pinned_and_requires_actual_same_stage_history
+      - run: cargo +stable test --locked -p lyra-protocol terminal_stage_waits_for_artifacts_and_preserves_history_on_retry
+      - run: cargo +stable test --locked -p lyra-client terminal_child_is_persistent_and_chains_verified_output_into_generation
       - run: cargo +stable test --locked -p lyra-protocol composition_preserves_gates_namespaces_and_independent_retry
       - run: cargo +stable test --locked -p lyra-protocol live_composition_retains_original_versions_and_waits_for_current_result
       - run: cargo +stable test --locked -p lyra-client composed_library_and_live_append_preserve_receipts_without_extra_permissions
