@@ -290,6 +290,15 @@ fn label(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
 }
 
+/// Generic input families are input constraints only, never artifact MIME types.
+pub fn asset_media_matches(types:&[String], media:&str)->bool{
+    artifact_media_type(media)&&types.iter().any(|t|t==media||
+        matches!(t.as_str(),"image/*"|"audio/*"|"video/*")&&media.split_once('/').is_some_and(|(family,_)|t.strip_suffix("/*")==Some(family)))
+}
+fn asset_media_types(values:&[String])->bool{
+    !values.is_empty()&&values.len()<=32&&values.iter().all(|s|artifact_media_type(s)||matches!(s.as_str(),"image/*"|"audio/*"|"video/*"))
+        &&values.iter().collect::<BTreeSet<_>>().len()==values.len()
+}
 fn media_types(values: &[String]) -> bool {
     !values.is_empty() && values.len() <= 32
         && values.iter().all(|s| artifact_media_type(s))
@@ -405,7 +414,7 @@ impl Control {
                 && choices.iter().all(|c| !c.value.is_empty() && c.value.len() <= 256
                     && !c.value.chars().any(char::is_control) && label(&c.label))
                 && choices.iter().map(|c| &c.value).collect::<BTreeSet<_>>().len() == choices.len(),
-            Self::Assets { media_types: types, max_count } => (1..=16).contains(max_count) && media_types(types),
+            Self::Assets { media_types: types, max_count } => (1..=crate::client_link::GENERATION_UPLOAD_MAX_COUNT as u32).contains(max_count) && asset_media_types(types),
         }
     }
 
@@ -433,6 +442,14 @@ mod tests {
         Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
 
+    #[test]
+    fn generic_asset_families_are_not_artifact_types(){
+        assert!(asset_media_matches(&["image/*".into()],"image/jpeg"));
+        assert!(!asset_media_matches(&["image/*".into()],"audio/wav"));
+        assert!(!artifact_media_type("image/*"));
+        assert!(Control::Assets{media_types:vec!["image/*".into()],max_count:64}.valid_definition());
+        assert!(!Control::Assets{media_types:vec!["*/*".into()],max_count:64}.valid_definition());
+    }
     #[test]
     fn catalog_supports_new_tabs_without_protocol_changes() {
         let catalog = example();
