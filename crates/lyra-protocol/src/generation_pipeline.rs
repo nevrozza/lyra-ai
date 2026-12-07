@@ -35,6 +35,46 @@ pub struct Plan {
     /// Proposed defaults; the trusted owner/runner authorizes automatic modes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decision_modes: BTreeMap<String, DecisionMode>,
+    /// Presentation-only contiguous modules; the runner still uses the DAG.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<PipelineModule>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineModule {
+    pub label: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompositionLink {
+    pub from: String,
+    pub to: String,
+    pub field: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CompositionOutput {
+    pub step: String,
+    pub label: String,
+    pub kind: &'static str,
+    pub media_types: Vec<String>,
+    pub min: Option<usize>,
+    pub max: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CompositionInput {
+    pub step: String,
+    pub step_label: String,
+    pub field: String,
+    pub label: String,
+    pub kind: &'static str,
+    pub media_types: Vec<String>,
+    pub min: Option<usize>,
+    pub max: Option<usize>,
 }
 
 /// A template exposes bounded controls and maps them to exact node inputs.
@@ -376,6 +416,113 @@ impl Step {
 }
 
 impl Plan {
+    /// Typed ports are derived from real portable operation fields. Unknown
+    /// registered operation schemas are deliberately not guessed.
+    pub fn composition_outputs(&self)->Vec<CompositionOutput>{
+        let mut outputs=BTreeMap::<String,CompositionOutput>::new();
+        for step in &self.steps{
+            let port=match &step.action{
+                Action::Generate{operation,revision,..}=>self.graph_template(operation,revision).map(|t|CompositionOutput{
+                    step:step.id.clone(),label:step.label.clone(),kind:"artifacts",media_types:t.operation.output_media_types.clone(),min:None,max:None,
+                }),
+                Action::Select{from,min,max}=>outputs.get(from).filter(|p|p.kind=="artifacts").cloned().map(|mut p|{p.min=Some(*min);p.max=Some(*max);p}),
+                Action::Review{from}=>outputs.get(from).filter(|p|p.kind=="artifacts").cloned(),
+                Action::Agent{output:AgentOutput::Completion,..}=>Some(CompositionOutput{
+                    step:step.id.clone(),label:step.label.clone(),kind:"summary",media_types:vec![],min:None,max:None,
+                }),
+                Action::Agent{output:AgentOutput::PassThrough,from,..} if from.len()==1=>outputs.get(&from[0]).filter(|p|p.kind=="artifacts").cloned(),
+                _=>None,
+            };
+            if let Some(mut port)=port{port.step=step.id.clone();port.label=step.label.clone();outputs.insert(step.id.clone(),port);}
+        }
+        self.steps.iter().filter_map(|s|outputs.remove(&s.id)).collect()
+    }
+    pub fn composition_inputs(&self)->Vec<CompositionInput>{
+        let mut ports=Vec::new();
+        for step in &self.steps{
+            let Action::Generate{operation,revision,inputs,..}=&step.action else{continue};
+            let Some(template)=self.graph_template(operation,revision) else{continue};
+            for field in &template.operation.fields{
+                // Only externally supplied fields, not internal dependencies.
+                if matches!(inputs.get(&field.id),Some(Binding::Artifacts{..}|Binding::Summary{..}|Binding::PreviousResult{..})){continue}
+                let (kind,media_types,min,max)=match &field.control{
+                    crate::generation::Control::Assets{media_types,..}=>{
+                        let (min,max)=template.asset_bounds(&field.id).unwrap_or((1,1));
+                        ("artifacts",media_types.clone(),Some(min),Some(max))
+                    },
+                    crate::generation::Control::Text{..}=>("summary",vec![],None,None),
+                    _=>continue,
+                };
+                ports.push(CompositionInput{step:step.id.clone(),step_label:step.label.clone(),field:field.id.clone(),label:field.label.clone(),kind,media_types,min,max});
+            }
+        }
+        ports
+    }
+    /// Append a snapshot without changing any existing IDs or definitions.
+    /// The new module receives its own namespace for steps, portable operation
+    /// IDs and source aliases. No runtime receipts or permissions are copied.
+    pub fn compose(&self,right:&Plan,link:&CompositionLink,revision:&str,label:&str)->Result<(Plan,BTreeMap<String,String>),String>{
+        self.validate()?;right.validate()?;
+        if !token(revision)||revision==self.revision||!bounded_text(label,256){return Err("Invalid composition revision or label".into())}
+        let output=self.composition_outputs().into_iter().find(|p|p.step==link.from).ok_or("Unknown or untyped pipeline output")?;
+        let input=right.composition_inputs().into_iter().find(|p|p.step==link.to&&p.field==link.field).ok_or("Unknown or internally connected pipeline input")?;
+        if output.kind!=input.kind||output.media_types.iter().any(|m|!crate::generation::asset_media_matches(&input.media_types,m)){
+            return Err("Incompatible pipeline port media types".into())
+        }
+        if output.min.zip(input.max).is_some_and(|(a,b)|a>b)||output.max.zip(input.min).is_some_and(|(a,b)|a<b){
+            return Err("Incompatible pipeline port counts".into())
+        }
+        if right.steps.iter().any(|s|matches!(&s.action,Action::Generate{inputs,..}
+            if inputs.values().any(|b|matches!(b,Binding::PreviousResult{..})||matches!(b,Binding::ProjectFiles{files} if !files.is_empty())))){
+            return Err("Appended modules must be portable templates".into());
+        }
+        let mut next=self.clone();
+        let prefix=(0..=MAX_STEPS).map(|i|format!("module{i}-")).find(|p|{
+            !self.steps.iter().any(|s|s.id.starts_with(p))
+            &&!self.graph_templates.iter().any(|t|t.operation.id.starts_with(p))
+            &&!self.steps.iter().chain(right.steps.iter()).any(|s|matches!(&s.action,Action::Generate{source,operation,..} if source.starts_with(p)||operation.starts_with(p)))
+        }).ok_or("No free module namespace")?;
+        let ids:BTreeMap<_,_>=right.steps.iter().enumerate().map(|(i,s)|(s.id.clone(),format!("{prefix}s{i}"))).collect();
+        let mut operations=BTreeMap::new();
+        for (i,t) in right.graph_templates.iter().enumerate(){
+            let mut t=t.clone();
+            let id=format!("{prefix}op{i}");
+            operations.insert(t.operation.id.clone(),id.clone());t.operation.id=id;
+            next.graph_templates.push(t);
+        }
+        let mut sources=BTreeMap::new();
+        for step in &right.steps{
+            let mut copy=step.clone();
+            copy.id=ids[&step.id].clone();
+            copy.after=step.after.iter().map(|id|ids[id].clone()).collect();
+            // The chosen output is also an entry gate for independent roots.
+            if step.dependencies().is_empty(){copy.after.push(link.from.clone());}
+            match &mut copy.action{
+                Action::Generate{source,operation,inputs,..}=>{
+                    let index=sources.len();
+                    *source=sources.entry(source.clone()).or_insert_with(||format!("{prefix}source{index}")).clone();
+                    if let Some(id)=operations.get(operation){*operation=id.clone();}
+                    for binding in inputs.values_mut(){
+                        if let Binding::Artifacts{from}|Binding::Summary{from}=binding{*from=ids[from].clone();}
+                    }
+                    if step.id==link.to{
+                        inputs.insert(link.field.clone(),if output.kind=="summary"{Binding::Summary{from:link.from.clone()}}else{Binding::Artifacts{from:link.from.clone()}});
+                    }
+                },
+                Action::Agent{from,..}=>{*from=from.iter().map(|id|ids[id].clone()).collect();}
+                Action::Select{from,..}|Action::Review{from}|Action::Export{from}|Action::Edit{from}=>{*from=ids[from].clone();}
+            }
+            next.steps.push(copy);
+        }
+        for (id,mode) in &right.decision_modes{next.decision_modes.insert(ids[id].clone(),*mode);}
+        if next.modules.is_empty(){next.modules.push(PipelineModule{label:self.label.clone(),steps:self.steps.iter().map(|s|s.id.clone()).collect()});}
+        if right.modules.is_empty(){next.modules.push(PipelineModule{label:right.label.clone(),steps:right.steps.iter().map(|s|ids[&s.id].clone()).collect()});}
+        else{next.modules.extend(right.modules.iter().map(|m|PipelineModule{label:m.label.clone(),steps:m.steps.iter().map(|id|ids[id].clone()).collect()}));}
+        next.revision=revision.into();next.label=label.into();
+        next.validate()?;
+        Ok((next,sources))
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_PLAN { return Err("Pipeline plan too large".into()); }
         let plan: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -392,6 +539,11 @@ impl Plan {
             || !bounded_text(&self.label, 256) || self.steps.is_empty() || self.steps.len() > MAX_STEPS
             || serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > MAX_PLAN {
             return Err("Invalid pipeline plan".into());
+        }
+        if !self.modules.is_empty()&&(self.modules.len()>MAX_STEPS
+            ||self.modules.iter().any(|m|!bounded_text(&m.label,256)||m.steps.is_empty())
+            ||!self.modules.iter().flat_map(|m|m.steps.iter()).eq(self.steps.iter().map(|s|&s.id))){
+            return Err("Pipeline modules must partition steps in order".into());
         }
         if self.decision_modes.len() > MAX_STEPS || self.decision_modes.keys().any(|id|
             !self.steps.iter().any(|s| &s.id == id && matches!(&s.action, Action::Select { .. } | Action::Review { .. }))) {
@@ -655,6 +807,23 @@ impl Run {
     /// project policy. Revision compare-and-set prevents stale UI/agent patches.
     /// This deliberately does not support graph insert/delete or changing
     /// the kind of a step. Old definitions and successful results are retained.
+    /// Extend only an idle run. Existing states, result versions, decisions and
+    /// definition revisions remain untouched; new steps start pending.
+    pub fn append_module(&mut self,right:&Plan,link:&CompositionLink,revision:&str,label:&str)->Result<BTreeMap<String,String>,String>{
+        if self.intervention.is_some()||!self.decisions.is_empty()||self.states.values().any(|s|matches!(s,State::Running{..})){
+            return Err("Finish active jobs and decisions before appending a module".into())
+        }
+        if self.previous_plans.len()+1>=MAX_PLAN_REVISIONS||self.previous_plans.iter().any(|p|p.revision==revision){return Err("Pipeline revision limit reached".into())}
+        if !matches!(self.state(&link.from),Some(State::Succeeded(_))){return Err("Choose a completed output before appending".into())}
+        let (next,sources)=self.plan.compose(right,link,revision,label)?;
+        for step in next.steps.iter().skip(self.plan.steps.len()){
+            self.states.insert(step.id.clone(),State::Pending);
+            self.definition_revisions.insert(step.id.clone(),revision.into());
+        }
+        self.previous_plans.push(std::mem::replace(&mut self.plan,next));
+        Ok(sources)
+    }
+
     pub fn revise_action(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action) -> Result<(), String> {
         if !self.paused { return Err("Pause the pipeline before revising a step".into()); }
         if self.plan.revision != expected_revision { return Err("Stale pipeline plan revision".into()); }
