@@ -879,6 +879,35 @@ mod tests{
         handle.close();worker.await.unwrap();
     }
     #[tokio::test]
+    async fn failed_job_preserves_safe_compute_diagnostic_for_owner_and_agent(){
+        use lyra_protocol::generation::Failure;
+        for (remote,expected) in [
+            (Failure::PinnedStrata.message(),Failure::PinnedStrata.message()),
+            ("private/path or arbitrary Python message",Failure::Unknown.message()),
+        ]{
+            let dir=tempfile::tempdir().unwrap();
+            let store=Arc::new(Store::open(dir.path()).unwrap());let s=scope();let host_scope=s.clone();
+            let (client,host)=tokio::io::duplex(128*1024);
+            let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
+            let peer=tokio::spawn(async move{
+                let (req,reply)=host.recv().await.unwrap().into_parts();
+                assert!(matches!(req,Request::GenerationStart{..}));
+                let mut v=status(&host_scope,"failed");v["error"]=json!(remote);
+                reply.send(Outcome::Ok(v)).unwrap();
+                let (req,reply)=host.recv().await.unwrap().into_parts();
+                assert!(matches!(req,Request::GenerationRelease{..}));
+                reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
+                let _=host.recv().await;
+            });
+            store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual,None).unwrap();
+            tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+            assert_eq!(store.list(&s.project_id,&s.chat_id).unwrap()[0]["error"],expected);
+            assert_eq!(store.agent_status(&s).unwrap()["error"],expected);
+            drop(client);peer.await.unwrap();
+            assert_eq!(Store::open(dir.path()).unwrap().agent_status(&s).unwrap()["error"],expected);
+        }
+    }
+    #[tokio::test]
     async fn job_is_persisted_and_verified_before_remote_release(){
         let dir=tempfile::tempdir().unwrap();
         let store=Arc::new(Store::open(dir.path()).unwrap());let s=scope();let host_scope=s.clone();let host_store=store.clone();
