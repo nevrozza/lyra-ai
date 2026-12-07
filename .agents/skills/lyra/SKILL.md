@@ -122,7 +122,25 @@ When the owner requests asset generation, use an existing visible project chat
 (or create one). Discover the selected authorized Compute with
 `generation_capabilities`. Use a registered workflow's exact operation and
 revision, or use `generation_validate` for a temporary API-format graph and
-submit the returned normalized graph/revision. Do not bypass the node policy,
+submit the returned normalized graph/revision. When capabilities report
+installed_nodes_v1, use the installed_node_index; search by model or class
+with query and fetch exact schemas with classes (up to 16). Build the
+temporary graph yourself, without registration. The graph envelope is:
+{"policy":"installed_nodes_v1","nodes":{...API format nodes...},
+"outputs":[{"node":"exact output node ID","extension":"glb","media_type":"model/gltf-binary"}]}.
+Choose actual output nodes from the live schema. Omit history_key to discover
+saved files matching the declared extension in that node's successful history.
+For a previous successful generation result, declare assets keyed by the exact
+artifact SHA256: {"chat_id":"source chat","job_id":"source job",
+"format":{"media_type":"image/png","extension":"png"}} and set the receiving
+loader's input to {"lyra_asset":"exact SHA256"}. The Client verifies project
+ownership, stages the original bytes and Compute replaces the marker with its
+private staged filename. Do not invent model names, classes, asset hashes or
+paths. On inventory_error, retry discovery when the Compute is idle; do not
+ask the owner to refresh manually unless the actual installation or permission
+requires attention. Native pipeline Generate still uses registered operations;
+for temporary graphs sequence visible generation jobs using exact receipts.
+Do not bypass the node policy,
 download/install arbitrary custom nodes or access Compute directly. The
 owner must enable paired generation. Use `generation_start` with a stable
 32-character lowercase hex job ID, then `generation_wait` on that exact job.
