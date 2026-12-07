@@ -495,12 +495,19 @@ impl Plan {
             next.graph_templates.push(t);
         }
         let mut sources=BTreeMap::new();
+        // Preserve the module boundary: a later module must not skip the
+        // earlier module's pending Review, Export or other owner gates.
+        let consumed:BTreeSet<_>=self.steps.iter().flat_map(|s|s.dependencies()).collect();
+        let terminals:Vec<_>=self.steps.iter().filter(|s|!consumed.contains(s.id.as_str())).map(|s|s.id.clone()).collect();
         for step in &right.steps{
             let mut copy=step.clone();
             copy.id=ids[&step.id].clone();
             copy.after=step.after.iter().map(|id|ids[id].clone()).collect();
             // The chosen output is also an entry gate for independent roots.
-            if step.dependencies().is_empty(){copy.after.push(link.from.clone());}
+            if step.dependencies().is_empty(){
+                copy.after.extend(terminals.iter().cloned());
+                if !copy.after.contains(&link.from){copy.after.push(link.from.clone());}
+            }
             match &mut copy.action{
                 Action::Generate{source,operation,inputs,..}=>{
                     let index=sources.len();
@@ -1656,6 +1663,83 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad=template.clone();bad.graph["assets"]=assets;
         assert!(bad.validate().is_err());
+    }
+
+    fn composition_fixture(media:&str)->Plan{
+        serde_json::from_value(json!({
+            "schema_version":1,"id":"portable","revision":"v1","label":"Original",
+            "steps":[
+                {"id":"generate","label":"Generate","action":{"kind":"generate","source":"compute","operation":"portable","revision":"v1","inputs":{"refs":{"kind":"project_files","files":[]}}}},
+                {"id":"choose","label":"Choose","action":{"kind":"select","from":"generate","min":1,"max":1}},
+                {"id":"review","label":"Review","action":{"kind":"review","from":"choose"}}
+            ],
+            "graph_templates":[{
+                "operation":{"id":"portable","revision":"v1","label":"Generate","fields":[
+                    {"id":"refs","label":"References","required":false,"control":{"kind":"assets","media_types":[media],"max_count":1}}
+                ],"output_media_types":[media]},
+                "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"refs":"[]"}},
+                    "2":{"class_type":"Save","inputs":{"output":["1",0]}}},
+                    "outputs":[{"node":"2","extension":if media=="image/png"{"png"}else{"glb"},"media_type":media}]},
+                "bindings":{"refs":[{"node":"1","input":"refs"}]},"asset_lists":["refs"]
+            }],
+            "decision_modes":{"choose":"orchestrator"}
+        })).unwrap()
+    }
+    #[test]
+    fn composition_preserves_gates_namespaces_and_independent_retry(){
+        let left=composition_fixture("image/png");let right=composition_fixture("image/png");
+        let link=CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()};
+        let (combined,aliases)=left.compose(&right,&link,"v2","Combined").unwrap();
+        assert_eq!(combined.steps.len(),6);
+        assert_eq!(combined.modules.len(),2);
+        assert_eq!(left.steps.len(),3);
+        assert_eq!(right.graph_templates[0].operation.id,"portable");
+        let new_step=&combined.steps[3];let new_id=new_step.id.clone();
+        let Action::Generate{source,operation,revision,inputs}=&new_step.action else{panic!()};
+        assert_eq!(source,&aliases["compute"]);assert_ne!(operation,"portable");
+        assert!(matches!(&inputs["refs"],Binding::Artifacts{from} if from=="choose"));
+        assert!(new_step.after.contains(&"review".to_owned()));
+        let catalog=combined.graph_template(operation,revision).unwrap().catalog();
+        let mut run=Run::new(combined.clone()).unwrap();
+        let d=run.begin("generate","compute",&left.graph_templates[0].catalog()).unwrap();
+        let a="a".repeat(64);let b="b".repeat(64);
+        run.complete("generate",d.attempt,items(&[&a])).unwrap();
+        run.select("choose",items(&[&a])).unwrap();
+        assert!(run.begin(&new_id,source,&catalog).is_err());
+        run.approve("review").unwrap();
+        let d=run.begin(&new_id,source,&catalog).unwrap();assert_eq!(d.inputs["refs"],json!([a]));
+        run.complete(&new_id,d.attempt,items(&[&b])).unwrap();
+        run.retry(&new_id).unwrap();assert!(matches!(run.state("generate"),Some(State::Succeeded(_))));
+        run.retry("generate").unwrap();assert_eq!(run.state(&new_id),Some(&State::Pending));
+        let (third,_)=combined.compose(&right,&CompositionLink{from:combined.steps[5].id.clone(),..link.clone()},"v3","Three modules").unwrap();
+        assert_eq!(third.modules.len(),3);
+        assert!(left.compose(&composition_fixture("model/gltf-binary"),&link,"v2","Wrong").is_err());
+        let mut wrong_count=right.clone();
+        if let crate::generation::Control::Assets{max_count,..}=&mut wrong_count.graph_templates[0].operation.fields[0].control{*max_count=2;}
+        wrong_count.graph_templates[0].operation.fields[0].required=true;
+        wrong_count.graph_templates[0].asset_min_counts.insert("refs".into(),2);
+        assert!(left.compose(&wrong_count,&link,"v2","Wrong count").is_err());
+    }
+    #[test]
+    fn live_composition_retains_original_versions_and_waits_for_current_result(){
+        let left=composition_fixture("image/png");let right=left.clone();
+        let link=CompositionLink{from:"review".into(),to:"generate".into(),field:"refs".into()};
+        let mut run=Run::new(left.clone()).unwrap();
+        assert!(run.append_module(&right,&link,"v2","Combined").is_err());
+        let d=run.begin("generate","compute",&left.graph_templates[0].catalog()).unwrap();
+        let a="a".repeat(64);
+        run.complete("generate",d.attempt,items(&[&a])).unwrap();
+        run.select("choose",items(&[&a])).unwrap();
+        run.approve("review").unwrap();
+        run.append_module(&right,&link,"v2","Combined").unwrap();
+        let new=run.plan().steps[3].id.clone();
+        assert_eq!(run.versions("generate").len(),1);
+        assert_eq!(run.versions("generate")[0].artifacts,items(&[&a]));
+        assert_eq!(run.state(&new),Some(&State::Pending));
+        assert!(run.ready().contains(&Ready::Generate(new.clone())));
+        assert!(run.initial_step(&new).is_some());
+        run.retry("generate").unwrap();
+        assert!(!run.ready().contains(&Ready::Generate(new)));
     }
 
     #[test]
