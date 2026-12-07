@@ -412,6 +412,27 @@ impl Store{
         if live.active.len()>=4||live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node_id)){
             return Err(invalid("Generation already active on selected node"));
         }
+        // Resolve only exact successful source receipts in the same project.
+        // Do this under the same store lock, after the idempotent retry check.
+        let references=if let GenerationSubmission::Client{graph,..}=&submission{
+            if !references.is_empty(){return Err(invalid("Unexpected implicit client graph references"))}
+            let sources=lyra_protocol::client_link::graph_asset_sources(graph).map_err(invalid)?;
+            let mut resolved=Vec::new();let mut total=0usize;
+            for (id,source) in sources{
+                let origin=live.saved.receipts.get(&source.job_id).filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==source.chat_id&&r.state==State::Succeeded)
+                    .ok_or_else(||invalid("Unknown completed source generation in this project"))?;
+                let (format,size)=if let Some(asset)=origin.image_assets.iter().find(|a|a.id()==id&&a.valid()&&a.media_type()=="image/png"){
+                    (ReferenceFormat::png(),asset.byte_size())
+                }else if let Some(asset)=origin.file_assets.iter().find(|a|a.id()==id&&a.valid()){
+                    (ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size())
+                }else{return Err(invalid("Asset not owned by the declared source generation"))};
+                if format!=source.format||size>GENERATION_UPLOAD_MAX_FILE{return Err(invalid("Source asset format or size mismatch"))}
+                total=total.checked_add(size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Graph input byte budget exceeded"))?;
+                let file=media_store::open_generation_blob(&self.base,&scope.project_id,&id,&format.media_type,&format.extension,size)?;
+                resolved.push(InputReference{id,format,byte_size:size,file});
+            }
+            resolved
+        }else{references};
         let receipt=Receipt{scope:scope.clone(),node_id,actor,draft_revision:expected.unwrap_or(0),submission:definition,after_sequence,
             created_ms:draft.as_ref().map_or_else(now,|r|r.created_ms),updated_ms:now(),
             state:State::Active,phase:"submitting".into(),cancel_requested:false,error:None,image_assets:vec![],file_assets:vec![]};
