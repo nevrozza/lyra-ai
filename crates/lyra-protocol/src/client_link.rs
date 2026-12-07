@@ -177,6 +177,22 @@ pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSourc
     }
     Ok(sources)
 }
+#[cfg(test)]
+#[test]
+fn graph_asset_sources_support_project_files_and_preserve_generated_sources(){
+    let id="a".repeat(64);
+    let mut graph=serde_json::json!({"policy":INSTALLED_GRAPH_POLICY,"assets":{
+        (id.clone()):{"root_id":"primary","path":"assets/reference.png","format":{"media_type":"image/png","extension":"png"}},
+        ("b".repeat(64)):{"chat_id":"c".repeat(32),"job_id":"d".repeat(32),"format":{"media_type":"model/gltf-binary","extension":"glb"}}
+    }});
+    let sources=graph_asset_sources(&graph).unwrap();
+    assert!(matches!(sources.get(&id),Some(GraphAssetSource::ProjectFile(_))));
+    assert!(matches!(sources.get(&"b".repeat(64)),Some(GraphAssetSource::Generated(_))));
+    for path in ["../secret.png","/absolute.png",".git/secret.png","assets/reference.jpg"]{
+        graph["assets"][&id]["path"]=serde_json::json!(path);
+        assert!(graph_asset_sources(&graph).is_err());
+    }
+}
 impl GenerationSubmission {
     pub fn accepts_references(&self)->bool{
         matches!(self,Self::Registered{..})||matches!(self,Self::Client{graph,..} if installed_graph(graph))
