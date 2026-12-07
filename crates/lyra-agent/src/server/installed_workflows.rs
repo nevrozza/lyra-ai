@@ -37,7 +37,7 @@ fn sanitized_spec(spec:&Value)->Option<Value>{
 /// Keep descriptions, Python module paths, hidden inputs, arbitrary defaults
 /// and other provider metadata off the paired link. Choice lists are the
 /// actual installed model/component identifiers advertised by ComfyUI.
-pub(super) fn inventory(raw:&Value)->Result<Value,String>{
+pub(in super::super) fn inventory(raw:&Value)->Result<Value,String>{
     let nodes=raw.as_object().ok_or("Missing ComfyUI node inventory")?;
     let mut result=serde_json::Map::new();
     for (class,def) in nodes{
@@ -73,11 +73,11 @@ struct Output{
     media_type:String,
 }
 fn auto_key()->String{"*".into()}
-pub(super) struct Checked{
-    pub(super) graph:Value,
-    pub(super) revision:String,
-    pub(super) outputs:Vec<OutputSpec>,
-    pub(super) assets:BTreeMap<String,ReferenceFormat>,
+pub(in super::super) struct Checked{
+    pub(in super::super) graph:Value,
+    pub(in super::super) revision:String,
+    pub(in super::super) outputs:Vec<OutputSpec>,
+    pub(in super::super) assets:BTreeMap<String,ReferenceFormat>,
 }
 fn asset_id(v:&Value)->Option<&str>{
     let obj=v.as_object()?;
@@ -100,7 +100,7 @@ fn literal(spec:&Value,v:&Value)->bool{
 fn compatible(expected:&str,actual:&str)->bool{
     expected=="*"||actual=="*"||expected.split(',').any(|a|actual.split(',').any(|b|a.trim()==b.trim()))
 }
-pub(super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String>{
+pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String>{
     if graph.as_object().is_none_or(|m|m.keys().any(|k|!matches!(k.as_str(),"policy"|"nodes"|"outputs"|"assets")))||graph["policy"]!=INSTALLED_GRAPH_POLICY{
         return Err("Expected installed_nodes_v1 graph envelope".into())
     }
@@ -169,7 +169,7 @@ pub(super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String>{
     Ok(Checked{graph:normalized,revision,outputs,assets})
 }
 impl Checked{
-    pub(super) fn bind(&self,formats:&BTreeMap<String,ReferenceFormat>)->Result<Value,String>{
+    pub(in super::super) fn bind(&self,formats:&BTreeMap<String,ReferenceFormat>)->Result<Value,String>{
         if &self.assets!=formats{return Err("Staged references differ from validated graph".into())}
         let mut nodes=self.graph["nodes"].clone();
         for node in nodes.as_object_mut().ok_or("Missing graph nodes")?.values_mut(){
