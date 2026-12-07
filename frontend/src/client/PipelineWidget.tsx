@@ -161,7 +161,7 @@ function PreviousResultPicker({step,field,binding,receipts,disabled,onChange}:{s
  const allowed=(receipt?[...receipt.image_assets,...(receipt.file_assets??[])]:[]).filter(a=>mediaMatches(field.control.media_types??[],a.mime_type));
  const selected=chosen.filter(id=>allowed.some(a=>a.id===id));
  const max=field.control.max_count??1,min=Math.max(1,step.asset_min_counts?.[field.id]??max);
- return <details className="generation-details" open={binding.kind==='previous_result'||undefined}>
+ return <details className="generation-details">
   <summary>Использовать предыдущий результат как вход</summary>
   <div className="generation-fields">
    <small className="secondary">Выбранные файлы этой версии будут переданы модели при новом запуске. Остальные параметры можно изменить отдельно.</small>
@@ -342,6 +342,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    })}</div>}
    {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
    {!readOnly&&!run.running&&step.kind==='generate'&&['succeeded','failed','cancelled'].includes(step.state)&&edit?.step!==step.id&&<div className="generation-actions">
+    {!!step.generation_versions?.length&&step.input_fields?.some(f=>f.control.kind==='assets')&&<button type="button" className="unload" onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>Доработать результат</button>}
     <button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап с теми же параметрами? Старые результаты сохранятся, зависимые этапы станут неактуальными. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'repeat',step:step.id}},undefined,undefined,step.id);}}>Перегенерировать</button>
     {!!step.randomize_fields?.length&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Получить новые варианты со случайными параметрами? Старые результаты сохранятся.'))void act({action:'decide',decision:{kind:'configure',step:step.id,action:randomInputs(step,editableAction(step))}},undefined,undefined,step.id);}}>Новые варианты</button>}
    </div>}
