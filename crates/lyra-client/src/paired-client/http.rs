@@ -1129,13 +1129,14 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             // on Compute. Resolve current upstream artifacts before validating.
             let graph=state.generation_jobs.pipeline_graph(&scope,revision,&step,actor,&node).map_err(failed)?;
             let validated=if let Some(graph)=graph{
-                if value["client_graph_policy"]!=lyra_protocol::client_link::INSTALLED_GRAPH_POLICY{
-                    return Err(failed("Enable autonomous installed-node generation on this Compute"));
+                let policy=if lyra_protocol::client_link::installed_graph(&graph){lyra_protocol::client_link::INSTALLED_GRAPH_POLICY}else{"checkpoint_png_v1"};
+                if value["client_graph_policy"]!=policy{
+                    return Err(failed("Selected workflow policy is unavailable on this Compute"));
                 }
                 let response=match handle.call(Rpc::GenerationValidate{project_id:scope.project_id.clone(),graph:graph.clone()},Duration::from_secs(180)).await.map_err(failed)?{
                     Outcome::Ok(v)=>v,Outcome::Error(e)=>return Err(failed(e)),
                 };
-                if response["policy"]!=lyra_protocol::client_link::INSTALLED_GRAPH_POLICY||response["graph"]!=graph{
+                if response["policy"]!=policy||response["graph"]!=graph{
                     return Err(failed("Compute did not validate the exact resolved pipeline graph"));
                 }
                 Some((graph,response["revision"].as_str().ok_or_else(||failed("Missing validated graph revision"))?.to_owned()))
