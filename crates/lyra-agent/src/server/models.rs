@@ -525,6 +525,8 @@ fn execute_model_action(
         let result = async {
             let engine = ModelRef::parse(&model)?.provider;
             let tokens = if action.uses_context() {
+                let store=app.clone();
+                if tokio::task::spawn_blocking(move||store.comfyui_service.release_generation_for_text()).await.map_err(|e|e.to_string())??{app.metrics.lock().await.invalidate();}
                 let selected = context_policy::plan_model_context(&app, &model, None, 1, 1).await?
                     .ok_or("Context admission is busy")?;
                 if selected.tokens.is_none() {
