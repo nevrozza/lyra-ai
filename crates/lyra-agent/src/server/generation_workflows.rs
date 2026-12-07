@@ -318,6 +318,7 @@ impl Registry {
 struct Observed{
     legacy:super::client_workflows::Inventory,
     raw:Value,
+    observed_at:std::time::Instant,
 }
 pub(super) struct Store {
     path: PathBuf,
@@ -328,7 +329,7 @@ impl Store {
     pub(super) fn new(path: PathBuf) -> Self { Self { path, inventory: Mutex::default() } }
 
     pub(super) fn observe_inventory(&self, raw: &Value) -> Result<(), String> {
-        *self.inventory.lock().map_err(|e|e.to_string())? = Some(Observed{legacy:super::client_workflows::Inventory::observe(raw),raw:raw.clone()});
+        *self.inventory.lock().map_err(|e|e.to_string())? = Some(Observed{legacy:super::client_workflows::Inventory::observe(raw),raw:raw.clone(),observed_at:std::time::Instant::now()});
         Ok(())
     }
 
@@ -339,13 +340,13 @@ impl Store {
         let mut inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         if inventory.is_none(){
             let raw=fetch()?;
-            *inventory=Some(Observed{legacy:super::client_workflows::Inventory::observe(&raw),raw});
+            *inventory=Some(Observed{legacy:super::client_workflows::Inventory::observe(&raw),raw,observed_at:std::time::Instant::now()});
         }
         Ok(())
     }
 
     pub(super) fn has_inventory(&self)->Result<bool,String>{
-        Ok(self.inventory.lock().map_err(|e|e.to_string())?.is_some())
+        Ok(self.inventory.lock().map_err(|e|e.to_string())?.as_ref().is_some_and(|i|i.observed_at.elapsed()<std::time::Duration::from_secs(600)))
     }
     pub(super) fn clear_inventory(&self) {
         if let Ok(mut inventory)=self.inventory.lock(){*inventory=None;}
