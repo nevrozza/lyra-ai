@@ -2,6 +2,7 @@ import {useRef,useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {clientRequest,downloadGenerationFile,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
+import {quickGenerationPlan} from './quickGenerationPlan';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 import type {Status} from './types';
@@ -70,7 +71,8 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{
  const [source,setSource]=useState(initial?.node_id??nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>(initial?.submission.kind==='client'?'client':'registered');
  const [selection,setSelection]=useState(initial?.submission.kind==='registered'?initial.submission.operation_id+':'+initial.submission.revision:''),[values,setValues]=useState<Record<string,Scalar|undefined>>(initial?.submission.kind==='registered'?initial.submission.values:{});
  const [raw,setRaw]=useState(initial?.submission.kind==='client'?JSON.stringify(initial.submission.graph,null,2):''),[checked,setChecked]=useState<Validated>(),[error,setError]=useState(''),[pending,setPending]=useState(false);
- const [attempt,setAttempt]=useState<{job_id:string;node_id:string;submission:Submission;saveDraft:boolean}>();
+ const [name,setName]=useState('');
+ const [attempt,setAttempt]=useState<{job_id:string;node_id:string;submission:Submission;saveDraft:boolean;plan?:ReturnType<typeof quickGenerationPlan>}>();
  const cloud=source.startsWith('api:');
  const lock=useRef(false),sourceReady=nodes.some(n=>n.id===source);
  const capabilities=useQuery({queryKey:['client-owner','generation-capabilities',project,chat,source],queryFn:({signal})=>clientRequest<Capabilities>('/local/generation',{action:'capabilities',project_id:project,chat_id:chat,node_id:source},signal),enabled:sourceReady&&!disabled,retry:false,staleTime:0,refetchOnWindowFocus:false});
@@ -98,8 +100,8 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{
   }catch(e){setError(errorText(e));}finally{setPending(false);lock.current=false;}
  }
  async function submit(saveDraft=false){
-  if(lock.current||disabled||(!attempt&&!ready)||cloud&&saveDraft)return;
-  if(cloud&&!attempt&&!window.confirm('Отправить промпт во внешний API? Провайдер может списать средства. Отмена после отправки не гарантируется.'))return;
+  if(lock.current||disabled||(!attempt&&!ready))return;
+  if(cloud&&!saveDraft&&!attempt&&!window.confirm('Отправить промпт во внешний API? Провайдер может списать средства. Отмена после отправки не гарантируется.'))return;
   lock.current=true;setPending(true);setError('');
   try{
    let request=attempt;
@@ -112,21 +114,41 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{
      if(!checked)throw new Error('Сначала проверь workflow.');
      submission={kind:'client',graph:checked.graph,revision:checked.revision};
     }
-    request={job_id:initial?.scope.job_id??crypto.randomUUID().replaceAll('-',''),node_id:source,submission,saveDraft};
+    const job_id=initial?.scope.job_id??crypto.randomUUID().replaceAll('-','');
+    request={job_id,node_id:source,submission,saveDraft,...(!initial?{plan:quickGenerationPlan(job_id,name,submission,operation)}:{})};
     setAttempt(request);
    }
-   const action=initial?'draft_update':request.saveDraft?'draft_create':'start';
-   const {saveDraft:_,...payload}=request;
+   if(request.plan){
+    type QuickRun={scope:Scope;revision:number;paused:boolean;running:boolean;steps:{id:string;ready:boolean;state:string}[]};
+    const scope={project_id:project,chat_id:chat,run_id:request.job_id};
+    const pipelineKey=['client-owner','native-pipeline',project,chat];
+    const publish=(row:QuickRun)=>{
+     if(row.scope.job_id!==request!.job_id||row.scope.chat_id!==chat||row.scope.project_id!==project)throw new Error('Неверная квитанция генерации.');
+     clientQueries.setQueryData<QuickRun[]>(pipelineKey,old=>[...(old??[]).filter(r=>r.scope.job_id!==row.scope.job_id),row]);
+    };
+    const row=await clientRequest<QuickRun>('/local/generation-pipeline',{action:'create',...scope,plan:request.plan,sources:{source:request.node_id}});
+    publish(row);
+    if(!request.saveDraft&&row.steps[0]?.ready&&!row.running&&!row.paused){
+     const result=await clientRequest<QuickRun>('/local/generation-pipeline',{action:request.node_id.startsWith('api:')?'cloud_advance':'advance',...scope,revision:row.revision,step:'generate'});
+     publish(result);
+    }
+    void clientQueries.invalidateQueries({queryKey:pipelineKey});
+    void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});
+    onClose();return;
+   }
+   const action='draft_update';
+   const {saveDraft:_,plan:__,...payload}=request;
    const row=await clientRequest<GenerationReceipt>('/local/generation',{action,project_id:project,chat_id:chat,...payload,...(initial?{revision:initial.draft_revision}:{})});
    if(row.scope.job_id!==request.job_id||row.scope.chat_id!==chat||row.scope.project_id!==project)throw new Error('Неверная квитанция генерации.');
    clientQueries.setQueryData<GenerationReceipt[]>(queryKey(project,chat),old=>[...(old??[]).filter(r=>r.scope.job_id!==row.scope.job_id),row]);
    void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});onClose();
-  }catch(e){setError(errorText(e));void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});}
+  }catch(e){setError(errorText(e));void clientQueries.invalidateQueries({queryKey:queryKey(project,chat)});void clientQueries.invalidateQueries({queryKey:['client-owner','native-pipeline',project,chat]});}
   finally{setPending(false);lock.current=false;}
  }
  return <section className="generation-widget generation-draft" aria-label="Новая генерация">
   <header className="generation-header"><div><strong>{initial?'Редактирование черновика':'Новая генерация'}</strong><small className="secondary">Вручную · {cloud?'Внешний API':'Compute'}</small></div><button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></header>
   <div className="generation-body">
+   {!initial&&<label className="generation-field"><span>Название</span><input maxLength={96} value={name} placeholder={kind==='registered'?operation?.label??'Генерация':'Свой workflow'} disabled={frozen} onChange={e=>setName(e.target.value)}/></label>}
    <label className="generation-field"><span>Источник</span><select disabled={frozen} value={source} onChange={e=>changeSource(e.target.value)}><option value="">Выбери источник</option>{source&&!sourceReady&&<option value={source}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
    {!nodes.length&&<p className="secondary">Нет доступных источников генерации. Разреши Compute или API с GPT Image для проекта.</p>}
    {sourceReady&&<div className="generation-source-status"><span className="secondary">{capabilities.isFetching?'Получаем каталог…':capabilities.isError?'Каталог недоступен':capabilities.data?.execution_enabled?'Генерация разрешена':cloud?'Проверь ключ и список моделей API':'Разреши генерацию в настройках Compute'}</span><button type="button" className="unload" disabled={frozen||capabilities.isFetching} onClick={()=>{setChecked(undefined);void capabilities.refetch();}}>Обновить</button></div>}
@@ -148,8 +170,8 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{
     {checked&&<details className="generation-details"><summary>Проверенный граф · {checked.revision.slice(0,8)}</summary><pre>{JSON.stringify(checked.graph,null,2)}</pre></details>}
    </>}
    {error&&<p role="alert" className="settings-feedback" data-error="true">{error}</p>}
-   {attempt&&!pending&&<p className="secondary">Повтор использует тот же ID. Если закроешь форму, проверь историю перед новым запуском.</p>}
-   <div className="generation-actions">{!cloud&&(!attempt||initial||attempt.saveDraft)&&<button type="button" className="unload" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit(true)}>{initial?'Сохранить изменения':'Сохранить черновик'}</button>}{!initial&&!attempt?.saveDraft&&<button type="button" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit()}>{pending?'Обработка…':attempt?'Повторить отправку':'Сгенерировать'}</button>}</div>
+   {attempt&&!pending&&<p className="secondary">Повтор использует тот же ID. Если создание уже прошло, продолжи в карточке генерации; новая копия не создаётся.</p>}
+   <div className="generation-actions">{(!attempt||initial||attempt.saveDraft)&&<button type="button" className="unload" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit(true)}>{initial?'Сохранить изменения':'Сохранить черновик'}</button>}{!initial&&!attempt?.saveDraft&&<button type="button" disabled={pending||disabled||(!attempt&&(!ready||(kind==='registered'?!operation||operation.fields.some(f=>f.required&&f.control.kind==='assets'):!checked)))} onClick={()=>void submit()}>{pending?'Обработка…':attempt?'Повторить отправку':'Сгенерировать'}</button>}</div>
   </div>
  </section>;
 }
