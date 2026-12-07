@@ -116,6 +116,8 @@ jobs:
       - run: cargo +stable test --locked -p lyra-protocol partial_reference_selection_can_be_saved_but_not_dispatched
       - run: node --experimental-strip-types --test tests/pipeline-reference-selection.test.mjs tests/quick-generation-plan.test.mjs
         working-directory: frontend
+      - run: cargo +stable test --locked -p lyra-protocol shared_pipeline_
+      - run: cargo +stable test --locked -p lyra-client shared_pipeline_context_persists_and_strips_reference_pins_from_library
       - run: cargo +stable test --locked -p lyra-protocol quick_generation_uses_catalog_fields_and_typed_outputs
       - run: cargo +stable test --locked -p lyra-protocol fixed_quick_graph_can_be_revised_without_losing_results
       - run: cargo +stable test --locked -p lyra-client unified_generation_draft_persists_controls_and_discard_tombstone
