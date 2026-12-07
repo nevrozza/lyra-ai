@@ -524,7 +524,7 @@ impl Plan {
     pub fn dynamic_reference_field(&self,step:&str)->Option<&str>{
         let Action::Generate{operation,revision,inputs,..}=&self.steps.iter().find(|s|s.id==step)?.action else{return None};
         let template=self.graph_template(operation,revision)?;
-        let mut fields=inputs.iter().filter(|(key,b)|matches!(b,Binding::SharedReferences{..})&&template.operation.fields.iter().any(|f|f.id==**key&&matches!(&f.control,crate::generation::Control::Assets{media_types,..} if crate::generation::asset_media_matches(media_types,"image/png")||crate::generation::asset_media_matches(media_types,"image/jpeg")||crate::generation::asset_media_matches(media_types,"image/webp")))).map(|(key,_)|key.as_str());
+        let mut fields=inputs.iter().filter(|(key,b)|matches!(b,Binding::SharedReferences{..})&&template.operation.fields.iter().any(|f|f.id.as_str()==key.as_str()&&matches!(&f.control,crate::generation::Control::Assets{media_types,..} if crate::generation::asset_media_matches(media_types,"image/png")||crate::generation::asset_media_matches(media_types,"image/jpeg")||crate::generation::asset_media_matches(media_types,"image/webp")))).map(|(key,_)|key.as_str());
         let field=fields.next()?;if fields.next().is_some(){None}else{Some(field)}
     }
     pub fn effective_stage_binding(&self,step:&str,field:&str,binding:&Binding,dynamic:&[ProjectFileReference])->Result<Binding,String>{
@@ -532,7 +532,7 @@ impl Plan {
         if !self.reference_paths(step).is_empty()&&self.dynamic_reference_field(step)==Some(field){
             let Binding::ProjectFiles{files}=&mut effective else{return Err("Invalid dynamic reference binding".into())};
             for pin in dynamic{
-                if !pin.valid()||pin.source.root_id!="primary"||!pin.source.format.media_type.starts_with("image/")||!self.reference_paths(step).iter().any(|path|pin.source.path==*path||pin.source.path.strip_prefix(path.as_str()).is_some_and(|rest|rest.starts_with('/'))){return Err("Invalid dynamic reference snapshot".into())}
+                if !pin.valid()||pin.source.root_id!="primary"||!valid_documentation_path(&pin.source.path)||!pin.source.format.media_type.starts_with("image/")||!self.reference_paths(step).iter().any(|path|pin.source.path==*path||pin.source.path.strip_prefix(path.as_str()).is_some_and(|rest|rest.starts_with('/'))){return Err("Invalid dynamic reference snapshot".into())}
                 if !files.iter().any(|old|old.asset_id==pin.asset_id){files.push(pin.clone());}
             }
         }
@@ -2090,6 +2090,33 @@ mod tests {
             "decision_modes":{"choose":"orchestrator"}
         })).unwrap()
     }
+    #[test]
+    fn pipeline_live_references_merge_and_validate_per_attempt(){
+        let mut p=composition_fixture("image/png");
+        let Action::Generate{inputs,..}=&mut p.steps[0].action else{panic!()};
+        inputs.insert("refs".into(),Binding::SharedReferences{extra:vec![]});
+        p.reference_paths.insert("generate".into(),vec!["style".into()]);
+        let pin:ProjectFileReference=serde_json::from_value(json!({"asset_id":"a".repeat(64),"source":{"root_id":"primary","path":"style/ref.png","format":{"media_type":"image/png","extension":"png"}}})).unwrap();
+        p.validate().unwrap();
+        let catalog=p.graph_templates[0].catalog();
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.begin("generate","compute",&catalog).is_err());
+        assert_eq!(run.begin_with_references("generate","compute",&catalog,&[pin.clone()]).unwrap().inputs["refs"],json!(["a".repeat(64)]));
+        let mut outside=pin.clone();outside.source.path="other/ref.png".into();
+        assert!(Run::new(p.clone()).unwrap().begin_with_references("generate","compute",&catalog,&[outside]).is_err());
+        p.shared.references=vec![pin.clone()];
+        let mut other=pin.clone();other.asset_id="b".repeat(64);
+        assert!(Run::new(p.clone()).unwrap().begin_with_references("generate","compute",&catalog,&[other]).is_err());
+        assert!(Run::new(p.clone()).unwrap().begin_with_references("generate","compute",&catalog,&[pin]).is_ok());
+        p.shared.references.clear();
+        let left=composition_fixture("image/png");
+        let mut right=left.clone();
+        let mut extra=p.steps[0].clone();extra.id="style".into();extra.after=vec!["review".into()];
+        right.steps.push(extra);right.reference_paths.insert("style".into(),vec!["style".into()]);
+        let (combined,_)=left.compose(&right,&CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()},"v2","Combined").unwrap();
+        assert_eq!(combined.reference_paths(combined.steps.last().unwrap().id.as_str()),&["style".to_string()]);
+    }
+
     #[test]
     fn pipeline_documentation_paths_survive_composition_without_new_permissions(){
         let left=composition_fixture("image/png");let mut right=composition_fixture("image/png");
