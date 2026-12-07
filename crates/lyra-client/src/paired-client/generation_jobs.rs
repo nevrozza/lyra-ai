@@ -2590,6 +2590,76 @@ mod pipeline_tests{
         assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(unsafe_template).unwrap()).is_err());
     }
     #[test]
+    fn composed_library_and_live_append_preserve_receipts_and_project_sharing(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(2);
+        plan.decision_modes.clear();
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}},
+                {"id":"reference","label":"Reference","required":false,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"prompt":"","reference":"placeholder"}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}],"reference":[{"node":"1","input":"reference"}]},
+            "asset_min_counts":{"reference":0}
+        })).unwrap();
+        let gp::Action::Generate{operation,revision,..}=&mut plan.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="1".into();plan.graph_templates=vec![template.clone()];
+        let left_id="1".repeat(32);let right_id="2".repeat(32);let composed_id="3".repeat(32);
+        let mut right=plan.clone();right.label="Next module".into();right.steps.truncate(1);
+        store.pipeline_template_import(left_id.clone(),PipelineTemplate{schema_version:1,plan:plan.clone()}).unwrap();
+        store.pipeline_template_import(right_id.clone(),PipelineTemplate{schema_version:1,plan:right.clone()}).unwrap();
+        let link=gp::CompositionLink{from:"choose".into(),to:"concepts".into(),field:"reference".into()};
+        assert!(store.pipeline_project_templates(&scope.project_id).unwrap().as_array().unwrap().is_empty());
+        store.pipeline_template_share(&left_id,&scope.project_id,true).unwrap();
+        assert!(store.pipeline_project_template_read(&"f".repeat(32),&left_id).is_err());
+        assert!(store.pipeline_project_template_compose(&scope.project_id,&left_id,&right_id,link.clone(),&composed_id,"Combined").is_err());
+        store.pipeline_template_share(&right_id,&scope.project_id,true).unwrap();
+        let preview=store.pipeline_project_template_compose(&scope.project_id,&left_id,&right_id,link.clone(),&composed_id,"Combined").unwrap();
+        assert_eq!(preview["plan"]["modules"].as_array().unwrap().len(),2);
+        assert!(store.pipeline_template_read(&composed_id).is_err());
+        store.pipeline_template_compose(composed_id.clone(),&left_id,&right_id,link.clone(),"Combined".into()).unwrap();
+        assert_eq!(store.pipeline_template_read(&composed_id).unwrap(),preview);
+        assert_eq!(store.pipeline_template_read(&left_id).unwrap()["plan"]["steps"].as_array().unwrap().len(),2);
+
+        let bytes=b"\x89PNG\r\n\x1a\ncomposition";
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
+        let id=asset.id().to_owned();let job="4".repeat(32);
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:template.catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],file_assets:vec![]};
+        {
+            let mut live=store.lock().unwrap();
+            let mut next=live.saved.clone();
+            next.receipts.insert(job.clone(),receipt);
+            next.pipelines.insert(scope.job_id.clone(),record);
+            store.update(&mut live,next).unwrap();
+        }
+        let mapping=BTreeMap::from([("images".into(),"pc:new".into())]);
+        assert!(store.pipeline_append_template(&scope,2,&right_id,link.clone(),"Extended".into(),mapping.clone()).is_err());
+        assert!(store.pipeline_append_template(&scope,3,&right_id,link.clone(),"Extended".into(),BTreeMap::new()).is_err());
+        let row=store.pipeline_append_template(&scope,3,&right_id,link,"Extended".into(),mapping).unwrap();
+        assert_eq!(row["revision"],4);assert_eq!(row["steps"][0]["job_id"],job);
+        assert_eq!(row["steps"][0]["result_versions"],1);assert_eq!(row["steps"][1]["state"],"succeeded");
+        assert_eq!(row["steps"][2]["ready"],true);assert_eq!(row["auto"],false);
+        let new_step=row["steps"][2]["id"].as_str().unwrap().to_owned();
+        let graph=store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new").unwrap().unwrap();
+        assert_eq!(graph["assets"][&id]["job_id"],job);
+        assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
+        store.pipeline_template_share(&left_id,&scope.project_id,false).unwrap();
+        assert!(store.pipeline_project_template_read(&scope.project_id,&left_id).is_err());
+        store.pipeline_template_delete(&right_id).unwrap();
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new").unwrap().unwrap(),graph);
+        assert!(store.pipeline_project_templates(&scope.project_id).unwrap().as_array().unwrap().is_empty());
+    }
+    #[test]
     fn portable_library_snapshots_current_plan_without_execution_state(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (plan,sources)=plan();let template_id="1".repeat(32);
