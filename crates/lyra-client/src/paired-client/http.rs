@@ -2284,6 +2284,10 @@ async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,
             loop{
                 let mut status=state.generation_jobs.agent_status(&scope).map_err(|e|e.to_string())?;
                 if status["state"]!="active"{return Ok(status);}
+                if status["kind"]=="terminal"&&status["phase"]=="terminal_approval"{
+                    let approvals=node_approval::orchestrator_pending(&scope.project_id,None,Some(&scope.job_id)).map_err(|e|e.to_string())?;
+                    if !approvals.is_empty(){status["terminal_approvals"]=json!(approvals);return Ok(status);}
+                }
                 if tokio::time::Instant::now()>=deadline{status["wait_timed_out"]=json!(true);return Ok(status);}
                 tokio::time::sleep(Duration::from_millis(750)).await;
             }
