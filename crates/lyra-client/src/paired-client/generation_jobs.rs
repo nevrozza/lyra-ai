@@ -3048,13 +3048,13 @@ mod pipeline_tests{
         assert_eq!(row["steps"][0]["result_versions"],1);assert_eq!(row["steps"][1]["state"],"succeeded");
         assert_eq!(row["steps"][2]["ready"],true);assert_eq!(row["auto"],false);
         let new_step=row["steps"][2]["id"].as_str().unwrap().to_owned();
-        let graph=store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new").unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new",None).unwrap().unwrap();
         assert_eq!(graph["assets"][&id]["job_id"],job);
         assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
         store.pipeline_template_delete(&right_id).unwrap();
         drop(store);
         let store=Store::open(dir.path()).unwrap();
-        assert_eq!(store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new").unwrap().unwrap(),graph);
+        assert_eq!(store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new",None).unwrap().unwrap(),graph);
         assert_eq!(store.pipeline_library_catalog().unwrap().as_array().unwrap().len(),2);
         assert!(store.pipeline_template_read(&right_id).is_err());
     }
@@ -3123,7 +3123,7 @@ mod pipeline_tests{
             reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
             let _=host.recv().await;
         });
-        store.pipeline_start(&scope,0,"concepts",Actor::Orchestrator,&node,catalog(),client.handle()).unwrap();
+        store.pipeline_start(&scope,0,"concepts",Actor::Orchestrator,&node,catalog(),client.handle(),None).unwrap();
         assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
         tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
         drop(client);peer.await.unwrap();drop(store);
@@ -3223,9 +3223,9 @@ mod pipeline_tests{
             inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"choose".into()})])}});
         plan.graph_templates=vec![first,second];
         store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
-        let graph=store.pipeline_graph(&scope,0,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,0,"concepts",Actor::Orchestrator,&node,None).unwrap().unwrap();
         assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"low-poly fantasy village character, neutral pose");
-        assert!(store.pipeline_graph(&scope,0,"mesh",Actor::Orchestrator,&node).is_err());
+        assert!(store.pipeline_graph(&scope,0,"mesh",Actor::Orchestrator,&node,None).is_err());
         let (client,host)=tokio::io::duplex(128*1024);
         let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
         let expected=graph.clone();let revision="f".repeat(64);let expected_revision=revision.clone();
@@ -3251,13 +3251,13 @@ mod pipeline_tests{
         assert_eq!(rows[0]["revision"],2);assert_eq!(rows[0]["steps"][1]["ready"],true);
         let job=rows[0]["steps"][0]["job_id"].as_str().unwrap().to_owned();
         store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![selected.clone()]}).unwrap();
-        let graph=store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node,None).unwrap().unwrap();
         assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":selected}));
         assert_eq!(graph["assets"][&selected]["job_id"],job);
-        assert!(store.pipeline_graph(&scope,2,"mesh",Actor::Orchestrator,&node).is_err());
+        assert!(store.pipeline_graph(&scope,2,"mesh",Actor::Orchestrator,&node,None).is_err());
         drop(store);
         let store=Store::open(dir.path()).unwrap();
-        assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
+        assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node,None).unwrap().unwrap(),graph);
     }
     #[test]
     fn terminal_child_is_persistent_and_chains_verified_output_into_generation(){
@@ -3296,12 +3296,12 @@ mod pipeline_tests{
         }
         let rows=store.list(&scope.project_id,&scope.chat_id).unwrap();
         assert_eq!(rows[0]["pipeline_run_id"],scope.job_id);
-        let graph=store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node).unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node,None).unwrap().unwrap();
         assert_eq!(graph["assets"][&id]["job_id"],job);
         assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
         drop(store);
         let store=Store::open(dir.path()).unwrap();
-        assert_eq!(store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node).unwrap().unwrap(),graph);
+        assert_eq!(store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node,None).unwrap().unwrap(),graph);
         let version=store.pipeline_generation_version(&scope,"render",0).unwrap();
         assert_eq!(version["submission"]["stdout_tail"],"rendered");
         let row=store.pipeline_decide(&scope,2,PipelineDecision::Repeat{step:"render".into()}).unwrap();
@@ -3360,14 +3360,14 @@ mod pipeline_tests{
         assert_eq!(row["steps"][1]["state"],"pending");
         let revision=row["revision"].as_u64().unwrap() as usize;
         let node=record.sources["images"].clone();
-        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Manual,&node).unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Manual,&node,None).unwrap().unwrap();
         assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
         assert_eq!(graph["assets"][&id]["job_id"],job);
         assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"longer scarf");
         store.pipeline_template_save(&scope,revision,"3".repeat(32),"Reusable".into()).unwrap();
         assert_eq!(store.pipeline_template_read(&"3".repeat(32)).unwrap()["plan"]["steps"][0]["action"]["inputs"]["reference"],json!({"kind":"project_files","files":[]}));
         {let mut live=store.lock().unwrap();live.saved.receipts.remove(&job);}
-        assert!(store.pipeline_graph(&scope,revision,"concepts",Actor::Manual,&node).is_err());
+        assert!(store.pipeline_graph(&scope,revision,"concepts",Actor::Manual,&node,None).is_err());
     }
     #[test]
     fn pipeline_reference_resolution_requires_a_successful_child_receipt(){
