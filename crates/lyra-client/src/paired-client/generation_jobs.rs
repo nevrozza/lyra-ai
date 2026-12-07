@@ -10,6 +10,73 @@ use sha2::{Digest,Sha256};
 use tokio::sync::watch;
 use crate::pi_runner::media_store::{self,ImageAsset,FileAsset,MediaReferences};
 
+// Documentation is text input, not a tool grant. Resolve only explicit,
+ // project-relative Markdown paths, bounded and checked on every dispatch.
+const DOCUMENTATION_BYTES:usize=8192;
+fn markdown_path(path:&str)->bool{
+    Path::new(path).extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("md")||s.eq_ignore_ascii_case("markdown"))
+}
+fn collect_documentation(root:&lyra_workspace::remote_fs::Root,path:&str,depth:usize,visited:&mut usize,files:&mut BTreeSet<String>,check:&impl Fn()->io::Result<()>)->io::Result<()>{
+    if depth>8||!gp::valid_documentation_path(path)||!super::api_workspace::validate_path(path,false){return Err(invalid("Invalid documentation path or folder depth"));}
+    check()?;
+    // Resolve as directory first, then as file; guarded resolution rejects
+    // symlinks, reparse points and paths outside the pinned project.
+    if let Ok(directory)=root.resolve(Path::new(path),true){
+        if directory.is_dir(){
+            for entry in fs::read_dir(&directory)?{
+                *visited+=1;if *visited>4096{return Err(invalid("Documentation folder too large"));}
+                check()?;let entry=entry?;
+                let Some(name)=entry.file_name().to_str().map(str::to_owned) else{continue};
+                let child=format!("{path}/{name}");
+                if !gp::valid_documentation_path(&child){continue}
+                let ty=entry.file_type()?;
+                if ty.is_symlink(){continue}
+                if ty.is_dir()||ty.is_file()&&markdown_path(&child){collect_documentation(root,&child,depth+1,visited,files,check)?;}
+            }
+            root.check()?;check()?;
+            if root.resolve(Path::new(path),true)?!=directory{return Err(invalid("Documentation folder changed"));}
+            return Ok(())
+        }
+    }
+    if !markdown_path(path){return Err(invalid("Select a Markdown file or documentation folder"));}
+    root.open_read(Path::new(path))?;
+    files.insert(path.into());
+    if files.len()>32{return Err(invalid("Too many documentation files; select a smaller folder"));}
+    Ok(())
+}
+fn read_documentation(root:&lyra_workspace::remote_fs::Root,paths:&[String],check:impl Fn()->io::Result<()>)->io::Result<String>{
+    let mut files=BTreeSet::new();let mut visited=0usize;
+    for path in paths{collect_documentation(root,path,0,&mut visited,&mut files,&check)?;}
+    if !paths.is_empty()&&files.is_empty(){return Err(invalid("No Markdown files found in documentation paths"));}
+    let mut text=String::new();
+    for path in files{
+        check()?;
+        let header=format!("\n\n--- Project documentation: {path} ---\n");
+        let budget=DOCUMENTATION_BYTES.checked_sub(text.len()+header.len()).ok_or_else(||invalid("Pipeline documentation exceeds 8 KiB; select smaller files"))?;
+        let (_,bytes)=root.read(Path::new(&path),budget as u64)?;
+        let content=String::from_utf8(bytes).map_err(|_|invalid("Documentation must be UTF-8"))?.replace("\r\n","\n");
+        if content.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t')){return Err(invalid("Invalid control character in Markdown"));}
+        text.push_str(&header);text.push_str(&content);
+    }
+    root.check()?;check()?;
+    Ok(text)
+}
+fn project_documentation(projects:&super::projects::Live,project:&str,node:&str,paths:&[String])->io::Result<String>{
+    if paths.is_empty(){return Ok(String::new())}
+    let _lease=super::workspace_locks::project_lease(project,false)?;
+    let (admission,_,root)=if super::task_queue::api_node(node){projects.api_access(project,node)?}
+        else if super::webui_session::webui_node(node){projects.webui_work_access(project,node)?}
+        else{let (a,p,r,_)=projects.compute_work_access(project,node)?;(a,p,r)};
+    read_documentation(&root,paths,||admission.check())
+}
+fn apply_documentation(plan:&gp::Plan,step:&str,inputs:&mut serde_json::Map<String,Value>,op:&lyra_protocol::generation::Operation,docs:&str)->io::Result<()>{
+    if docs.is_empty(){return Ok(())}
+    let field=plan.documentation_field(step).ok_or_else(||invalid("Documentation prompt field unavailable"))?;
+    let value=inputs.get(field).and_then(Value::as_str).ok_or_else(||invalid("Documentation prompt input unavailable"))?;
+    inputs.insert(field.to_owned(),Value::String(format!("{value}{docs}")));
+    *inputs=op.normalize_inputs(inputs).map_err(invalid)?;
+    Ok(())
+}
 struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
 
 fn snapshot_project_file(root:&lyra_workspace::remote_fs::Root,source:&lyra_protocol::client_link::ProjectGraphAsset,limit:usize,check:impl Fn()->io::Result<()>)->io::Result<InputReference>{
@@ -975,7 +1042,7 @@ mod tests{
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let row=store.pipeline_create(scope.clone(),plan,BTreeMap::from([("compute".into(),"pc:test".into())]),0,Actor::Manual).unwrap();
         assert_eq!(row["template_save_available"],false);
-        assert_eq!(store.pipeline_graph(&scope,0,"generate",Actor::Manual,"pc:test").unwrap().unwrap(),graph);
+        assert_eq!(store.pipeline_graph(&scope,0,"generate",Actor::Manual,"pc:test",None).unwrap().unwrap(),graph);
     }
     #[test]
     fn project_reference_snapshot_checks_path_bytes_and_budget(){
@@ -1607,7 +1674,7 @@ impl PipelineRecord{
         let done=rows.iter().all(|r|r["state"]=="succeeded");
         Ok(json!({"scope":self.scope,"actor":self.actor,"label":replay.run.plan().label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
-            "done":done,"steps":rows,"shared":replay.run.plan().shared,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
+            "done":done,"steps":rows,"documentation":replay.run.plan().documentation,"shared":replay.run.plan().shared,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
     }
 }
 
@@ -1899,14 +1966,15 @@ impl Store{
     }
     /// Resolve a portable graph only from this run's current, successful
     /// artifact bindings. The resulting graph goes through Compute validation.
-    fn pipeline_template_graph(&self,record:&PipelineRecord,step:&str)->io::Result<Option<(Catalog,Value)>>{
+    fn pipeline_template_graph(&self,record:&PipelineRecord,step:&str,docs:&str)->io::Result<Option<(Catalog,Value)>>{
         let replay=record.replay()?;
         let gp::Action::Generate{operation,revision,inputs,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
         let Some(template)=replay.run.plan().graph_template(operation,revision) else{return Ok(None);};
         let template=template.clone();
         let catalog=template.catalog();
         let (source,_)=record.ready_source(step)?;
-        let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let mut dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        apply_documentation(replay.run.plan(),step,&mut dispatch.inputs,&template.operation,docs)?;
         let references=self.pipeline_references(record,step,&dispatch.inputs,&template.operation)?;
         let live=self.lock()?;
         let mut assets=serde_json::Map::new();
@@ -1944,7 +2012,7 @@ impl Store{
         Ok(Some((catalog,graph)))
     }
 
-    pub(super) fn pipeline_graph(&self,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str)->io::Result<Option<Value>>{
+    pub(super) fn pipeline_graph(&self,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,projects:Option<&super::projects::Live>)->io::Result<Option<Value>>{
         let record={
             let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
             let record=Self::pipeline_record(&live,scope,revision)?;
@@ -1953,7 +2021,14 @@ impl Store{
             if expected!=node{return Err(invalid("Pipeline source changed"));}
             record.clone()
         };
-        Ok(self.pipeline_template_graph(&record,step)?.map(|(_,graph)|graph))
+        let replay=record.replay()?;
+        let paths=replay.run.plan().documentation_paths(step);
+        let docs=if paths.is_empty(){String::new()}else{project_documentation(projects.ok_or_else(||invalid("Project documentation access unavailable"))?,&scope.project_id,node,paths)?};
+        Ok(self.pipeline_template_graph(&record,step,&docs)?.map(|(_,graph)|graph))
+    }
+    pub(super) fn pipeline_documentation(&self,scope:&Scope,revision:usize,step:&str,node:&str,projects:&super::projects::Live)->io::Result<String>{
+        let paths={let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;Self::pipeline_record(&live,scope,revision)?.replay()?.run.plan().documentation_paths(step).to_vec()};
+        project_documentation(projects,&scope.project_id,node,&paths)
     }
     pub(super) fn pipeline_is_terminal(&self,scope:&Scope,revision:usize,step:&str,actor:Actor)->io::Result<bool>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
@@ -2114,15 +2189,15 @@ impl Store{
         check()?;
         Ok((images,files))
     }
-    pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
-        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle),None,None)
+    pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle,projects:Option<&super::projects::Live>)->io::Result<Value>{
+        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle),None,projects)
     }
     pub(super) fn pipeline_start_validated(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,handle:Handle,graph:Value,graph_revision:String,projects:Option<&super::projects::Live>)->io::Result<Value>{
         self.pipeline_start_with(scope,revision,step,actor,node,Catalog{schema_version:SCHEMA_VERSION,tabs:vec![]},Transport::Compute(handle),Some((graph,graph_revision)),projects)
     }
-    pub(super) fn pipeline_start_cloud(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,node:&str,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission)->io::Result<Value>{
+    pub(super) fn pipeline_start_cloud(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,node:&str,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission,projects:Option<&super::projects::Live>)->io::Result<Value>{
         let catalog=cloud_catalog(&reservation.models)?;
-        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission),None,None)
+        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission),None,projects)
     }
     fn pipeline_start_with(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,transport:Transport,validated:Option<(Value,String)>,projects:Option<&super::projects::Live>)->io::Result<Value>{
         let (mut record,source)={
@@ -2133,7 +2208,10 @@ impl Store{
             if expected!=node{return Err(invalid("Pipeline source changed"));}
             (record.clone(),source)
         };
-        let template=self.pipeline_template_graph(&record,step)?;
+        let replay=record.replay()?;
+        let paths=replay.run.plan().documentation_paths(step);
+        let docs=if paths.is_empty(){String::new()}else{project_documentation(projects.ok_or_else(||invalid("Project documentation access unavailable"))?,&scope.project_id,node,paths)?};
+        let template=self.pipeline_template_graph(&record,step,&docs)?;
         let (catalog,client_submission)=match (template,validated){
             (Some((catalog,expected)),Some((graph,revision))) if matches!(&transport,Transport::Compute(_))&&expected==graph=>{
                 (catalog,Some(GenerationSubmission::Client{graph,revision}))
@@ -2149,7 +2227,8 @@ impl Store{
             return Err(invalid("Declared reference count exceeds transport limit"));
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]};
-        let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let mut dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        apply_documentation(replay.run.plan(),step,&mut dispatch.inputs,&op,&docs)?;
         // Installed graph submissions resolve their explicit receipt manifest
         // inside start_inner under the same lock as the durable child commit.
         let references=if client_submission.is_some(){vec![]}else{self.pipeline_references(&record,step,&dispatch.inputs,&op)?};
@@ -2851,7 +2930,7 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,1,PipelineDecision::Configure{step:"concepts".into(),action}).unwrap();
         assert_eq!(row["auto"],false);assert_eq!(row["paused"],false);assert_eq!(row["steps"][0]["ready"],true);
         let revision=row["revision"].as_u64().unwrap() as usize;
-        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node,None).unwrap().unwrap();
         assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":hash}));
         assert_eq!(graph["assets"][&hash]["path"],"art/reference.png");
         let template_id="1".repeat(32);
@@ -2893,7 +2972,7 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,1,PipelineDecision::ConfigureShared{shared}).unwrap();
         assert_eq!(row["auto"],false);assert_eq!(row["paused"],false);assert_eq!(row["steps"][0]["ready"],true);
         let revision=row["revision"].as_u64().unwrap() as usize;
-        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node,None).unwrap().unwrap();
         assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":hash}));
         assert_eq!(graph["assets"][&hash]["path"],"art/reference.png");
         let template_id="1".repeat(32);
@@ -2907,7 +2986,7 @@ mod pipeline_tests{
         assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(unsafe_template).unwrap()).is_err());
         drop(store);
         let store=Store::open(dir.path()).unwrap();
-        assert_eq!(store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
+        assert_eq!(store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node,None).unwrap().unwrap(),graph);
     }
     #[test]
     fn composed_library_and_live_append_preserve_receipts_without_extra_permissions(){
