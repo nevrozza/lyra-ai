@@ -82,6 +82,7 @@ fn sanitized_spec_at(spec:&Value,depth:usize)->Option<Value>{
     }
     // The upload flag is a capability, not a path or an executable handler.
     if spec[1]["file_upload"]==true{options.insert("file_upload".into(),json!(true));}
+    if ty=="COLOR"&&color_literal(&spec[1]["default"]){options.insert("default".into(),spec[1]["default"].clone());}
     let kind=if let Some(values)=choice_values(spec){json!(values.iter().filter(|v|safe_choice(v)).collect::<Vec<_>>())}else{json!(ty)};
     Some(json!([kind,options]))
 }
@@ -153,6 +154,9 @@ fn asset_list(v:&Value)->Option<&Vec<Value>>{
 fn bounded_number(spec:&Value,n:f64)->bool{
     n.is_finite()&&spec[1]["min"].as_f64().is_none_or(|min|n>=min)&&spec[1]["max"].as_f64().is_none_or(|max|n<=max)
 }
+fn color_literal(v:&Value)->bool{
+    v.as_str().is_some_and(|s|s.len()==7&&s.starts_with('#')&&s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
+}
 fn literal(spec:&Value,v:&Value)->bool{
     if dynamic_combo(spec){return selected_option(spec,v).is_some()}
     if let Some(values)=choice_values(spec){return safe_choice(v)&&values.contains(v)}
@@ -161,6 +165,7 @@ fn literal(spec:&Value,v:&Value)->bool{
         Some("INT")=>v.as_i64().is_some_and(|n|n.unsigned_abs()<=9_007_199_254_740_991&&bounded_number(spec,n as f64)),
         Some("FLOAT")=>v.as_f64().is_some_and(|n|bounded_number(spec,n)),
         Some("BOOLEAN")=>v.is_boolean(),
+        Some("COLOR")=>color_literal(v),
         // Headless advanced 3D widgets accept an empty viewport state. Do not
         // accept arbitrary paths, camera payloads or frontend render files.
         Some("LOAD_3D")=>v.as_object().is_some_and(|state|state.is_empty()),
@@ -407,6 +412,25 @@ mod tests{
         assert!(validate(&graph,&raw).is_err());
         graph["nodes"]["1"]["inputs"]["viewport_state"]=json!({});
         graph["nodes"]["2"]["inputs"]["model_3d"]=json!({"lyra_asset":id});
+        assert!(validate(&graph,&raw).is_err());
+    }
+    #[test]fn color_widget_accepts_only_hex_rgb_literals(){
+        let spec=json!(["COLOR",{"default":"#000000"}]);
+        assert!(literal(&spec,&json!("#aB12fF")));
+        for bad in [json!("red"),json!("#123"),json!("#12345678"),json!("../private"),json!({"r":1}),json!([1,0,0])]{
+            assert!(!literal(&spec,&bad));
+        }
+        assert_eq!(sanitized_spec(&spec).unwrap()[1]["default"],"#000000");
+        let raw=json!({
+            "Mesh":{"input":{"required":{}},"output":["MESH"],"output_node":false},
+            "Renderer":{"input":{"required":{"mesh":["MESH"],"background":spec}},"output":["IMAGE"],"output_node":false},
+            "Save":{"input":{"required":{"images":["IMAGE"]}},"output":[],"output_node":true}
+        });
+        let mut graph=json!({"policy":INSTALLED_GRAPH_POLICY,
+            "nodes":{"1":{"class_type":"Mesh","inputs":{}},"2":{"class_type":"Renderer","inputs":{"mesh":["1",0],"background":"#203040"}},"3":{"class_type":"Save","inputs":{"images":["2",0]}}},
+            "outputs":[{"node":"3","media_type":"image/png","extension":"png"}]});
+        assert!(validate(&graph,&raw).is_ok());
+        graph["nodes"]["2"]["inputs"]["background"]=json!("not a color");
         assert!(validate(&graph,&raw).is_err());
     }
     #[test]fn inventory_preserves_list_execution_semantics(){
