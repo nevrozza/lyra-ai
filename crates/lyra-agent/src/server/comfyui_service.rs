@@ -52,6 +52,7 @@ type HttpError = (StatusCode, String);
 struct Settings {
     python: Option<PathBuf>,
     directory: Option<PathBuf>,
+    generation_directory: Option<PathBuf>,
     allow_paired_generation: bool,
     allow_installed_node_graphs: bool,
     reference_limits:ReferenceLimits,
@@ -84,6 +85,9 @@ impl Settings {
 
     fn validate(&self) -> Result<(), String> {
         self.reference_limits.validate()?;self.output_limits.validate()?;
+        if let Some(path)=&self.generation_directory{
+            if !path.is_absolute()||path.exists()&&!path.is_dir(){return Err("Укажи абсолютный путь к папке данных генерации.".into())}
+        }
         if let Some(python) = &self.python {
             if !python.is_absolute() || !python.is_file() {
                 return Err("Укажи абсолютный путь к установленному Python.".into());
@@ -99,6 +103,14 @@ impl Settings {
             }
         }
         Ok(())
+    }
+
+    fn storage_subdir(&self,name:&str)->Result<Option<PathBuf>,String>{
+        let Some(base)=&self.generation_directory else{return Ok(None)};
+        if !base.is_absolute(){return Err("Generation storage must be an absolute directory".into())}
+        let path=base.join(name);
+        fs::create_dir_all(&path).map_err(|e|format!("Cannot create generation storage: {e}"))?;
+        Ok(Some(path.canonicalize().map_err(|e|e.to_string())?))
     }
 
     fn command(&self, port: u16) -> Result<Command, String> {
@@ -119,6 +131,7 @@ struct Running {
     started: Instant,
     // Keep the private input directory alive until the owned process stops.
     _input:Option<tempfile::TempDir>,
+    _process_temp:Option<tempfile::TempDir>,
 }
 
 #[derive(Default)]
@@ -204,6 +217,11 @@ impl Service {
         state.reap()?;
         if state.running.is_some() { return Err("Останови ComfyUI перед изменением настроек.".into()); }
         settings.validate()?;
+        if settings.generation_directory.is_some(){
+            for name in ["output","input","temp","cache"]{settings.storage_subdir(name)?;}
+            let base=settings.storage_subdir("temp")?.expect("configured storage");
+            tempfile::tempfile_in(base).map_err(|e|format!("Cannot write generation storage: {e}"))?;
+        }
         lyra_workspace::storage::write_json(&self.settings, &settings).map_err(|e| e.to_string())?;
         state.error = None;
         Ok(())
@@ -269,10 +287,14 @@ impl Service {
     }
     /// Each generation owns a fresh output directory, retained in the ordinary
     /// ComfyUI output tree for local inspection even after a transfer failure.
+    pub(super) fn generation_temp_base(&self)->Result<PathBuf,String>{
+        let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
+        Ok(settings.storage_subdir("temp")?.unwrap_or_else(std::env::temp_dir))
+    }
     pub(super) fn generation_output_root(&self)->Result<(PathBuf,lyra_workspace::remote_fs::Root),String>{
         let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
         let directory=settings.directory.ok_or("ComfyUI directory not configured")?;
-        let base=directory.join("output");
+        let base=settings.storage_subdir("output")?.unwrap_or_else(||directory.join("output"));
         fs::create_dir_all(&base).map_err(|e|e.to_string())?;
         let base=base.canonicalize().map_err(|e|e.to_string())?;
         let dir=tempfile::Builder::new().prefix("lyra-job-").tempdir_in(&base).map_err(|e|e.to_string())?;
@@ -296,7 +318,30 @@ impl Service {
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
         else if installed { command.arg("--disable-api-nodes"); }
         if let Some(dir)=&input{command.arg("--input-directory").arg(dir.path());}
+        else if let Some(dir)=settings.storage_subdir("input")?{command.arg("--input-directory").arg(dir);}
         if let Some(dir)=output{command.arg("--output-directory").arg(dir);}
+        else if let Some(dir)=settings.storage_subdir("output")?{command.arg("--output-directory").arg(dir);}
+        // Never mutate the parent process environment or global Windows TEMP.
+        // Keep Python/ComfyUI scratch space owned by the managed process.
+        let process_temp=if let Some(base)=settings.storage_subdir("temp")?{
+            let dir=tempfile::Builder::new().prefix("lyra-comfy-").tempdir_in(base).map_err(|e|e.to_string())?;
+            let scratch=dir.path().join("scratch");
+            fs::create_dir(&scratch).map_err(|e|e.to_string())?;
+            command.arg("--temp-directory").arg(dir.path());
+            for key in ["TEMP","TMP","TMPDIR"]{command.env(key,&scratch);}
+            let cache=settings.storage_subdir("cache")?.expect("configured storage");
+            command.env("PYTHONPYCACHEPREFIX",cache.join("pycache"));
+            // Honor explicit model cache locations; otherwise keep common
+            // implicit library caches off the system volume as well.
+            for (key,folder) in [("XDG_CACHE_HOME","xdg"),("HF_HOME","huggingface"),("TORCH_HOME","torch"),("TRITON_CACHE_DIR","triton"),("CUDA_CACHE_PATH","cuda"),("TORCHINDUCTOR_CACHE_DIR","torchinductor")]{
+                if std::env::var_os(key).is_none(){
+                    let path=cache.join(folder);
+                    fs::create_dir_all(&path).map_err(|e|e.to_string())?;
+                    command.env(key,path);
+                }
+            }
+            Some(dir)
+        }else{None};
         let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
         let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
         command.stdout(stdout).stderr(stderr);
@@ -305,7 +350,7 @@ impl Service {
         // The socket has to be released before Python binds it.
         drop(socket);
         let child = ManagedChild::spawn(&mut command).map_err(|e| format!("Не удалось запустить ComfyUI: {e}"))?;
-        state.running = Some(Running { child, address, started: Instant::now(), _input:input });
+        state.running = Some(Running { child, address, started: Instant::now(), _input:input, _process_temp:process_temp });
         state.error = None;
         Ok(())
     }
@@ -412,6 +457,22 @@ mod tests {
     }
 
     #[test]
+    fn generation_storage_uses_configured_directory_and_keeps_outputs(){
+        let dir=tempfile::tempdir().unwrap();
+        let base=dir.path().join("data");
+        let service=Service::new(dir.path());
+        let mut settings=setup(dir.path());
+        settings.generation_directory=Some(base.clone());
+        service.save(settings.clone()).unwrap();
+        assert_eq!(service.generation_temp_base().unwrap(),base.join("temp").canonicalize().unwrap());
+        let (output,root)=service.generation_output_root().unwrap();
+        assert!(output.starts_with(base.join("output").canonicalize().unwrap()));
+        drop(root);assert!(output.is_dir());
+        assert!(base.join("input").is_dir());
+        settings.generation_directory=Some(PathBuf::from("relative"));
+        assert!(service.save(settings).is_err());
+    }
+    #[test]
     fn large_artifact_budgets_are_opt_in_and_bounded(){
         let mut settings=Settings::default();
         assert_eq!(settings.output_limits,OutputLimits{max_file_mib:32,max_total_mib:64});
@@ -437,7 +498,7 @@ mod tests {
         let python = dir.join(if cfg!(windows) { "python.exe" } else { "python" });
         fs::write(&python, "").unwrap();
         fs::write(dir.join("main.py"), "").unwrap();
-        Settings { python: Some(python), directory: Some(dir.to_path_buf()), allow_paired_generation:false,allow_installed_node_graphs:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }
+        Settings { python: Some(python), directory: Some(dir.to_path_buf()), generation_directory:None, allow_paired_generation:false,allow_installed_node_graphs:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }
     }
 
     #[test]
@@ -468,7 +529,7 @@ mod tests {
         assert_eq!(service.view().unwrap().status, "stopped");
         let settings = setup(dir.path());
         service.save(settings.clone()).unwrap();
-        assert!(service.save(Settings { python: Some("relative".into()), directory: None, allow_paired_generation:false,allow_installed_node_graphs:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }).is_err());
+        assert!(service.save(Settings { python: Some("relative".into()), directory: None, generation_directory:None, allow_paired_generation:false,allow_installed_node_graphs:false,reference_limits:ReferenceLimits::default(),output_limits:OutputLimits::default() }).is_err());
         assert_eq!(service.view().unwrap().settings, settings);
         assert!(service.start(|| false).is_err());
         service.stop().unwrap();
