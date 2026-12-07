@@ -936,6 +936,30 @@ impl Run {
     }
 
     pub fn revise_action(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action) -> Result<(), String> {
+        self.revise_action_inner(id,expected_revision,revision,action,None)
+    }
+
+    /// The caller validates the replacement graph against the same live Compute.
+    /// The runtime will validate it again before any dispatch.
+    pub fn revise_fixed_graph(&mut self,id:&str,expected_revision:&str,revision:&str,graph:Value)->Result<(),String>{
+        let Action::Generate{source,operation,revision:old_revision,..}=&self.step(id)?.action else{return Err("Not a generation stage".into())};
+        let old=self.plan.graph_template(operation,old_revision).filter(|t|t.fixed_graph).ok_or("Only exact custom workflows can be replaced")?;
+        let mut template=old.clone();
+        let source=source.clone();
+        template.operation.id=format!("fixed-{revision}");
+        template.operation.revision=revision.into();
+        template.operation.output_media_types=if crate::client_link::installed_graph(&graph){
+            graph["outputs"].as_array().ok_or("Missing graph outputs")?.iter()
+                .map(|o|o["media_type"].as_str().map(str::to_owned).ok_or("Missing output media type"))
+                .collect::<Result<BTreeSet<_>,_>>()?.into_iter().collect()
+        }else{vec!["image/png".into()]};
+        template.graph=graph;
+        template.validate()?;
+        let action=Action::Generate{source,operation:template.operation.id.clone(),revision:revision.into(),inputs:BTreeMap::new()};
+        self.revise_action_inner(id,expected_revision,revision,action,Some(template))
+    }
+
+    fn revise_action_inner(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action,replacement:Option<GraphTemplate>) -> Result<(), String> {
         if !self.paused { return Err("Pause the pipeline before revising a step".into()); }
         if self.plan.revision != expected_revision { return Err("Stale pipeline plan revision".into()); }
         if !token(revision) || revision == expected_revision
@@ -968,6 +992,12 @@ impl Run {
         let mut next = self.plan.clone();
         let revised = next.steps.iter_mut().find(|step| step.id == id).ok_or("Unknown pipeline step")?;
         revised.action = action;
+        if let Some(template)=replacement{
+            // Preserve definitions still used by other stages; old snapshots
+            // remain in previous_plans and successful receipts.
+            next.graph_templates.retain(|t|next.steps.iter().any(|s|matches!(&s.action,Action::Generate{operation,revision,..} if operation==&t.operation.id&&revision==&t.operation.revision)));
+            next.graph_templates.push(template);
+        }
         next.revision = revision.to_owned();
         next.validate()?;
         // Validation occurs before changing any state. Changing the action can
