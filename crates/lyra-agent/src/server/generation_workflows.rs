@@ -318,7 +318,6 @@ impl Registry {
 struct Observed{
     legacy:super::client_workflows::Inventory,
     raw:Value,
-    observed_at:std::time::Instant,
 }
 pub(super) struct Store {
     path: PathBuf,
@@ -326,10 +325,30 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn new(path: PathBuf) -> Self { Self { path, inventory: Mutex::default() } }
+    // This is advisory metadata, never a permission or a substitute for
+    // live validation at dispatch. Persist it so reconnects/restarts don't
+    // repeatedly start ComfyUI merely to display the workflow catalog.
+    fn inventory_path(path:&std::path::Path)->PathBuf{path.with_extension("inventory.json")}
+    fn read_inventory(path:&std::path::Path)->Option<Observed>{
+        let file=fs::File::open(Self::inventory_path(path)).ok()?;
+        let mut bytes=Vec::new();file.take(16*1024*1024+1).read_to_end(&mut bytes).ok()?;
+        if bytes.len()>16*1024*1024{return None}
+        let raw:Value=serde_json::from_slice(&bytes).ok()?;
+        if !raw.is_object(){return None}
+        Some(Observed{legacy:super::client_workflows::Inventory::observe(&raw),raw})
+    }
+    pub(super) fn new(path: PathBuf) -> Self {
+        let inventory=Self::read_inventory(&path);
+        Self { path, inventory: Mutex::new(inventory) }
+    }
 
     pub(super) fn observe_inventory(&self, raw: &Value) -> Result<(), String> {
-        *self.inventory.lock().map_err(|e|e.to_string())? = Some(Observed{legacy:super::client_workflows::Inventory::observe(raw),raw:raw.clone(),observed_at:std::time::Instant::now()});
+        if !raw.is_object(){return Err("Invalid ComfyUI inventory".into())}
+        let mut inventory=self.inventory.lock().map_err(|e|e.to_string())?;
+        *inventory=Some(Observed{legacy:super::client_workflows::Inventory::observe(raw),raw:raw.clone()});
+        // A cache write failure must not invalidate an otherwise valid live
+        // observation or stop an active generation.
+        if let Err(e)=lyra_workspace::storage::write_json(&Self::inventory_path(&self.path),raw){eprintln!("Generation inventory cache: {e}");}
         Ok(())
     }
 
@@ -341,16 +360,19 @@ impl Store {
         let mut inventory=self.inventory.lock().map_err(|e|e.to_string())?;
         if inventory.is_none(){
             let raw=fetch()?;
-            *inventory=Some(Observed{legacy:super::client_workflows::Inventory::observe(&raw),raw,observed_at:std::time::Instant::now()});
+            *inventory=Some(Observed{legacy:super::client_workflows::Inventory::observe(&raw),raw});
         }
         Ok(())
     }
 
     pub(super) fn has_inventory(&self)->Result<bool,String>{
-        Ok(self.inventory.lock().map_err(|e|e.to_string())?.as_ref().is_some_and(|i|i.observed_at.elapsed()<std::time::Duration::from_secs(600)))
+        Ok(self.inventory.lock().map_err(|e|e.to_string())?.is_some())
     }
     pub(super) fn clear_inventory(&self) {
-        if let Ok(mut inventory)=self.inventory.lock(){*inventory=None;}
+        if let Ok(mut inventory)=self.inventory.lock(){
+            *inventory=None;
+            if let Err(e)=fs::remove_file(Self::inventory_path(&self.path)){if e.kind()!=std::io::ErrorKind::NotFound{eprintln!("Clear generation inventory cache: {e}");}}
+        }
     }
 
     pub(super) fn capabilities(&self,reference_upload:Value) -> Result<Value,String> {
