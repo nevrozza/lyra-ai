@@ -179,7 +179,7 @@ impl Receipt{
             "operation_id":self.submission.get("operation_id"),"revision":self.submission["revision"],
             "kind":self.submission["kind"],"created_ms":self.created_ms,"updated_ms":self.updated_ms,
             "state":self.state,"draft_revision":self.draft_revision,"phase":self.phase,"cancel_requested":self.cancel_requested,
-            "error":self.error.as_ref().map(|_|"See Client generation card for diagnostic details"),
+            "error":self.error.as_deref().map(|error|lyra_protocol::generation::public_failure_message(error).unwrap_or("See Client generation card for diagnostic details")),
             "image_assets":self.image_assets,"file_assets":self.file_assets})
     }
     fn valid(&self)->bool{
@@ -776,7 +776,11 @@ async fn run(store:&Store,scope:&Scope,submission:GenerationSubmission,handle:&H
                 break;
             }
             Some("cancelled")=>{store.finish(scope,State::Cancelled,"cancelled",None,vec![])?;break;}
-            Some("failed")=>{store.finish(scope,State::Failed,"failed",Some("Generation failed; check Compute diagnostics".into()),vec![])?;break;}
+            Some("failed")=>{
+                let message=status["error"].as_str().and_then(lyra_protocol::generation::public_failure_message)
+                    .unwrap_or(lyra_protocol::generation::Failure::Unknown.message());
+                store.finish(scope,State::Failed,"failed",Some(message.into()),vec![])?;break;
+            }
             Some("unknown")=>{store.finish(scope,State::Unknown,"uncertain",Some("Compute could not verify the outcome".into()),vec![])?;break;}
             _=>return Err(invalid("Invalid Compute generation state")),
         }
