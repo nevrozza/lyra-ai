@@ -250,6 +250,107 @@ fn stage_3d_upload_aliases(directory:&std::path::Path,formats:&BTreeMap<String,R
     }
     Ok(())
 }
+/// Find only an owner-installed executable in absolute PATH directories.
+fn media_ffmpeg()->Result<std::path::PathBuf,String>{
+    let name=if cfg!(windows){"ffmpeg.exe"}else{"ffmpeg"};
+    std::env::var_os("PATH").into_iter().flat_map(|p|std::env::split_paths(&p).collect::<Vec<_>>())
+        .filter(|p|p.is_absolute()).map(|p|p.join(name)).find(|p|p.is_file())
+        .ok_or_else(||"FFmpeg is required on Compute for audio/video normalization".into())
+}
+fn media_demuxer(format:&ReferenceFormat)->Option<&'static str>{
+    match (format.media_type.as_str(),format.extension.as_str()){
+        ("audio/wav"|"audio/x-wav","wav")=>Some("wav"),
+        ("audio/mpeg","mp3")=>Some("mp3"),
+        ("audio/flac","flac")=>Some("flac"),
+        ("audio/aac","aac")=>Some("aac"),
+        ("audio/ogg"|"audio/opus","ogg"|"opus")=>Some("ogg"),
+        ("audio/mp4","m4a"|"mp4")|("video/mp4","mp4")|("video/quicktime","mov")=>Some("mov"),
+        ("audio/webm","webm")|("video/webm","webm")|("video/x-matroska","mkv")=>Some("matroska"),
+        ("video/x-msvideo","avi")=>Some("avi"),
+        _=>None,
+    }
+}
+const IMAGE_NORMALIZER:&str=r#"
+import os, sys
+from PIL import Image, ImageOps
+Image.MAX_IMAGE_PIXELS = 4096 * 4096
+with Image.open(sys.argv[1], formats=["PNG","JPEG","WEBP","BMP","TIFF","GIF","AVIF"]) as im:
+    if im.width > 4096 or im.height > 4096:
+        raise ValueError("Reference image dimensions exceed 4096")
+    im.seek(0)
+    im = ImageOps.exif_transpose(im)
+    im = im.convert("RGBA" if "A" in im.getbands() or "transparency" in im.info else "RGB")
+    im.save(sys.argv[2], format="PNG")
+"#;
+/// Convert only private, already verified staged files, under the same
+/// cancellation, disk and byte budgets as generation. No agent commands,
+/// URLs, codec arguments, or paths are accepted.
+fn normalize_references(app:&App,graph:&Value,directory:&std::path::Path,formats:&BTreeMap<String,ReferenceFormat>,cancel:&watch::Receiver<bool>)->Result<(),String>{
+    use std::process::{Command,Stdio};
+    let targets=lyra_protocol::client_link::graph_asset_normalizations(graph)?;
+    let mut sizes=Vec::new();
+    for (id,format) in formats{
+        if stopped(app,cancel){return Err("Media conversion cancelled".into())}
+        let input=directory.join(format!("{id}.{}",format.extension));
+        let target=targets.get(id).map(String::as_str);
+        let name=lyra_protocol::client_link::normalized_reference_name(id,format,target)?;
+        let output=directory.join(name);
+        let size=if output==input{
+            usize::try_from(std::fs::metadata(&input).map_err(|e|e.to_string())?.len()).map_err(|_|"Invalid staged file size")?
+        }else{
+            let target=target.ok_or("Missing normalization target")?;
+            let limit=lyra_protocol::generation::artifact_file_limit(target).min(lyra_protocol::client_link::GENERATION_UPLOAD_MAX_FILE);
+            check_reference_disk_space(directory,limit)?;
+            let mut command=if target=="image/png"{
+                let mut cmd=Command::new(app.comfyui_service.generation_python()?);
+                cmd.args(["-I","-c",IMAGE_NORMALIZER]).arg(&input).arg(&output).stdin(Stdio::null()).stdout(Stdio::null());
+                cmd
+            }else{
+                let demuxer=media_demuxer(format).ok_or("Unsupported audio/video input format for normalization")?;
+                let mut cmd=Command::new(media_ffmpeg()?);
+                // Only stdin is readable by FFmpeg. Disallow network, playlists,
+                // external references, and arbitrary demuxer probing.
+                cmd.args(["-hide_banner","-loglevel","error","-nostdin","-max_alloc","268435456","-protocol_whitelist","pipe","-f",demuxer,"-i","pipe:0","-map_metadata","-1","-map_chapters","-1","-threads","2"]);
+                if target=="audio/wav"{
+                    cmd.args(["-map","0:a:0","-vn","-sn","-dn","-c:a","pcm_s16le","-f","wav"]);
+                }else if target=="video/mp4"{
+                    cmd.args(["-map","0:v:0","-map","0:a:0?","-sn","-dn","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-movflags","frag_keyframe+empty_moov","-f","mp4"]);
+                }else{return Err("Unsupported normalization target".into())}
+                let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&output).map_err(|e|e.to_string())?;
+                cmd.args(["-fs",&limit.to_string(),"pipe:1"]).stdin(Stdio::from(File::open(&input).map_err(|e|e.to_string())?)).stdout(Stdio::from(file));
+                cmd
+            };
+            command.current_dir(directory).env("TMP",directory).env("TEMP",directory).env("TMPDIR",directory).stderr(Stdio::null());
+            let mut child=command.spawn().map_err(|e|format!("Cannot start media converter: {e}"))?;
+            let deadline=Instant::now()+Duration::from_secs(180);
+            loop{
+                let too_large=std::fs::metadata(&output).is_ok_and(|m|m.len()>=limit as u64);
+                if stopped(app,cancel)||Instant::now()>=deadline||too_large{
+                    let _=child.kill();let _=child.wait();
+                    return Err("Media conversion cancelled or exceeded its time/byte budget".into())
+                }
+                match child.try_wait(){
+                    Ok(Some(status)) if status.success()=>break,
+                    Ok(Some(_))=>return Err("Media converter failed; check installed codecs and source format".into()),
+                    Ok(None)=>std::thread::sleep(Duration::from_millis(100)),
+                    Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}
+                }
+            }
+            let size=usize::try_from(std::fs::metadata(&output).map_err(|e|e.to_string())?.len()).map_err(|_|"Invalid converted file size")?;
+            if size==0||size>=limit{return Err("Converted media exceeds byte budget".into())}
+            if target=="image/png"{
+                let mut header=[0u8;24];File::open(&output).and_then(|mut f|f.read_exact(&mut header)).map_err(|_|"Invalid normalized PNG")?;
+                if !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")||u32::from_be_bytes(header[16..20].try_into().unwrap())>4096||u32::from_be_bytes(header[20..24].try_into().unwrap())>4096{
+                    return Err("Invalid normalized PNG dimensions".into())
+                }
+            }
+            size
+        };
+        sizes.push(size);
+        app.comfyui_service.check_reference_sizes(sizes.iter().copied())?;
+    }
+    Ok(())
+}
 fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, installed_revision:Option<String>, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let has_references=!references.is_empty();
     let formats=references.formats.clone();
@@ -265,6 +366,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         if installed_revision.is_some()&&!formats.is_empty(){
             let directory=input.as_ref().ok_or("Missing staged reference directory")?;
             at(Failure::ReferenceBinding,stage_3d_upload_aliases(directory.path(),&formats))?;
+            if graph.get("normalizations").is_some(){at(Failure::ReferenceBinding,normalize_references(app,&graph,directory.path(),&formats,cancel))?;}
         }
         let (output_path,root)=at(Failure::OutputStage,app.comfyui_service.generation_output_root())?;
         at(Failure::Startup,app.comfyui_service.start_with_directories(restricted,installed_revision.is_some(),input,Some(&output_path), || !stopped(app, cancel)))?;
@@ -297,6 +399,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             let mut bound_envelope=checked.graph.clone();
             bound_envelope["nodes"]=bound.clone();
             bound_envelope.as_object_mut().ok_or("Missing installed graph envelope")?.remove("assets");
+            bound_envelope.as_object_mut().ok_or("Missing installed graph envelope")?.remove("normalizations");
             at(Failure::LiveGraph,super::generation_workflows::Store::check_live_installed(&bound_envelope,&inventory))?;
             bound
         }else if restricted {
