@@ -83,9 +83,13 @@ pub struct Image {
 /// Copy an HTTP body to an anonymous private temporary file. No output
 /// filename from history is used as a local path. Bound both body length
 /// and total job budget before writing an excess block.
+fn output_error(reason:Failure,detail:impl std::fmt::Display)->String{
+    eprintln!("Generation {:?}: {detail}",reason);
+    reason.message().into()
+}
 fn stage_artifact(mut reader:impl Read,media_type:&str,max:usize,mut interrupted:impl FnMut()->bool)->Result<Image,String>{
-    if !lyra_protocol::generation::artifact_media_type(media_type){return Err("Invalid output media type".into());}
-    let mut file=tempfile::tempfile().map_err(|e|format!("Cannot create output staging file: {e}"))?;
+    if !lyra_protocol::generation::artifact_media_type(media_type){return Err(Failure::OutputContainer.message().into());}
+    let mut file=tempfile::tempfile().map_err(|e|output_error(Failure::OutputStage,e))?;
     let mut buffer=vec![0u8;lyra_protocol::client_link::GENERATION_CHUNK_BYTES];
     let mut digest=ring::digest::Context::new(&ring::digest::SHA256);
     let mut byte_size=0usize;
@@ -93,23 +97,23 @@ fn stage_artifact(mut reader:impl Read,media_type:&str,max:usize,mut interrupted
         if interrupted(){return Err("Output retrieval interrupted".into());}
         // Read at most one byte past the remaining budget to detect overflow.
         let want=(max-byte_size).saturating_add(1).min(buffer.len());
-        let n=reader.read(&mut buffer[..want]).map_err(|e|format!("ComfyUI output read failed: {e}"))?;
+        let n=reader.read(&mut buffer[..want]).map_err(|e|output_error(Failure::OutputRead,e))?;
         if n==0{break;}
-        byte_size=byte_size.checked_add(n).filter(|n|*n<=max).ok_or("ComfyUI output exceeds staging limit")?;
-        file.write_all(&buffer[..n]).map_err(|e|format!("ComfyUI output staging write failed: {e}"))?;
+        byte_size=byte_size.checked_add(n).filter(|n|*n<=max).ok_or_else(||output_error(Failure::OutputLimit,format!("stream exceeds {max} bytes")))?;
+        file.write_all(&buffer[..n]).map_err(|e|output_error(Failure::OutputStage,e))?;
         digest.update(&buffer[..n]);
     }
     if interrupted(){return Err("Output retrieval interrupted".into());}
-    if byte_size==0{return Err("Empty ComfyUI output".into());}
-    file.flush().map_err(|e|e.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    if byte_size==0{return Err(output_error(Failure::OutputContainer,"empty artifact"));}
+    file.flush().map_err(|e|output_error(Failure::OutputStage,e))?;
+    file.seek(SeekFrom::Start(0)).map_err(|e|output_error(Failure::OutputStage,e))?;
     if media_type=="image/png"{
         let mut header=[0u8;8];
-        if file.read_exact(&mut header).is_err()||&header!=b"\x89PNG\r\n\x1a\n"{return Err("Invalid declared PNG output".into());}
+        if file.read_exact(&mut header).is_err()||&header!=b"\x89PNG\r\n\x1a\n"{return Err(output_error(Failure::OutputContainer,"invalid declared PNG"));}
     }else if media_type==lyra_protocol::generation::GLB_MEDIA_TYPE&&!lyra_protocol::generation::valid_glb_reader(&mut file,byte_size as u64){
-        return Err("Invalid declared GLB output".into());
+        return Err(output_error(Failure::OutputContainer,format!("invalid declared GLB, {byte_size} bytes")));
     }
-    file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e|output_error(Failure::OutputStage,e))?;
     let sha256=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
     Ok(Image{media_type:media_type.into(),file,byte_size,sha256})
 }
@@ -309,19 +313,28 @@ impl ComfyUi {
 
     /// The output handle comes from successful history, not arbitrary paths.
     /// Keep bytes staged; the Client's existing write policy owns project saves.
-    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str,remaining:usize,interrupted:impl FnMut()->bool) -> Result<Image, String> {
+    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str,remaining:usize,timeout:Duration,interrupted:impl FnMut()->bool) -> Result<Image, String> {
         let max=remaining.min(lyra_protocol::generation::artifact_file_limit(media_type));
-        if max==0{return Err("ComfyUI output budget exhausted".into());}
+        if max==0{return Err(Failure::OutputLimit.message().into());}
+        // Control requests use a short deadline. Large artifact bodies need
+        // their own bounded request deadline, never a generation resubmit.
         let response = self.agent.get(&format!("{}/view", self.base))
+            .timeout(timeout)
             .query("filename", &output.filename)
             .query("subfolder", &output.subfolder)
             .query("type", "output")
-            .call().map_err(http_error)?;
-        if !(200..300).contains(&response.status()) { return Err("Unexpected ComfyUI HTTP response".into()); }
-        if response.header("Content-Length").is_some_and(|s|s.parse::<u64>().is_ok_and(|n|n>max as u64)){
-            return Err("ComfyUI output exceeds staging limit".into());
+            .set("Accept-Encoding","identity")
+            .call().map_err(|e|output_error(Failure::OutputHttp,http_error(e)))?;
+        if response.status()!=200 { return Err(output_error(Failure::OutputHttp,response.status())); }
+        let length=response.header("Content-Length").and_then(|s|s.parse::<u64>().ok());
+        if let Some(n)=length.filter(|n|*n>max as u64){
+            return Err(output_error(Failure::OutputLimit,format!("Content-Length {n} exceeds {max} bytes")));
         }
-        stage_artifact(response.into_reader(),media_type,max,interrupted)
+        let image=stage_artifact(response.into_reader(),media_type,max,interrupted)?;
+        if length.is_some_and(|n|n!=image.byte_size as u64){
+            return Err(output_error(Failure::OutputRead,"response length mismatch"));
+        }
+        Ok(image)
     }
 }
 
@@ -368,10 +381,10 @@ mod tests {
         let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         assert_eq!(artifact.sha256,hash);
         let mut actual=Vec::new();artifact.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
-        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len()-1,||false).is_err());
+        assert_eq!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len()-1,||false).unwrap_err(),Failure::OutputLimit.message());
         assert!(stage_artifact(&b""[..],"application/x-motion",10,||false).is_err());
         assert!(stage_artifact(&b"bad png"[..],"image/png",32,||false).is_err());
-        assert!(stage_artifact(&b"bad glb"[..],lyra_protocol::generation::GLB_MEDIA_TYPE,32,||false).is_err());
+        assert_eq!(stage_artifact(&b"bad glb"[..],lyra_protocol::generation::GLB_MEDIA_TYPE,32,||false).unwrap_err(),Failure::OutputContainer.message());
         assert!(stage_artifact(&b"opaque"[..],"invalid",32,||false).is_err());
         let mut checks=0;
         assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||{checks+=1;checks>1}).is_err());
@@ -380,7 +393,7 @@ mod tests {
     fn http_output_download_respects_remaining_batch_budget(){
         let (client,thread)=mock(vec![("GET /view?","123456789".into())]);
         let output=ImageOutput::parse(&json!({"filename":"x.motion","subfolder":"","type":"output"})).unwrap();
-        assert!(client.download_artifact(&output,"application/x-motion",8,||false).is_err());
+        assert_eq!(client.download_artifact(&output,"application/x-motion",8,Duration::from_secs(5),||false).unwrap_err(),Failure::OutputLimit.message());
         thread.join().unwrap();
     }
     #[test]
