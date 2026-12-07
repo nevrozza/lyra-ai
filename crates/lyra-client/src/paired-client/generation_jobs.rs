@@ -1145,6 +1145,7 @@ enum PipelineEvent{
     Restore{step:String,version:usize},
     ExternalEdit{step:String,original_job:String,job_id:String,images:Vec<String>},
     Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
+    ReviseFixedGraph{step:String,expected_revision:String,new_revision:String,graph:Value},
     AppendModule{template:gp::Plan,link:gp::CompositionLink,revision:String,label:String},
     AutoChanged,
     DecisionMode{step:String,mode:gp::DecisionMode},
@@ -1314,6 +1315,9 @@ impl PipelineRecord{
                     self.validate_action(action)?;
                     run.revise_action(step,expected_revision,new_revision,action.clone()).map_err(invalid)?;
                 }
+                PipelineEvent::ReviseFixedGraph{step,expected_revision,new_revision,graph}=>{
+                    run.revise_fixed_graph(step,expected_revision,new_revision,graph.clone()).map_err(invalid)?;
+                },
                 PipelineEvent::AppendModule{template,link,revision,label}=>{
                     PipelineTemplate{schema_version:1,plan:template.clone()}.validate()?;
                     let aliases=run.append_module(template,link,revision,label).map_err(invalid)?;
@@ -1560,6 +1564,7 @@ pub(super) enum PipelineDecision{
     Revise{step:String,action:gp::Action},
     /// Owner edits without a separate pause/resume round-trip. Disarms auto.
     Configure{step:String,action:gp::Action},
+    ConfigureGraph{step:String,graph:Value},
     Repeat{step:String},
     RestoreDirect{step:String,version:usize},
     RefinePrompt{step:String,field:String,feedback:String},
@@ -2529,6 +2534,22 @@ impl Store{
                 let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
                 return record.view(&live.saved.receipts);
             },
+            PipelineDecision::ConfigureGraph{step,graph}=>{
+                let r=record.replay()?;
+                if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
+                    return Err(invalid("Wait for the active stage before changing its workflow"));
+                }
+                let paused=r.run.paused();
+                let expected_revision=r.run.plan().revision.clone();
+                let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+                let new_revision=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+                record.auto=false;record.auto_error=None;
+                if !paused{record.append(PipelineEvent::Pause)?;}
+                record.append(PipelineEvent::ReviseFixedGraph{step,expected_revision,new_revision,graph})?;
+                if !paused{record.append(PipelineEvent::Resume)?;}
+                let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+                return record.view(&live.saved.receipts);
+            },
             PipelineDecision::Repeat{step}=>{
                 let r=record.replay()?;
                 if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
@@ -2608,7 +2629,7 @@ impl Store{
             other=>other,
         };
         let event=match decision{
-            PipelineDecision::Configure{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
+            PipelineDecision::Configure{..}|PipelineDecision::ConfigureGraph{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
             PipelineDecision::Select{step,images}=>PipelineEvent::Select{step,images},
             PipelineDecision::Approve{step}=>PipelineEvent::Approve{step},
             PipelineDecision::Reject{step,feedback}=>{
