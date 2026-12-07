@@ -1049,6 +1049,8 @@ enum PipelineLibraryAction{
     List,
     Read{id:String},
     Ports{id:String},
+    Shared{project_id:String,chat_id:String},
+    Share{project_id:String,chat_id:String,id:String,enabled:bool},
     Compose{id:String,left:String,right:String,link:lyra_protocol::generation_pipeline::CompositionLink,label:String},
     Append{project_id:String,chat_id:String,run_id:String,revision:usize,template_id:String,link:lyra_protocol::generation_pipeline::CompositionLink,label:String,sources:std::collections::BTreeMap<String,String>},
     Save{project_id:String,chat_id:String,run_id:String,revision:usize,id:String,label:String},
@@ -1062,6 +1064,15 @@ async fn pipeline_library(State(state):State<Shared>,Json(input):Json<PipelineLi
         PipelineLibraryAction::List=>store.pipeline_template_list(),
         PipelineLibraryAction::Read{id}=>store.pipeline_template_read(&id),
         PipelineLibraryAction::Ports{id}=>store.pipeline_template_ports(&id),
+        PipelineLibraryAction::Shared{project_id,chat_id}=>{
+            pipeline_chat(&state,&project_id,&chat_id)?;
+            store.pipeline_project_templates(&project_id)
+        },
+        PipelineLibraryAction::Share{project_id,chat_id,id,enabled}=>{
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
+            pipeline_chat(&state,&project_id,&chat_id)?;
+            store.pipeline_template_share(&id,&project_id,enabled)
+        },
         PipelineLibraryAction::Compose{id,left,right,link,label}=>store.pipeline_template_compose(id,&left,&right,link,label),
         PipelineLibraryAction::Append{project_id,chat_id,run_id,revision,template_id,link,label,sources}=>{
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
@@ -1919,7 +1930,7 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-const GENERATION_TOOLS:&[&str]=&["generation_export","generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
+const GENERATION_TOOLS:&[&str]=&["generation_export","generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_library_list","pipeline_library_read","pipeline_library_compose","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
 fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
 fn generation_tools()->Vec<Value>{
     let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
@@ -1983,7 +1994,20 @@ fn generation_tools()->Vec<Value>{
     image["properties"]["quality"]=json!({"enum":["preview","high","original"],"default":"preview"});
     image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
+    let mut library_read=base.clone();
+    library_read["properties"]["template_id"]=id.clone();
+    library_read["required"]=json!(["client_project_id","chat_id","template_id"]);
+    let mut library_compose=base.clone();
+    library_compose["properties"]["left"]=id.clone();
+    library_compose["properties"]["right"]=id.clone();
+    library_compose["properties"]["id"]=id.clone();
+    library_compose["properties"]["label"]=json!({"type":"string","maxLength":256});
+    library_compose["properties"]["link"]=json!({"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"field":{"type":"string"}},"required":["from","to","field"],"additionalProperties":false});
+    library_compose["required"]=json!(["client_project_id","chat_id","left","right","id","label","link"]);
     vec![
+        json!({"name":"pipeline_library_list","description":"Before building a new pipeline, list templates explicitly shared by the owner with this project, including typed input/output ports. Unshared templates are private. No dispatch.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
+        json!({"name":"pipeline_library_read","description":"Read the reusable definition of one template shared with this project; never includes receipts or grants. Assign actual sources and use pipeline_create to instantiate.","inputSchema":library_read,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"pipeline_library_compose","description":"Return a validated composed template definition from two shared templates and an explicit typed link (from output step, to input step, field). No library mutation, no dispatch. Use pipeline_create with the resulting plan and real source mappings. Repeat via owner library for more modules; never bypass manual gates.","inputSchema":library_compose,"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. For autonomous installed-node graphs, include portable graph_templates in the plan; no Compute operation registration is needed. Each Generate references the matching template operation ID/revision. Expose user-editable prompts, project-file references and variation controls as fields; never hide user input inside graph constants. Owner can configure/repeat directly in the card, with historical results preserved. The owner library can combine typed portable templates and append a module to an idle run from a completed output. For a manually constructed composite plan, modules is an optional ordered partition [{label,steps:[step IDs]}]; connect modules using existing Artifacts or Summary bindings. Never invent library template IDs or imply this launches any job. At dispatch, Client resolves actual artifact origins and Compute validates the resolved graph. Supports registered Generate, Select, Review, Export and Agent steps; Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance.clone()}),
@@ -2012,6 +2036,12 @@ fn generation_tools()->Vec<Value>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenChat{client_project_id:String,chat_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenLibraryRead{client_project_id:String,chat_id:String,template_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenLibraryCompose{client_project_id:String,chat_id:String,left:String,right:String,id:String,label:String,link:lyra_protocol::generation_pipeline::CompositionLink}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenExport{client_project_id:String,chat_id:String,job_id:String,asset_id:String,root_id:String,path:String}
@@ -2149,6 +2179,21 @@ fn gen_chat(state:&StateData,project:&str,chat:&str)->Result<(),String>{
 async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,String>{
     use super::generation_jobs::{Scope,Actor};
     match name{
+        "pipeline_library_list"=>{
+            let a:GenChat=gen_args(args)?;
+            gen_chat(state,&a.client_project_id,&a.chat_id)?;
+            state.generation_jobs.pipeline_project_templates(&a.client_project_id).map_err(|e|e.to_string())
+        },
+        "pipeline_library_read"=>{
+            let a:GenLibraryRead=gen_args(args)?;
+            gen_chat(state,&a.client_project_id,&a.chat_id)?;
+            state.generation_jobs.pipeline_project_template_read(&a.client_project_id,&a.template_id).map_err(|e|e.to_string())
+        },
+        "pipeline_library_compose"=>{
+            let a:GenLibraryCompose=gen_args(args)?;
+            gen_chat(state,&a.client_project_id,&a.chat_id)?;
+            state.generation_jobs.pipeline_project_template_compose(&a.client_project_id,&a.left,&a.right,a.link,&a.id,&a.label).map_err(|e|e.to_string())
+        },
         "pipeline_create"|"pipeline_list"|"pipeline_advance"|"pipeline_decision_begin"|"pipeline_decision_submit"|"pipeline_decision_cancel"|"pipeline_agent_begin"|"pipeline_agent_submit"=>{
             let mut value=args;
             let fields=value.as_object_mut().ok_or("Invalid pipeline arguments")?;
