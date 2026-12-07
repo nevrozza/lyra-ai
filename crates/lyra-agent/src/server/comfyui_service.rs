@@ -321,6 +321,11 @@ impl Service {
     }
     /// Each generation owns a fresh output directory, retained in the ordinary
     /// ComfyUI output tree for local inspection even after a transfer failure.
+    pub(super) fn generation_python(&self)->Result<PathBuf,String>{
+        let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
+        settings.validate()?;
+        settings.python.ok_or_else(||"Configured ComfyUI Python is unavailable".into())
+    }
     pub(super) fn generation_temp_base(&self)->Result<PathBuf,String>{
         let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
         Ok(settings.storage_subdir("temp")?.unwrap_or_else(std::env::temp_dir))
