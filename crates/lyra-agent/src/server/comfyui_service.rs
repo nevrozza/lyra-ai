@@ -113,6 +113,10 @@ impl Settings {
         Ok(Some(path.canonicalize().map_err(|e|e.to_string())?))
     }
 
+    fn log_path(&self,default:&Path)->PathBuf{
+        self.generation_directory.as_ref().map(|base|base.join("logs/comfyui.log")).unwrap_or_else(||default.to_path_buf())
+    }
+
     fn command(&self, port: u16) -> Result<Command, String> {
         self.validate()?;
         let python = self.python.as_ref().ok_or("Укажи Python для ComfyUI.")?;
@@ -209,7 +213,8 @@ impl Service {
                 error = state.error.clone();
             }
         }
-        Ok(View { settings, settings_error, status, error, log: self.log.clone() })
+        let log=settings.log_path(&self.log);
+        Ok(View { settings, settings_error, status, error, log })
     }
 
     fn save(&self, settings: Settings) -> Result<(), String> {
@@ -218,7 +223,7 @@ impl Service {
         if state.running.is_some() { return Err("Останови ComfyUI перед изменением настроек.".into()); }
         settings.validate()?;
         if settings.generation_directory.is_some(){
-            for name in ["output","input","temp","cache"]{settings.storage_subdir(name)?;}
+            for name in ["output","input","temp","cache","logs"]{settings.storage_subdir(name)?;}
             let base=settings.storage_subdir("temp")?.expect("configured storage");
             tempfile::tempfile_in(base).map_err(|e|format!("Cannot write generation storage: {e}"))?;
         }
@@ -293,7 +298,7 @@ impl Service {
     }
     pub(super) fn generation_output_root(&self)->Result<(PathBuf,lyra_workspace::remote_fs::Root),String>{
         let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
-        let directory=settings.directory.ok_or("ComfyUI directory not configured")?;
+        let directory=settings.directory.as_ref().ok_or("ComfyUI directory not configured")?;
         let base=settings.storage_subdir("output")?.unwrap_or_else(||directory.join("output"));
         fs::create_dir_all(&base).map_err(|e|e.to_string())?;
         let base=base.canonicalize().map_err(|e|e.to_string())?;
@@ -342,7 +347,9 @@ impl Service {
             }
             Some(dir)
         }else{None};
-        let stdout = fs::File::create(&self.log).map_err(|e| e.to_string())?;
+        let log=settings.log_path(&self.log);
+        if settings.generation_directory.is_some(){settings.storage_subdir("logs")?;}
+        let stdout = fs::File::create(log).map_err(|e| e.to_string())?;
         let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
         command.stdout(stdout).stderr(stderr);
         if !allowed() { return Err("Compute завершает работу.".into()); }
@@ -469,6 +476,8 @@ mod tests {
         assert!(output.starts_with(base.join("output").canonicalize().unwrap()));
         drop(root);assert!(output.is_dir());
         assert!(base.join("input").is_dir());
+        assert_eq!(service.view().unwrap().log,base.join("logs/comfyui.log"));
+        assert!(base.join("cache").is_dir());
         settings.generation_directory=Some(PathBuf::from("relative"));
         assert!(service.save(settings).is_err());
     }
