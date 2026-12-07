@@ -65,15 +65,17 @@ pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 pub(crate) fn running_models() -> Option<Vec<Model>> {
-    Some(
-        agent(Duration::from_millis(800))
-            .get("http://127.0.0.1:11434/api/ps")
-            .call()
-            .ok()?
-            .into_json::<OllamaPs>()
-            .ok()?
-            .models,
-    )
+    running_models_checked(Duration::from_millis(800)).ok()
+}
+
+/// Resource admission must distinguish a failed API from an empty runner.
+/// Keep the fast best-effort telemetry path, but allow a longer checked probe.
+pub(crate) fn running_models_checked(timeout:Duration)->Result<Vec<Model>,String>{
+    let response=agent(timeout)
+        .get("http://127.0.0.1:11434/api/ps")
+        .call().map_err(|error|format!("Ollama /api/ps request failed: {error}"))?;
+    response.into_json::<OllamaPs>().map(|body|body.models)
+        .map_err(|error|format!("Ollama /api/ps response invalid: {error}"))
 }
 
 pub(crate) fn same_model(left: &str, right: &str) -> bool {
