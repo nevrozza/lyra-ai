@@ -1104,7 +1104,7 @@ impl PipelineRecord{
         // agent/edit/asset stages, or silently enabling proposed auto modes.
         for step in &self.plan.steps{
             match &step.action{
-                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>{},
+                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>{},
                 gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
@@ -1117,7 +1117,7 @@ impl PipelineRecord{
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
-            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>Ok(()),
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only supported generation and Agent actions can be revised")),
@@ -1360,6 +1360,9 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "needs_inputs":replay.run.needs_inputs(&s.id),
+                "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
+                "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
                 "generation_versions":replay.generation_versions.get(&s.id).map(|jobs|jobs.iter().enumerate().filter_map(|(index,job)|{
                     let v=replay.run.versions(&s.id).get(index)?;
                     Some(json!({"index":index,"job_id":job,"definition_revision":v.definition_revision,
@@ -1409,6 +1412,9 @@ pub(super) enum PipelineDecision{
     Retry{step:String},
     Restore{step:String,version:usize},
     Revise{step:String,action:gp::Action},
+    /// Owner edits without a separate pause/resume round-trip. Disarms auto.
+    Configure{step:String,action:gp::Action},
+    Repeat{step:String},
     Auto{enabled:bool},
     Mode{step:String,mode:gp::DecisionMode},
     AgentCancel{step:String},
@@ -1480,6 +1486,15 @@ impl Store{
         let record=Self::pipeline_record(&live,scope,revision)?;
         let mut plan=record.replay()?.run.plan().clone();
         plan.label=label;
+        // Project files are instance-specific: a portable library entry asks
+        // the next owner to select them again instead of retaining file paths.
+        for step in &mut plan.steps{
+            if let gp::Action::Generate{inputs,..}=&mut step.action{
+                for binding in inputs.values_mut(){
+                    if let gp::Binding::ProjectFiles{files}=binding{files.clear();}
+                }
+            }
+        }
         // A template contains definitions only. Runtime gate choices, receipts,
         // concrete source mappings and auto-advance grants are never copied.
         self.insert_template(&mut live,id,PipelineTemplate{schema_version:1,plan})
@@ -1598,7 +1613,7 @@ impl Store{
     /// artifact bindings. The resulting graph goes through Compute validation.
     fn pipeline_template_graph(&self,record:&PipelineRecord,step:&str)->io::Result<Option<(Catalog,Value)>>{
         let replay=record.replay()?;
-        let gp::Action::Generate{operation,revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
+        let gp::Action::Generate{operation,revision,inputs,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
         let Some(template)=replay.run.plan().graph_template(operation,revision) else{return Ok(None);};
         let template=template.clone();
         let catalog=template.catalog();
@@ -1607,6 +1622,18 @@ impl Store{
         let references=self.pipeline_references(record,step,&dispatch.inputs,&template.operation)?;
         let live=self.lock()?;
         let mut assets=serde_json::Map::new();
+        // These pins were prepared by generation_reference_file or the owner
+        // picker. At launch start_inner opens and hashes them again with the
+        // current project/Compute grants; no arbitrary filename is submitted.
+        for binding in inputs.values(){
+            if let gp::Binding::ProjectFiles{files}=binding{
+                for file in files{
+                    let value=serde_json::to_value(&file.source).map_err(invalid)?;
+                    if assets.get(&file.asset_id).is_some_and(|old|old!=&value){return Err(invalid("Conflicting project reference identity"));}
+                    assets.insert(file.asset_id.clone(),value);
+                }
+            }
+        }
         for reference in references{
             let origin=record.events.iter().filter_map(|e|match e{
                 PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),
@@ -1615,6 +1642,7 @@ impl Store{
                 &&(r.image_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&reference.format==ReferenceFormat::png())
                     ||r.file_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&a.media_type()==reference.format.media_type&&a.extension()==reference.format.extension)))
                 .ok_or_else(||invalid("Missing pipeline artifact origin"))?;
+            if assets.contains_key(&reference.id){return Err(invalid("Conflicting project and pipeline reference identity"));}
             assets.insert(reference.id,json!({"chat_id":origin.scope.chat_id,"job_id":origin.scope.job_id,"format":reference.format}));
         }
         let graph=template.materialize(&dispatch.inputs,&assets).map_err(invalid)?;
@@ -1633,16 +1661,16 @@ impl Store{
         Ok(self.pipeline_template_graph(&record,step)?.map(|(_,graph)|graph))
     }
     pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
-        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle),None)
+        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle),None,None)
     }
-    pub(super) fn pipeline_start_validated(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,handle:Handle,graph:Value,graph_revision:String)->io::Result<Value>{
-        self.pipeline_start_with(scope,revision,step,actor,node,Catalog{schema_version:SCHEMA_VERSION,tabs:vec![]},Transport::Compute(handle),Some((graph,graph_revision)))
+    pub(super) fn pipeline_start_validated(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,handle:Handle,graph:Value,graph_revision:String,projects:Option<&super::projects::Live>)->io::Result<Value>{
+        self.pipeline_start_with(scope,revision,step,actor,node,Catalog{schema_version:SCHEMA_VERSION,tabs:vec![]},Transport::Compute(handle),Some((graph,graph_revision)),projects)
     }
     pub(super) fn pipeline_start_cloud(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,node:&str,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission)->io::Result<Value>{
         let catalog=cloud_catalog(&reservation.models)?;
-        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission),None)
+        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission),None,None)
     }
-    fn pipeline_start_with(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,transport:Transport,validated:Option<(Value,String)>)->io::Result<Value>{
+    fn pipeline_start_with(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,transport:Transport,validated:Option<(Value,String)>,projects:Option<&super::projects::Live>)->io::Result<Value>{
         let (mut record,source)={
             let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
             let record=Self::pipeline_record(&live,scope,revision)?;
@@ -1677,7 +1705,7 @@ impl Store{
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
         let submission=client_submission.unwrap_or(GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs});
         let anchor=record.after_sequence;
-        self.start_inner(child,node.into(),submission,transport,anchor,actor,None,Some((revision,record)),references,None)?;
+        self.start_inner(child,node.into(),submission,transport,anchor,actor,None,Some((revision,record)),references,projects)?;
         let live=self.lock()?;
         live.saved.pipelines.get(&scope.job_id).ok_or_else(||invalid("Pipeline disappeared"))?.view(&live.saved.receipts)
     }
@@ -2098,7 +2126,44 @@ impl Store{
     pub(super) fn pipeline_decide(&self,scope:&Scope,revision:usize,decision:PipelineDecision)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        let decision=match decision{
+            PipelineDecision::Configure{step,action}=>{
+                let r=record.replay()?;
+                if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
+                    return Err(invalid("Wait for the active stage before changing inputs"));
+                }
+                let paused=r.run.paused();
+                let expected_revision=r.run.plan().revision.clone();
+                record.validate_action(&action)?;
+                let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+                let new_revision=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+                record.auto=false;record.auto_error=None;
+                if !paused{record.append(PipelineEvent::Pause)?;}
+                record.append(PipelineEvent::Revise{step,expected_revision,new_revision,action})?;
+                if !paused{record.append(PipelineEvent::Resume)?;}
+                let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+                return record.view(&live.saved.receipts);
+            },
+            PipelineDecision::Repeat{step}=>{
+                let r=record.replay()?;
+                if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
+                    return Err(invalid("Wait for the active stage before repeating"));
+                }
+                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Generate{..})){
+                    return Err(invalid("Only generation stages can be repeated directly"));
+                }
+                let paused=r.run.paused();
+                record.auto=false;record.auto_error=None;
+                if !paused{record.append(PipelineEvent::Pause)?;}
+                record.append(PipelineEvent::Retry{step})?;
+                if !paused{record.append(PipelineEvent::Resume)?;}
+                let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+                return record.view(&live.saved.receipts);
+            },
+            other=>other,
+        };
         let event=match decision{
+            PipelineDecision::Configure{..}|PipelineDecision::Repeat{..}=>return Err(invalid("Invalid interactive pipeline transition")),
             PipelineDecision::Select{step,images}=>PipelineEvent::Select{step,images},
             PipelineDecision::Approve{step}=>PipelineEvent::Approve{step},
             PipelineDecision::Reject{step,feedback}=>{
@@ -2374,8 +2439,8 @@ mod pipeline_tests{
             let _=host.recv().await;
         });
         let mut changed=graph.clone();changed["nodes"]["1"]["inputs"]["prompt"]=json!("different");
-        assert!(store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),changed,revision.clone()).is_err());
-        store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),graph,revision).unwrap();
+        assert!(store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),changed,revision.clone(),None).is_err());
+        store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),graph,revision,None).unwrap();
         tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
         drop(client);peer.await.unwrap();
         let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
