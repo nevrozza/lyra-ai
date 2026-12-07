@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use lyra_protocol::generation::{Failure,public_failure_message};
 use tokio::sync::watch;
 use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
-use super::{App, inference_admission, providers::Provider};
+use super::{App, inference_admission};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const JOB_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -73,28 +73,25 @@ fn releasable_ollama(loaded: &[ollama::Model]) -> bool {
 /// residency query is not proof of empty VRAM. No active Lyra text task
 /// can start while the generation reservation exists.
 fn release_text_models(app: &App) -> Result<(), String> {
-    let loaded = app.ollama_service.benchmark_runners()?;
+    let loaded = at(Failure::OllamaState,app.ollama_service.benchmark_runners())?;
     if !releasable_ollama(&loaded) {
-        return Err("Unload external or pinned Ollama runners before generation".into());
+        return Err(Failure::PinnedOllama.message().into());
     }
     if app.strata_models.pinned() {
-        return Err("Unpin RustingStrata before generation".into());
+        return Err(Failure::PinnedStrata.message().into());
     }
-    let strata_running = !app.strata_models.confirmed_stopped()?;
-    if strata_running {
-        let provider = Provider::RustingStrata.pi(Some(app))?;
-        let stats = provider.strata_stats()?;
-        provider.ensure_strata_idle(&stats)?;
+    if app.task.borrow().closed() { return Err(Failure::Admission.message().into()); }
+    // Generation is not a cold benchmark: keep a healthy idle RS process
+    // and its configuration, unloading only resident weights via its API.
+    app.strata_models.release_for_generation(app).map_err(|(reason,error)|public_error(reason,error))?;
+    if app.task.borrow().closed() { return Err(Failure::Admission.message().into()); }
+    for model in &loaded { at(Failure::OllamaUnload,ollama::unload_profile(&model.name))?; }
+    if !loaded.is_empty() { at(Failure::OllamaUnload,ollama::wait_unloaded(|_| true))?; }
+    if !at(Failure::OllamaState,app.ollama_service.benchmark_runners())?.is_empty(){
+        return Err(Failure::OllamaUnload.message().into());
     }
-    if app.task.borrow().closed() { return Err("Compute is stopping".into()); }
-    for model in &loaded { ollama::unload_profile(&model.name)?; }
-    if !loaded.is_empty() { ollama::wait_unloaded(|_| true)?; }
-    if strata_running {
-        app.strata_models.empty_for_profile(app)?;
-    }
-    if !app.ollama_service.benchmark_runners()?.is_empty()
-        || app.strata_models.benchmark_resident(app)?.is_some() {
-        return Err("Cannot verify text runner isolation before generation".into());
+    if at(Failure::StrataVerify,app.strata_models.benchmark_resident(app))?.is_some(){
+        return Err(Failure::StrataVerify.message().into());
     }
     Ok(())
 }
