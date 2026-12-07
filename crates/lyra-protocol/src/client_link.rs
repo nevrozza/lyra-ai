@@ -161,7 +161,7 @@ pub fn valid_project_graph_file(source:&ProjectGraphAsset)->bool{
         !source.path.is_empty()&&source.path.len()<=1024&&
         source.path.split('/').all(|part|!part.is_empty()&&!part.starts_with('.')&&!part.ends_with(['.',' '])&&
             !part.chars().any(|c|c.is_control()||matches!(c,'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*')))&&
-        crate::generation::filename_extension(&source.path)==Some(source.format.extension.as_str())
+        source.path.rsplit_once('.').is_some_and(|(_,ext)|ext.eq_ignore_ascii_case(&source.format.extension))
 }
 pub fn installed_graph(graph:&Value)->bool{graph["policy"]==INSTALLED_GRAPH_POLICY}
 pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSource>,String>{
@@ -176,6 +176,27 @@ pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSourc
         return Err("Invalid graph asset source identity or format".into())
     }
     Ok(sources)
+}
+/// Normalization is an explicit, revision-bound declaration over already
+/// verified source assets. Neither executable names nor arguments are accepted.
+pub fn graph_asset_normalizations(graph:&Value)->Result<BTreeMap<String,String>,String>{
+    let sources=graph_asset_sources(graph)?;
+    let normalizations:BTreeMap<String,String>=match graph.get("normalizations"){
+        Some(value)=>serde_json::from_value(value.clone()).map_err(|_|"Invalid asset normalizations")?,
+        None=>BTreeMap::new(),
+    };
+    if normalizations.len()>sources.len()||normalizations.iter().any(|(id,target)|sources.get(id).is_none_or(|source|
+        !crate::generation::normalization_allowed(&source.format().media_type,target))){
+        return Err("Invalid asset normalization target or source".into())
+    }
+    Ok(normalizations)
+}
+pub fn normalized_reference_name(id:&str,format:&ReferenceFormat,target:Option<&str>)->Result<String,String>{
+    if let Some(target)=target{
+        let ext=crate::generation::normalization_extension(target).ok_or("Unsupported normalization target")?;
+        if format.media_type!=target||format.extension!=ext{return Ok(format!("{id}.normalized.{ext}"))}
+    }
+    Ok(format!("{id}.{}",format.extension))
 }
 #[cfg(test)]
 #[test]

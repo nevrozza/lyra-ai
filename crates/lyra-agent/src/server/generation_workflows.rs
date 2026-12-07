@@ -162,7 +162,7 @@ impl Workflow {
                     Control::Integer{..}=>value.is_i64()||value.is_u64(),
                     Control::Number{..}=>value.is_number(),
                     Control::Boolean=>value.is_boolean(),
-                    Control::Assets{media_types,max_count}=>(*max_count==1||binding.asset_list_json)&&*max_count<=lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT as u32&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
+                    Control::Assets{media_types,max_count}=>(*max_count==1||binding.asset_list_json)&&*max_count<=lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT as u32&&media_types.iter().all(|m|lyra_protocol::generation::artifact_media_type(m)||matches!(m.as_str(),"image/*"|"audio/*"|"video/*"))&&field.required&&value.as_str()==Some(REFERENCE_PLACEHOLDER),
                 }
             }else{match (class, binding.input.as_str(), &field.control) {
                 ("CLIPTextEncode", "text", Control::Text { .. }) => value.is_string(),
@@ -193,7 +193,7 @@ impl Workflow {
                 for item in ids{
                     let id=item.as_str().ok_or("Invalid artifact identity")?;
                     let format=references.get(id).ok_or("Missing admitted reference bytes")?;
-                    if !format.valid()||!media_types.contains(&format.media_type)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+                    if !format.valid()||!lyra_protocol::generation::asset_media_matches(media_types,&format.media_type)||id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
                         return Err("Incompatible staged artifact reference".into());
                     }
                     used.insert(id.to_owned());names.push(format!("{id}.{}",format.extension));

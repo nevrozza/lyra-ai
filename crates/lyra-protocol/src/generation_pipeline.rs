@@ -48,6 +48,15 @@ pub struct GraphTemplate {
     /// Explicit integer controls that the owner can randomize, independent of node names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub randomize_fields: Vec<String>,
+    /// Explicit variable counts: unused trailing slots are omitted, not filled with invented files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_min_counts: BTreeMap<String, u32>,
+    /// A single STRING input accepting a JSON array of staged filenames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_lists: Vec<String>,
+    /// Per-input normalization target, applied after verification on Compute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_normalize_to: BTreeMap<String,String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +74,11 @@ impl GraphTemplate {
         }
     }
 
+    pub fn asset_bounds(&self, id:&str)->Option<(usize,usize)>{
+        let field=self.operation.fields.iter().find(|f|f.id==id)?;
+        let crate::generation::Control::Assets{max_count,..}=&field.control else{return None};
+        Some((self.asset_min_counts.get(id).copied().unwrap_or_else(||if self.asset_lists.iter().any(|f|f==id){if field.required{1}else{0}}else{*max_count}) as usize,*max_count as usize))
+    }
     pub fn validate(&self) -> Result<(), String> {
         self.catalog().validate()?;
         let root = self.graph.as_object().ok_or("Expected graph template envelope")?;
@@ -94,12 +108,21 @@ impl GraphTemplate {
                 &f.id == id && matches!(&f.control, crate::generation::Control::Integer { .. }))) {
             return Err("Randomize controls must be declared integer fields".into());
         }
+        if self.asset_lists.iter().collect::<BTreeSet<_>>().len()!=self.asset_lists.len()
+            || self.asset_lists.iter().any(|id|self.asset_bounds(id).is_none())
+            || self.asset_min_counts.iter().any(|(id,min)|self.asset_bounds(id).is_none_or(|(_,max)|*min as usize>max)
+                || (*min==0&&self.operation.fields.iter().any(|f|f.id==*id&&f.required))){
+            return Err("Invalid asset count or collection declaration".into());
+        }
+        if self.asset_normalize_to.iter().any(|(id,target)|{
+            let Some(crate::generation::Control::Assets{media_types,..})=self.operation.fields.iter().find(|f|f.id==*id).map(|f|&f.control) else{return true};
+            crate::generation::normalization_extension(target).is_none()||media_types.iter().any(|m|m.split_once('/').map(|x|x.0)!=target.split_once('/').map(|x|x.0))
+        }){return Err("Invalid media normalization declaration".into());}
         let mut targets = BTreeSet::new();
         for field in &self.operation.fields {
             let bindings = self.bindings.get(&field.id).ok_or("Missing graph field binding")?;
             let count = match &field.control {
-                crate::generation::Control::Assets { max_count, .. } if field.required => *max_count as usize,
-                crate::generation::Control::Assets { .. } => return Err("Graph asset fields must be required".into()),
+                crate::generation::Control::Assets { max_count, .. } => if self.asset_lists.contains(&field.id){1}else{*max_count as usize},
                 _ => bindings.len(),
             };
             if bindings.is_empty() || bindings.len() != count || count > crate::client_link::GENERATION_UPLOAD_MAX_COUNT {
@@ -123,30 +146,78 @@ impl GraphTemplate {
         let values = self.operation.normalize_inputs(values)?;
         let mut graph = self.graph.clone();
         let mut used = BTreeSet::new();
+        let mut normalizations=Map::new();
+        let mut normalization_intents=BTreeMap::<String,Option<&str>>::new();
         for field in &self.operation.fields {
-            let Some(value) = values.get(&field.id) else { continue; };
+            let empty=Value::Array(vec![]);
+            let value=match values.get(&field.id){
+                Some(value)=>value,
+                None if self.asset_bounds(&field.id).is_some_and(|(min,_)|min==0)=>&empty,
+                None if self.asset_bounds(&field.id).is_some()=>return Err("Missing required asset input".into()),
+                None=>continue,
+            };
             let targets = &self.bindings[&field.id];
             let assigned = if matches!(&field.control, crate::generation::Control::Assets { .. }) {
-                let items = value.as_array().filter(|items| items.len() == targets.len()).ok_or("Graph asset count must match its ordered targets")?;
+                let (min,max)=self.asset_bounds(&field.id).ok_or("Missing asset bounds")?;
+                let items = value.as_array().filter(|items| (min..=max).contains(&items.len())).ok_or("Graph asset count outside declared bounds")?;
                 let mut assigned = Vec::new();
                 for item in items {
                     let id = item.as_str().ok_or("Invalid artifact ID")?;
                     if !assets.contains_key(id) { return Err("Missing verified graph asset origin".into()); }
-                    used.insert(id);
+                    let intent=self.asset_normalize_to.get(&field.id).map(String::as_str);
+                    if normalization_intents.insert(id.to_owned(),intent).is_some_and(|previous|previous!=intent){return Err("Conflicting normalization for shared asset".into());}
+                    if let Some(target)=self.asset_normalize_to.get(&field.id){
+                        let media=assets[id]["format"]["media_type"].as_str().ok_or("Missing source media type")?;
+                        if !crate::generation::normalization_allowed(media,target){return Err("Incompatible normalization source".into());}
+                        if normalizations.get(id).is_some_and(|old|old.as_str()!=Some(target.as_str())){return Err("Conflicting normalization target".into());}
+                        normalizations.insert(id.into(),Value::String(target.clone()));
+                    }
+                    used.insert(id.to_owned());
                     assigned.push(serde_json::json!({"lyra_asset": id}));
                 }
-                assigned
+                if self.asset_lists.contains(&field.id){
+                    vec![serde_json::json!({"lyra_asset_list":items})]
+                }else{assigned}
             } else { vec![value.clone(); targets.len()] };
+            let count=assigned.len();
             for (target, value) in targets.iter().zip(assigned) {
                 graph["nodes"][&target.node]["inputs"][&target.input] = value;
             }
+            // Optional slots must actually be optional in the live Compute
+            // schema. Final validation rejects a missing required loader input.
+            for target in targets.iter().skip(count){
+                graph["nodes"][&target.node]["inputs"].as_object_mut().ok_or("Invalid inputs")?.remove(&target.input);
+            }
         }
         if used.len() != assets.len() { return Err("Unused verified graph asset".into()); }
+        // A portable template's declared outputs are its execution contract.
+        // ComfyUI exports can contain unused editor branches. Remove only
+        // unreachable nodes with no exposed input; never discard an owner's
+        // parameter or declared output to make an invalid graph pass.
+        let mut pending=graph["outputs"].as_array().ok_or("Missing outputs")?.iter()
+            .map(|o|o["node"].as_str().ok_or("Missing output node").map(str::to_owned))
+            .collect::<Result<Vec<_>,_>>()?;
+        let nodes=graph["nodes"].as_object_mut().ok_or("Missing nodes")?;
+        let mut reachable=BTreeSet::new();
+        while let Some(id)=pending.pop(){
+            if !reachable.insert(id.clone()){continue}
+            let inputs=nodes.get(&id).and_then(|n|n["inputs"].as_object()).ok_or_else(||format!("Missing graph node or inputs: {id}"))?;
+            for value in inputs.values(){
+                if let Some(pair)=value.as_array().filter(|a|a.len()==2&&a[1].as_u64().is_some()){
+                    if let Some(source)=pair[0].as_str(){pending.push(source.to_owned());}
+                }
+            }
+        }
+        let disconnected=self.bindings.values().flatten().filter(|target|!reachable.contains(&target.node))
+            .map(|target|format!("{}.{}",target.node,target.input)).collect::<Vec<_>>();
+        if !disconnected.is_empty(){return Err(format!("Disconnected graph input bindings: {}",disconnected.join(", ")));}
+        nodes.retain(|id,_|reachable.contains(id));
         for node in graph["nodes"].as_object_mut().ok_or("Missing nodes")?.values_mut() {
             node.as_object_mut().ok_or("Invalid node")?.remove("_meta");
         }
         if !assets.is_empty() { graph["assets"] = Value::Object(assets.clone()); }
-        crate::client_link::graph_asset_sources(&graph)?;
+        if !normalizations.is_empty(){graph["normalizations"]=Value::Object(normalizations);}
+        crate::client_link::graph_asset_normalizations(&graph)?;
         if serde_json::to_vec(&graph).map_err(|e| e.to_string())?.len() > 256 * 1024 {
             return Err("Resolved graph exceeds Compute graph limit".into());
         }
@@ -351,12 +422,12 @@ impl Plan {
                             let Some(template) = self.graph_template(operation, revision) else {
                                 return Err("Project file inputs require a portable graph template".into());
                             };
-                            let Some(crate::generation::Control::Assets { media_types, max_count }) =
+                            let Some(crate::generation::Control::Assets { media_types, .. }) =
                                 template.operation.fields.iter().find(|f| f.id == *field).map(|f| &f.control) else {
                                 return Err("Project file binding requires an asset field".into());
                             };
-                            if (!files.is_empty() && files.len() != *max_count as usize)
-                                || files.iter().any(|f| !f.valid() || !media_types.contains(&f.source.format.media_type))
+                            if (!files.is_empty() && !template.asset_bounds(field).is_some_and(|(min,max)|(min..=max).contains(&files.len())))
+                                || files.iter().any(|f| !f.valid() || !crate::generation::asset_media_matches(media_types,&f.source.format.media_type))
                                 || files.iter().map(|f| &f.asset_id).collect::<BTreeSet<_>>().len() != files.len() {
                                 return Err("Invalid project file inputs or asset count".into());
                             }
@@ -633,10 +704,10 @@ impl Run {
         let Action::Generate { operation, revision, inputs, .. } = &step.action else { return false; };
         let Some(template) = self.plan.graph_template(operation, revision) else { return false; };
         template.operation.fields.iter().any(|field| match inputs.get(&field.id) {
-            Some(Binding::ProjectFiles { files }) => files.is_empty(),
+            Some(Binding::ProjectFiles { files }) => !template.asset_bounds(&field.id).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
             Some(Binding::Literal { value }) if field.required => value.is_null()
                 || value.as_str().is_some_and(|s| s.trim().is_empty()),
-            None => field.required && field.default.is_none(),
+            None => template.asset_bounds(&field.id).is_some_and(|(min,_)|min>0)||field.required && field.default.is_none(),
             _ => false,
         })
     }
@@ -702,12 +773,12 @@ impl Run {
                     Value::String(summary.clone())
                 }
                 Binding::ProjectFiles { files } => {
-                    let Some(crate::generation::Control::Assets { media_types, max_count }) =
+                    let Some(crate::generation::Control::Assets { media_types, .. }) =
                         op.fields.iter().find(|f| f.id == *key).map(|f| &f.control) else {
                         return Err("Project files require an asset field".into());
                     };
-                    if self.plan.graph_template(operation, revision).is_none() || files.len() != *max_count as usize
-                        || files.iter().any(|f| !f.valid() || !media_types.contains(&f.source.format.media_type)) {
+                    if !self.plan.graph_template(operation,revision).and_then(|t|t.asset_bounds(key)).is_some_and(|(min,max)|(min..=max).contains(&files.len()))
+                        || files.iter().any(|f| !f.valid() || !crate::generation::asset_media_matches(media_types,&f.source.format.media_type)) {
                         return Err("Select the required compatible project files first".into());
                     }
                     Value::Array(files.iter().map(|f| Value::String(f.asset_id.clone())).collect())
@@ -1179,6 +1250,70 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn portable_graph_prunes_only_unused_unbound_editor_nodes(){
+        let mut template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"Generator","inputs":{"prompt":""}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}},
+                "3":{"class_type":"UnusedLoader","inputs":{"text":""}},
+                "4":{"class_type":"UnusedBranch","inputs":{"input":["3",0]}}
+            },"outputs":[{"node":"2","media_type":"image/png","extension":"png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}]}
+        })).unwrap();
+        let values=json!({"prompt":"concept"});
+        let graph=template.materialize(values.as_object().unwrap(),&Map::new()).unwrap();
+        assert_eq!(graph["nodes"].as_object().unwrap().len(),2);
+        assert!(graph["nodes"].get("3").is_none());
+        assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"concept");
+        template.bindings.get_mut("prompt").unwrap().push(GraphInput{node:"3".into(),input:"text".into()});
+        assert!(template.materialize(values.as_object().unwrap(),&Map::new()).unwrap_err().contains("3.text"));
+        template.bindings.get_mut("prompt").unwrap().pop();
+        template.graph["nodes"]["2"]["inputs"]["images"]=json!(["missing",0]);
+        assert!(template.materialize(values.as_object().unwrap(),&Map::new()).is_err());
+    }
+
+    #[test]
+    fn collection_inputs_accept_variable_counts_and_normalize_only_declared_media() {
+        let template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"collection","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"refs","label":"References","required":false,"control":{"kind":"assets","media_types":["image/*"],"max_count":64}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"ListLoader","inputs":{"files":"[]"}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}}
+            },"outputs":[{"node":"2","media_type":"image/png","extension":"png"}]},
+            "bindings":{"refs":[{"node":"1","input":"files"}]},"asset_lists":["refs"],
+            "asset_normalize_to":{"refs":"image/png"}
+        })).unwrap();
+        assert_eq!(template.asset_bounds("refs"),Some((0,64)));
+        let empty=template.materialize(&Map::new(),&Map::new()).unwrap();
+        assert_eq!(empty["nodes"]["1"]["inputs"]["files"],json!({"lyra_asset_list":[]}));
+        let a="a".repeat(64);let b="b".repeat(64);
+        let assets=json!({(a.clone()):{"root_id":"primary","path":"art/A.JPG","format":{"media_type":"image/jpeg","extension":"jpg"}},
+            (b.clone()):{"root_id":"primary","path":"art/B.webp","format":{"media_type":"image/webp","extension":"webp"}}});
+        let values=json!({"refs":[b,a]});
+        let graph=template.materialize(values.as_object().unwrap(),assets.as_object().unwrap()).unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["files"],json!({"lyra_asset_list":[b,a]}));
+        assert_eq!(graph["normalizations"][&a],"image/png");
+        let mut invalid=template.clone();invalid.asset_normalize_to.insert("refs".into(),"audio/wav".into());
+        assert!(invalid.validate().is_err());
+        let mut slots=template.clone();
+        slots.asset_lists.clear();slots.asset_min_counts.insert("refs".into(),1);
+        let crate::generation::Control::Assets{max_count,..}=&mut slots.operation.fields[0].control else{panic!()};
+        *max_count=2;
+        slots.graph["nodes"]["1"]["inputs"]["second"]=json!("");
+        slots.bindings.get_mut("refs").unwrap().push(GraphInput{node:"1".into(),input:"second".into()});
+        let one=json!({"refs":[a]});let only=json!({(a.clone()):assets[&a].clone()});
+        let graph=slots.materialize(one.as_object().unwrap(),only.as_object().unwrap()).unwrap();
+        assert!(graph["nodes"]["1"]["inputs"].get("second").is_none());
+        slots.asset_min_counts.clear();
+        assert!(slots.materialize(one.as_object().unwrap(),only.as_object().unwrap()).is_err());
+    }
+
+    #[test]
     fn interactive_graph_waits_for_owner_inputs_and_fans_out_scalar_controls() {
         let template:GraphTemplate=serde_json::from_value(json!({
             "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
@@ -1190,8 +1325,9 @@ mod tests {
                 "1":{"class_type":"Loader","inputs":{"image":"placeholder"}},
                 "2":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
                 "3":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
-                "4":{"class_type":"Save","inputs":{"images":["2",0]}}
-            },"outputs":[{"node":"4","media_type":"image/png","extension":"png"}]},
+                "4":{"class_type":"Save","inputs":{"images":["2",0]}},
+                "5":{"class_type":"Save","inputs":{"images":["3",0]}}
+            },"outputs":[{"node":"4","media_type":"image/png","extension":"png"},{"node":"5","media_type":"image/png","extension":"png"}]},
             "bindings":{"ref":[{"node":"1","input":"image"}],"prompt":[{"node":"2","input":"prompt"},{"node":"3","input":"prompt"}],
                 "seed":[{"node":"2","input":"seed"}]},"randomize_fields":["seed"]
         })).unwrap();

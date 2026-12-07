@@ -270,7 +270,7 @@ pub enum Control {
     Boolean,
     Select { choices: Vec<Choice> },
     /// References to already admitted uploads/artifacts, never paths or URLs.
-    Assets { media_types: Vec<String>, max_count: u32 },
+    Assets { media_types: Vec<String>, #[serde(default="default_asset_max_count")] max_count: u32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -290,6 +290,44 @@ fn label(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
 }
 
+/// Generic input families are input constraints only, never artifact MIME types.
+pub fn asset_media_matches(types:&[String], media:&str)->bool{
+    artifact_media_type(media)&&types.iter().any(|t|t==media||
+        matches!(t.as_str(),"image/*"|"audio/*"|"video/*")&&media.split_once('/').is_some_and(|(family,_)|t.strip_suffix("/*")==Some(family)))
+}
+/// File picker mapping for common media containers. Unknown types require
+/// a concrete declared MIME whose subtype matches the extension.
+pub fn reference_format_for_filename(path:&str,types:&[String])->Option<crate::client_link::ReferenceFormat>{
+    let extension=path.rsplit_once('.')?.1.to_ascii_lowercase();
+    if !artifact_extension(&extension){return None}
+    let candidates:&[&str]=match extension.as_str(){
+        "png"=>&["image/png"],"jpg"|"jpeg"=>&["image/jpeg"],"webp"=>&["image/webp"],
+        "bmp"=>&["image/bmp"],"tif"|"tiff"=>&["image/tiff"],"gif"=>&["image/gif"],
+        "heic"=>&["image/heic"],"heif"=>&["image/heif"],"avif"=>&["image/avif"],
+        "wav"=>&["audio/wav","audio/x-wav"],"mp3"=>&["audio/mpeg"],"flac"=>&["audio/flac"],
+        "m4a"=>&["audio/mp4"],"aac"=>&["audio/aac"],"ogg"|"opus"=>&["audio/ogg","audio/opus"],
+        "mp4"=>&["video/mp4","audio/mp4"],"mov"=>&["video/quicktime"],"webm"=>&["video/webm","audio/webm"],
+        "mkv"=>&["video/x-matroska"],"avi"=>&["video/x-msvideo"],
+        "glb"=>&["model/gltf-binary"],"gltf"=>&["model/gltf+json"],"obj"=>&["model/obj"],"stl"=>&["model/stl"],
+        _=>&[],
+    };
+    let media=candidates.iter().copied().find(|m|asset_media_matches(types,m)).or_else(||
+        types.iter().map(String::as_str).find(|m|artifact_media_type(m)&&m.rsplit_once('/').is_some_and(|(_,sub)|sub==extension)))?;
+    artifact_format(media,&extension).then(||crate::client_link::ReferenceFormat{media_type:media.into(),extension})
+}
+/// A bounded set of built-in normalization targets. This is separate from
+/// the original artifact format and never an arbitrary codec or command.
+pub fn normalization_extension(target:&str)->Option<&'static str>{
+    match target{"image/png"=>Some("png"),"audio/wav"=>Some("wav"),"video/mp4"=>Some("mp4"),_=>None}
+}
+pub fn normalization_allowed(source:&str,target:&str)->bool{
+    normalization_extension(target).is_some()&&artifact_media_type(source)&&source.split_once('/').map(|x|x.0)==target.split_once('/').map(|x|x.0)
+}
+fn default_asset_max_count()->u32{crate::client_link::GENERATION_UPLOAD_MAX_COUNT as u32}
+fn asset_media_types(values:&[String])->bool{
+    !values.is_empty()&&values.len()<=32&&values.iter().all(|s|artifact_media_type(s)||matches!(s.as_str(),"image/*"|"audio/*"|"video/*"))
+        &&values.iter().collect::<BTreeSet<_>>().len()==values.len()
+}
 fn media_types(values: &[String]) -> bool {
     !values.is_empty() && values.len() <= 32
         && values.iter().all(|s| artifact_media_type(s))
@@ -405,7 +443,7 @@ impl Control {
                 && choices.iter().all(|c| !c.value.is_empty() && c.value.len() <= 256
                     && !c.value.chars().any(char::is_control) && label(&c.label))
                 && choices.iter().map(|c| &c.value).collect::<BTreeSet<_>>().len() == choices.len(),
-            Self::Assets { media_types: types, max_count } => (1..=16).contains(max_count) && media_types(types),
+            Self::Assets { media_types: types, max_count } => (1..=crate::client_link::GENERATION_UPLOAD_MAX_COUNT as u32).contains(max_count) && asset_media_types(types),
         }
     }
 
@@ -433,6 +471,14 @@ mod tests {
         Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
 
+    #[test]
+    fn generic_asset_families_are_not_artifact_types(){
+        assert!(asset_media_matches(&["image/*".into()],"image/jpeg"));
+        assert!(!asset_media_matches(&["image/*".into()],"audio/wav"));
+        assert!(!artifact_media_type("image/*"));
+        assert!(Control::Assets{media_types:vec!["image/*".into()],max_count:64}.valid_definition());
+        assert!(!Control::Assets{media_types:vec!["*/*".into()],max_count:64}.valid_definition());
+    }
     #[test]
     fn catalog_supports_new_tabs_without_protocol_changes() {
         let catalog = example();

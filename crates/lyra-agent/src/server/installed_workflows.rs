@@ -135,6 +135,11 @@ fn asset_id(v:&Value)->Option<&str>{
     if obj.len()!=1{return None}
     obj.get("lyra_asset")?.as_str()
 }
+fn asset_list(v:&Value)->Option<&Vec<Value>>{
+    let obj=v.as_object()?;
+    if obj.len()!=1{return None}
+    obj.get("lyra_asset_list")?.as_array()
+}
 fn bounded_number(spec:&Value,n:f64)->bool{
     n.is_finite()&&spec[1]["min"].as_f64().is_none_or(|min|n>=min)&&spec[1]["max"].as_f64().is_none_or(|max|n<=max)
 }
@@ -156,12 +161,13 @@ fn compatible(expected:&str,actual:&str)->bool{
     expected=="*"||actual=="*"||expected.split(',').any(|a|actual.split(',').any(|b|a.trim()==b.trim()))
 }
 pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String>{
-    if graph.as_object().is_none_or(|m|m.keys().any(|k|!matches!(k.as_str(),"policy"|"nodes"|"outputs"|"assets")))||graph["policy"]!=INSTALLED_GRAPH_POLICY{
+    if graph.as_object().is_none_or(|m|m.keys().any(|k|!matches!(k.as_str(),"policy"|"nodes"|"outputs"|"assets"|"normalizations")))||graph["policy"]!=INSTALLED_GRAPH_POLICY{
         return Err("Expected installed_nodes_v1 graph envelope".into())
     }
     let nodes=graph["nodes"].as_object().filter(|n|!n.is_empty()&&n.len()<=128).ok_or("Invalid installed graph node count")?;
     if serde_json::to_vec(graph).map_err(|e|e.to_string())?.len()>256*1024{return Err("Installed graph too large".into())}
     let sources=graph_asset_sources(graph)?;
+    lyra_protocol::client_link::graph_asset_normalizations(graph)?;
     let assets=sources.iter().map(|(id,source)|(id.clone(),source.format().clone())).collect::<BTreeMap<_,_>>();
     let requested:Vec<Output>=serde_json::from_value(graph["outputs"].clone()).map_err(|_|"Invalid installed graph output declarations")?;
     if requested.is_empty()||requested.len()>32{return Err("Declare one to 32 saved outputs".into())}
@@ -186,6 +192,15 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
             let ok=if let Some(id)=asset_id(value){
                 if !matches!(ty,"STRING"|"COMBO")||!assets.contains_key(id){return Err(format!("Invalid or undeclared staged asset input: {class}.{field} ({ty}); use a filename loader, not a typed mesh socket"))}
                 used_assets.insert(id);
+                true
+            }else if let Some(items)=asset_list(value){
+                if ty!="STRING"||items.len()>lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT{return Err("Asset collection needs a STRING filename-list loader".into())}
+                let mut unique=BTreeSet::new();
+                for item in items{
+                    let id=item.as_str().ok_or("Invalid collection asset identity")?;
+                    if !assets.contains_key(id)||!unique.insert(id){return Err("Undeclared or duplicate collection asset".into())}
+                    used_assets.insert(id);
+                }
                 true
             }else if let Some(pair)=value.as_array(){
                 if dynamic_combo(spec){return Err(format!("Dynamic selector must be a literal option: {class}.{field}"))}
@@ -222,13 +237,19 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
     }
     let mut done=BTreeSet::new();
     for sink in sinks{visit(sink,&edges,&mut BTreeSet::new(),&mut done)?;}
-    if done.len()!=nodes.len(){return Err("Disconnected installed graph nodes".into())}
+    if done.len()!=nodes.len(){
+        let disconnected=nodes.iter().filter(|(id,_)|!done.contains(id.as_str()))
+            .map(|(id,node)|format!("{} ({})",id,node["class_type"].as_str().unwrap_or("?")))
+            .collect::<Vec<_>>();
+        return Err(format!("Disconnected installed graph nodes: {}",disconnected.join(", ")));
+    }
     let revision=digest(&normalized)?;
     Ok(Checked{graph:normalized,revision,outputs,assets})
 }
 impl Checked{
     pub(in super::super) fn bind(&self,formats:&BTreeMap<String,ReferenceFormat>,raw:&Value)->Result<Value,String>{
         if &self.assets!=formats{return Err("Staged references differ from validated graph".into())}
+        let normalizations=lyra_protocol::client_link::graph_asset_normalizations(&self.graph)?;
         let mut nodes=self.graph["nodes"].clone();
         for node in nodes.as_object_mut().ok_or("Missing graph nodes")?.values_mut(){
             let class=node["class_type"].as_str().ok_or("Missing class type")?;
@@ -240,7 +261,7 @@ impl Checked{
                 if let Some(id)=asset_id(value){
                     let format=formats.get(id).ok_or("Missing staged reference")?;
                     let (spec,_)=expanded.get(field).copied().ok_or("Missing live input schema")?;
-                    let filename=format!("{id}.{}",format.extension);
+                    let filename=lyra_protocol::client_link::normalized_reference_name(id,format,normalizations.get(id).map(String::as_str))?;
                     // ComfyUI's 3D upload widget lists input/3d-relative assets.
                     // Select only a private staged alias actually advertised by
                     // the live node; never accept an arbitrary client path.
@@ -248,6 +269,13 @@ impl Checked{
                     *value=if spec[1]["file_upload"]==true&&choice_values(spec).is_some_and(|choices|choices.contains(&alias)){
                         alias
                     }else{json!(filename)};
+                }else if let Some(items)=asset_list(value){
+                    let names=items.iter().map(|item|{
+                        let id=item.as_str().ok_or("Invalid collection asset")?;
+                        let format=formats.get(id).ok_or("Missing staged collection asset")?;
+                        lyra_protocol::client_link::normalized_reference_name(id,format,normalizations.get(id).map(String::as_str))
+                    }).collect::<Result<Vec<_>,String>>()?;
+                    *value=json!(serde_json::to_string(&names).map_err(|e|e.to_string())?);
                 }
             }
         }
@@ -304,6 +332,34 @@ mod tests{
         graph["nodes"]["3"]["inputs"]["mode"]=json!("unknown");
         assert!(validate(&graph,&raw).is_err());
     }
+    #[test]fn collection_filenames_preserve_order_and_normalization_is_revision_bound(){
+        let a="a".repeat(64);let b="b".repeat(64);
+        let raw=json!({
+            "ListLoader":{"input":{"required":{"files":["STRING",{}]}},"output":["IMAGE"],"output_node":false},
+            "Save":{"input":{"required":{"images":["IMAGE"]}},"output":[],"output_node":true}
+        });
+        let mut graph=json!({"policy":INSTALLED_GRAPH_POLICY,
+            "assets":{(a.clone()):{"root_id":"primary","path":"refs/a.jpg","format":{"media_type":"image/jpeg","extension":"jpg"}},
+                (b.clone()):{"root_id":"primary","path":"refs/b.png","format":{"media_type":"image/png","extension":"png"}}},
+            "normalizations":{(a.clone()):"image/png",(b.clone()):"image/png"},
+            "nodes":{"1":{"class_type":"ListLoader","inputs":{"files":{"lyra_asset_list":[b,a]}}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}}},
+            "outputs":[{"node":"2","media_type":"image/png","extension":"png"}]
+        });
+        let checked=validate(&graph,&raw).unwrap();
+        let bound=checked.bind(&checked.assets,&raw).unwrap();
+        let files:Vec<String>=serde_json::from_str(bound["1"]["inputs"]["files"].as_str().unwrap()).unwrap();
+        assert_eq!(files,vec![format!("{b}.png"),format!("{a}.normalized.png")]);
+        let mut final_graph=graph.clone();
+        final_graph["nodes"]=bound;final_graph.as_object_mut().unwrap().remove("assets");
+        final_graph.as_object_mut().unwrap().remove("normalizations");
+        assert!(validate(&final_graph,&raw).is_ok());
+        graph["normalizations"][&a]=json!("audio/wav");
+        assert!(validate(&graph,&raw).is_err());
+        graph["normalizations"][&a]=json!("image/png");
+        graph["nodes"]["1"]["inputs"]["files"]=json!({"lyra_asset_list":[a,a]});
+        assert!(validate(&graph,&raw).is_err());
+    }
     #[test]fn headless_3d_asset_binds_only_live_private_upload_choice(){
         let id="a".repeat(64);
         let mut raw=json!({
@@ -342,6 +398,12 @@ mod tests{
         graph["nodes"]["1"]["inputs"]["viewport_state"]=json!({});
         graph["nodes"]["2"]["inputs"]["model_3d"]=json!({"lyra_asset":id});
         assert!(validate(&graph,&raw).is_err());
+    }
+    #[test]fn disconnected_nodes_report_their_ids_and_classes(){
+        let mut g=graph();
+        g["nodes"]["99"]=g["nodes"]["1"].clone();
+        let error=validate(&g,&raw()).err().expect("orphan should be rejected");
+        assert!(error.contains("99 (CustomLoader)"),"{error}");
     }
     #[test]fn rejects_unknown_nodes_fields_types_and_unavailable_models(){
         for (node,input,value) in [("1","image",json!({"lyra_asset":"b".repeat(64)})),("1","strength",json!(1000)),

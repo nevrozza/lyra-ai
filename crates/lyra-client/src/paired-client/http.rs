@@ -962,6 +962,7 @@ enum PipelineAction{
     ReferenceRoots{project_id:String,chat_id:String,node_id:String},
     ReferenceBrowse{project_id:String,chat_id:String,node_id:String,root_id:String,path:String},
     ReferenceDescribe{project_id:String,chat_id:String,node_id:String,sources:Vec<lyra_protocol::client_link::ProjectGraphAsset>},
+    ReferenceNative{project_id:String,chat_id:String,node_id:String,pick_id:String,folder:bool,media_types:Vec<String>,limit:usize},
     ExportRoots{project_id:String,chat_id:String},
     ExportStart{project_id:String,chat_id:String,run_id:String,revision:usize,step:String,root_id:String,root_identity:String,path:String},
     WorkTargets{project_id:String,chat_id:String},
@@ -1173,6 +1174,18 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             pipeline_chat(state,&project_id,&chat_id)?;
             let state=state.clone();
             tokio::task::spawn_blocking(move||super::generation_jobs::pipeline_reference_browse(&state.projects,&project_id,&node_id,&root_id,&path)).await.map_err(failed)?.map_err(failed)
+        }
+        PipelineAction::ReferenceNative{project_id,chat_id,node_id,pick_id,folder,media_types,limit}=>{
+            if actor!=Actor::Manual{return Err(failed("Reference picker is owner-controlled"));}
+            pipeline_chat(state,&project_id,&chat_id)?;
+            let view=state.launcher.view();
+            let result=if folder{&view["folder"]}else{&view["files"]};
+            if result["id"]!=pick_id{return Err(failed("Native selection expired or belongs to a different request"));}
+            let paths=if folder{result["path"].as_str().map(|p|vec![p.to_owned()]).unwrap_or_default()}
+                else{serde_json::from_value::<Vec<String>>(result["paths"].clone()).map_err(failed)?};
+            if paths.is_empty(){return Ok(json!([]));}
+            let state=state.clone();
+            tokio::task::spawn_blocking(move||super::generation_jobs::pipeline_native_references(&state.projects,&project_id,&node_id,paths,folder,media_types,limit)).await.map_err(failed)?.map_err(failed)
         }
         PipelineAction::ReferenceDescribe{project_id,chat_id,node_id,sources}=>{
             if actor!=Actor::Manual{return Err(failed("Reference picker is owner-controlled"));}
@@ -1934,7 +1947,7 @@ fn generation_tools()->Vec<Value>{
     draft_start["required"].as_array_mut().unwrap().push(json!("revision"));
     let mut run=base.clone();run["properties"]["run_id"]=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
     run["required"].as_array_mut().unwrap().push(json!("run_id"));
-    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: Generate can reference a registered operation or a portable graph template in plan.graph_templates (array of {operation,graph,bindings}). operation is a generation catalog operation with fields and output_media_types. graph is installed_nodes_v1 {policy,nodes,outputs}, without assets. bindings maps field IDs to ordered [{node,input}] targets; scalars may fan out. Declare integer randomize_fields on each template for seed/variation controls. For required owner-supplied assets use {kind:project_files,files:[]} and max_count equal to target count. To prefill use files:[{asset_id,source}] from generation_reference_file. For upstream assets use Artifacts. Use Literal or Summary for scalar fields. Expose user-editable prompts as multiline Text fields, not constants hidden in graph. Blank required inputs wait for owner configuration. Select, Review, Export and Agent gates are supported. Source aliases map to exact Compute node IDs."});
+    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: Generate can reference a registered operation or a portable graph template in plan.graph_templates (array of {operation,graph,bindings}). operation is a generation catalog operation with fields and output_media_types. graph is installed_nodes_v1 {policy,nodes,outputs}, without assets. bindings maps field IDs to ordered [{node,input}] targets; scalars may fan out. Declare integer randomize_fields on each template for seed/variation controls. For owner-supplied assets use {kind:project_files,files:[]}; use asset_min_counts to declare genuinely optional trailing slots, or asset_lists for one STRING JSON filename-list input. Default is exact count; max_count <= 64 is a transport safety ceiling, not a required selection count for variable inputs. Use image/*, audio/*, video/* for generic input families. If the loader needs a canonical format, declare asset_normalize_to:{field_id: image/png or audio/wav or video/mp4}. Conversion uses local Compute codecs. Use advanced:true for secondary controls. To prefill use files:[{asset_id,source}] from generation_reference_file. For upstream assets use Artifacts. Use Literal or Summary for scalar fields. Expose user-editable prompts as multiline Text fields, not constants hidden in graph. Blank required inputs wait for owner configuration. Select, Review, Export and Agent gates are supported. Source aliases map to exact Compute node IDs."});
     plan["properties"]["sources"]=json!({"type":"object","additionalProperties":{"type":"string"}});
     plan["required"]=json!(["client_project_id","chat_id","run_id","plan","sources"]);
     let mut advance=run.clone();advance["properties"]["revision"]=json!({"type":"integer","minimum":0});

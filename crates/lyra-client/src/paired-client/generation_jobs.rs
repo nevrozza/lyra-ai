@@ -90,7 +90,7 @@ pub(super) fn pipeline_reference_browse(projects:&super::projects::Live,project:
     Ok(json!(entries))
 }
 pub(super) fn pipeline_reference_describe(projects:&super::projects::Live,project:&str,node:&str,sources:Vec<lyra_protocol::client_link::ProjectGraphAsset>)->io::Result<Value>{
-    if sources.is_empty()||sources.len()>16{return Err(invalid("Select between one and sixteen reference files"));}
+    if sources.is_empty()||sources.len()>GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Reference count exceeds the transfer limit"));}
     let mut files=Vec::new();let mut total=0usize;let mut seen=BTreeSet::new();
     for source in sources{
         let reference=project_reference(projects,project,node,&source,GENERATION_UPLOAD_MAX_BYTES.saturating_sub(total))?;
@@ -99,6 +99,46 @@ pub(super) fn pipeline_reference_describe(projects:&super::projects::Live,projec
         files.push(gp::ProjectFileReference{asset_id:reference.id,source});
     }
     Ok(json!(files))
+}
+/// Map a native selection back to a previously approved root before reading
+/// any contents. Only actual compatible regular files in that folder are used.
+pub(super) fn pipeline_native_references(projects:&super::projects::Live,project:&str,node:&str,paths:Vec<String>,folder:bool,types:Vec<String>,limit:usize)->io::Result<Value>{
+    use lyra_protocol::client_link::ProjectGraphAsset;
+    if paths.is_empty()||paths.len()>GENERATION_UPLOAD_MAX_COUNT||limit==0||limit>GENERATION_UPLOAD_MAX_COUNT||types.len()>32{
+        return Err(invalid("Invalid native reference selection"));
+    }
+    let (admission,primary_path,primary,_)=projects.compute_work_access(project,node)?;
+    let extras=projects.additional_roots(project,&admission)?;
+    let mut roots=vec![("primary",&primary_path,&primary)];
+    roots.extend(extras.iter().map(|r|(r.id.as_str(),&r.root,&r.guard)));
+    let mut sources=Vec::new();
+    for path in paths{
+        let absolute=Path::new(&path).canonicalize()?;
+        let (root_id,base,guard)=roots.iter().find(|(_,base,_)|absolute.starts_with(base))
+            .ok_or_else(||invalid("Selected path is outside approved project folders"))?;
+        let relative=absolute.strip_prefix(base).map_err(invalid)?;
+        let candidates=if folder{
+            let directory=if relative.as_os_str().is_empty(){guard.check()?;base.to_path_buf()}else{guard.resolve(relative,true)?};
+            let mut candidates=Vec::new();
+            for (index,entry) in fs::read_dir(directory)?.enumerate(){
+                if index>=4096{return Err(invalid("Choose a smaller reference folder"));}
+                let entry=entry?;admission.check()?;
+                if entry.file_type()?.is_file(){candidates.push(relative.join(entry.file_name()));}
+            }
+            candidates.sort();candidates
+        }else{vec![relative.to_path_buf()]};
+        for relative in candidates{
+            let path=relative.to_str().ok_or_else(||invalid("Invalid reference filename"))?.replace('\\',"/");
+            let Some(format)=lyra_protocol::generation::reference_format_for_filename(&path,&types) else{
+                if folder{continue}else{return Err(invalid("Selected file format is not accepted by this input"))}
+            };
+            guard.resolve(&relative,false)?;
+            sources.push(ProjectGraphAsset{root_id:(*root_id).into(),path,format});
+            if sources.len()>limit{return Err(invalid("Selected folder or files exceed the workflow reference count; choose fewer files"));}
+        }
+    }
+    admission.check()?;
+    pipeline_reference_describe(projects,project,node,sources)
 }
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
@@ -1419,6 +1459,8 @@ impl PipelineRecord{
                 "needs_inputs":replay.run.needs_inputs(&s.id),
                 "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
+                "asset_min_counts":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|t.operation.fields.iter().filter_map(|f|t.asset_bounds(&f.id).and_then(|(min,max)|(min!=max).then(|| (f.id.clone(),min)))).collect::<BTreeMap<_,_>>()),_=>None},
+                "asset_normalize_to":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_normalize_to),_=>None},
                 "generation_versions":replay.generation_versions.get(&s.id).map(|jobs|jobs.iter().enumerate().filter_map(|(index,job)|{
                     let v=replay.run.versions(&s.id).get(index)?;
                     Some(json!({"index":index,"job_id":job,"definition_revision":v.definition_revision,
@@ -1635,7 +1677,7 @@ impl Store{
             for item in ids{
             let id=item.as_str().filter(|id|hex(id,64)&&artifacts.iter().any(|a|a.0==*id)).ok_or_else(||invalid("Invalid reference identity"))?;
             if let Some(previous)=result.get(id){
-                if !media_types.contains(&previous.format.media_type){return Err(invalid("Reference media type not accepted by destination"));}
+                if !lyra_protocol::generation::asset_media_matches(media_types,&previous.format.media_type){return Err(invalid("Reference media type not accepted by destination"));}
                 continue;
             }
             if result.len()>=GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many artifact references"));}
@@ -1658,7 +1700,7 @@ impl Store{
                 }
             }
             let (format,byte_size)=found.ok_or_else(||invalid("Reference not owned by pipeline"))?;
-            if !media_types.contains(&format.media_type){return Err(invalid("Incompatible reference media type"));}
+            if !lyra_protocol::generation::asset_media_matches(media_types,&format.media_type){return Err(invalid("Incompatible reference media type"));}
             if byte_size>GENERATION_UPLOAD_MAX_FILE||!lyra_protocol::generation::artifact_size_valid(&format.media_type,byte_size){return Err(invalid("Reference file exceeds transfer limit"));}
             total=total.checked_add(byte_size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Artifact references exceed transfer budget"))?;
             let file=media_store::open_generation_blob(&self.base,&record.scope.project_id,id,&format.media_type,&format.extension,byte_size)?;
