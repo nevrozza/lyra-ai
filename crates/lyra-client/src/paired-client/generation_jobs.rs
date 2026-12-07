@@ -1148,6 +1148,8 @@ enum PipelineEvent{
     ReviseFixedGraph{step:String,expected_revision:String,new_revision:String,graph:Value},
     AppendModule{template:gp::Plan,link:gp::CompositionLink,revision:String,label:String},
     AutoChanged,
+    DraftControllerChanged,
+    DraftDiscarded,
     DecisionMode{step:String,mode:gp::DecisionMode},
     DecisionBegin{step:String},
     DecisionApply{step:String,attempt:u32,decision:GateDecision},
@@ -1220,6 +1222,11 @@ struct Replay{
     exports:BTreeMap<String,(u32,String,String,String,String)>,
 }
 impl PipelineRecord{
+    fn discarded(&self)->bool{matches!(self.events.last(),Some(PipelineEvent::DraftDiscarded))}
+    fn unstarted_generation(run:&gp::Run,jobs:&BTreeMap<String,(String,u32)>)->bool{
+        run.plan().steps.len()==1&&jobs.is_empty()&&matches!(&run.plan().steps[0].action,gp::Action::Generate{..})
+            &&matches!(run.state(&run.plan().steps[0].id),Some(gp::State::Pending))
+    }
     fn validate(&self)->io::Result<()>{
         if !self.scope.valid()||self.events.len()>MAX_PIPELINE_EVENTS||self.sources.len()>64
             ||self.sources.values().any(|v|v.is_empty()||v.len()>256){
@@ -1259,7 +1266,9 @@ impl PipelineRecord{
         let mut ids=BTreeSet::new();
         let mut work=BTreeMap::new();
         let mut exports=BTreeMap::new();
+        let mut discarded=false;
         for event in &self.events{
+            if discarded{return Err(invalid("Discarded generation cannot be revived"));}
             match event{
                 PipelineEvent::Begin{step,source,catalog,job_id}=>{
                     if !hex(job_id,32)||!ids.insert(job_id.clone())
@@ -1326,6 +1335,10 @@ impl PipelineRecord{
                     }
                 }
                 PipelineEvent::AutoChanged=>{},
+                PipelineEvent::DraftControllerChanged|PipelineEvent::DraftDiscarded=>{
+                    if !Self::unstarted_generation(&run,&jobs){return Err(invalid("Only unstarted generation drafts can be changed or discarded"));}
+                    discarded=matches!(event,PipelineEvent::DraftDiscarded);
+                },
                 PipelineEvent::DecisionMode{step,mode}=>{
                     run.set_decision_mode(step,*mode).map_err(invalid)?;
                 }
@@ -1549,7 +1562,7 @@ impl PipelineRecord{
         let done=rows.iter().all(|r|r["state"]=="succeeded");
         Ok(json!({"scope":self.scope,"actor":self.actor,"label":replay.run.plan().label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
-            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins()}))
+            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
     }
 }
 
@@ -1565,6 +1578,8 @@ pub(super) enum PipelineDecision{
     /// Owner edits without a separate pause/resume round-trip. Disarms auto.
     Configure{step:String,action:gp::Action},
     ConfigureGraph{step:String,graph:Value},
+    DraftControl{controller:Actor},
+    DiscardDraft,
     Repeat{step:String},
     RestoreDirect{step:String,version:usize},
     RefinePrompt{step:String,field:String,feedback:String},
@@ -1589,7 +1604,7 @@ impl Store{
     pub(super) fn pipeline_list(&self,project:&str,chat:&str)->io::Result<Value>{
         if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid pipeline chat"));}
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,project,chat)?;
-        let mut rows=live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat).collect::<Vec<_>>();
+        let mut rows=live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat&&!p.discarded()).collect::<Vec<_>>();
         rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
         Ok(json!(rows.into_iter().map(|p|p.view(&live.saved.receipts)).collect::<io::Result<Vec<_>>>()?))
     }
@@ -1600,6 +1615,7 @@ impl Store{
         if live.closing{return Err(invalid("Client is stopping"));}
         if live.saved.receipts.contains_key(&scope.job_id){return Err(invalid("Pipeline identity belongs to a generation"));}
         if let Some(old)=live.saved.pipelines.get(&scope.job_id){
+            if old.discarded(){return Err(invalid("Generation draft was discarded"));}
             if old.scope==scope&&old.actor==actor&&old.sources==record.sources&&serde_json::to_value(&old.plan).map_err(invalid)?==serde_json::to_value(&record.plan).map_err(invalid)?{
                 return old.view(&live.saved.receipts);
             }
@@ -1768,7 +1784,7 @@ impl Store{
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
     }
     fn pipeline_record<'a>(live:&'a Live,scope:&Scope,revision:usize)->io::Result<&'a PipelineRecord>{
-        live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision)
+        live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision&&!p.discarded())
             .ok_or_else(||invalid("Pipeline changed or unavailable; refresh it"))
     }
     pub(super) fn pipeline_source(&self,scope:&Scope,revision:usize,step:&str,actor:Actor)->io::Result<(String,String)>{
@@ -2630,6 +2646,18 @@ impl Store{
         };
         let event=match decision{
             PipelineDecision::Configure{..}|PipelineDecision::ConfigureGraph{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
+            PipelineDecision::DraftControl{controller}=>{
+                let r=record.replay()?;
+                if !PipelineRecord::unstarted_generation(&r.run,&r.jobs){return Err(invalid("Only unstarted generation drafts can transfer control"));}
+                record.actor=controller;record.auto=false;record.auto_error=None;
+                PipelineEvent::DraftControllerChanged
+            },
+            PipelineDecision::DiscardDraft=>{
+                let r=record.replay()?;
+                if !PipelineRecord::unstarted_generation(&r.run,&r.jobs){return Err(invalid("Only unstarted generation drafts can be discarded"));}
+                record.auto=false;record.auto_error=None;
+                PipelineEvent::DraftDiscarded
+            },
             PipelineDecision::Select{step,images}=>PipelineEvent::Select{step,images},
             PipelineDecision::Approve{step}=>PipelineEvent::Approve{step},
             PipelineDecision::Reject{step,feedback}=>{
