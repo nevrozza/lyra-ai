@@ -327,6 +327,34 @@ mod tests{
         graph["nodes"]["3"]["inputs"]["mode"]=json!("unknown");
         assert!(validate(&graph,&raw).is_err());
     }
+    #[test]fn collection_filenames_preserve_order_and_normalization_is_revision_bound(){
+        let a="a".repeat(64);let b="b".repeat(64);
+        let raw=json!({
+            "ListLoader":{"input":{"required":{"files":["STRING",{}]}},"output":["IMAGE"],"output_node":false},
+            "Save":{"input":{"required":{"images":["IMAGE"]}},"output":[],"output_node":true}
+        });
+        let mut graph=json!({"policy":INSTALLED_GRAPH_POLICY,
+            "assets":{(a.clone()):{"root_id":"primary","path":"refs/a.jpg","format":{"media_type":"image/jpeg","extension":"jpg"}},
+                (b.clone()):{"root_id":"primary","path":"refs/b.png","format":{"media_type":"image/png","extension":"png"}}},
+            "normalizations":{(a.clone()):"image/png",(b.clone()):"image/png"},
+            "nodes":{"1":{"class_type":"ListLoader","inputs":{"files":{"lyra_asset_list":[b,a]}}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}}},
+            "outputs":[{"node":"2","media_type":"image/png","extension":"png"}]
+        });
+        let checked=validate(&graph,&raw).unwrap();
+        let bound=checked.bind(&checked.assets,&raw).unwrap();
+        let files:Vec<String>=serde_json::from_str(bound["1"]["inputs"]["files"].as_str().unwrap()).unwrap();
+        assert_eq!(files,vec![format!("{b}.png"),format!("{a}.normalized.png")]);
+        let mut final_graph=graph.clone();
+        final_graph["nodes"]=bound;final_graph.as_object_mut().unwrap().remove("assets");
+        final_graph.as_object_mut().unwrap().remove("normalizations");
+        assert!(validate(&final_graph,&raw).is_ok());
+        graph["normalizations"][&a]=json!("audio/wav");
+        assert!(validate(&graph,&raw).is_err());
+        graph["normalizations"][&a]=json!("image/png");
+        graph["nodes"]["1"]["inputs"]["files"]=json!({"lyra_asset_list":[a,a]});
+        assert!(validate(&graph,&raw).is_err());
+    }
     #[test]fn headless_3d_asset_binds_only_live_private_upload_choice(){
         let id="a".repeat(64);
         let mut raw=json!({
