@@ -497,7 +497,16 @@ pub(super) async fn start_model_action(
     headers: Option<&HeaderMap>,
     ai_action: Option<run::AiAction>,
 ) -> Result<tokio::task::JoinHandle<Result<bool, String>>, (StatusCode, String)> {
+    start_model_action_inner(app,model,action,headers,ai_action,false).await
+}
+async fn start_model_action_inner(
+    app:Arc<App>,model:String,action:ollama::ModelAction,headers:Option<&HeaderMap>,
+    ai_action:Option<run::AiAction>,startup:bool,
+)->Result<tokio::task::JoinHandle<Result<bool,String>>,(StatusCode,String)>{
     let _admission = app.context_admission.lock().await;
+    if startup&&app.comfyui_service.generation_used(){
+        return Err((StatusCode::PRECONDITION_FAILED,"Startup warmup superseded by generation".into()))
+    }
     if app.other_scope_busy() || app.task.borrow().busy() {
         return Err((StatusCode::CONFLICT, "Lyra занята или остановлена.".into()));
     }
@@ -525,6 +534,8 @@ fn execute_model_action(
         let result = async {
             let engine = ModelRef::parse(&model)?.provider;
             let tokens = if action.uses_context() {
+                let store=app.clone();
+                if tokio::task::spawn_blocking(move||store.comfyui_service.release_generation_for_text()).await.map_err(|e|e.to_string())??{app.metrics.lock().await.invalidate();}
                 let selected = context_policy::plan_model_context(&app, &model, None, 1, 1).await?
                     .ok_or("Context admission is busy")?;
                 if selected.tokens.is_none() {
@@ -586,7 +597,7 @@ pub(super) async fn warm_primary_on_start(app:Arc<App>){
         if app.task.borrow().closed(){return}
         let (current_mode,current)=app.project_models.snapshot().await;
         if current_mode!=mode||current.startup_model()!=Some(model.as_str()){return}
-        match start_model_action(app.clone(),model.clone(),ollama::ModelAction::Load,None,None).await{
+        match start_model_action_inner(app.clone(),model.clone(),ollama::ModelAction::Load,None,None,true).await{
             Ok(worker)=>{
                 match worker.await{
                     Ok(Ok(_))=>{},
@@ -596,6 +607,7 @@ pub(super) async fn warm_primary_on_start(app:Arc<App>){
                 return
             }
             Err((status,error))=>{
+                if status==StatusCode::PRECONDITION_FAILED{return}
                 if status!=StatusCode::CONFLICT&&status!=StatusCode::SERVICE_UNAVAILABLE{
                     eprintln!("Primary model warmup: {error}");return
                 }

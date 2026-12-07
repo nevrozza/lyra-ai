@@ -89,6 +89,7 @@ pub(super) async fn isolate_benchmark(app: &Arc<App>, allowed: Vec<String>) -> R
     let store = app.clone();
     tokio::task::spawn_blocking(move || {
         let loaded = checked_runners(&store, &allowed)?;
+        store.comfyui_service.release_generation_for_text()?;
         for entry in &loaded { ollama::unload_profile(&entry.name)?; }
         if !loaded.is_empty() { ollama::wait_unloaded(|_| true)?; }
         // Recheck the runner and pin after Ollama unload, before restarting RS.

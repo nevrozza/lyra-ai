@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use lyra_protocol::generation::{Failure,public_failure_message};
 use tokio::sync::watch;
 use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
-use super::{App, inference_admission};
+use super::{App, inference_admission,comfyui_service::GenerationScope};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const JOB_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -164,9 +164,9 @@ fn execute_outputs(
     Ok(Outcome::Completed(images))
 }
 
-/// Returns both the job outcome and proof of managed-process cleanup. Once
-/// started, this process belongs exclusively to this job; terminating it
-/// on cancellation/error is not a global interrupt of a shared server.
+/// The verified reference upload is private to the admitted generation. A
+/// successful job may retain its dedicated process; failure/cancellation
+/// still requires confirmed process termination.
 #[derive(Default)]
 pub(super) struct StagedReferences{
     pub(super) formats:BTreeMap<String,ReferenceFormat>,
@@ -357,10 +357,11 @@ fn normalize_references(app:&App,graph:&Value,directory:&std::path::Path,formats
     }
     Ok(())
 }
-fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, installed_revision:Option<String>, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
+fn run_reserved(app: &App, scope:GenerationScope, graph: Value, output_specs:Vec<super::generation_workflows::OutputSpec>, restricted: bool, installed_revision:Option<String>, references:StagedReferences, cancel: &watch::Receiver<bool>, progress: &watch::Sender<Progress>) -> (Result<Outcome, String>, bool) {
     let has_references=!references.is_empty();
     let formats=references.formats.clone();
     let mut output_root=None;
+    let mut lifecycle_touched=false;
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
         at(Failure::Settings,app.comfyui_service.check_generation_start())?;
@@ -378,14 +379,21 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
                 at(Failure::ReferenceBinding,result)?;
             }
         }
-        let (output_path,root)=at(Failure::OutputStage,app.comfyui_service.generation_output_root())?;
-        at(Failure::Startup,app.comfyui_service.start_with_directories(restricted,installed_revision.is_some(),input,Some(&output_path), || !stopped(app, cancel)))?;
-        output_root=Some(root);
+        lifecycle_touched=true;
+        output_root=Some(at(Failure::Startup,app.comfyui_service.start_generation_job(scope,restricted,installed_revision.is_some(),input,|| !stopped(app,cancel)))?);
         Ok::<_, String>(true)
     })();
     match prepared {
         Ok(false) => return (Ok(Outcome::Cancelled), true),
-        Err(error) => return (Err(error), true),
+        Err(error) => {
+            if lifecycle_touched {
+                match app.comfyui_service.release_generation_for_text(){
+                    Ok(_)=>return (Err(error),true),
+                    Err(cleanup)=>return (Err(format!("{error}; ComfyUI cleanup: {cleanup}")),false)
+                }
+            }
+            return (Err(error),true)
+        },
         Ok(true) => {}
     }
     let result = (|| {
@@ -424,6 +432,12 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         execute_outputs(&client, graph, &output_specs, at(Failure::Settings,app.comfyui_service.output_limits())?, output_root.as_ref(), &at(Failure::DiskSpace,app.comfyui_service.generation_temp_base())?, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
+    // Success with a verified idle queue is a safe admission boundary.
+    // Keep the last generator resident; never retain an uncertain or failed job.
+    if matches!(&result,Ok(Outcome::Completed(_)))&&!stopped(app,cancel)
+        &&app.comfyui_service.generation_idle().unwrap_or(false){
+        return (result,true)
+    }
     progress.send_replace(Progress::ReleasingGenerator);
     match app.comfyui_service.stop() {
         Ok(()) => (result, true),
@@ -437,8 +451,8 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
     }
 }
 
-/// Discover inventory on demand even when the owner left ComfyUI stopped.
- /// The independent task owns the physical reservation and always verifies cleanup.
+/// Discover inventory without evicting any resident text model. The independent
+/// task owns physical admission and verifies cleanup of its discovery process.
 pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
     if app.generation_workflows.has_inventory()?{return Ok(())}
     tokio::spawn(async move{
@@ -448,7 +462,7 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
             let state=app.task.borrow();
             if state.closed()||state.busy()||state.active_delegation_count()!=0||app.other_scope_busy(){return Err("Compute busy; retry inventory discovery when idle".into())}
         }
-        if let Ok(client)=app.comfyui_service.generation_client(){
+        if let Some(client)=app.comfyui_service.inventory_client()?{
             let store=app.clone();
             let result=tokio::task::spawn_blocking(move||store.generation_workflows.observe_inventory(&client.object_info()?)).await.map_err(|e|e.to_string())?;
             drop(admission);
@@ -462,8 +476,8 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
             let mut started=false;
             let result=(||{
                 store.comfyui_service.check_generation_start()?;
-                release_text_models(&store)?;
-                store.comfyui_service.start_with_policy(false,true,Some(reference_directory(&store.comfyui_service.generation_temp_base()?)?),||!store.task.borrow().closed())?;
+                let cpu_only=!store.ollama_service.benchmark_runners()?.is_empty()||store.strata_models.benchmark_resident(&store)?.is_some();
+                store.comfyui_service.start_inventory(cpu_only,reference_directory(&store.comfyui_service.generation_temp_base()?)?,||!store.task.borrow().closed())?;
                 started=true;
                 let deadline=Instant::now()+STARTUP_TIMEOUT;
                 loop{
@@ -514,10 +528,10 @@ impl Submission {
 }
 
 pub(super) fn spawn_registered_images(
-    app: Arc<App>, operation: String, revision: String, values: Map<String, Value>,
+    app: Arc<App>, scope:GenerationScope, operation: String, revision: String, values: Map<String, Value>,
     cancel: watch::Receiver<bool>, progress: watch::Sender<Progress>,
 ) -> Result<tokio::task::JoinHandle<Result<Outcome, String>>, String> {
-    spawn_images(app,Submission::Registered{operation,revision,values,references:StagedReferences::default()},cancel,progress)
+    spawn_images(app,scope,Submission::Registered{operation,revision,values,references:StagedReferences::default()},cancel,progress)
 }
 
 pub(super) fn decode_references(items:Vec<GenerationReference>,base:&std::path::Path)->Result<StagedReferences,String>{
@@ -566,17 +580,17 @@ pub(super) fn verified_reference_file(id:&str,format:&ReferenceFormat,len:usize,
     if count!=len||hash!=id{return Err("Reference digest mismatch".into());}
     Ok(())
 }
-pub(super) fn spawn_staged_references(app:Arc<App>,operation:String,revision:String,values:Map<String,Value>,references:StagedReferences,
+pub(super) fn spawn_staged_references(app:Arc<App>,scope:GenerationScope,operation:String,revision:String,values:Map<String,Value>,references:StagedReferences,
     cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
-    spawn_images(app,Submission::Registered{operation,revision,values,references},cancel,progress)
+    spawn_images(app,scope,Submission::Registered{operation,revision,values,references},cancel,progress)
 }
 
 /// Internal execution entry point only; chat-bound authenticated job routing
 /// must call this after project/user policy checks. No registration required.
 pub(super) fn spawn_client_images(
-    app:Arc<App>,graph:Value,revision:String,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>,
+    app:Arc<App>,scope:GenerationScope,graph:Value,revision:String,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>,
 )->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
-    spawn_client_references(app,graph,revision,StagedReferences::default(),cancel,progress)
+    spawn_client_references(app,scope,graph,revision,StagedReferences::default(),cancel,progress)
 }
 pub(super) fn validate_installed_submission(app:&App,graph:&Value,revision:&str,formats:&BTreeMap<String,ReferenceFormat>)->Result<Value,String>{
     if !app.comfyui_service.autonomous_enabled()?{return Err("Enable autonomous installed-node generation on Compute".into())}
@@ -584,11 +598,11 @@ pub(super) fn validate_installed_submission(app:&App,graph:&Value,revision:&str,
     if checked.revision!=revision||&checked.assets!=formats{return Err("Installed graph revision or staged reference manifest changed".into())}
     Ok(checked.graph)
 }
-pub(super) fn spawn_client_references(app:Arc<App>,graph:Value,revision:String,references:StagedReferences,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
-    spawn_images(app,Submission::Client{graph,revision,references},cancel,progress)
+pub(super) fn spawn_client_references(app:Arc<App>,scope:GenerationScope,graph:Value,revision:String,references:StagedReferences,cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
+    spawn_images(app,scope,Submission::Client{graph,revision,references},cancel,progress)
 }
 
-fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)
+fn spawn_images(app:Arc<App>,scope:GenerationScope,submission:Submission,mut cancel:watch::Receiver<bool>,progress:watch::Sender<Progress>)
     ->Result<tokio::task::JoinHandle<Result<Outcome,String>>,String>{
     if !app.comfyui_service.paired_generation_enabled()? {return Err("Paired generation is disabled in Compute settings".into());}
     submission.prepare(&app)?;
@@ -617,7 +631,7 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         }
         drop(admission);
         let store = app.clone();
-        let result = tokio::task::spawn_blocking(move || run_reserved(&store, graph, output_specs, restricted, installed_revision, references, &cancel, &progress)).await;
+        let result = tokio::task::spawn_blocking(move || run_reserved(&store, scope, graph, output_specs, restricted, installed_revision, references, &cancel, &progress)).await;
         // A panic/failed worker does not prove process cleanup. Keep the
         // physical reservation fail-closed until local owner recovery.
         let (outcome, clean) = match result {
@@ -668,6 +682,21 @@ mod tests {
     }
 
     fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
+
+    #[test]
+    fn generation_reuse_requires_verified_idle_queue(){
+        let (client,thread)=mock(vec![
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[]}))),
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[[1,ID]]}))),
+            ("GET /queue ",bytes(json!({"queue_running":[[1,ID]],"queue_pending":[]}))),
+            ("GET /queue ",bytes(json!({"queue_running":[]}))),
+        ]);
+        assert!(client.queue_idle().unwrap());
+        assert!(!client.queue_idle().unwrap());
+        assert!(!client.queue_idle().unwrap());
+        assert!(client.queue_idle().is_err());
+        thread.join().unwrap();
+    }
 
     #[test]
     fn public_generation_errors_keep_specific_known_cause_without_local_data(){

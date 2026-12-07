@@ -176,7 +176,49 @@ fn configure_managed_media(command:&mut Command,base:&Path,enabled:bool,input:Op
     Ok(Some(owned))
 }
 
+/// An opaque connection epoch prevents reusing cached project inputs across
+/// different Clients or reconnects, even if they reuse the same project IDs.
+#[derive(Clone,Debug)]
+pub(super) struct GenerationScope{
+    pub epoch:Arc<()>,pub project:String,pub chat:String,
+}
+impl GenerationScope{
+    fn same(&self,other:&Self)->bool{Arc::ptr_eq(&self.epoch,&other.epoch)&&self.project==other.project&&self.chat==other.chat}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ReuseMode{OutputRerun,NoCache,Cold}
+impl ReuseMode{
+    fn from_cli(text:&str)->Self{
+        if text.contains("--force-output-rerun"){Self::OutputRerun}
+        else if text.contains("--cache-none"){Self::NoCache}
+        else{Self::Cold}
+    }
+    fn argument(self)->Option<&'static str>{
+        match self{Self::OutputRerun=>Some("--force-output-rerun"),Self::NoCache=>Some("--cache-none"),Self::Cold=>None}
+    }
+}
+struct GenerationProcess{
+    scope:GenerationScope,restricted:bool,installed:bool,reuse:ReuseMode,
+    output:PathBuf,root:Option<lyra_workspace::remote_fs::Root>,
+}
+fn can_reuse(old:&GenerationProcess,scope:&GenerationScope,restricted:bool,installed:bool,same_input_mode:bool)->bool{
+    old.reuse!=ReuseMode::Cold&&old.scope.same(scope)&&old.restricted==restricted&&old.installed==installed&&same_input_mode
+}
+fn rotate_output_slot(slot:&Path,archive:&Path)->Result<(),String>{
+    // Archive is a fresh empty directory under the same output base.
+    fs::remove_dir(archive).map_err(|e|e.to_string())?;
+    fs::rename(slot,archive).map_err(|e|e.to_string())?;
+    let mut builder=fs::DirBuilder::new();
+    #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(slot).map_err(|e|e.to_string())?;
+    Ok(())
+}
+fn rotate_input_slot(previous:&Path,next:&Path)->Result<(),String>{
+    fs::remove_dir_all(previous).map_err(|e|e.to_string())?;
+    fs::rename(next,previous).map_err(|e|e.to_string())
+}
 struct Running {
+    generation:Option<GenerationProcess>,
     child: ManagedChild,
     address: SocketAddr,
     started: Instant,
@@ -190,6 +232,7 @@ struct Running {
 struct State {
     running: Option<Running>,
     error: Option<String>,
+    generation_used:bool,
 }
 
 impl State {
@@ -315,7 +358,7 @@ impl Service {
     pub(super) fn check_generation_start(&self) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
-        if state.running.is_some() {
+        if state.running.as_ref().is_some_and(|run|run.generation.is_none()) {
             return Err("Stop the manually started ComfyUI before a Lyra generation job".into());
         }
         let settings = Settings::load(&self.settings).map_err(|e| e.to_string())?;
@@ -328,6 +371,18 @@ impl Service {
         state.reap()?;
         let running = state.running.as_ref().ok_or("Managed ComfyUI exited")?;
         ComfyUi::with_timeout(running.address, Duration::from_secs(5))
+    }
+
+    /// Never publish an inventory containing another job's private staged
+    /// filenames or a restricted process's incomplete node catalog.
+    pub(super) fn inventory_client(&self)->Result<Option<ComfyUi>,String>{
+        let mut state=self.state.lock().map_err(|e|e.to_string())?;
+        state.reap()?;
+        let Some(run)=state.running.as_ref() else{return Ok(None)};
+        if run.generation.as_ref().is_some_and(|g|g.restricted||run._input.is_some()){
+            return Err("Use the last observed inventory or refresh after stopping the private generator".into())
+        }
+        Ok(Some(ComfyUi::with_timeout(run.address,Duration::from_secs(5))?))
     }
 
     pub(super) fn start(&self, allowed: impl Fn() -> bool) -> Result<(), String> {
@@ -364,15 +419,91 @@ impl Service {
     pub(super) fn start_with_policy(&self,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<(),String>{
         self.start_with_directories(restricted,installed,input,None,allowed)
     }
+    /// Called only with the physical generation reservation. Keep a process
+    /// warm in its original connection/chat and policy; never reuse an owner
+    /// started server or a previous job's output directory contents.
+    pub(super) fn start_generation_job(&self,scope:GenerationScope,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,allowed:impl Fn()->bool)->Result<lyra_workspace::remote_fs::Root,String>{
+        let (output,root)=self.generation_output_root()?;
+        let mut state=self.state.lock().map_err(|e|e.to_string())?;
+        state.reap()?;
+        if !allowed(){return Err("Compute завершает работу.".into())}
+        state.generation_used=true;
+        if let Some(run)=state.running.as_mut(){
+            let old=run.generation.as_ref().ok_or("Stop the manually started ComfyUI before a Lyra generation job")?;
+            if can_reuse(old,&scope,restricted,installed,run._input.is_some()==input.is_some())
+                &&ComfyUi::with_timeout(run.address,Duration::from_secs(5))?.queue_idle().unwrap_or(false){
+                // Rotate only the dedicated, pinned output slot. Old outputs
+                // remain on the configured volume in a separate retained job dir.
+                // ComfyUI is idle and the physical reservation excludes peers.
+                old.root.as_ref().ok_or("Missing pinned output directory")?.check().map_err(|e|e.to_string())?;
+                let slot=old.output.clone();let reuse=old.reuse;
+                drop(run.generation.as_mut().expect("managed process").root.take());
+                // Keep the managed marker on every error path, so the caller
+                // can still terminate the process and verify cleanup.
+                drop(root);
+                rotate_output_slot(&slot,&output)?;
+                if let (Some(previous),Some(next))=(&run._input,&input){
+                    // Staged filenames are content-addressed. Replace all
+                    // previous input files, including normalized variants.
+                    rotate_input_slot(previous.path(),next.path())?;
+                }
+                let root=lyra_workspace::remote_fs::Root::capture(&slot).map_err(|e|e.to_string())?;
+                let retained=root.duplicate(&slot).map_err(|e|e.to_string())?;
+                run.generation=Some(GenerationProcess{scope,restricted,installed,reuse,output:slot,root:Some(retained)});
+                return Ok(root)
+            }
+            run.child.terminate_and_wait().map_err(|e|e.to_string())?;
+            state.running=None;
+        }
+        drop(state);
+        let settings=Settings::load(&self.settings).map_err(|e|e.to_string())?;
+        // Prefer re-executing output nodes only. On older releases, disabling
+        // the execution cache still allows process reuse without returning
+        // old output paths. Unknown CLI support uses cold jobs.
+        let reuse=settings.directory.as_ref().and_then(|dir|fs::read_to_string(dir.join("comfy/cli_args.py")).ok())
+            .map_or(ReuseMode::Cold,|text|ReuseMode::from_cli(&text));
+        let retained=root.duplicate(&output).map_err(|e|e.to_string())?;
+        self.start_process(restricted,installed,input,Some(&output),Some(GenerationProcess{scope,restricted,installed,reuse,output:output.clone(),root:Some(retained)}),false,allowed)?;
+        Ok(root)
+    }
+    /// Called while admission is exclusive, before actual text model loading.
+    /// Never stop a manually started owner process.
+    pub(super) fn release_generation_for_text(&self)->Result<bool,String>{
+        let mut state=self.state.lock().map_err(|e|e.to_string())?;
+        state.reap()?;
+        let Some(run)=state.running.as_mut().filter(|run|run.generation.is_some()) else{return Ok(false)};
+        run.child.terminate_and_wait().map_err(|e|e.to_string())?;
+        state.running=None;state.error=None;Ok(true)
+    }
+    pub(super) fn generation_used(&self)->bool{self.state.lock().map(|state|state.generation_used).unwrap_or(true)}
+    pub(super) fn generation_idle(&self)->Result<bool,String>{
+        let mut state=self.state.lock().map_err(|e|e.to_string())?;
+        state.reap()?;
+        let Some(run)=state.running.as_ref().filter(|run|run.generation.is_some()) else{return Ok(false)};
+        ComfyUi::with_timeout(run.address,Duration::from_secs(5))?.queue_idle()
+    }
     pub(super) fn start_with_directories(&self,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,output:Option<&Path>,allowed:impl Fn()->bool)->Result<(),String>{
+        self.start_process(restricted,installed,input,output,None,false,allowed)
+    }
+    pub(super) fn start_inventory(&self,cpu_only:bool,input:tempfile::TempDir,allowed:impl Fn()->bool)->Result<(),String>{
+        self.start_process(false,true,Some(input),None,None,cpu_only,allowed)
+    }
+    fn start_process(&self,restricted:bool,installed:bool,input:Option<tempfile::TempDir>,output:Option<&Path>,generation:Option<GenerationProcess>,inventory_cpu:bool,allowed:impl Fn()->bool)->Result<(),String>{
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
         if !allowed() { return Err("Compute завершает работу.".into()); }
-        if state.running.is_some() { return Ok(()); }
+        if state.running.is_some() { return if generation.is_some(){Err("ComfyUI already running".into())}else{Ok(())}; }
         let settings = Settings::load(&self.settings).map_err(|e| e.to_string())?;
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         let address = socket.local_addr().map_err(|e| e.to_string())?;
         let mut command = settings.command(address.port())?;
+        if let Some(arg)=generation.as_ref().and_then(|g|g.reuse.argument()){command.arg(arg);}
+        if inventory_cpu{
+            command.arg("--cpu");
+            // Discovery is never a reason to unload a text model. Avoid
+            // exposing CUDA/ROCm devices to the metadata-only process.
+            for key in ["CUDA_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES","ROCR_VISIBLE_DEVICES"]{command.env(key,"");}
+        }
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
         else if installed { command.arg("--disable-api-nodes"); }
         let process_temp=settings.configure_storage(&mut command,input.as_ref().map(|dir|dir.path()),output)?;
@@ -388,7 +519,7 @@ impl Service {
         // The socket has to be released before Python binds it.
         drop(socket);
         let child = ManagedChild::spawn(&mut command).map_err(|e| format!("Не удалось запустить ComfyUI: {e}"))?;
-        state.running = Some(Running { child, address, started: Instant::now(), _input:input, _process_temp:process_temp, _managed_media:managed_media });
+        state.running = Some(Running { generation,child, address, started: Instant::now(), _input:input, _process_temp:process_temp, _managed_media:managed_media });
         state.error = None;
         Ok(())
     }
@@ -473,6 +604,41 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generation_reuse_rotates_private_files_without_losing_previous_outputs(){
+        let base=tempfile::tempdir().unwrap();
+        let slot=base.path().join("slot");let archive=base.path().join("archive");
+        fs::create_dir(&slot).unwrap();fs::create_dir(&archive).unwrap();
+        fs::write(slot.join("old.png"),b"old").unwrap();
+        rotate_output_slot(&slot,&archive).unwrap();
+        assert_eq!(fs::read(archive.join("old.png")).unwrap(),b"old");
+        assert_eq!(fs::read_dir(&slot).unwrap().count(),0);
+        let previous=tempfile::tempdir_in(base.path()).unwrap();
+        let next=tempfile::tempdir_in(base.path()).unwrap();
+        fs::write(previous.path().join("old-ref.png"),b"old").unwrap();
+        fs::write(next.path().join("new-ref.png"),b"new").unwrap();
+        rotate_input_slot(previous.path(),next.path()).unwrap();
+        assert!(!previous.path().join("old-ref.png").exists());
+        assert_eq!(fs::read(previous.path().join("new-ref.png")).unwrap(),b"new");
+        drop(next);assert!(previous.path().join("new-ref.png").exists());
+    }
+    #[test]
+    fn generation_reuse_requires_same_epoch_chat_policy_and_safe_cache_mode(){
+        let scope=GenerationScope{epoch:Arc::new(()),project:"project".into(),chat:"chat".into()};
+        let mut old=GenerationProcess{scope:scope.clone(),restricted:false,installed:true,reuse:ReuseMode::OutputRerun,output:PathBuf::new(),root:None};
+        assert!(can_reuse(&old,&scope,false,true,true));
+        assert!(!can_reuse(&old,&scope,true,true,true));
+        assert!(!can_reuse(&old,&scope,false,false,true));
+        assert!(!can_reuse(&old,&scope,false,true,false));
+        assert!(!can_reuse(&old,&GenerationScope{epoch:Arc::new(()),..scope.clone()},false,true,true));
+        assert!(!can_reuse(&old,&GenerationScope{chat:"other".into(),..scope.clone()},false,true,true));
+        assert!(!can_reuse(&old,&GenerationScope{project:"other".into(),..scope.clone()},false,true,true));
+        old.reuse=ReuseMode::NoCache;assert!(can_reuse(&old,&scope,false,true,true));
+        old.reuse=ReuseMode::Cold;assert!(!can_reuse(&old,&scope,false,true,true));
+        assert_eq!(ReuseMode::from_cli("--cache-none --force-output-rerun"),ReuseMode::OutputRerun);
+        assert_eq!(ReuseMode::from_cli("--cache-none"),ReuseMode::NoCache);
+        assert_eq!(ReuseMode::from_cli("unknown"),ReuseMode::Cold);
+    }
     #[test]
     fn reference_limits_are_backward_compatible_and_enforced(){
         let old:Settings=serde_json::from_str(r#"{"allow_paired_generation":true}"#).unwrap();

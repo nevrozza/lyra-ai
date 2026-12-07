@@ -105,6 +105,8 @@ jobs:
         working-directory: frontend
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked -p lyra-agent managed_media_bundle_is_private_ephemeral_and_disabled_in_restricted_mode
+      - run: cargo +stable test --locked -p lyra-agent generation_reuse_
+      - run: cargo +stable test --locked -p lyra-agent generation_inventory_survives_restart_until_explicit_clear
       - run: cargo +stable test --locked -p lyra-agent inventory_preserves_list_execution_semantics
       - run: cargo +stable test --locked -p lyra-agent color_widget_accepts_only_hex_rgb_literals
       - run: cargo +stable test --locked -p lyra-protocol previous_result_binding_is_version_pinned_and_requires_actual_same_stage_history

@@ -223,6 +223,14 @@ impl ComfyUi {
         Ok(response)
     }
 
+    /// A successful history receipt alone does not prove that the private
+    /// process has drained all work. Never retain or reuse a non-idle queue.
+    pub(crate) fn queue_idle(&self)->Result<bool,String>{
+        let queue=self.get("/queue")?;
+        Ok(queue["queue_running"].as_array().ok_or("Invalid running queue")?.is_empty()
+            &&queue["queue_pending"].as_array().ok_or("Invalid pending queue")?.is_empty())
+    }
+
     pub fn health(&self) -> Result<(), String> {
         let stats = self.get("/system_stats")?;
         if !stats["system"].is_object() || !stats["devices"].is_array() {

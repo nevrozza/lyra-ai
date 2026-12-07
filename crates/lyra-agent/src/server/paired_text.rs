@@ -73,9 +73,20 @@ pub(super) async fn plan(app:Arc<App>,model:String,work:bool,thinking:Option<Str
     };
     let (engine,manual,applied)=settings(&app,&model,work,thinking).await?;
     if *closed.borrow(){return Err("Client disconnected".into())}
+    // Manual context negotiation is advisory and does not displace a warm
+    // generator. Auto negotiation needs actual free memory, not a guess.
+    if manual.is_none(){release_generator(&app).await?;}
+    if *closed.borrow(){return Err("Client disconnected".into())}
     let selection=plan_context(&app,engine,&model,manual,1,1).await?.ok_or("No safe context available")?;
     let tokens=selection.tokens.ok_or(selection.reason)?;
     Ok(json!({"context_tokens":tokens,"source":selection.source,"reason":selection.reason,"thinking":applied}))
+}
+async fn release_generator(app:&Arc<App>)->Result<(),String>{
+    let store=app.clone();
+    if tokio::task::spawn_blocking(move||store.comfyui_service.release_generation_for_text()).await.map_err(|e|e.to_string())??{
+        app.metrics.lock().await.invalidate();
+    }
+    Ok(())
 }
 async fn settings(app:&Arc<App>,requested:&str,work:bool,thinking:Option<String>)->Result<(Provider,Option<u32>,Option<crate::ollama::Think>),String>{
     if !app.project_models.mode().await.allows_model(requested){
@@ -101,6 +112,8 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     let (engine,manual,think)=settings(&app,&requested,work,thinking).await?;
     let settings_ms=phase.elapsed().as_millis();
     let phase=Instant::now();
+    if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
+    release_generator(&app).await?;
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let selection=plan_context(&app,engine,&requested,manual,1,1).await?
         .ok_or("No safe context available")?;
