@@ -139,6 +139,15 @@ temporary graph yourself, without registration. The graph envelope is:
 "outputs":[{"node":"exact output node ID","extension":"glb","media_type":"model/gltf-binary"}]}.
 Choose actual output nodes from the live schema. Omit history_key to discover
 saved files matching the declared extension in that node's successful history.
+For COMFY_DYNAMICCOMBO_V3 inputs, select an option by its advertised key.
+Supply only the selected branch's fields using the native flattened
+`selector.field` input names, including required fields. Do not remove
+useful mesh post-processing merely because it has a dynamic selector.
+Inspect output_limits from generation_capabilities before producing large
+meshes or batches. Use appropriate decimation and texture sizes to meet the
+owner-configured budget. A failed output download is not proof of a failed
+generation. Do not blindly replay a completed graph: first inspect the
+failure category and recover existing results if available.
 For existing project files (PNG references, meshes, animations, etc.), use
 generation_reference_file with the approved root_id, relative path, selected
 Compute node_id, project/chat IDs and explicit format. Use its returned
