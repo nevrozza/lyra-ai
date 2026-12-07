@@ -174,8 +174,15 @@ artifact SHA256: {"chat_id":"source chat","job_id":"source job",
 "format":{"media_type":"image/png","extension":"png"}} and set the receiving
 loader's input to {"lyra_asset":"exact SHA256"}. The Client verifies project
 ownership, stages the original bytes and Compute replaces the marker with its
-private staged filename. Do not invent model names, classes, asset hashes or
-paths. On inventory_error, retry discovery when the Compute is idle; do not
+private staged filename. For headless 3D post-processing, discover the installed
+advanced 3D filename loader schema. With native Load3DAdvanced, bind the GLB
+marker to model_file, set viewport_state to an empty object {}, and supply
+width/height in the advertised bounds. Connect its FILE_3D output to the
+mesh parser (Get3DComponents when installed), then the mesh-processing and
+save nodes. Never put a filename marker directly into a FILE_3D/MESH socket.
+Do not use the legacy Load3D image widget without actual viewport renders.
+Only the empty LOAD_3D state is supported; do not fabricate image paths or
+camera data. Do not invent model names, classes, asset hashes or paths. On inventory_error, retry discovery when the Compute is idle; do not
 ask the owner to refresh manually unless the actual installation or permission
 requires attention. Native pipeline Generate still uses registered operations;
 for temporary graphs sequence visible generation jobs using exact receipts.
