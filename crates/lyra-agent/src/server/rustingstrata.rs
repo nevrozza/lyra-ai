@@ -19,8 +19,9 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use lyra_protocol::generation::Failure;
 
-use super::{App, context_policy::AutoChoice, providers::{ModelRef, PiProvider, Provider, strata_inventory_entry, strata_stem_matches}};
+use super::{App, context_policy::AutoChoice, providers::{ModelRef, PiProvider, Provider, StrataStats, strata_inventory_entry, strata_stem_matches}};
 use crate::{benchmark, context, ollama::ModelAction, telemetry};
 
 const LINK_PREFIX: &str = "lyra-ollama--";
@@ -48,6 +49,18 @@ impl Residency {
             Some(vec![u64::from(self.context_tokens?)])
         } else { Some(Vec::new()) }
     }
+}
+
+type ReleaseError=(Failure,String);
+
+/// An empty (including natively unloaded) idle engine needs no restart.
+/// Only an explicitly absent native route may trigger a legacy restart.
+fn needs_legacy_generation_restart(stats:&StrataStats,unload:impl FnOnce()->Result<bool,String>,verify:impl FnOnce()->Result<(),String>)->Result<bool,ReleaseError>{
+    if stats.loading||stats.busy!=0{return Err((Failure::StrataBusy,"RustingStrata is loading or generating".into()))}
+    if stats.resident().is_none(){return Ok(false)}
+    if !unload().map_err(|e|(Failure::StrataUnload,e))?{return Ok(true)}
+    verify().map_err(|e|(Failure::StrataVerify,e))?;
+    Ok(false)
 }
 
 fn pin_allows(pin: Option<&(String, u32)>, model: &str, tokens: u32) -> bool {
@@ -529,6 +542,54 @@ impl Models {
             Ok(budget) => budget.choose(app, model, &record),
             Err(choice) => choice,
         }
+    }
+
+    /// Called only under the physical generation reservation. Unlike cold
+    /// benchmarking, generation needs free model memory, not a reset server
+    /// identity or a baseline option set. Preserve the running engine and
+    /// its endpoint on versions with native unload.
+    pub(super) fn release_for_generation(&self,app:&App)->Result<(),ReleaseError>{
+        let state_error=|e:String|(Failure::StrataState,e);
+        let busy_error=|e:String|(Failure::StrataBusy,e);
+        if self.confirmed_stopped().map_err(state_error)?{return Ok(())}
+        let provider=Provider::RustingStrata.pi(Some(app)).map_err(state_error)?;
+        let mut state=self.state.lock().map_err(|e|state_error(e.to_string()))?;
+        if state.confirmed_stopped().map_err(state_error)?{return Ok(())}
+        if state.pinned.is_some(){return Err((Failure::PinnedStrata,"Unpin RustingStrata before generation".into()))}
+        let endpoint=state.endpoint().ok_or_else(||state_error("RustingStrata is not ready".into()))?;
+        if provider.base_url!=format!("{endpoint}/v1"){return Err(state_error("RustingStrata endpoint changed".into()))}
+        // A completed Lyra inference can still be releasing an upstream slot.
+        // Wait briefly rather than failing on a transient loading/busy count.
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        let stats=loop{
+            if app.task.borrow().closed(){return Err((Failure::Admission,"Compute is stopping".into()))}
+            let stats=provider.strata_stats().map_err(state_error)?;
+            if !stats.loading&&stats.busy==0{break stats}
+            if std::time::Instant::now()>=deadline{return Err(busy_error("RustingStrata is still loading or generating".into()))}
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
+        provider.ensure_strata_idle(&stats).map_err(busy_error)?;
+        if app.task.borrow().closed(){return Err((Failure::Admission,"Compute is stopping".into()))}
+        let legacy=needs_legacy_generation_restart(&stats,||provider.strata_unload(),||{
+            let actual=provider.strata_stats()?;
+            if actual.loading||actual.busy!=0||actual.resident().is_some(){return Err("RustingStrata did not confirm an unloaded runner".into())}
+            provider.ensure_strata_idle(&actual)
+        })?;
+        if !legacy{return Ok(())}
+        // Older versions only: verify the same resident and queue again
+        // before terminating the managed child. Never kill on an API error.
+        let current=provider.strata_stats().map_err(state_error)?;
+        if current.model!=stats.model||current.ctx!=stats.ctx||current.unloaded!=stats.unloaded{
+            return Err(busy_error("RustingStrata runner changed before legacy restart".into()))
+        }
+        provider.ensure_strata_idle(&current).map_err(busy_error)?;
+        if app.task.borrow().closed(){return Err((Failure::Admission,"Compute is stopping".into()))}
+        let settings=engine::Settings::load(&self.data).map_err(|e|(Failure::StrataRestart,e.to_string()))?;
+        state.restart_empty(&settings,&self.data,||app.task.borrow().closed()).map_err(|e|(Failure::StrataRestart,e))?;
+        drop(state);
+        let actual=self.benchmark_resident(app).map_err(|e|(Failure::StrataVerify,e))?;
+        if actual.is_some(){return Err((Failure::StrataVerify,"Legacy RustingStrata restart did not release its model".into()))}
+        Ok(())
     }
 
     pub(super) fn empty_for_profile(&self, app: &App) -> Result<PiProvider, String> {
@@ -1078,6 +1139,22 @@ fn entries(directory: &Path) -> io::Result<Vec<fs::DirEntry>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generation_release_keeps_empty_or_natively_unloaded_runner_and_only_restarts_for_absent_route(){
+        use super::*;
+        let stats=|model:Option<&str>,unloaded:bool,loading:bool,busy:usize|->StrataStats{
+            serde_json::from_value(serde_json::json!({"model":model,"unloaded":unloaded,"loading":loading,"busy":busy,"ctx":8192,"slots":1,"vram":null})).unwrap()
+        };
+        for idle in [stats(None,false,false,0),stats(Some("remembered"),true,false,0)]{
+            assert!(!needs_legacy_generation_restart(&idle,||panic!("must not unload again"),||panic!("must not verify an unused unload")).unwrap());
+        }
+        let resident=stats(Some("model"),false,false,0);
+        assert!(!needs_legacy_generation_restart(&resident,||Ok(true),||Ok(())).unwrap());
+        assert!(needs_legacy_generation_restart(&resident,||Ok(false),||panic!("no native unload occurred")).unwrap());
+        assert_eq!(needs_legacy_generation_restart(&resident,||Err("API failed".into()),||panic!("no native unload occurred")).unwrap_err().0,Failure::StrataUnload);
+        assert_eq!(needs_legacy_generation_restart(&resident,||Ok(true),||Err("still loaded".into())).unwrap_err().0,Failure::StrataVerify);
+        assert_eq!(needs_legacy_generation_restart(&stats(Some("model"),false,false,1),||panic!("active runner"),||Ok(())).unwrap_err().0,Failure::StrataBusy);
+    }
     use super::*;
 
     const MODEL: &str = "qwen3.5:4b-q4_K_M";
