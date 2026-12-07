@@ -792,6 +792,36 @@ mod tests{
     fn scope()->Scope{Scope{project_id:"a".repeat(32),chat_id:"b".repeat(32),job_id:"c".repeat(32)}}
     fn submission()->GenerationSubmission{GenerationSubmission::Registered{operation_id:"image.checkpoint".into(),revision:"d".repeat(64),values:Default::default()}}
     fn status(s:&Scope,state:&str)->Value{json!({"project_id":s.project_id,"chat_id":s.chat_id,"job_id":s.job_id,"state":state})}
+    #[test]
+    fn project_reference_snapshot_checks_path_bytes_and_budget(){
+        let dir=tempfile::tempdir().unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&dir.path().canonicalize().unwrap()).unwrap();
+        let bytes=b"\x89PNG\r\n\x1a\nreference";
+        fs::write(dir.path().join("ref.png"),bytes).unwrap();
+        let mut source=lyra_protocol::client_link::ProjectGraphAsset{root_id:"primary".into(),path:"ref.png".into(),format:ReferenceFormat::png()};
+        let mut snapshot=snapshot_project_file(&root,&source,1024,||Ok(())).unwrap();
+        assert_eq!(snapshot.id,format!("{:x}",Sha256::digest(bytes)));
+        assert_eq!(snapshot.byte_size,bytes.len());
+        fs::write(dir.path().join("ref.png"),b"\x89PNG\r\n\x1a\nchanged").unwrap();
+        let changed=snapshot_project_file(&root,&source,1024,||Ok(())).unwrap();
+        assert_ne!(snapshot.id,changed.id);
+        let mut original=Vec::new();snapshot.file.read_to_end(&mut original).unwrap();
+        assert_eq!(original,bytes);
+        assert!(snapshot_project_file(&root,&source,4,||Ok(())).is_err());
+        assert!(snapshot_project_file(&root,&source,1024,||Err(invalid("revoked"))).is_err());
+        fs::write(dir.path().join("bad.png"),b"not an image").unwrap();
+        source.path="bad.png".into();
+        assert!(snapshot_project_file(&root,&source,1024,||Ok(())).is_err());
+        source.path="../ref.png".into();
+        assert!(snapshot_project_file(&root,&source,1024,||Ok(())).is_err());
+        #[cfg(unix)]{
+            let outside=tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("secret.png"),bytes).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("secret.png"),dir.path().join("alias.png")).unwrap();
+            source.path="alias.png".into();
+            assert!(snapshot_project_file(&root,&source,1024,||Ok(())).is_err());
+        }
+    }
     #[tokio::test]
     async fn reference_chunks_are_sent_in_order_and_acknowledged(){
         let (client,host)=tokio::io::duplex(1024*1024);
