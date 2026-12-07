@@ -1106,9 +1106,27 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
                 Outcome::Ok(v)=>v,Outcome::Error(e)=>return Err(failed(e)),
             };
             if value["execution_enabled"]!=true{return Err(failed("Paired generation is disabled on Compute"));}
-            let catalog=serde_json::from_value::<lyra_protocol::generation::Catalog>(value["catalog"].clone()).map_err(failed)?;
+            // A portable graph is stored in the Client plan, not registered globally
+            // on Compute. Resolve current upstream artifacts before validating.
+            let graph=state.generation_jobs.pipeline_graph(&scope,revision,&step,actor,&node).map_err(failed)?;
+            let validated=if let Some(graph)=graph{
+                if value["client_graph_policy"]!=lyra_protocol::client_link::INSTALLED_GRAPH_POLICY{
+                    return Err(failed("Enable autonomous installed-node generation on this Compute"));
+                }
+                let response=match handle.call(Rpc::GenerationValidate{project_id:scope.project_id.clone(),graph:graph.clone()},Duration::from_secs(180)).await.map_err(failed)?{
+                    Outcome::Ok(v)=>v,Outcome::Error(e)=>return Err(failed(e)),
+                };
+                if response["policy"]!=lyra_protocol::client_link::INSTALLED_GRAPH_POLICY||response["graph"]!=graph{
+                    return Err(failed("Compute did not validate the exact resolved pipeline graph"));
+                }
+                Some((graph,response["revision"].as_str().ok_or_else(||failed("Missing validated graph revision"))?.to_owned()))
+            }else{None};
             let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|failed("Conversation admission unavailable"))?;
             let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
+            if let Some((graph,graph_revision))=validated{
+                return state.generation_jobs.pipeline_start_validated(&scope,revision,&step,actor,&node,handle,graph,graph_revision).map_err(failed);
+            }
+            let catalog=serde_json::from_value::<lyra_protocol::generation::Catalog>(value["catalog"].clone()).map_err(failed)?;
             state.generation_jobs.pipeline_start(&scope,revision,&step,actor,&node,catalog,handle).map_err(failed)
         }
         PipelineAction::DecisionBegin{project_id,chat_id,run_id,revision,step}=>{
@@ -1895,7 +1913,7 @@ fn generation_tools()->Vec<Value>{
     draft_start["required"].as_array_mut().unwrap().push(json!("revision"));
     let mut run=base.clone();run["properties"]["run_id"]=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
     run["required"].as_array_mut().unwrap().push(json!("run_id"));
-    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: registered Generate with literal, Agent summary or PNG artifact bindings (one PNG per registered LoadImage field), Select, Review and Agent (Inspect or owner-started Worker Work, completion/pass_through). Source aliases map to exact Compute node IDs."});
+    let mut plan=run.clone();plan["properties"]["plan"]=json!({"type":"object","description":"Native pipeline v1 plan: Generate can reference a registered operation or a portable graph template in plan.graph_templates (array of {operation,graph,bindings}). operation is a generation catalog operation with fields and output_media_types. graph is installed_nodes_v1 {policy,nodes,outputs}, without assets. bindings maps each field ID to ordered [{node,input}] targets. For asset fields use required=true, max_count equal to target count, and an Artifacts binding from an earlier step. Use Literal or Summary for scalar fields. Select, Review, Export and Agent gates are supported. Source aliases map to exact Compute node IDs."});
     plan["properties"]["sources"]=json!({"type":"object","additionalProperties":{"type":"string"}});
     plan["required"]=json!(["client_project_id","chat_id","run_id","plan","sources"]);
     let mut advance=run.clone();advance["properties"]["revision"]=json!({"type":"integer","minimum":0});
@@ -1922,7 +1940,7 @@ fn generation_tools()->Vec<Value>{
     image["required"]=json!(["client_project_id","chat_id","job_id","image_id"]);
     let mut wait=job.clone();wait["properties"]["timeout_seconds"]=json!({"type":"integer","minimum":1,"maximum":lyra_protocol::orchestrator_skill::WAIT_SECONDS,"default":lyra_protocol::orchestrator_skill::WAIT_SECONDS});
     vec![
-        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. First runner supports registered PNG Generate with literal, Agent summary or PNG artifact inputs, Select, Review, Export and Agent steps; Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
+        json!({"name":"pipeline_create","description":"Create a persistent native pipeline card in an existing project chat without dispatch. For autonomous installed-node graphs, include portable graph_templates in the plan; no Compute operation registration is needed. Each Generate references the matching template operation ID/revision. At dispatch, Client resolves actual artifact origins and Compute validates the resolved graph. Supports registered Generate, Select, Review, Export and Agent steps; Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_advance","description":"Dispatch one ready generation step of an orchestrator-owned pipeline using its current exact revision. Wait on the returned child job with generation_wait; then list the pipeline again. Manual gates require owner action. No automatic retries.","inputSchema":advance.clone()}),
         json!({"name":"pipeline_agent_begin","description":"Claim an owner-armed ready Agent inspect step targeted at orchestrator. Returns the instruction, exact candidate image references, dependency summaries and attempt. Inspect actual pixels if present. No project edits or work tools for this step; return a bounded summary or reject.","inputSchema":advance.clone()}),
