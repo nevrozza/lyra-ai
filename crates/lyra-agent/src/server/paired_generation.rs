@@ -121,6 +121,7 @@ struct Upload{
 }
 #[derive(Default)]
 pub(super) struct Jobs{
+    epoch:Arc<()>,
     job:Option<Job>,
     upload:Option<Upload>,
     seen:BTreeSet<String>,
@@ -203,15 +204,16 @@ impl Jobs{
     fn launch(&mut self,app:Arc<App>,identity:Identity,submission:GenerationSubmission,references:generation_runtime::StagedReferences,permit:Arc<OwnedSemaphorePermit>,workers:&mut JoinSet<()>)->Result<Value,String>{
         let (cancel,rx)=watch::channel(false);
         let (progress_tx,progress)=watch::channel(Progress::Waiting);
+        let scope=super::comfyui_service::GenerationScope{epoch:self.epoch.clone(),project:identity.project.clone(),chat:identity.chat.clone()};
         let worker=match submission{
             GenerationSubmission::Registered{operation_id,revision,values} if !references.is_empty()=>
-                generation_runtime::spawn_staged_references(app.clone(),operation_id,revision,values,references,rx,progress_tx)?,
+                generation_runtime::spawn_staged_references(app.clone(),scope,operation_id,revision,values,references,rx,progress_tx)?,
             GenerationSubmission::Registered{operation_id,revision,values}=>
-                generation_runtime::spawn_registered_images(app.clone(),operation_id,revision,values,rx,progress_tx)?,
+                generation_runtime::spawn_registered_images(app.clone(),scope,operation_id,revision,values,rx,progress_tx)?,
             GenerationSubmission::Client{graph,revision} if references.is_empty()=>
-                generation_runtime::spawn_client_images(app.clone(),graph,revision,rx,progress_tx)?,
+                generation_runtime::spawn_client_images(app.clone(),scope,graph,revision,rx,progress_tx)?,
             GenerationSubmission::Client{graph,revision} if lyra_protocol::client_link::installed_graph(&graph)=>
-                generation_runtime::spawn_client_references(app.clone(),graph,revision,references,rx,progress_tx)?,
+                generation_runtime::spawn_client_references(app.clone(),scope,graph,revision,references,rx,progress_tx)?,
             _=>return Err("Restricted client graphs cannot receive references".into()),
         };
         let (tx,result)=oneshot::channel();
