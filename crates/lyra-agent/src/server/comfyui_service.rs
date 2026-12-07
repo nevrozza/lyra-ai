@@ -360,6 +360,18 @@ impl Service {
         ComfyUi::with_timeout(running.address, Duration::from_secs(5))
     }
 
+    /// Never publish an inventory containing another job's private staged
+    /// filenames or a restricted process's incomplete node catalog.
+    pub(super) fn inventory_client(&self)->Result<Option<ComfyUi>,String>{
+        let mut state=self.state.lock().map_err(|e|e.to_string())?;
+        state.reap()?;
+        let Some(run)=state.running.as_ref() else{return Ok(None)};
+        if run.generation.as_ref().is_some_and(|g|g.restricted||run._input.is_some()){
+            return Err("Use the last observed inventory or refresh after stopping the private generator".into())
+        }
+        Ok(Some(ComfyUi::with_timeout(run.address,Duration::from_secs(5))?))
+    }
+
     pub(super) fn start(&self, allowed: impl Fn() -> bool) -> Result<(), String> {
         self.start_mode(false,allowed)
     }
@@ -585,6 +597,23 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generation_reuse_requires_same_epoch_chat_policy_and_safe_cache_mode(){
+        let scope=GenerationScope{epoch:Arc::new(()),project:"project".into(),chat:"chat".into()};
+        let mut old=GenerationProcess{scope:scope.clone(),restricted:false,installed:true,reuse:ReuseMode::OutputRerun,output:PathBuf::new(),root:None};
+        assert!(can_reuse(&old,&scope,false,true,true));
+        assert!(!can_reuse(&old,&scope,true,true,true));
+        assert!(!can_reuse(&old,&scope,false,false,true));
+        assert!(!can_reuse(&old,&scope,false,true,false));
+        assert!(!can_reuse(&old,&GenerationScope{epoch:Arc::new(()),..scope.clone()},false,true,true));
+        assert!(!can_reuse(&old,&GenerationScope{chat:"other".into(),..scope.clone()},false,true,true));
+        assert!(!can_reuse(&old,&GenerationScope{project:"other".into(),..scope.clone()},false,true,true));
+        old.reuse=ReuseMode::NoCache;assert!(can_reuse(&old,&scope,false,true,true));
+        old.reuse=ReuseMode::Cold;assert!(!can_reuse(&old,&scope,false,true,true));
+        assert_eq!(ReuseMode::from_cli("--cache-none --force-output-rerun"),ReuseMode::OutputRerun);
+        assert_eq!(ReuseMode::from_cli("--cache-none"),ReuseMode::NoCache);
+        assert_eq!(ReuseMode::from_cli("unknown"),ReuseMode::Cold);
+    }
     #[test]
     fn reference_limits_are_backward_compatible_and_enforced(){
         let old:Settings=serde_json::from_str(r#"{"allow_paired_generation":true}"#).unwrap();
