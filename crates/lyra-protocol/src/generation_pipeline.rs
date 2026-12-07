@@ -2061,6 +2061,27 @@ mod tests {
         })).unwrap()
     }
     #[test]
+    fn pipeline_documentation_paths_survive_composition_without_new_permissions(){
+        let left=composition_fixture("image/png");let mut right=composition_fixture("image/png");
+        right.steps.push(Step{id:"inspect".into(),label:"Inspect".into(),after:vec!["review".into()],action:Action::Agent{
+            target:AgentTarget::Worker,access:AgentAccess::Inspect,instruction:"Check style".into(),from:vec!["choose".into()],output:AgentOutput::Completion}});
+        right.documentation.insert("inspect".into(),vec!["art_generation/rules.md".into()]);
+        right.validate().unwrap();
+        let link=CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()};
+        let (combined,_)=left.compose(&right,&link,"v2","Combined").unwrap();
+        let stage=&combined.steps.last().unwrap().id;
+        assert_ne!(stage,"inspect");
+        assert_eq!(combined.documentation_paths(stage),&["art_generation/rules.md".to_string()]);
+        assert!(combined.documentation_paths("choose").is_empty());
+        let mut bad=right.clone();bad.documentation.insert("inspect".into(),vec!["../secret.md".into()]);
+        assert!(bad.validate().is_err());
+        bad=right.clone();bad.documentation.insert("choose".into(),vec!["rules.md".into()]);
+        assert!(bad.validate().is_err());
+        for path in ["../secret.md","/etc/test.md","C:/secret.md","dir/.git/config.md","dir//rules.md"]{assert!(!valid_documentation_path(path));}
+        assert!(valid_documentation_path("agent_docs/art_generation"));
+    }
+
+    #[test]
     fn composition_preserves_gates_namespaces_and_independent_retry(){
         let left=composition_fixture("image/png");let right=composition_fixture("image/png");
         let link=CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()};
