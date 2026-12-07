@@ -795,3 +795,41 @@ previous default behavior. Existing artifacts are not moved or deleted.
 This controls Lyra-managed generation data and the normal ComfyUI/Python
 storage paths, not arbitrary trusted custom node writes, explicit external
 caches, the operating system's paging, or the application's general settings.
+
+
+### Portable installed-node pipeline stages
+
+A native pipeline may contain `plan.graph_templates`, an optional array of
+self-contained installed-node graph definitions. They are stored by Client
+with the plan and the portable pipeline library, not in Compute's global
+owner-reviewed operation registry. Existing plans without this field retain
+their registered-operation behavior.
+
+Each entry contains:
+
+- `operation`: the usual generation catalog operation (id, revision, label,
+  fields and output_media_types).
+- `graph`: an installed_nodes_v1 envelope with API-format nodes and explicit
+  saved outputs, **without** an assets map.
+- `bindings`: a mapping from exposed field ID to an ordered array of
+  `{node,input}` targets. Scalars bind exactly one input. Required asset
+  fields bind one filename slot per artifact, in order, and max_count must
+  equal the number of targets.
+
+An ordinary Generate action references the exact template operation ID and
+revision and uses existing Literal, Summary and Artifacts input bindings.
+No concrete source receipt IDs are embedded in reusable templates. During
+dispatch Client resolves only successful current artifacts of that pipeline,
+constructs an exact source manifest, and sends the resolved graph through
+the authenticated GenerationValidate RPC. The returned graph must match
+the resolved graph; the existing GenerationStart/upload transport rechecks
+revision, manifest, permissions and live schemas. Client commits the stage
+and child receipt atomically after checking the pipeline revision again.
+
+This works with an empty registered catalog when autonomous installed-node
+generation is enabled on the selected Compute. It does not install custom
+nodes, change Compute permissions, register global operations, or allow
+cloud dispatch of portable graphs. Owner-controlled selection/review gates,
+pause, retries, auto progression and library source remapping are unchanged.
+Graph templates are fixed for a plan; ordinary paused-step input edits
+continue to work. A different graph definition requires a new plan/template.

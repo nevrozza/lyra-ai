@@ -1108,7 +1108,7 @@ impl PipelineRecord{
                 gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
-                _=>return Err(invalid("Pipeline runner supports registered Generate, Select, Review, Export, Inspect and owner-confirmed Worker Work")),
+                _=>return Err(invalid("Pipeline runner supports registered or installed-graph Generate, Select, Review, Export, Inspect and owner-confirmed Worker Work")),
             }
         }
         // Suggested plan modes are inert. Only an owner transition enables
@@ -1120,7 +1120,7 @@ impl PipelineRecord{
             gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
-            _=>Err(invalid("Only supported registered generation and Agent actions can be revised")),
+            _=>Err(invalid("Only supported generation and Agent actions can be revised")),
         }
     }
     fn replay(&self)->io::Result<Replay>{
@@ -1594,14 +1594,55 @@ impl Store{
         }
         Ok(result.into_values().collect())
     }
+    /// Resolve a portable graph only from this run's current, successful
+    /// artifact bindings. The resulting graph goes through Compute validation.
+    fn pipeline_template_graph(&self,record:&PipelineRecord,step:&str)->io::Result<Option<(Catalog,Value)>>{
+        let replay=record.replay()?;
+        let gp::Action::Generate{operation,revision,..}=&replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?.action else{return Err(invalid("Not a generation step"));};
+        let Some(template)=replay.run.plan().graph_template(operation,revision) else{return Ok(None);};
+        let template=template.clone();
+        let catalog=template.catalog();
+        let (source,_)=record.ready_source(step)?;
+        let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
+        let references=self.pipeline_references(record,step,&dispatch.inputs,&template.operation)?;
+        let live=self.lock()?;
+        let mut assets=serde_json::Map::new();
+        for reference in references{
+            let origin=record.events.iter().filter_map(|e|match e{
+                PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),
+                _=>None
+            }).find(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
+                &&(r.image_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&reference.format==ReferenceFormat::png())
+                    ||r.file_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&a.media_type()==reference.format.media_type&&a.extension()==reference.format.extension)))
+                .ok_or_else(||invalid("Missing pipeline artifact origin"))?;
+            assets.insert(reference.id,json!({"chat_id":origin.scope.chat_id,"job_id":origin.scope.job_id,"format":reference.format}));
+        }
+        let graph=template.materialize(&dispatch.inputs,&assets).map_err(invalid)?;
+        Ok(Some((catalog,graph)))
+    }
+
+    pub(super) fn pipeline_graph(&self,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str)->io::Result<Option<Value>>{
+        let record={
+            let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+            let record=Self::pipeline_record(&live,scope,revision)?;
+            if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
+            let (_,expected)=record.ready_source(step)?;
+            if expected!=node{return Err(invalid("Pipeline source changed"));}
+            record.clone()
+        };
+        Ok(self.pipeline_template_graph(&record,step)?.map(|(_,graph)|graph))
+    }
     pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
-        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle))
+        self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle),None)
+    }
+    pub(super) fn pipeline_start_validated(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,handle:Handle,graph:Value,graph_revision:String)->io::Result<Value>{
+        self.pipeline_start_with(scope,revision,step,actor,node,Catalog{schema_version:SCHEMA_VERSION,tabs:vec![]},Transport::Compute(handle),Some((graph,graph_revision)))
     }
     pub(super) fn pipeline_start_cloud(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,node:&str,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission)->io::Result<Value>{
         let catalog=cloud_catalog(&reservation.models)?;
-        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission))
+        self.pipeline_start_with(scope,revision,step,Actor::Manual,node,catalog,Transport::Cloud(reservation,admission),None)
     }
-    fn pipeline_start_with(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,transport:Transport)->io::Result<Value>{
+    fn pipeline_start_with(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,transport:Transport,validated:Option<(Value,String)>)->io::Result<Value>{
         let (mut record,source)={
             let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
             let record=Self::pipeline_record(&live,scope,revision)?;
@@ -1609,6 +1650,14 @@ impl Store{
             let (source,expected)=record.ready_source(step)?;
             if expected!=node{return Err(invalid("Pipeline source changed"));}
             (record.clone(),source)
+        };
+        let template=self.pipeline_template_graph(&record,step)?;
+        let (catalog,client_submission)=match (template,validated){
+            (Some((catalog,expected)),Some((graph,revision))) if matches!(&transport,Transport::Compute(_))&&expected==graph=>{
+                (catalog,Some(GenerationSubmission::Client{graph,revision}))
+            }
+            (None,None)=>(catalog,None),
+            _=>return Err(invalid("Pipeline graph requires exact Compute validation; refresh and try again")),
         };
         catalog.validate().map_err(invalid)?;
         let replay=record.replay()?;
@@ -1619,12 +1668,14 @@ impl Store{
         }
         let catalog=Catalog{schema_version:SCHEMA_VERSION,tabs:vec![Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]};
         let dispatch=record.replay()?.run.begin(step,&source,&catalog).map_err(invalid)?;
-        let references=self.pipeline_references(&record,step,&dispatch.inputs,&op)?;
+        // Installed graph submissions resolve their explicit receipt manifest
+        // inside start_inner under the same lock as the durable child commit.
+        let references=if client_submission.is_some(){vec![]}else{self.pipeline_references(&record,step,&dispatch.inputs,&op)?};
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
         let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         record.append(PipelineEvent::Begin{step:step.into(),source,catalog,job_id:job_id.clone()})?;
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
-        let submission=GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs};
+        let submission=client_submission.unwrap_or(GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs});
         let anchor=record.after_sequence;
         self.start_inner(child,node.into(),submission,transport,anchor,actor,None,Some((revision,record)),references,None)?;
         let live=self.lock()?;
@@ -2270,6 +2321,74 @@ mod pipeline_tests{
         let row=store.pipeline_decide(&scope,22,PipelineDecision::Resume).unwrap();
         assert_eq!(row["steps"][0]["ready"],true);
         assert_eq!(row["steps"][0]["action"]["inputs"]["prompt"]["value"],"new prompt");
+    }
+    #[tokio::test]
+    async fn portable_pipeline_dispatches_with_empty_registered_catalog_and_resolves_selected_receipt(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(Store::open(dir.path()).unwrap());let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(2);
+        let node=sources["images"].clone();
+        let first:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable.concept","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"prompt":""}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}]}
+        })).unwrap();
+        let second:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable.mesh","revision":"1","label":"Mesh","fields":[
+                {"id":"reference","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["model/gltf-binary"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"LoadImage","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Mesh","inputs":{"image":["1",0]}},"3":{"class_type":"SaveMesh","inputs":{"mesh":["2",0]}}},
+                "outputs":[{"node":"3","extension":"glb","media_type":"model/gltf-binary"}]},
+            "bindings":{"reference":[{"node":"1","input":"image"}]}
+        })).unwrap();
+        if let gp::Action::Generate{operation,revision,..}=&mut plan.steps[0].action{
+            *operation=first.operation.id.clone();*revision=first.operation.revision.clone();
+        }
+        plan.steps.push(gp::Step{id:"mesh".into(),label:"Mesh".into(),after:vec![],action:gp::Action::Generate{
+            source:"images".into(),operation:second.operation.id.clone(),revision:second.operation.revision.clone(),
+            inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"choose".into()})])}});
+        plan.graph_templates=vec![first,second];
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        let graph=store.pipeline_graph(&scope,0,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"low-poly fantasy village character, neutral pose");
+        assert!(store.pipeline_graph(&scope,0,"mesh",Actor::Orchestrator,&node).is_err());
+        let (client,host)=tokio::io::duplex(128*1024);
+        let client=Link::start(Role::Client,client);let mut host=Link::start(Role::Compute,host);
+        let expected=graph.clone();let revision="f".repeat(64);let expected_revision=revision.clone();
+        let bytes=b"\x89PNG\r\n\x1a\nmock".to_vec();let hash=format!("{:x}",Sha256::digest(&bytes));let selected=hash.clone();
+        let peer=tokio::spawn(async move{
+            let (req,reply)=host.recv().await.unwrap().into_parts();
+            let Request::GenerationStart{project_id,chat_id,job_id,submission:GenerationSubmission::Client{graph,revision}}=req else{panic!("expected portable client graph")};
+            assert_eq!(graph,expected);assert_eq!(revision,expected_revision);
+            reply.send(Outcome::Ok(json!({"project_id":project_id,"chat_id":chat_id,"job_id":job_id,"state":"succeeded","artifacts":[
+                {"artifact":0,"filename":"concept.png","media_type":"image/png","byte_size":bytes.len(),"sha256":hash}]}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRead{offset:0,..}));
+            reply.send(Outcome::Ok(json!({"artifact":0,"offset":0,"byte_size":bytes.len(),"data":STANDARD.encode(bytes),"eof":true}))).unwrap();
+            let (req,reply)=host.recv().await.unwrap().into_parts();assert!(matches!(req,Request::GenerationRelease{..}));
+            reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
+            let _=host.recv().await;
+        });
+        let mut changed=graph.clone();changed["nodes"]["1"]["inputs"]["prompt"]=json!("different");
+        assert!(store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),changed,revision.clone()).is_err());
+        store.pipeline_start_validated(&scope,0,"concepts",Actor::Orchestrator,&node,client.handle(),graph,revision).unwrap();
+        tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+        drop(client);peer.await.unwrap();
+        let rows=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["revision"],2);assert_eq!(rows[0]["steps"][1]["ready"],true);
+        let job=rows[0]["steps"][0]["job_id"].as_str().unwrap().to_owned();
+        store.pipeline_decide(&scope,2,PipelineDecision::Select{step:"choose".into(),images:vec![selected.clone()]}).unwrap();
+        let graph=store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":selected}));
+        assert_eq!(graph["assets"][&selected]["job_id"],job);
+        assert!(store.pipeline_graph(&scope,2,"mesh",Actor::Orchestrator,&node).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
     }
     #[test]
     fn pipeline_reference_resolution_requires_a_successful_child_receipt(){
