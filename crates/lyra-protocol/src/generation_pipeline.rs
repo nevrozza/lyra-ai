@@ -48,6 +48,12 @@ pub struct GraphTemplate {
     /// Explicit integer controls that the owner can randomize, independent of node names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub randomize_fields: Vec<String>,
+    /// Explicit variable counts: unused trailing slots are omitted, not filled with invented files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_min_counts: BTreeMap<String, u32>,
+    /// A single STRING input accepting a JSON array of staged filenames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_lists: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +71,11 @@ impl GraphTemplate {
         }
     }
 
+    pub fn asset_bounds(&self, id:&str)->Option<(usize,usize)>{
+        let field=self.operation.fields.iter().find(|f|f.id==id)?;
+        let crate::generation::Control::Assets{max_count,..}=&field.control else{return None};
+        Some((self.asset_min_counts.get(id).copied().unwrap_or(*max_count) as usize,*max_count as usize))
+    }
     pub fn validate(&self) -> Result<(), String> {
         self.catalog().validate()?;
         let root = self.graph.as_object().ok_or("Expected graph template envelope")?;
@@ -94,12 +105,17 @@ impl GraphTemplate {
                 &f.id == id && matches!(&f.control, crate::generation::Control::Integer { .. }))) {
             return Err("Randomize controls must be declared integer fields".into());
         }
+        if self.asset_lists.iter().collect::<BTreeSet<_>>().len()!=self.asset_lists.len()
+            || self.asset_lists.iter().any(|id|self.asset_bounds(id).is_none())
+            || self.asset_min_counts.iter().any(|(id,min)|self.asset_bounds(id).is_none_or(|(_,max)|*min as usize>max)
+                || (*min==0&&self.operation.fields.iter().any(|f|f.id==*id&&f.required))){
+            return Err("Invalid asset count or collection declaration".into());
+        }
         let mut targets = BTreeSet::new();
         for field in &self.operation.fields {
             let bindings = self.bindings.get(&field.id).ok_or("Missing graph field binding")?;
             let count = match &field.control {
-                crate::generation::Control::Assets { max_count, .. } if field.required => *max_count as usize,
-                crate::generation::Control::Assets { .. } => return Err("Graph asset fields must be required".into()),
+                crate::generation::Control::Assets { max_count, .. } => if self.asset_lists.contains(&field.id){1}else{*max_count as usize},
                 _ => bindings.len(),
             };
             if bindings.is_empty() || bindings.len() != count || count > crate::client_link::GENERATION_UPLOAD_MAX_COUNT {
@@ -124,10 +140,16 @@ impl GraphTemplate {
         let mut graph = self.graph.clone();
         let mut used = BTreeSet::new();
         for field in &self.operation.fields {
-            let Some(value) = values.get(&field.id) else { continue; };
+            let empty=Value::Array(vec![]);
+            let value=match values.get(&field.id){
+                Some(value)=>value,
+                None if self.asset_bounds(&field.id).is_some_and(|(min,_)|min==0)=>&empty,
+                None=>continue,
+            };
             let targets = &self.bindings[&field.id];
             let assigned = if matches!(&field.control, crate::generation::Control::Assets { .. }) {
-                let items = value.as_array().filter(|items| items.len() == targets.len()).ok_or("Graph asset count must match its ordered targets")?;
+                let (min,max)=self.asset_bounds(&field.id).ok_or("Missing asset bounds")?;
+                let items = value.as_array().filter(|items| (min..=max).contains(&items.len())).ok_or("Graph asset count outside declared bounds")?;
                 let mut assigned = Vec::new();
                 for item in items {
                     let id = item.as_str().ok_or("Invalid artifact ID")?;
@@ -135,10 +157,18 @@ impl GraphTemplate {
                     used.insert(id);
                     assigned.push(serde_json::json!({"lyra_asset": id}));
                 }
-                assigned
+                if self.asset_lists.contains(&field.id){
+                    vec![serde_json::json!({"lyra_asset_list":items})]
+                }else{assigned}
             } else { vec![value.clone(); targets.len()] };
+            let count=assigned.len();
             for (target, value) in targets.iter().zip(assigned) {
                 graph["nodes"][&target.node]["inputs"][&target.input] = value;
+            }
+            // Optional slots must actually be optional in the live Compute
+            // schema. Final validation rejects a missing required loader input.
+            for target in targets.iter().skip(count){
+                graph["nodes"][&target.node]["inputs"].as_object_mut().ok_or("Invalid inputs")?.remove(&target.input);
             }
         }
         if used.len() != assets.len() { return Err("Unused verified graph asset".into()); }
@@ -351,12 +381,12 @@ impl Plan {
                             let Some(template) = self.graph_template(operation, revision) else {
                                 return Err("Project file inputs require a portable graph template".into());
                             };
-                            let Some(crate::generation::Control::Assets { media_types, max_count }) =
+                            let Some(crate::generation::Control::Assets { media_types, .. }) =
                                 template.operation.fields.iter().find(|f| f.id == *field).map(|f| &f.control) else {
                                 return Err("Project file binding requires an asset field".into());
                             };
-                            if (!files.is_empty() && files.len() != *max_count as usize)
-                                || files.iter().any(|f| !f.valid() || !media_types.contains(&f.source.format.media_type))
+                            if (!files.is_empty() && !template.asset_bounds(field).is_some_and(|(min,max)|(min..=max).contains(&files.len())))
+                                || files.iter().any(|f| !f.valid() || !crate::generation::asset_media_matches(media_types,&f.source.format.media_type))
                                 || files.iter().map(|f| &f.asset_id).collect::<BTreeSet<_>>().len() != files.len() {
                                 return Err("Invalid project file inputs or asset count".into());
                             }
@@ -633,7 +663,7 @@ impl Run {
         let Action::Generate { operation, revision, inputs, .. } = &step.action else { return false; };
         let Some(template) = self.plan.graph_template(operation, revision) else { return false; };
         template.operation.fields.iter().any(|field| match inputs.get(&field.id) {
-            Some(Binding::ProjectFiles { files }) => files.is_empty(),
+            Some(Binding::ProjectFiles { files }) => !template.asset_bounds(&field.id).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
             Some(Binding::Literal { value }) if field.required => value.is_null()
                 || value.as_str().is_some_and(|s| s.trim().is_empty()),
             None => field.required && field.default.is_none(),
@@ -702,12 +732,12 @@ impl Run {
                     Value::String(summary.clone())
                 }
                 Binding::ProjectFiles { files } => {
-                    let Some(crate::generation::Control::Assets { media_types, max_count }) =
+                    let Some(crate::generation::Control::Assets { media_types, .. }) =
                         op.fields.iter().find(|f| f.id == *key).map(|f| &f.control) else {
                         return Err("Project files require an asset field".into());
                     };
-                    if self.plan.graph_template(operation, revision).is_none() || files.len() != *max_count as usize
-                        || files.iter().any(|f| !f.valid() || !media_types.contains(&f.source.format.media_type)) {
+                    if !self.plan.graph_template(operation,revision).and_then(|t|t.asset_bounds(key)).is_some_and(|(min,max)|(min..=max).contains(&files.len()))
+                        || files.iter().any(|f| !f.valid() || !crate::generation::asset_media_matches(media_types,&f.source.format.media_type)) {
                         return Err("Select the required compatible project files first".into());
                     }
                     Value::Array(files.iter().map(|f| Value::String(f.asset_id.clone())).collect())
