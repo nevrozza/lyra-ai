@@ -448,6 +448,19 @@ function useApprovalDecision(status?:Status){
   }
   return {disabled,decide,notice,error:action.error};
 }
+export function PipelineTerminalApprovals({status,requests}:{status?:Status;requests:CommandApproval[]}){
+ const {disabled,decide,notice,error}=useApprovalDecision(status);
+ if(!requests.length)return null;
+ return <div className="generation-fields">
+  {requests.map(request=><div key={request.id} className="generation-details">
+   <strong>{request.approval_stage==='orchestrator'?'Ожидает решения оркестратора':'Разрешить команду?'}</strong>
+   <small className="secondary">Client · офлайн · временная папка артефактов, без записи в проект</small>
+   <pre className="react-message-text">{visibleCommand(request.command)}</pre>
+   <div className="generation-actions"><button type="button" className="unload" disabled={disabled} onClick={()=>void decide('command',request,false)}>Отклонить</button><button type="button" disabled={disabled} onClick={()=>void decide('command',request,true)}>{request.approval_stage==='orchestrator'?'Разрешить вручную':'Разрешить'}</button></div>
+  </div>)}
+  {(notice||error)&&<p className="settings-feedback" data-error="true">{notice||error}</p>}
+ </div>;
+}
 export function McpChatApprovals({status,requests}:{status?:Status;requests:CommandApproval[]}){
  const {disabled,decide,notice,error}=useApprovalDecision(status);
  if(!requests.length)return null;
