@@ -285,6 +285,15 @@ pub enum Action {
         revision: String,
         inputs: BTreeMap<String, Binding>,
     },
+    /// Offline Client-native sandbox, with only staged input and output files.
+    Terminal {
+        command: String,
+        #[serde(default)]
+        from: Vec<String>,
+        outputs: Vec<TerminalOutput>,
+        #[serde(default = "terminal_default_timeout")]
+        timeout_secs: u64,
+    },
     /// An ordinary Client-owned agent task, not a generator provider call.
     Agent {
         target: AgentTarget,
@@ -308,6 +317,30 @@ pub enum Action {
     Edit {
         from: String,
     },
+}
+
+fn terminal_default_timeout()->u64{300}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalOutput {
+    pub name:String,
+    pub media_type:String,
+}
+impl TerminalOutput{
+    pub fn extension(&self)->Option<&str>{
+        let (stem,ext)=self.name.rsplit_once('.')?;
+        if stem.is_empty()||stem.starts_with('.')||!stem.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')||self.name.len()>128{return None}
+        // Portable names, including on Windows.
+        let upper=stem.to_ascii_uppercase();
+        if matches!(upper.as_str(),"CON"|"PRN"|"AUX"|"NUL")||((upper.starts_with("COM")||upper.starts_with("LPT"))&&upper.len()==4&&upper.as_bytes()[3].is_ascii_digit()){return None}
+        crate::generation::artifact_format(&self.media_type,ext).then_some(ext)
+    }
+}
+pub fn terminal_definition_valid(command:&str,from:&[String],outputs:&[TerminalOutput],timeout_secs:u64)->bool{
+    bounded_text(command,4000)&&!command.contains('\0')&&(1..=86400).contains(&timeout_secs)
+        &&from.len()<=MAX_STEPS&&from.iter().all(|s|token(s))&&from.iter().collect::<BTreeSet<_>>().len()==from.len()
+        &&!outputs.is_empty()&&outputs.len()<=MAX_ARTIFACTS&&outputs.iter().all(|o|o.extension().is_some())
+        &&outputs.iter().map(|o|o.name.to_ascii_lowercase()).collect::<BTreeSet<_>>().len()==outputs.len()
 }
 
 /// Control of creative decisions, not execution or permission approvals.
@@ -408,7 +441,7 @@ impl Step {
                     if let Binding::Artifacts { from } | Binding::Summary { from } = input { deps.insert(from.as_str()); }
                 }
             }
-            Action::Agent { from, .. } => { deps.extend(from.iter().map(String::as_str)); }
+            Action::Agent { from, .. } | Action::Terminal { from, .. } => { deps.extend(from.iter().map(String::as_str)); }
             Action::Select { from, .. } | Action::Review { from } | Action::Edit { from } | Action::Export { from } => { deps.insert(from.as_str()); }
         }
         deps
@@ -424,6 +457,9 @@ impl Plan {
             let port=match &step.action{
                 Action::Generate{operation,revision,..}=>self.graph_template(operation,revision).map(|t|CompositionOutput{
                     step:step.id.clone(),label:step.label.clone(),kind:"artifacts",media_types:t.operation.output_media_types.clone(),min:None,max:None,
+                }),
+                Action::Terminal{outputs:files,..}=>Some(CompositionOutput{
+                    step:step.id.clone(),label:step.label.clone(),kind:"artifacts",media_types:files.iter().map(|o|o.media_type.clone()).collect::<BTreeSet<_>>().into_iter().collect(),min:Some(files.len()),max:Some(files.len()),
                 }),
                 Action::Select{from,min,max}=>outputs.get(from).filter(|p|p.kind=="artifacts").cloned().map(|mut p|{p.min=Some(*min);p.max=Some(*max);p}),
                 Action::Review{from}=>outputs.get(from).filter(|p|p.kind=="artifacts").cloned(),
@@ -520,7 +556,7 @@ impl Plan {
                         inputs.insert(link.field.clone(),if output.kind=="summary"{Binding::Summary{from:link.from.clone()}}else{Binding::Artifacts{from:link.from.clone()}});
                     }
                 },
-                Action::Agent{from,..}=>{*from=from.iter().map(|id|ids[id].clone()).collect();}
+                Action::Agent{from,..}|Action::Terminal{from,..}=>{*from=from.iter().map(|id|ids[id].clone()).collect();}
                 Action::Select{from,..}|Action::Review{from}|Action::Export{from}|Action::Edit{from}=>{*from=ids[from.as_str()].clone();}
             }
             next.steps.push(copy);
@@ -615,6 +651,9 @@ impl Plan {
                         }
                     }
                 }
+                Action::Terminal{command,from,outputs,timeout_secs} if !terminal_definition_valid(command,from,outputs,*timeout_secs)=>{
+                    return Err("Invalid terminal command, deadline, dependencies or output names".into());
+                },
                 Action::Agent { access, instruction, from, output, .. } => {
                     if !bounded_text(instruction, 32768) || from.len() > MAX_STEPS
                         || from.iter().collect::<BTreeSet<_>>().len() != from.len()
@@ -654,6 +693,7 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ready {
     Generate(String),
+    Terminal(String),
     Agent(String),
     Select(String),
     Review(String),
@@ -849,7 +889,7 @@ impl Run {
         }
         let step = self.step(id)?;
         if !matches!((&step.action, &action),
-            (Action::Generate { .. }, Action::Generate { .. }) | (Action::Agent { .. }, Action::Agent { .. })) {
+            (Action::Generate { .. }, Action::Generate { .. }) | (Action::Agent { .. }, Action::Agent { .. }) | (Action::Terminal { .. }, Action::Terminal { .. })) {
             return Err("Only generation and agent action revisions are supported".into());
         }
         let affected = self.affected(id);
@@ -932,6 +972,7 @@ impl Run {
         if self.paused { return Vec::new(); }
         self.plan.steps.iter().filter(|step| self.is_ready(step) && !self.decisions.contains_key(&step.id)).map(|step| match &step.action {
             Action::Generate { .. } => Ready::Generate(step.id.clone()),
+            Action::Terminal { .. } => Ready::Terminal(step.id.clone()),
             Action::Agent { .. } => Ready::Agent(step.id.clone()),
             Action::Select { .. } => Ready::Select(step.id.clone()),
             Action::Review { .. } => Ready::Review(step.id.clone()),
@@ -1021,9 +1062,19 @@ impl Run {
         Ok(dispatch)
     }
 
+    pub fn begin_terminal(&mut self,id:&str)->Result<u32,String>{
+        let step=self.step(id)?;
+        if self.paused||!self.is_ready(step){return Err("Terminal stage is not ready".into())}
+        let Action::Terminal{from,..}=&step.action else{return Err("Not a terminal stage".into())};
+        for dep in from{if self.artifacts(dep)?.is_empty(){return Err("Terminal input stage has no artifacts".into())}}
+        let attempt=self.next_attempt;
+        self.next_attempt=attempt.checked_add(1).ok_or("Pipeline attempt limit reached")?;
+        self.states.insert(id.into(),State::Running{attempt});
+        Ok(attempt)
+    }
     pub fn complete(&mut self, id: &str, attempt: u32, artifacts: Vec<Artifact>) -> Result<(), String> {
         self.check_attempt(id, attempt)?;
-        if !matches!(&self.step(id)?.action, Action::Generate { .. }) {
+        if !matches!(&self.step(id)?.action, Action::Generate { .. } | Action::Terminal{..}) {
             return Err("Not a pipeline generation step".into());
         }
         if !valid_artifacts(&artifacts) { return Err("Invalid pipeline artifacts".into()); }
@@ -1387,7 +1438,7 @@ impl Run {
     pub fn restore_generation(&mut self,id:&str,version:usize)->Result<(),String>{
         if !self.paused{return Err("Pause before restoring a result".into());}
         let step=self.step(id)?;
-        if !matches!(&step.action,Action::Generate{..})||self.dispatched_work.contains(id){
+        if !matches!(&step.action,Action::Generate{..}|Action::Terminal{..})||self.dispatched_work.contains(id){
             return Err("Only generation results can be restored".into());
         }
         if !step.dependencies().iter().all(|dep|matches!(self.state(dep),Some(State::Succeeded(_)))){
