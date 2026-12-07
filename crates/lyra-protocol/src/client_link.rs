@@ -161,7 +161,7 @@ pub fn valid_project_graph_file(source:&ProjectGraphAsset)->bool{
         !source.path.is_empty()&&source.path.len()<=1024&&
         source.path.split('/').all(|part|!part.is_empty()&&!part.starts_with('.')&&!part.ends_with(['.',' '])&&
             !part.chars().any(|c|c.is_control()||matches!(c,'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*')))&&
-        crate::generation::filename_extension(&source.path)==Some(source.format.extension.as_str())
+        source.path.rsplit_once('.').is_some_and(|(_,ext)|ext.eq_ignore_ascii_case(&source.format.extension))
 }
 pub fn installed_graph(graph:&Value)->bool{graph["policy"]==INSTALLED_GRAPH_POLICY}
 pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSource>,String>{
