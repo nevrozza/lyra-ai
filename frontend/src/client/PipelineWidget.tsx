@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
+import {appendReferencePins,appendReferenceSources,moveReference,sameReference,type ReferenceSource,type ReferencePin} from './pipelineReferenceSelection';
 import {useQuery} from '@tanstack/react-query';
 import {clientRequest,downloadGenerationFile,uploadGenerationEdit,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
@@ -26,8 +27,7 @@ type GenerationVersion={index:number;job_id:string;definition_revision:string;re
 type VersionPreview={job_id:string;submission:unknown;external_edit?:boolean;assets:WorkImageAsset[];files?:GenerationFileAsset[]};
 type ExportRoot={id:string;root:string;identity:string;named_folders?:{name:string;purpose:string;path:string}[]};
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
-type ReferenceSource={root_id:string;path:string;format:{media_type:string;extension:string}};
-type ReferencePin={asset_id:string;source:ReferenceSource};
+
 type InputBinding={kind:string;value?:unknown;from?:string;files?:ReferencePin[];version?:number;assets?:string[]};
 type InputField={id:string;label:string;description?:string;required?:boolean;advanced?:boolean;default?:unknown;control:{kind:string;min?:number;max?:number;max_length?:number;multiline?:boolean;choices?:{label:string;value:string}[];media_types?:string[];max_count?:number}};
 type ReferenceRoots={roots:{id:string;root:string}[];named_folders:{name:string;purpose:string;root_id:string;path:string}[]};
@@ -47,7 +47,7 @@ function ReferencePicker({project,chat,node,field,minCount,files,disabled,onChan
  const [open,setOpen]=useState(false),[root,setRoot]=useState('primary'),[folder,setFolder]=useState('');
  const [chosen,setChosen]=useState<ReferenceSource[]>(files.map(f=>f.source)),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const limit=field.control.max_count??1,minimum=minCount??limit,types=field.control.media_types??[];
- const validCount=(count:number)=>count>=minimum&&count<=limit;
+ const validCount=(count:number)=>count<=limit;
  const countLabel=minimum===limit?String(limit):minimum===0?'до '+limit:minimum+'–'+limit;
  const [pick,setPick]=useState<{id:string;folder:boolean}|null>(null);
  const consumed=useRef<string|null>(null);
@@ -78,27 +78,44 @@ function ReferencePicker({project,chat,node,field,minCount,files,disabled,onChan
   if(disabled)return;
   setBusy(true);
   void clientRequest<ReferencePin[]>(pipelinePath,{...scope,action:'reference_native',pick_id:pick.id,folder:pick.folder,media_types:types,limit}).then(pins=>{
-   if(pins.length){if(!validCount(pins.length))throw new Error('Для этого этапа нужно '+countLabel+' файлов.');onChange(pins);}
+   if(pins.length)onChange(appendReferencePins(files,pins,limit));
   }).catch(e=>setError(err(e))).finally(()=>setBusy(false));
  },[pick,launcher.data,launcher.isError,disabled,project,chat,node,limit,minimum]);
- const same=(a:ReferenceSource,b:ReferenceSource)=>a.root_id===b.root_id&&a.path===b.path;
+ const same=sameReference;
+ const locked=disabled||busy||!!pick;
  const candidates=(entries.data??[]).flatMap(e=>{const format=!e.directory&&referenceFormat(e.path,types);return format?[{root_id:root,path:e.path,format}]:[];});
+ const folderSelection=appendReferenceSources(chosen,candidates);
+ const folderAdded=folderSelection.length-chosen.length;
  async function apply(){
   if(disabled||busy||!validCount(chosen.length))return;
   if(!chosen.length){onChange([]);setOpen(false);return;}
   setBusy(true);setError('');
   try{
-   const pins=await clientRequest<ReferencePin[]>(pipelinePath,{...scope,action:'reference_describe',sources:chosen});
-   onChange(pins);setOpen(false);
+   const newSources=chosen.filter(source=>!files.some(pin=>same(pin.source,source)));
+   const added=newSources.length?await clientRequest<ReferencePin[]>(pipelinePath,{...scope,action:'reference_describe',sources:newSources}):[];
+   const ordered=chosen.flatMap(source=>{
+    const pin=files.find(p=>same(p.source,source))??added.find(p=>same(p.source,source));
+    if(!pin)throw new Error('Не удалось проверить выбранный файл: '+source.path);
+    return [pin];
+   });
+   onChange(appendReferencePins([],ordered,limit));setOpen(false);
   }catch(e){setError(err(e));}finally{setBusy(false);}
  }
  return <div className="generation-fields">
   <small className="secondary">Файлы из разрешённых папок проекта · {files.length} (нужно {countLabel}). Форматы: {types.map(mediaLabel).join(', ')}</small>
-  {files.map(f=><small key={f.asset_id} style={{overflowWrap:'anywhere'}}>{f.source.path}</small>)}
+  {!open&&files.map((f,i)=><div className="generation-source-status" key={f.asset_id}>
+   <small style={{overflowWrap:'anywhere'}}>{i+1}. {f.source.path}</small>
+   <div className="generation-actions">
+    <button type="button" className="unload" aria-label="Переместить выше" disabled={locked||i===0} onClick={()=>onChange(moveReference(files,i,-1))}>↑</button>
+    <button type="button" className="unload" aria-label="Переместить ниже" disabled={locked||i===files.length-1} onClick={()=>onChange(moveReference(files,i,1))}>↓</button>
+    <button type="button" className="unload" aria-label={'Убрать '+f.source.path} disabled={locked} onClick={()=>onChange(files.filter(p=>p.asset_id!==f.asset_id))}>Убрать</button>
+   </div>
+  </div>)}
+  {!open&&files.length<minimum&&<small className="secondary">Добавь ещё {minimum-files.length} файлов для запуска.</small>}
   {!open?<div className="generation-actions">
-   {launcher.data?.launcher.available&&<><button type="button" className="unload" disabled={disabled||busy||!!pick||launcher.data.launcher.pending||!node} onClick={()=>void nativePick(false)}>Выбрать файлы…</button><button type="button" className="unload" disabled={disabled||busy||!!pick||launcher.data.launcher.pending||!node} onClick={()=>void nativePick(true)}>Выбрать папку…</button></>}
+   {launcher.data?.launcher.available&&<><button type="button" className="unload" disabled={disabled||busy||!!pick||launcher.data.launcher.pending||!node} onClick={()=>void nativePick(false)}>Добавить файлы…</button><button type="button" className="unload" disabled={disabled||busy||!!pick||launcher.data.launcher.pending||!node} onClick={()=>void nativePick(true)}>Добавить папку…</button></>}
    {pick&&<><small className="secondary">Ожидаем системное окно…</small><button type="button" className="unload" onClick={()=>setPick(null)}>Закрыть ожидание</button></>}
-   <button type="button" className="unload" disabled={disabled||busy||!!pick||!node} onClick={()=>{setChosen(files.map(f=>f.source));setError('');setOpen(true);}}>{launcher.data?.launcher.available?'Обзор проекта':'Выбрать папку или файлы'}</button>{files.length>0&&<button type="button" className="unload" disabled={disabled} onClick={()=>onChange([])}>Очистить</button>}</div>:<>
+   <button type="button" className="unload" disabled={disabled||busy||!!pick||!node} onClick={()=>{setChosen(files.map(f=>f.source));setError('');setOpen(true);}}>{launcher.data?.launcher.available?'Обзор проекта':'Выбрать папку или файлы'}</button>{files.length>0&&<button type="button" className="unload" disabled={locked} onClick={()=>{onChange([]);setError('');}}>Очистить всё</button>}</div>:<>
    <label className="generation-field">Корень проекта<select value={root} disabled={disabled||busy} onChange={e=>{setRoot(e.target.value);setFolder('');}}>{(roots.data?.roots??[]).map(r=><option key={r.id} value={r.id}>{r.root}</option>)}</select></label>
    {!!roots.data?.named_folders.length&&<label className="generation-field">Именованная папка<select value="" disabled={disabled||busy} onChange={e=>{if(e.target.value){const [r,p]=JSON.parse(e.target.value) as [string,string];setRoot(r);setFolder(p==='.'?'':p);}}}><option value="">Перейти к папке</option>{roots.data.named_folders.map(f=><option key={f.root_id+':'+f.path+':'+f.name} value={JSON.stringify([f.root_id,f.path])}>{f.name} · {f.purpose}</option>)}</select></label>}
    <div className="generation-source-status"><small style={{overflowWrap:'anywhere'}}>{folder||'Корень'}</small><button type="button" className="unload" disabled={disabled||busy||!folder} onClick={()=>setFolder(folder.split('/').slice(0,-1).join('/'))}>На уровень выше</button></div>
@@ -107,10 +124,10 @@ function ReferencePicker({project,chat,node,field,minCount,files,disabled,onChan
    <div style={{maxHeight:240,overflowY:'auto'}}>{(entries.data??[]).filter(e=>e.directory).map(e=><div key={e.path}><button type="button" className="unload" disabled={disabled||busy} onClick={()=>setFolder(e.path)}>📁 {e.name}</button></div>)}
     {candidates.map(c=><label key={c.path} className="generation-field"><span><input type="checkbox" checked={chosen.some(x=>same(x,c))} disabled={disabled||busy||(!chosen.some(x=>same(x,c))&&chosen.length>=limit)} onChange={e=>setChosen(old=>e.target.checked?[...old,c]:old.filter(x=>!same(x,c)))}/> {c.path.split('/').pop()}</span></label>)}
    </div>
-   <div className="generation-actions"><button type="button" className="unload" disabled={disabled||busy||!candidates.length||candidates.length>limit} onClick={()=>setChosen(candidates)}>Выбрать файлы этой папки ({candidates.length})</button></div>
-   {candidates.length>limit&&<small className="secondary">В папке больше файлов, чем входов в графе. Выбери нужные вручную.</small>}
-   {chosen.map((c,i)=><div className="generation-source-status" key={c.root_id+':'+c.path}><small style={{overflowWrap:'anywhere'}}>{i+1}. {c.path}</small><div className="generation-actions"><button type="button" className="unload" disabled={busy||disabled||i===0} onClick={()=>setChosen(old=>{const next=[...old];[next[i-1],next[i]]=[next[i],next[i-1]];return next;})}>↑</button><button type="button" className="unload" disabled={busy||disabled} onClick={()=>setChosen(old=>old.filter(x=>!same(x,c)))}>Убрать</button></div></div>)}
-   <small className="secondary">Выбрано {chosen.length} (нужно {countLabel}). Порядок соответствует входам графа. Выбор папки не рекурсивный.</small>
+   <div className="generation-actions"><button type="button" className="unload" disabled={disabled||busy||!folderAdded||folderSelection.length>limit} onClick={()=>setChosen(old=>appendReferenceSources(old,candidates))}>Добавить файлы этой папки ({folderAdded})</button></div>
+   {folderSelection.length>limit&&<small className="secondary">Все файлы этой папки вместе с текущими превысят лимит этапа. Выбери нужные вручную.</small>}
+   {chosen.map((c,i)=><div className="generation-source-status" key={c.root_id+':'+c.path}><small style={{overflowWrap:'anywhere'}}>{i+1}. {c.path}</small><div className="generation-actions"><button type="button" className="unload" disabled={busy||disabled||i===0} onClick={()=>setChosen(old=>moveReference(old,i,-1))}>↑</button><button type="button" className="unload" disabled={busy||disabled||i===chosen.length-1} onClick={()=>setChosen(old=>moveReference(old,i,1))}>↓</button><button type="button" className="unload" disabled={busy||disabled} onClick={()=>setChosen(old=>old.filter(x=>!same(x,c)))}>Убрать</button></div></div>)}
+   <small className="secondary">Выбрано {chosen.length} (нужно {countLabel}). Порядок соответствует входам графа. Можно добавлять файлы постепенно. Выбор папки не рекурсивный.</small>
    <div className="generation-actions"><button type="button" className="unload" disabled={busy} onClick={()=>setOpen(false)}>Отмена</button><button type="button" disabled={disabled||busy||!validCount(chosen.length)} onClick={()=>void apply()}>{busy?'Проверяем файлы…':'Применить выбор'}</button></div>
   </>}
   {error&&<p className="settings-feedback" data-error="true">{error}</p>}
