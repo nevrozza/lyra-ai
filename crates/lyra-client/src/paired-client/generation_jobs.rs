@@ -304,6 +304,7 @@ pub(super) struct PipelineTemplate{
 impl PipelineTemplate{
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
+        if self.plan.has_fixed_asset_pins(){return Err(invalid("A fixed workflow with concrete asset pins cannot be shared as a reusable template; expose portable asset fields first"));}
         if self.plan.steps.iter().any(|step|matches!(&step.action,gp::Action::Generate{inputs,..}
             if inputs.values().any(|binding|matches!(binding,gp::Binding::PreviousResult{..})||matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
             return Err(invalid("Reusable templates cannot contain project-specific file pins or historical result bindings"));
@@ -1501,9 +1502,10 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "fixed_graph":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).filter(|t|t.fixed_graph).map(|t|&t.graph),_=>None},
                 "initial_inputs":replay.run.initial_step(&s.id).and_then(|original|match &original.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None}),
                 "needs_inputs":replay.run.needs_inputs(&s.id),
-                "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
+                "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().operation_schema(operation,revision).map(|o|o.fields.iter().filter(|f|replay.run.plan().graph_template(operation,revision).is_some()||!matches!(&f.control,lyra_protocol::generation::Control::Assets{..})).collect::<Vec<_>>()),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
                 "asset_min_counts":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|t.operation.fields.iter().filter_map(|f|t.asset_bounds(&f.id).and_then(|(min,max)|(min!=max).then(|| (f.id.clone(),min)))).collect::<BTreeMap<_,_>>()),_=>None},
                 "asset_normalize_to":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_normalize_to),_=>None},
@@ -1543,7 +1545,7 @@ impl PipelineRecord{
         let done=rows.iter().all(|r|r["state"]=="succeeded");
         Ok(json!({"scope":self.scope,"actor":self.actor,"label":replay.run.plan().label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
-            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs()}))
+            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins()}))
     }
 }
 
