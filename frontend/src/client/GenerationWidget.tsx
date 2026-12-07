@@ -66,7 +66,7 @@ function formValues(operation:Operation,draft:Record<string,Scalar|undefined>):R
  }
  return result;
 }
-export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void;initial?:GenerationReceipt}){
+export function GenerationDraft({project,chat,status,disabled,onClose,initial,onLibrary}:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void;initial?:GenerationReceipt;onLibrary?:()=>void}){
  const nodes=initial?nodeOptions(status,project):generationSources(status,project);
  const [source,setSource]=useState(initial?.node_id??nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>(initial?.submission.kind==='client'?'client':'registered');
  const [selection,setSelection]=useState(initial?.submission.kind==='registered'?initial.submission.operation_id+':'+initial.submission.revision:''),[values,setValues]=useState<Record<string,Scalar|undefined>>(initial?.submission.kind==='registered'?initial.submission.values:{});
@@ -146,7 +146,7 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{
   finally{setPending(false);lock.current=false;}
  }
  return <section className="generation-widget generation-draft" aria-label="Новая генерация">
-  <header className="generation-header"><div><strong>{initial?'Редактирование черновика':'Новая генерация'}</strong><small className="secondary">Вручную · {cloud?'Внешний API':'Compute'}</small></div><button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></header>
+  <header className="generation-header"><div><strong>{initial?'Редактирование черновика':'Новая генерация'}</strong><small className="secondary">Вручную · {cloud?'Внешний API':'Compute'}</small></div><div className="generation-actions">{onLibrary&&<button type="button" className="unload" disabled={frozen} onClick={onLibrary}>Библиотека и цепочки</button>}<button type="button" className="unload" disabled={pending} onClick={onClose}>Закрыть</button></div></header>
   <div className="generation-body">
    {!initial&&<label className="generation-field"><span>Название</span><input maxLength={96} value={name} placeholder={kind==='registered'?operation?.label??'Генерация':'Свой workflow'} disabled={frozen} onChange={e=>setName(e.target.value)}/></label>}
    <label className="generation-field"><span>Источник</span><select disabled={frozen} value={source} onChange={e=>changeSource(e.target.value)}><option value="">Выбери источник</option>{source&&!sourceReady&&<option value={source}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>
