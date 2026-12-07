@@ -29,9 +29,121 @@ pub struct Plan {
     pub label: String,
     /// Topological order, not a requirement to execute independent jobs in order.
     pub steps: Vec<Step>,
+    /// Portable installed-node graphs, scoped to this plan rather than a Compute registry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_templates: Vec<GraphTemplate>,
     /// Proposed defaults; the trusted owner/runner authorizes automatic modes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decision_modes: BTreeMap<String, DecisionMode>,
+}
+
+/// A template exposes bounded controls and maps them to exact node inputs.
+/// The Compute still validates the fully resolved installed-node graph.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphTemplate {
+    pub operation: crate::generation::Operation,
+    pub graph: Value,
+    pub bindings: BTreeMap<String, Vec<GraphInput>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphInput {
+    pub node: String,
+    pub input: String,
+}
+
+impl GraphTemplate {
+    pub fn catalog(&self) -> crate::generation::Catalog {
+        crate::generation::Catalog {
+            schema_version: crate::generation::SCHEMA_VERSION,
+            tabs: vec![crate::generation::Tab { id: "pipeline".into(), label: "Pipeline".into(), operations: vec![self.operation.clone()] }],
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.catalog().validate()?;
+        let root = self.graph.as_object().ok_or("Expected graph template envelope")?;
+        if self.graph["policy"] != crate::client_link::INSTALLED_GRAPH_POLICY
+            || root.keys().any(|k| !matches!(k.as_str(), "policy" | "nodes" | "outputs"))
+            || serde_json::to_vec(&self.graph).map_err(|e| e.to_string())?.len() > 256 * 1024 {
+            return Err("Invalid installed graph template; do not include concrete assets".into());
+        }
+        let nodes = self.graph["nodes"].as_object().filter(|n| !n.is_empty() && n.len() <= 128).ok_or("Invalid graph template nodes")?;
+        let outputs = self.graph["outputs"].as_array().filter(|o| !o.is_empty() && o.len() <= 32).ok_or("Missing graph template outputs")?;
+        let mut media = BTreeSet::new();
+        for output in outputs {
+            let node = output["node"].as_str().ok_or("Missing output node")?;
+            let ty = output["media_type"].as_str().ok_or("Missing output media type")?;
+            let ext = output["extension"].as_str().ok_or("Missing output extension")?;
+            if !nodes.contains_key(node) || !crate::generation::artifact_format(ty, ext) {
+                return Err("Invalid graph template output".into());
+            }
+            media.insert(ty);
+        }
+        if media != self.operation.output_media_types.iter().map(String::as_str).collect::<BTreeSet<_>>() {
+            return Err("Graph template output media types differ from operation".into());
+        }
+        if self.bindings.len() != self.operation.fields.len() { return Err("Every graph field needs a binding".into()); }
+        let mut targets = BTreeSet::new();
+        for field in &self.operation.fields {
+            let bindings = self.bindings.get(&field.id).ok_or("Missing graph field binding")?;
+            let count = match &field.control {
+                crate::generation::Control::Assets { max_count, .. } if field.required => *max_count as usize,
+                crate::generation::Control::Assets { .. } => return Err("Graph asset fields must be required".into()),
+                _ => 1,
+            };
+            if bindings.len() != count || count > crate::client_link::GENERATION_UPLOAD_MAX_COUNT {
+                return Err("Graph asset fields require one target per ordered artifact; scalar fields require one target".into());
+            }
+            for target in bindings {
+                if !token(&target.node) || !bounded_text(&target.input, 256)
+                    || !targets.insert((&target.node, &target.input))
+                    || nodes.get(&target.node).and_then(|n| n["inputs"].get(&target.input)).is_none() {
+                    return Err("Invalid or duplicate graph input target".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller resolves source receipts; no literal artifact IDs or paths
+    /// are accepted as pipeline asset bindings.
+    pub fn materialize(&self, values: &Map<String, Value>, assets: &Map<String, Value>) -> Result<Value, String> {
+        self.validate()?;
+        let values = self.operation.normalize_inputs(values)?;
+        let mut graph = self.graph.clone();
+        let mut used = BTreeSet::new();
+        for field in &self.operation.fields {
+            let Some(value) = values.get(&field.id) else { continue; };
+            let targets = &self.bindings[&field.id];
+            let assigned = if matches!(&field.control, crate::generation::Control::Assets { .. }) {
+                let items = value.as_array().filter(|items| items.len() == targets.len()).ok_or("Graph asset count must match its ordered targets")?;
+                let mut assigned = Vec::new();
+                for item in items {
+                    let id = item.as_str().ok_or("Invalid artifact ID")?;
+                    if !assets.contains_key(id) { return Err("Missing verified graph asset origin".into()); }
+                    used.insert(id);
+                    assigned.push(serde_json::json!({"lyra_asset": id}));
+                }
+                assigned
+            } else { vec![value.clone()] };
+            for (target, value) in targets.iter().zip(assigned) {
+                graph["nodes"][&target.node]["inputs"][&target.input] = value;
+            }
+        }
+        if used.len() != assets.len() { return Err("Unused verified graph asset".into()); }
+        for node in graph["nodes"].as_object_mut().ok_or("Missing nodes")?.values_mut() {
+            node.as_object_mut().ok_or("Invalid node")?.remove("_meta");
+        }
+        if !assets.is_empty() { graph["assets"] = Value::Object(assets.clone()); }
+        crate::client_link::graph_asset_sources(&graph)?;
+        if serde_json::to_vec(&graph).map_err(|e| e.to_string())?.len() > 256 * 1024 {
+            return Err("Resolved graph exceeds Compute graph limit".into());
+        }
+        Ok(graph)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +284,10 @@ impl Plan {
         Ok(plan)
     }
 
+    pub fn graph_template(&self, operation: &str, revision: &str) -> Option<&GraphTemplate> {
+        self.graph_templates.iter().find(|t| t.operation.id == operation && t.operation.revision == revision)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != VERSION || !token(&self.id) || !token(&self.revision)
             || !bounded_text(&self.label, 256) || self.steps.is_empty() || self.steps.len() > MAX_STEPS
@@ -181,6 +297,12 @@ impl Plan {
         if self.decision_modes.len() > MAX_STEPS || self.decision_modes.keys().any(|id|
             !self.steps.iter().any(|s| &s.id == id && matches!(&s.action, Action::Select { .. } | Action::Review { .. }))) {
             return Err("Invalid pipeline decision mode target".into());
+        }
+        let mut template_ids = BTreeSet::new();
+        if self.graph_templates.len() > MAX_STEPS { return Err("Too many graph templates".into()); }
+        for template in &self.graph_templates {
+            template.validate()?;
+            if !template_ids.insert(template.operation.id.as_str()) { return Err("Duplicate graph template operation".into()); }
         }
         let mut seen = BTreeSet::new();
         for step in &self.steps {
@@ -195,6 +317,9 @@ impl Plan {
                     if !token(source) || !token(operation) || !token(revision) || inputs.len() > 64
                         || inputs.keys().any(|key| !token(key)) {
                         return Err("Invalid pipeline operation".into());
+                    }
+                    if template_ids.contains(operation.as_str()) && self.graph_template(operation, revision).is_none() {
+                        return Err("Pipeline graph template revision unavailable".into());
                     }
                     for binding in inputs.values() {
                         if let Binding::Summary { from } = binding {
