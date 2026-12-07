@@ -1325,8 +1325,9 @@ mod tests {
                 "1":{"class_type":"Loader","inputs":{"image":"placeholder"}},
                 "2":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
                 "3":{"class_type":"Generator","inputs":{"prompt":"","seed":0,"image":["1",0]}},
-                "4":{"class_type":"Save","inputs":{"images":["2",0]}}
-            },"outputs":[{"node":"4","media_type":"image/png","extension":"png"}]},
+                "4":{"class_type":"Save","inputs":{"images":["2",0]}},
+                "5":{"class_type":"Save","inputs":{"images":["3",0]}}
+            },"outputs":[{"node":"4","media_type":"image/png","extension":"png"},{"node":"5","media_type":"image/png","extension":"png"}]},
             "bindings":{"ref":[{"node":"1","input":"image"}],"prompt":[{"node":"2","input":"prompt"},{"node":"3","input":"prompt"}],
                 "seed":[{"node":"2","input":"seed"}]},"randomize_fields":["seed"]
         })).unwrap();
