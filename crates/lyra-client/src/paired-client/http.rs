@@ -1955,7 +1955,7 @@ fn generation_tools()->Vec<Value>{
     export["properties"]["root_id"]=json!({"type":"string","description":"Approved project root ID, or primary"});
     export["properties"]["path"]=json!({"type":"string","maxLength":512,"description":"Relative destination path in an existing project directory; extension must match artifact"});
     export["required"]=json!(["client_project_id","chat_id","job_id","asset_id","root_id","path"]);
-    let mut start=node.clone();start["properties"]["job_id"]=id;
+    let mut start=node.clone();start["properties"]["job_id"]=id.clone();
     let revision=json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
     start["properties"]["submission"]=json!({"oneOf":[
         {"type":"object","properties":{"kind":{"const":"registered"},"operation_id":{"type":"string"},"revision":revision,"values":{"type":"object"}},"required":["kind","operation_id","revision","values"],"additionalProperties":false},

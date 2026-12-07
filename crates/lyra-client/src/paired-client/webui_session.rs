@@ -793,7 +793,6 @@ impl Session{
                 if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
                 let record=this.refresh(record)?;
                 let mut usage=None;
-                let mut publish=publish;
                 let result=chat_request(&record,model,messages,stop,|out|{
                     if let Some(value)=&out.usage{merge_usage(&mut usage,value);}
                     publish(out);
