@@ -1857,7 +1857,7 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-const GENERATION_TOOLS:&[&str]=&["generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
+const GENERATION_TOOLS:&[&str]=&["generation_export","generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
 fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
 fn generation_tools()->Vec<Value>{
     let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
@@ -1876,6 +1876,11 @@ fn generation_tools()->Vec<Value>{
     let mut validate=node.clone();validate["properties"]["graph"]=json!({"type":"object","description":"ComfyUI API-format graph or installed_nodes_v1 envelope {policy,nodes,outputs,assets}; checked by Compute"});
     validate["required"]=json!(["client_project_id","chat_id","node_id","graph"]);
     let mut job=base.clone();job["properties"]["job_id"]=id.clone();job["required"]=json!(["client_project_id","chat_id","job_id"]);
+    let mut export=job.clone();
+    export["properties"]["asset_id"]=json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
+    export["properties"]["root_id"]=json!({"type":"string","description":"Approved project root ID, or primary"});
+    export["properties"]["path"]=json!({"type":"string","maxLength":512,"description":"Relative destination path in an existing project directory; extension must match artifact"});
+    export["required"]=json!(["client_project_id","chat_id","job_id","asset_id","root_id","path"]);
     let mut start=node.clone();start["properties"]["job_id"]=id;
     let revision=json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
     start["properties"]["submission"]=json!({"oneOf":[
@@ -1926,6 +1931,7 @@ fn generation_tools()->Vec<Value>{
         json!({"name":"pipeline_decision_submit","description":"Submit a typed selection or review for the exact current gate attempt and pipeline revision. Only owner-delegated orchestrator gates accept this. Invalid selection, pause, takeover, restart and invalidated results reject stale decisions. Reject stops auto advance. Never bypass a revoked decision.","inputSchema":decide}),
         json!({"name":"pipeline_decision_cancel","description":"Release your pending decision attempt without approving or changing outputs. The owner can take control instead. Use the exact current revision and attempt.","inputSchema":claim}),
         json!({"name":"generation_capabilities","description":"Discover generation capabilities. In installed_nodes_v1 an empty registered catalog is normal: search installed classes/model choices with query, follow next_offset if present, request exact schemas with classes (small targeted searches may return schemas automatically), then compose and validate a temporary graph. A missing schema is not a missing node. Compute can discover inventory automatically. Execution requires owner opt-in.","inputSchema":capabilities,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_export","description":"Save one verified artifact from an exact successful generation receipt into an approved project root. Use the actual asset ID returned by generation_status. Requires project file-mutation permission; destination parent must exist, extension must match, and existing files are never overwritten. Streams original bytes locally without sending binary data through the model. Useful for intermediate or final GLB, PNG, animation and other supported files.","inputSchema":export,"annotations":{"readOnlyHint":false,"destructiveHint":false}}),
         json!({"name":"generation_reference_file","description":"Prepare an existing file in an approved project root as a local Compute generation reference. Returns exact asset_id, assets map and loader_input for installed_nodes_v1. No manual upload, no API disclosure, no file mutation. At generation start the original bytes are rechecked and staged automatically. Use this for project PNG references, meshes, animation files or other supported formats.","inputSchema":reference_file,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_validate","description":"Validate a temporary graph. In installed_nodes_v1 submit {policy: installed_nodes_v1,nodes: API-format graph,outputs:[{node,extension,media_type,history_key?}],assets?:{sha256:{chat_id,job_id,format:{media_type,extension}}}}. Use generation_reference_file for project files, or previous successful generation receipts. Put {lyra_asset:sha256} in the loader input and include the returned assets map. Omit history_key for automatic output discovery by extension. Returns normalized graph and revision. Never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
@@ -1944,6 +1950,9 @@ fn generation_tools()->Vec<Value>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenChat{client_project_id:String,chat_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenExport{client_project_id:String,chat_id:String,job_id:String,asset_id:String,root_id:String,path:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenNode{client_project_id:String,chat_id:String,node_id:String,query:Option<String>,offset:Option<usize>,classes:Option<Vec<String>>}
@@ -2086,6 +2095,32 @@ async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,
             fields.insert("action".into(),json!(name.strip_prefix("pipeline_").unwrap()));
             let input:PipelineAction=gen_args(value)?;
             pipeline_action_as(state,input,Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_export"=>{
+            let a:GenExport=gen_args(args)?;
+            let state=state.clone();
+            tokio::task::spawn_blocking(move||->Result<Value,String>{
+                let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+                pipeline_chat(&state,&a.client_project_id,&a.chat_id).map_err(|(_,e)|e)?;
+                if !super::generation_jobs::valid_export_path(&a.path){return Err("Choose a relative artifact path in an existing project folder".into())}
+                let scope=Scope{project_id:a.client_project_id,chat_id:a.chat_id,job_id:a.job_id};
+                let _lease=super::workspace_locks::project_lease(&scope.project_id,false).map_err(|e|e.to_string())?;
+                let (admission,root)=state.projects.export_access(&scope.project_id,&a.root_id).map_err(|e|e.to_string())?;
+                let (file,size,extension)=state.generation_jobs.open_export(&scope,&a.asset_id).map_err(|e|e.to_string())?;
+                if lyra_protocol::generation::filename_extension(&a.path)!=Some(extension.as_str()){
+                    return Err("Destination extension must match the generated artifact".into())
+                }
+                let check=||{
+                    admission.check()?;
+                    if !state.projects.permissions_for(&scope.project_id,&admission)?.file_mutation{
+                        return Err(std::io::Error::other("File mutation revoked"));
+                    }
+                    Ok(())
+                };
+                root.create_binary_stream(std::path::Path::new(&a.path),file,size as u64,&a.asset_id,super::generation_jobs::MAX_EXPORT as u64,check)
+                    .map_err(|e|format!("Export failed; inspect destination before retrying: {e}"))?;
+                Ok(json!({"saved":true,"root_id":a.root_id,"path":a.path,"asset_id":a.asset_id,"byte_size":size}))
+            }).await.map_err(|e|e.to_string())?
         }
         "generation_reference_file"=>{
             let a:GenReferenceFile=gen_args(args)?;
