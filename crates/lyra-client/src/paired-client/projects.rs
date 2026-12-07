@@ -641,6 +641,18 @@ impl Live {
 
     /// Local owner export does not require granting a model or external API.
     /// It does require the same current file-mutation permission and pinned root.
+    /// Local artifact-only terminal stages require the existing project
+    /// terminal grant, not an inference node assignment or project write grant.
+    pub(super) fn pipeline_terminal_access(&self,project:&str)->io::Result<(super::node_access::Admission,Permissions)>{
+        let local=self.local.lock().expect("local projects");
+        if !local.registry.entries.iter().any(|e|e.id==project&&e.enabled){return Err(invalid("Project not enabled"));}
+        let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;
+        let approved=self.updates.borrow();
+        let entry=approved.iter().find(|p|p.project.id==project).ok_or_else(||invalid("Project not approved"))?;
+        entry.guard.check()?;
+        admission.check()?;
+        Ok((admission,entry.profile.permissions))
+    }
     pub(super) fn export_access(&self,project:&str,root_id:&str)->io::Result<(super::node_access::Admission,remote_fs::Root)>{
         let _local=self.local.lock().expect("local projects");
         let admission=super::node_access::Admission::capture_optional()?.ok_or_else(||invalid("Workspace access is disabled"))?;

@@ -274,13 +274,19 @@ impl Receipt{
             "error":self.error.as_deref().map(|error|lyra_protocol::generation::public_failure_message(error).unwrap_or("See Client generation card for diagnostic details")),
             "image_assets":self.image_assets,"file_assets":self.file_assets})
     }
+    fn valid_terminal_submission(&self)->bool{
+        self.node_id=="local:terminal"&&self.draft_revision==0&&self.state!=State::Draft&&self.submission["kind"]=="terminal"
+            &&self.submission["revision"].as_str().is_some_and(|s|hex(s,32))
+            &&matches!(serde_json::from_value::<gp::Action>(self.submission["action"].clone()),Ok(gp::Action::Terminal{command,from,outputs,timeout_secs}) if gp::terminal_definition_valid(&command,&from,&outputs,timeout_secs))
+            &&["stdout_tail","stderr_tail"].iter().all(|k|self.submission[*k].as_str().is_some_and(|s|s.len()<=16384))
+    }
     fn valid(&self)->bool{
         self.scope.valid()&&!self.node_id.is_empty()&&self.node_id.len()<=256
             &&self.phase.len()<=128&&self.image_assets.len()+self.file_assets.len()<=64
             &&self.file_assets.iter().all(FileAsset::valid)
             &&self.image_assets.iter().all(ImageAsset::valid)
             &&self.image_assets.iter().map(|a|serde_json::to_value(a).ok()).chain(self.file_assets.iter().map(|a|serde_json::to_value(a).ok())).map(|a|a.and_then(|v|v["byte_size"].as_u64()).unwrap_or(u64::MAX)).try_fold(0u64,u64::checked_add).is_some_and(|n|n<=MAX_BATCH as u64)
-            &&serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok_and(|s|s.valid())
+            &&(serde_json::from_value::<GenerationSubmission>(self.submission.clone()).is_ok_and(|s|s.valid())||self.valid_terminal_submission())
             &&(self.state!=State::Draft||self.draft_revision>0)
     }
 }
@@ -395,7 +401,7 @@ impl Store{
         for p in live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat){
             for event in &p.events{
                 match event{
-                    PipelineEvent::Begin{step,job_id,..}|PipelineEvent::ExternalEdit{step,job_id,..}=>{
+                    PipelineEvent::Begin{step,job_id,..}|PipelineEvent::TerminalBegin{step,job_id}|PipelineEvent::ExternalEdit{step,job_id,..}=>{
                         owners.insert(job_id.as_str(),(p.scope.job_id.as_str(),step.as_str()));
                     },
                     _=>{}
@@ -1127,6 +1133,7 @@ const MAX_PIPELINE_EVENTS:usize=512;
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum PipelineEvent{
     Begin{step:String,source:String,catalog:Catalog,job_id:String},
+    TerminalBegin{step:String,job_id:String},
     Complete{step:String,attempt:u32,images:Vec<String>},
     Fail{step:String,attempt:u32,error:String},
     Cancelled{step:String,attempt:u32},
@@ -1223,7 +1230,7 @@ impl PipelineRecord{
         for step in &self.plan.steps{
             match &step.action{
                 gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>{},
-                gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}=>{},
+                gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}|gp::Action::Terminal{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 _=>return Err(invalid("Pipeline runner supports registered or installed-graph Generate, Select, Review, Export, Inspect and owner-confirmed Worker Work")),
@@ -1236,6 +1243,7 @@ impl PipelineRecord{
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
             gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}|gp::Binding::PreviousResult{..}))=>Ok(()),
+            gp::Action::Terminal{command,from,outputs,timeout_secs} if gp::terminal_definition_valid(command,from,outputs,*timeout_secs)=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only supported generation and Agent actions can be revised")),
@@ -1259,6 +1267,13 @@ impl PipelineRecord{
                     let d=run.begin(step,source,catalog).map_err(invalid)?;
                     jobs.insert(step.clone(),(job_id.clone(),d.attempt));
                 }
+                PipelineEvent::TerminalBegin{step,job_id}=>{
+                    if !hex(job_id,32)||!ids.insert(job_id.clone())||run.plan().steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))||run.decision_ticket(&s.id).is_some()){
+                        return Err(invalid("Invalid or overlapping terminal attempt"));
+                    }
+                    let attempt=run.begin_terminal(step).map_err(invalid)?;
+                    jobs.insert(step.clone(),(job_id.clone(),attempt));
+                },
                 PipelineEvent::Complete{step,attempt,images}=>{
                     let (job,a)=jobs.get(step).ok_or_else(||invalid("Missing generation attempt"))?;
                     if a!=attempt{return Err(invalid("Stale generation attempt"));}
@@ -1459,7 +1474,7 @@ impl PipelineRecord{
                 }
             }
             let candidates=match &s.action{
-                gp::Action::Agent{from,..}=>{
+                gp::Action::Agent{from,..}|gp::Action::Terminal{from,..}=>{
                     let mut seen=BTreeSet::new();
                     from.iter().filter_map(|id|match replay.run.state(id){Some(gp::State::Succeeded(items))=>Some(items),_=>None}).flatten().filter(|a|seen.insert(a.0.clone())).filter_map(|a|outputs.get(&a.0).cloned()).collect::<Vec<_>>()
                 },
@@ -1469,9 +1484,10 @@ impl PipelineRecord{
                 },
                 _=>vec![],
             };
-            let is_ready=ready.iter().any(|r|match r{gp::Ready::Generate(id)|gp::Ready::Select(id)|gp::Ready::Review(id)|gp::Ready::Agent(id)|gp::Ready::Export(id)=>id==&s.id,_=>false});
+            let is_ready=ready.iter().any(|r|match r{gp::Ready::Generate(id)|gp::Ready::Terminal(id)|gp::Ready::Select(id)|gp::Ready::Review(id)|gp::Ready::Agent(id)|gp::Ready::Export(id)=>id==&s.id,_=>false});
             let (kind,min,max)=match &s.action{
                 gp::Action::Generate{..}=>("generate",0,0),
+                gp::Action::Terminal{..}=>("terminal",0,0),
                 gp::Action::Select{min,max,..}=>("select",*min,*max),
                 gp::Action::Review{..}=>("review",0,0),
                 gp::Action::Agent{..}=>("agent",0,0),
@@ -1479,7 +1495,7 @@ impl PipelineRecord{
                 _=>("unsupported",0,0),
             };
             let history=self.events.iter().filter_map(|event|match event{
-                PipelineEvent::Begin{step,job_id,..}|PipelineEvent::ExternalEdit{step,job_id,..} if step==&s.id=>Some(job_id),
+                PipelineEvent::Begin{step,job_id,..}|PipelineEvent::TerminalBegin{step,job_id}|PipelineEvent::ExternalEdit{step,job_id,..} if step==&s.id=>Some(job_id),
                 _=>None,
             }).collect::<Vec<_>>();
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
@@ -1720,6 +1736,7 @@ impl Store{
             // generation branch. Never silently approve or select.
             if ready.iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Agent(_)|gp::Ready::Export(_)))||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()){continue;}
             for step in ready{
+                if let gp::Ready::Terminal(step)=&step{return Ok(Some((p.scope.clone(),p.events.len(),step.clone(),p.actor)));}
                 let gp::Ready::Generate(step)=step else{continue;};
                 let (_,node)=p.ready_source(&step)?;
                 // Paid external generation never runs from auto advance.
@@ -1783,7 +1800,7 @@ impl Store{
             // Resolve only exact successful child receipts in this run;
             // hashes from arbitrary project media or another run are not enough.
             let mut found:Option<(ReferenceFormat,usize)>=None;
-            for receipt in record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
+            for receipt in record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::TerminalBegin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
                 .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
                     &&historical_job.is_none_or(|job|r.scope.job_id==job)){
                 let candidate=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
@@ -1842,7 +1859,7 @@ impl Store{
             if historical_jobs.len()>1{return Err(invalid("Conflicting historical artifact origins"));}
             let historical_job=historical_jobs.into_iter().next();
             let origin=record.events.iter().filter_map(|e|match e{
-                PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),
+                PipelineEvent::Begin{job_id,..}|PipelineEvent::TerminalBegin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),
                 _=>None
             }).find(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
                 &&historical_job.is_none_or(|job|&r.scope.job_id==job)
@@ -1866,6 +1883,165 @@ impl Store{
             record.clone()
         };
         Ok(self.pipeline_template_graph(&record,step)?.map(|(_,graph)|graph))
+    }
+    pub(super) fn pipeline_is_terminal(&self,scope:&Scope,revision:usize,step:&str,actor:Actor)->io::Result<bool>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let p=Self::pipeline_record(&live,scope,revision)?;
+        if actor==Actor::Orchestrator&&p.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
+        let replay=p.replay()?;
+        let def=replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown pipeline stage"))?;
+        Ok(matches!(&def.action,gp::Action::Terminal{..}))
+    }
+    /// A native terminal run is a Client-only child receipt using existing policy.
+    /// Stage only verified artifacts from this exact run, never arbitrary paths.
+    pub(super) fn pipeline_terminal_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,projects:&super::projects::Live)->io::Result<Value>{
+        let (admission,permissions)=projects.pipeline_terminal_access(&scope.project_id)?;
+        let backend=permissions.native_backend(crate::sandbox::backend).ok_or_else(||invalid("Native terminal unavailable or disabled"))?;
+        let lease=super::workspace_locks::project_lease(&scope.project_id,false)?;
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        if live.closing||live.active.len()>=4{return Err(invalid("Client stopping or generation slots busy"));}
+        let mut record=Self::pipeline_record(&live,scope,revision)?.clone();
+        if actor==Actor::Orchestrator&&record.actor!=actor{return Err(invalid("Manual pipeline is owner-controlled"));}
+        let mut replay=record.replay()?;
+        if replay.run.plan().steps.iter().any(|s|matches!(replay.run.state(&s.id),Some(gp::State::Running{..}))||replay.run.decision_ticket(&s.id).is_some()){
+            return Err(invalid("Wait for the current pipeline stage"));
+        }
+        let action=replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown terminal stage"))?.action.clone();
+        let gp::Action::Terminal{command,from,outputs,timeout_secs}=action.clone() else{return Err(invalid("Not a terminal stage"));};
+        if timeout_secs>permissions.terminal_max_secs(false){return Err(invalid("Terminal deadline exceeds project policy"));}
+        replay.run.begin_terminal(step).map_err(invalid)?;
+        let view=record.view(&live.saved.receipts)?;
+        let row=view["steps"].as_array().into_iter().flatten().find(|r|r["id"]==step).ok_or_else(||invalid("Missing terminal stage"))?;
+        let candidates=row["candidates"].as_array().ok_or_else(||invalid("Missing terminal inputs"))?;
+        let mut refs=Vec::new();let mut total=0usize;
+        for (group,dep) in from.iter().enumerate(){
+            let Some(gp::State::Succeeded(items))=replay.run.state(dep) else{return Err(invalid("Terminal dependency not complete"));};
+            for (index,item) in items.iter().enumerate(){
+                if refs.len()>=GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many terminal inputs"));}
+                let id=&item.0;
+                let candidate=candidates.iter().find(|c|c["asset"]["id"]==id.as_str()).ok_or_else(||invalid("Missing terminal input manifest"))?;
+                let r=candidate["job_id"].as_str().and_then(|job|live.saved.receipts.get(job))
+                    .filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==scope.chat_id&&r.state==State::Succeeded)
+                    .ok_or_else(||invalid("Missing successful terminal input receipt"))?;
+                let (format,size)=if let Some(a)=r.file_assets.iter().find(|a|a.id()==id&&a.valid()){
+                    (ReferenceFormat{media_type:a.media_type().into(),extension:a.extension().into()},a.byte_size())
+                }else{
+                    let a=r.image_assets.iter().find(|a|a.id()==id&&a.valid()&&a.media_type()=="image/png").ok_or_else(||invalid("Missing terminal input bytes"))?;
+                    (ReferenceFormat::png(),a.byte_size())
+                };
+                total=total.checked_add(size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Terminal input byte budget exceeded"))?;
+                let file=media_store::open_generation_blob(&self.base,&scope.project_id,id,&format.media_type,&format.extension,size)?;
+                refs.push((group+1,index+1,InputReference{id:id.clone(),format,byte_size:size,file}));
+            }
+        }
+        let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+        let job_id=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        if live.saved.receipts.contains_key(&job_id)||live.saved.pipelines.contains_key(&job_id){return Err(invalid("Terminal receipt identity collision"));}
+        record.append(PipelineEvent::TerminalBegin{step:step.into(),job_id:job_id.clone()})?;
+        let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
+        let receipt=Receipt{scope:child.clone(),node_id:"local:terminal".into(),actor,draft_revision:0,
+            submission:json!({"kind":"terminal","revision":child.job_id,"action":action,"stdout_tail":"","stderr_tail":""}),
+            after_sequence:record.after_sequence,created_ms:now(),updated_ms:now(),state:State::Active,phase:"terminal_preparing".into(),cancel_requested:false,error:None,image_assets:vec![],file_assets:vec![]};
+        if !receipt.valid(){return Err(invalid("Invalid terminal receipt"));}
+        let mut next=live.saved.clone();next.receipts.insert(child.job_id.clone(),receipt);next.pipelines.insert(scope.job_id.clone(),record.clone());
+        self.update(&mut live,next)?;
+        let (tx,stop)=watch::channel(false);live.active.insert(child.job_id.clone(),tx);
+        let row=record.view(&live.saved.receipts)?;
+        drop(live);
+        let store=self.clone();
+        tokio::task::spawn_blocking(move||{
+            let result=store.execute_pipeline_terminal(&child,&command,&from,&outputs,timeout_secs,backend,permissions,admission,lease,refs,&stop);
+            match result{
+                Ok((images,files))=>{let _=store.finish_assets(&child,State::Succeeded,"completed",None,images,files);},
+                Err(error)=>{
+                    let cancelled=*stop.borrow();
+                    let _=store.finish(&child,if cancelled{State::Cancelled}else{State::Failed},if cancelled{"cancelled"}else{"terminal_failed"},
+                        Some(crate::terminal_session::display_text(&error.to_string()).chars().take(2048).collect()),vec![]);
+                }
+            }
+            if let Ok(mut live)=store.lock(){live.active.remove(&child.job_id);}
+        });
+        Ok(row)
+    }
+    fn pipeline_terminal_logs(&self,scope:&Scope,terminal:&crate::terminal_session::Terminal,id:u64,snapshot:&Value)->io::Result<()>{
+        use crate::terminal_session::Request as TerminalRequest;
+        use lyra_workspace::terminal::Stream;
+        let tail=|stream,key:&str|->String{
+            let bytes=snapshot[key]["bytes"].as_u64().unwrap_or(0);
+            if bytes==0{return String::new()}
+            terminal.call(TerminalRequest::Read(id,stream,bytes.saturating_sub(4096),4096)).ok()
+                .and_then(|v|v["text"].as_str().map(crate::terminal_session::display_text)).unwrap_or_default()
+                .chars().take(4096).collect()
+        };
+        let stdout=tail(Stream::Stdout,"stdout");let stderr=tail(Stream::Stderr,"stderr");
+        let mut live=self.lock()?;
+        let Some(old)=live.saved.receipts.get(&scope.job_id).filter(|r|&r.scope==scope&&r.state==State::Active) else{return Err(invalid("Terminal receipt no longer active"));};
+        if old.submission["stdout_tail"]==stdout&&old.submission["stderr_tail"]==stderr{return Ok(())}
+        let mut next=live.saved.clone();let r=next.receipts.get_mut(&scope.job_id).unwrap();
+        r.submission["stdout_tail"]=json!(stdout);r.submission["stderr_tail"]=json!(stderr);r.updated_ms=now();
+        self.update(&mut live,next)
+    }
+    fn execute_pipeline_terminal(&self,scope:&Scope,command:&str,from:&[String],outputs:&[gp::TerminalOutput],timeout_secs:u64,backend:&str,
+        permissions:crate::workspace_policy::Permissions,admission:crate::node_access::Admission,lease:Arc<super::workspace_locks::ProjectLease>,
+        refs:Vec<(usize,usize,InputReference)>,stop:&watch::Receiver<bool>)->io::Result<(Vec<ImageAsset>,Vec<FileAsset>)>{
+        use crate::terminal_session::{Terminal,Request as TerminalRequest};
+        use std::{io::Write,sync::atomic::{AtomicBool,Ordering}};
+        let check=||{admission.check()?;if *stop.borrow(){return Err(invalid("Terminal cancelled"));}Ok(())};
+        check()?;
+        // Outside private Client data; the existing sandbox refuses overlap.
+        // No real project roots, credentials, or network are mapped.
+        let scratch=tempfile::Builder::new().prefix("lyra-pipeline-").tempdir()?;
+        let root=scratch.path().canonicalize()?;
+        fs::create_dir(root.join("input"))?;fs::create_dir(root.join("output"))?;
+        let guard=crate::remote_fs::Root::capture(&root)?;
+        let mut manifest=Vec::new();
+        for (group,index,reference) in refs{
+            check()?;
+            let directory=root.join("input").join(group.to_string());
+            if !directory.exists(){fs::create_dir(&directory)?;}
+            let relative=format!("input/{group}/{index}.{}",reference.format.extension);
+            let mut dest=fs::OpenOptions::new().write(true).create_new(true).open(root.join(&relative))?;
+            let copied=io::copy(&mut reference.file.take(reference.byte_size as u64+1),&mut dest)?;
+            if copied!=reference.byte_size as u64{return Err(invalid("Terminal input size changed"));}
+            dest.flush()?;
+            manifest.push(json!({"from":from[group-1],"path":relative,"asset_id":reference.id,"media_type":reference.format.media_type,"byte_size":reference.byte_size}));
+        }
+        fs::write(root.join("input/manifest.json"),serde_json::to_vec(&manifest).map_err(invalid)?)?;
+        check()?;
+        self.phase(scope,"terminal_approval")?;
+        let terminal_scope=crate::workspace_policy::TerminalScope{project:scope.project_id.clone(),group:None,task:scope.job_id.clone()};
+        let pending=crate::node_approval::begin_terminal(&root,&[],command,backend,false,false,timeout_secs,true,false,permissions.terminal,&terminal_scope,check)?;
+        check()?;
+        let stopped=Arc::new(AtomicBool::new(false));
+        let terminal=Terminal::new(root.clone(),guard.duplicate(&root)?,vec![],lease.clone(),admission.clone(),None,stopped.clone(),true,None)?;
+        let snapshot=terminal.call(TerminalRequest::Start{command:command.into(),stdin:false,timeout_secs,internet:false,pending,owned:BTreeSet::new(),call_id:String::new()})?;
+        let id=snapshot["id"].as_u64().ok_or_else(||invalid("Missing terminal session ID"))?;
+        self.phase(scope,"terminal_running")?;
+        let final_snapshot=loop{
+            if check().is_err(){stopped.store(true,Ordering::Release);let _=terminal.call(TerminalRequest::Stop(id));return Err(invalid("Terminal cancelled or permission revoked"));}
+            let snapshot=terminal.call(TerminalRequest::Poll(id,500))?;
+            self.pipeline_terminal_logs(scope,&terminal,id,&snapshot)?;
+            if snapshot["status"]!="running"{break snapshot;}
+        };
+        drop(terminal); // supervisor completes cleanup before reading output paths
+        check()?;
+        if final_snapshot["status"]!="exited"||final_snapshot["exit_code"]!=0{return Err(invalid(format!("Terminal exited unsuccessfully: {}",final_snapshot["status"])));}
+        guard.check_native_tree(&||check().is_err())?;
+        let mut images=Vec::new();let mut files=Vec::new();let mut seen=BTreeSet::new();let mut total=0usize;
+        for output in outputs{
+            check()?;
+            let ext=output.extension().ok_or_else(||invalid("Invalid terminal output filename"))?;
+            let source=lyra_protocol::client_link::ProjectGraphAsset{root_id:"primary".into(),path:format!("output/{}",output.name),format:ReferenceFormat{media_type:output.media_type.clone(),extension:ext.into()}};
+            let mut reference=snapshot_project_file(&guard,&source,MAX_BATCH.saturating_sub(total),check)?;
+            total=total.checked_add(reference.byte_size).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Terminal output budget exceeded"))?;
+            if !seen.insert(reference.id.clone()){return Err(invalid("Duplicate terminal output bytes"));}
+            match media_store::save_staged_generation(&self.base,&scope.project_id,&reference.id,&reference.format.media_type,&reference.format.extension,reference.byte_size,&mut reference.file)?{
+                media_store::GeneratedAsset::Image(a)=>images.push(a),
+                media_store::GeneratedAsset::File(a)=>files.push(a),
+            }
+        }
+        check()?;
+        Ok((images,files))
     }
     pub(super) fn pipeline_start(self:&Arc<Self>,scope:&Scope,revision:usize,step:&str,actor:Actor,node:&str,catalog:Catalog,handle:Handle)->io::Result<Value>{
         self.pipeline_start_with(scope,revision,step,actor,node,catalog,Transport::Compute(handle),None,None)
@@ -2086,7 +2262,7 @@ impl Store{
             let r=p.replay()?;
             if r.run.paused()||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!(r.run.state(&s.id),
                 Some(gp::State::Running{..}|gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){continue;}
-            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Export(_))){continue;}
+            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Select(_)|gp::Ready::Review(_)|gp::Ready::Export(_)|gp::Ready::Terminal(_))){continue;}
             for ready in r.run.ready(){
                 let gp::Ready::Agent(step)=ready else{continue};
                 let Some(s)=r.run.plan().steps.iter().find(|s|s.id==step) else{continue};
@@ -2175,7 +2351,7 @@ impl Store{
             let r=p.replay()?;
             if r.run.paused()||r.run.plan().steps.iter().any(|s|r.run.decision_ticket(&s.id).is_some()||matches!(r.run.state(&s.id),
                 Some(gp::State::Running{..}|gp::State::Failed(_)|gp::State::Cancelled|gp::State::ChangesRequested(_)|gp::State::ReplayRequired))){continue;}
-            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Export(_))){continue;}
+            if r.run.ready().iter().any(|s|matches!(s,gp::Ready::Export(_)|gp::Ready::Terminal(_))){continue;}
             for ready in r.run.ready(){
                 let step=match ready{gp::Ready::Select(s)|gp::Ready::Review(s)=>s,_=>continue};
                 if r.run.decision_mode(&step)==Some(gp::DecisionMode::Lyra){return Ok(Some((p.scope.clone(),p.events.len(),step)));}
@@ -2356,8 +2532,8 @@ impl Store{
                 if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
                     return Err(invalid("Wait for the active stage before repeating"));
                 }
-                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Generate{..})){
-                    return Err(invalid("Only generation stages can be repeated directly"));
+                if !r.run.plan().steps.iter().any(|s|s.id==step&&matches!(&s.action,gp::Action::Generate{..}|gp::Action::Terminal{..})){
+                    return Err(invalid("Only generation and terminal stages can be repeated directly"));
                 }
                 let paused=r.run.paused();
                 record.auto=false;record.auto_error=None;
@@ -2837,6 +3013,57 @@ mod pipeline_tests{
         let store=Store::open(dir.path()).unwrap();
         assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
     }
+    #[test]
+    fn terminal_child_is_persistent_and_chains_verified_output_into_generation(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.clear();plan.decision_modes.clear();plan.modules.clear();
+        let action=gp::Action::Terminal{command:"python -c 'print(1)'".into(),from:vec![],
+            outputs:vec![gp::TerminalOutput{name:"front.png".into(),media_type:"image/png".into()}],timeout_secs:300};
+        plan.steps.push(gp::Step{id:"render".into(),label:"Render".into(),after:vec![],action:action.clone()});
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Refine","fields":[
+                {"id":"reference","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"reference":"placeholder"}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"reference":[{"node":"1","input":"reference"}]}
+        })).unwrap();
+        plan.graph_templates=vec![template];
+        plan.steps.push(gp::Step{id:"refine".into(),label:"Refine".into(),after:vec![],action:gp::Action::Generate{
+            source:"images".into(),operation:"portable".into(),revision:"1".into(),
+            inputs:BTreeMap::from([("reference".into(),gp::Binding::Artifacts{from:"render".into()})])}});
+        let node=sources["images"].clone();
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,b"\x89PNG\r\n\x1a\nterminal").unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        record.append(PipelineEvent::TerminalBegin{step:"render".into(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"render".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"local:terminal".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"terminal","revision":job,"action":action,"stdout_tail":"rendered","stderr_tail":""}),
+            after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],file_assets:vec![]};
+        assert!(receipt.valid());
+        {
+            let mut live=store.lock().unwrap();let mut next=live.saved.clone();
+            next.receipts.insert(job.clone(),receipt);next.pipelines.insert(scope.job_id.clone(),record);
+            store.update(&mut live,next).unwrap();
+        }
+        let rows=store.list(&scope.project_id,&scope.chat_id).unwrap();
+        assert_eq!(rows[0]["pipeline_run_id"],scope.job_id);
+        let graph=store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node).unwrap().unwrap();
+        assert_eq!(graph["assets"][&id]["job_id"],job);
+        assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_graph(&scope,2,"refine",Actor::Manual,&node).unwrap().unwrap(),graph);
+        let version=store.pipeline_generation_version(&scope,"render",0).unwrap();
+        assert_eq!(version["submission"]["stdout_tail"],"rendered");
+        let row=store.pipeline_decide(&scope,2,PipelineDecision::Repeat{step:"render".into()}).unwrap();
+        assert_eq!(row["steps"][0]["state"],"pending");
+        assert_eq!(row["steps"][1]["state"],"pending");
+        assert_eq!(row["steps"][0]["result_versions"],1);
+    }
+
     #[test]
     fn previous_result_is_resolved_from_its_exact_child_and_not_a_standalone_card(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
