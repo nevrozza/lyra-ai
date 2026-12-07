@@ -117,6 +117,35 @@ impl Settings {
         self.generation_directory.as_ref().map(|base|base.join("logs/comfyui.log")).unwrap_or_else(||default.to_path_buf())
     }
 
+    fn configure_storage(&self,command:&mut Command,input:Option<&Path>,output:Option<&Path>)->Result<Option<tempfile::TempDir>,String>{
+        if let Some(dir)=input{command.arg("--input-directory").arg(dir);}
+        else if let Some(dir)=self.storage_subdir("input")?{command.arg("--input-directory").arg(dir);}
+        if let Some(dir)=output{command.arg("--output-directory").arg(dir);}
+        else if let Some(dir)=self.storage_subdir("output")?{command.arg("--output-directory").arg(dir);}
+        // Never mutate the parent process environment or global Windows TEMP.
+        // Keep Python/ComfyUI scratch space owned by the managed process.
+        let process_temp=if let Some(base)=self.storage_subdir("temp")?{
+            let dir=tempfile::Builder::new().prefix("lyra-comfy-").tempdir_in(base).map_err(|e|e.to_string())?;
+            let scratch=dir.path().join("scratch");
+            fs::create_dir(&scratch).map_err(|e|e.to_string())?;
+            command.arg("--temp-directory").arg(dir.path());
+            for key in ["TEMP","TMP","TMPDIR"]{command.env(key,&scratch);}
+            let cache=self.storage_subdir("cache")?.expect("configured storage");
+            command.env("PYTHONPYCACHEPREFIX",cache.join("pycache"));
+            // Honor explicit model cache locations; otherwise keep common
+            // implicit library caches off the system volume as well.
+            for (key,folder) in [("XDG_CACHE_HOME","xdg"),("HF_HOME","huggingface"),("TORCH_HOME","torch"),("TRITON_CACHE_DIR","triton"),("CUDA_CACHE_PATH","cuda"),("TORCHINDUCTOR_CACHE_DIR","torchinductor")]{
+                if std::env::var_os(key).is_none(){
+                    let path=cache.join(folder);
+                    fs::create_dir_all(&path).map_err(|e|e.to_string())?;
+                    command.env(key,path);
+                }
+            }
+            Some(dir)
+        }else{None};
+        Ok(process_temp)
+    }
+
     fn command(&self, port: u16) -> Result<Command, String> {
         self.validate()?;
         let python = self.python.as_ref().ok_or("Укажи Python для ComfyUI.")?;
@@ -322,31 +351,7 @@ impl Service {
         let mut command = settings.command(address.port())?;
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
         else if installed { command.arg("--disable-api-nodes"); }
-        if let Some(dir)=&input{command.arg("--input-directory").arg(dir.path());}
-        else if let Some(dir)=settings.storage_subdir("input")?{command.arg("--input-directory").arg(dir);}
-        if let Some(dir)=output{command.arg("--output-directory").arg(dir);}
-        else if let Some(dir)=settings.storage_subdir("output")?{command.arg("--output-directory").arg(dir);}
-        // Never mutate the parent process environment or global Windows TEMP.
-        // Keep Python/ComfyUI scratch space owned by the managed process.
-        let process_temp=if let Some(base)=settings.storage_subdir("temp")?{
-            let dir=tempfile::Builder::new().prefix("lyra-comfy-").tempdir_in(base).map_err(|e|e.to_string())?;
-            let scratch=dir.path().join("scratch");
-            fs::create_dir(&scratch).map_err(|e|e.to_string())?;
-            command.arg("--temp-directory").arg(dir.path());
-            for key in ["TEMP","TMP","TMPDIR"]{command.env(key,&scratch);}
-            let cache=settings.storage_subdir("cache")?.expect("configured storage");
-            command.env("PYTHONPYCACHEPREFIX",cache.join("pycache"));
-            // Honor explicit model cache locations; otherwise keep common
-            // implicit library caches off the system volume as well.
-            for (key,folder) in [("XDG_CACHE_HOME","xdg"),("HF_HOME","huggingface"),("TORCH_HOME","torch"),("TRITON_CACHE_DIR","triton"),("CUDA_CACHE_PATH","cuda"),("TORCHINDUCTOR_CACHE_DIR","torchinductor")]{
-                if std::env::var_os(key).is_none(){
-                    let path=cache.join(folder);
-                    fs::create_dir_all(&path).map_err(|e|e.to_string())?;
-                    command.env(key,path);
-                }
-            }
-            Some(dir)
-        }else{None};
+        let process_temp=settings.configure_storage(&mut command,input.as_ref().map(|dir|dir.path()),output)?;
         let log=settings.log_path(&self.log);
         if settings.generation_directory.is_some(){settings.storage_subdir("logs")?;}
         let stdout = fs::File::create(log).map_err(|e| e.to_string())?;
@@ -481,6 +486,36 @@ mod tests {
         settings.generation_directory=Some(PathBuf::from("relative"));
         assert!(service.save(settings).is_err());
     }
+    #[test]
+    fn configured_storage_redirects_child_scratch_without_changing_model_directory(){
+        let dir=tempfile::tempdir().unwrap();
+        let mut settings=setup(dir.path());
+        let base=dir.path().join("generation data");
+        settings.generation_directory=Some(base.clone());
+        let mut command=settings.command(12345).unwrap();
+        let owned=settings.configure_storage(&mut command,None,None).unwrap().unwrap();
+        let base=base.canonicalize().unwrap();
+        assert!(owned.path().starts_with(base.join("temp")));
+        let args:Vec<_>=command.as_std().get_args().collect();
+        for (flag,path) in [("--input-directory",base.join("input")),("--output-directory",base.join("output")),("--temp-directory",owned.path().to_owned())]{
+            let i=args.iter().position(|v|*v==std::ffi::OsStr::new(flag)).unwrap();
+            assert_eq!(args[i+1],path.as_os_str());
+        }
+        let env:std::collections::BTreeMap<_,_>=command.as_std().get_envs().collect();
+        let scratch=owned.path().join("scratch");
+        for key in ["TEMP","TMP","TMPDIR"]{
+            assert_eq!(env.get(std::ffi::OsStr::new(key)).copied().flatten(),Some(scratch.as_os_str()));
+        }
+        assert_eq!(command.as_std().get_current_dir(),Some(dir.path()));
+        let path=owned.path().to_owned();drop(owned);assert!(!path.exists());
+        let mut command=settings.command(12345).unwrap();
+        let input=base.join("input").join("private");
+        let output=base.join("output").join("job");
+        let _owned=settings.configure_storage(&mut command,Some(&input),Some(&output)).unwrap();
+        let args:Vec<_>=command.as_std().get_args().collect();
+        assert!(args.contains(&input.as_os_str())&&args.contains(&output.as_os_str()));
+    }
+
     #[test]
     fn large_artifact_budgets_are_opt_in_and_bounded(){
         let mut settings=Settings::default();
