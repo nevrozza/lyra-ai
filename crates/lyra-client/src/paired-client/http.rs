@@ -950,6 +950,7 @@ enum GenerationAction{
 enum PipelineAction{
     List{project_id:String,chat_id:String},
     GenerationVersion{project_id:String,chat_id:String,run_id:String,step:String,version:usize},
+    FixedGraph{project_id:String,chat_id:String,run_id:String,step:String,revision:usize},
     Create{project_id:String,chat_id:String,run_id:String,plan:lyra_protocol::generation_pipeline::Plan,sources:std::collections::BTreeMap<String,String>},
     Advance{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
     CloudAdvance{project_id:String,chat_id:String,run_id:String,revision:usize,step:String},
@@ -1090,6 +1091,11 @@ async fn pipeline_action_as(state:&Shared,input:PipelineAction,actor:super::gene
             conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?;
             state.generation_jobs.pipeline_list(&project_id,&chat_id).map_err(failed)
         }
+        PipelineAction::FixedGraph{project_id,chat_id,run_id,step,revision}=>{
+            if actor!=Actor::Manual{return Err(failed("Exact workflow preview is owner-controlled"));}
+            conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?;
+            state.generation_jobs.pipeline_fixed_graph(&Scope{project_id,chat_id,job_id:run_id},revision,&step).map_err(failed)
+        },
         PipelineAction::GenerationVersion{project_id,chat_id,run_id,step,version}=>{
             if actor!=Actor::Manual{return Err(failed("Historical version preview is owner-controlled"));}
             conversation_view(state,&project_id,Some(&chat_id)).map_err(failed)?;
