@@ -315,6 +315,14 @@ pub fn reference_format_for_filename(path:&str,types:&[String])->Option<crate::c
         types.iter().map(String::as_str).find(|m|artifact_media_type(m)&&m.rsplit_once('/').is_some_and(|(_,sub)|sub==extension)))?;
     artifact_format(media,&extension).then(||crate::client_link::ReferenceFormat{media_type:media.into(),extension})
 }
+/// A bounded set of built-in normalization targets. This is separate from
+/// the original artifact format and never an arbitrary codec or command.
+pub fn normalization_extension(target:&str)->Option<&'static str>{
+    match target{"image/png"=>Some("png"),"audio/wav"=>Some("wav"),"video/mp4"=>Some("mp4"),_=>None}
+}
+pub fn normalization_allowed(source:&str,target:&str)->bool{
+    normalization_extension(target).is_some()&&artifact_media_type(source)&&source.split_once('/').map(|x|x.0)==target.split_once('/').map(|x|x.0)
+}
 fn asset_media_types(values:&[String])->bool{
     !values.is_empty()&&values.len()<=32&&values.iter().all(|s|artifact_media_type(s)||matches!(s.as_str(),"image/*"|"audio/*"|"video/*"))
         &&values.iter().collect::<BTreeSet<_>>().len()==values.len()
