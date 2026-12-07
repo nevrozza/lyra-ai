@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {pipelineModules} from '../src/client/pipelineBlueprint.ts';
+import {pipelineModules,chooseUnique,soleLocalSource} from '../src/client/pipelineBlueprint.ts';
 
 const steps=[{id:'a',label:'Image'},{id:'b',label:'Select'},{id:'c',label:'Mesh'}];
 const modules=[{label:'2D',steps:['a','b']},{label:'3D',steps:['c']}];
@@ -21,4 +21,20 @@ test('malformed or stale metadata never hides or reorders steps',()=>{
   assert.equal(groups.length,1);
   assert.deepEqual(groups[0].steps.map(s=>s.step),steps);
  }
+});
+
+test('only an unambiguous compatible port is chosen automatically',()=>{
+ const a={id:'a'},b={id:'b'},key=x=>x.id;
+ assert.equal(chooseUnique([], '',key),undefined);
+ assert.equal(chooseUnique([a], '',key),a);
+ assert.equal(chooseUnique([a,b], '',key),undefined);
+ assert.equal(chooseUnique([a,b], 'b',key),b);
+ assert.equal(chooseUnique([a], 'b',key),undefined);
+});
+test('automatic source assignment never selects an external API or guesses between nodes',()=>{
+ assert.equal(soleLocalSource([]),'');
+ assert.equal(soleLocalSource([{id:'pc:a'}]),'pc:a');
+ assert.equal(soleLocalSource([{id:'api:a'}]),'');
+ assert.equal(soleLocalSource([{id:'pc:a'},{id:'pc:b'}]),'');
+ assert.equal(soleLocalSource([{id:'pc:a'},{id:'api:b'}]),'');
 });
