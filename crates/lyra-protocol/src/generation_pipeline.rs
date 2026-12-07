@@ -43,6 +43,9 @@ pub struct Plan {
     pub modules: Vec<PipelineModule>,
     #[serde(default, skip_serializing_if = "SharedContext::is_empty")]
     pub shared: SharedContext,
+    /// Project-relative Markdown paths, designated once per consuming stage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub documentation: BTreeMap<String,Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -504,7 +507,20 @@ impl Step {
     }
 }
 
+/// Portable paths only. Actual root and regular-file checks are Client-owned.
+pub fn valid_documentation_path(path:&str)->bool{
+    !path.is_empty()&&path.len()<=512&&!path.contains(['\\',':'])&&!path.chars().any(char::is_control)
+        &&path.split('/').all(|part|!part.is_empty()&&!part.starts_with('.')&&!part.ends_with(['.',' ']))
+}
 impl Plan {
+    pub fn documentation_paths(&self,step:&str)->&[String]{
+        self.documentation.get(step).map(Vec::as_slice).unwrap_or_default()
+    }
+    pub fn documentation_field(&self,step:&str)->Option<&str>{
+        let Action::Generate{inputs,..}=&self.steps.iter().find(|s|s.id==step)?.action else{return None};
+        let mut fields=inputs.iter().filter(|(_,b)|matches!(b,Binding::SharedPrompt{..})).map(|(key,_)|key.as_str());
+        let field=fields.next()?;if fields.next().is_some(){None}else{Some(field)}
+    }
     pub fn effective_binding(&self,binding:&Binding)->Result<Binding,String>{
         Ok(match binding{
             Binding::SharedPrompt{suffix}=>{
@@ -652,6 +668,7 @@ impl Plan {
             }
             next.steps.push(copy);
         }
+        for (id,paths) in &right.documentation{next.documentation.insert(ids[id].clone(),paths.clone());}
         for (id,mode) in &right.decision_modes{next.decision_modes.insert(ids[id].clone(),*mode);}
         if next.modules.is_empty(){next.modules.push(PipelineModule{label:self.label.clone(),steps:self.steps.iter().map(|s|s.id.clone()).collect()});}
         if right.modules.is_empty(){next.modules.push(PipelineModule{label:right.label.clone(),steps:right.steps.iter().map(|s|ids[&s.id].clone()).collect()});}
@@ -688,6 +705,12 @@ impl Plan {
             !self.steps.iter().any(|s| &s.id == id && matches!(&s.action, Action::Select { .. } | Action::Review { .. }))) {
             return Err("Invalid pipeline decision mode target".into());
         }
+        if self.documentation.len()>MAX_STEPS||self.documentation.iter().any(|(id,paths)|{
+            paths.is_empty()||paths.len()>16||paths.iter().any(|path|!valid_documentation_path(path))
+                ||paths.iter().collect::<BTreeSet<_>>().len()!=paths.len()
+                ||!self.steps.iter().any(|s|s.id==*id&&(self.documentation_field(id).is_some()
+                    ||matches!(&s.action,Action::Agent{target:AgentTarget::Worker,..})))
+        }){return Err("Documentation requires relative paths and a worker Agent or a Generate stage with one shared prompt field".into())}
         let mut template_ids = BTreeSet::new();
         if self.graph_templates.len() > MAX_STEPS { return Err("Too many graph templates".into()); }
         for template in &self.graph_templates {
@@ -2037,6 +2060,27 @@ mod tests {
             "decision_modes":{"choose":"orchestrator"}
         })).unwrap()
     }
+    #[test]
+    fn pipeline_documentation_paths_survive_composition_without_new_permissions(){
+        let left=composition_fixture("image/png");let mut right=composition_fixture("image/png");
+        right.steps.push(Step{id:"inspect".into(),label:"Inspect".into(),after:vec!["review".into()],action:Action::Agent{
+            target:AgentTarget::Worker,access:AgentAccess::Inspect,instruction:"Check style".into(),from:vec!["choose".into()],output:AgentOutput::Completion}});
+        right.documentation.insert("inspect".into(),vec!["art_generation/rules.md".into()]);
+        right.validate().unwrap();
+        let link=CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()};
+        let (combined,_)=left.compose(&right,&link,"v2","Combined").unwrap();
+        let stage=&combined.steps.last().unwrap().id;
+        assert_ne!(stage,"inspect");
+        assert_eq!(combined.documentation_paths(stage),&["art_generation/rules.md".to_string()]);
+        assert!(combined.documentation_paths("choose").is_empty());
+        let mut bad=right.clone();bad.documentation.insert("inspect".into(),vec!["../secret.md".into()]);
+        assert!(bad.validate().is_err());
+        bad=right.clone();bad.documentation.insert("choose".into(),vec!["rules.md".into()]);
+        assert!(bad.validate().is_err());
+        for path in ["../secret.md","/etc/test.md","C:/secret.md","dir/.git/config.md","dir//rules.md"]{assert!(!valid_documentation_path(path));}
+        assert!(valid_documentation_path("agent_docs/art_generation"));
+    }
+
     #[test]
     fn composition_preserves_gates_namespaces_and_independent_retry(){
         let left=composition_fixture("image/png");let right=composition_fixture("image/png");
