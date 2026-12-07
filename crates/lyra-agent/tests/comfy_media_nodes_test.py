@@ -25,7 +25,7 @@ class CollectionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         env = patch.dict(os.environ, {"LYRA_STAGED_INPUT_DIRECTORY": str(self.root)})
         env.start()
         self.addCleanup(env.stop)
