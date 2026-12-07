@@ -48,6 +48,58 @@ pub(super) fn describe_project_reference(projects:&super::projects::Live,project
     Ok(json!({"asset_id":reference.id,"byte_size":reference.byte_size,"source":source,
         "loader_input":{"lyra_asset":reference.id},"assets":{(reference.id):source}}))
 }
+/// Owner-only reference browser: expose names within approved project roots,
+/// never file contents, and pin actual bytes only through the guarded reader.
+pub(super) fn pipeline_reference_roots(projects:&super::projects::Live,project:&str,node:&str)->io::Result<Value>{
+    let _lease=super::workspace_locks::project_lease(project,false)?;
+    let (admission,path,primary,_)=projects.compute_work_access(project,node)?;
+    let extras=projects.additional_roots(project,&admission)?;
+    let mut roots=vec![json!({"id":"primary","root":path})];
+    primary.check()?;
+    roots.extend(extras.iter().map(|r|json!({"id":r.id,"root":r.root})));
+    admission.check()?;
+    Ok(json!({"roots":roots,"named_folders":projects.named_folder_context(project)}))
+}
+pub(super) fn pipeline_reference_browse(projects:&super::projects::Live,project:&str,node:&str,root_id:&str,path:&str)->io::Result<Value>{
+    let _lease=super::workspace_locks::project_lease(project,false)?;
+    let (admission,primary_path,primary,_)=projects.compute_work_access(project,node)?;
+    let extras=projects.additional_roots(project,&admission)?;
+    let (guard,base)=if root_id=="primary"{(&primary,&primary_path)}else{
+        let r=extras.iter().find(|r|r.id==root_id).ok_or_else(||invalid("Unknown approved reference root"))?;
+        (&r.guard,&r.root)
+    };
+    if !path.is_empty()&&!super::api_workspace::validate_path(path,false){return Err(invalid("Invalid reference folder"));}
+    let directory=if path.is_empty(){guard.check()?;base.clone()}else{guard.resolve(Path::new(path),true)?};
+    let mut entries=Vec::new();
+    for (index,entry) in fs::read_dir(&directory)?.enumerate(){
+        if index>=4096{return Err(invalid("Reference folder is too large; choose a smaller subfolder"));}
+        admission.check()?;
+        let entry=entry?;
+        let Some(name)=entry.file_name().to_str().map(str::to_owned) else{continue};
+        if name.starts_with('.') {continue}
+        let relative=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
+        if !super::api_workspace::validate_path(&relative,false){continue}
+        let ty=entry.file_type()?;
+        if ty.is_symlink()||!(ty.is_dir()||ty.is_file()){continue}
+        if guard.resolve(Path::new(&relative),ty.is_dir()).is_err(){continue}
+        entries.push(json!({"name":name,"path":relative,"directory":ty.is_dir()}));
+    }
+    guard.check()?;admission.check()?;
+    if !path.is_empty()&&guard.resolve(Path::new(path),true)?!=directory{return Err(invalid("Reference folder changed"));}
+    entries.sort_by(|a,b|b["directory"].as_bool().cmp(&a["directory"].as_bool()).then_with(||a["name"].as_str().cmp(&b["name"].as_str())));
+    Ok(json!(entries))
+}
+pub(super) fn pipeline_reference_describe(projects:&super::projects::Live,project:&str,node:&str,sources:Vec<lyra_protocol::client_link::ProjectGraphAsset>)->io::Result<Value>{
+    if sources.is_empty()||sources.len()>16{return Err(invalid("Select between one and sixteen reference files"));}
+    let mut files=Vec::new();let mut total=0usize;let mut seen=BTreeSet::new();
+    for source in sources{
+        let reference=project_reference(projects,project,node,&source,GENERATION_UPLOAD_MAX_BYTES.saturating_sub(total))?;
+        total=total.checked_add(reference.byte_size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Reference selection exceeds transfer budget"))?;
+        if !seen.insert(reference.id.clone()){return Err(invalid("Duplicate reference bytes; choose distinct files"));}
+        files.push(gp::ProjectFileReference{asset_id:reference.id,source});
+    }
+    Ok(json!(files))
+}
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
 pub(super) const MAX_IMAGE:usize=lyra_protocol::generation::ARTIFACT_MAX_PREVIEW;
