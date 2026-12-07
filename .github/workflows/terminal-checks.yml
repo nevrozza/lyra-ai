@@ -96,6 +96,13 @@ jobs:
         with:
           python-version: '3.12'
       - run: python crates/lyra-agent/tests/comfy_media_nodes_test.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked -p lyra-agent managed_media_bundle_is_private_ephemeral_and_disabled_in_restricted_mode
       - run: cargo +stable test --locked -p lyra-agent inventory_preserves_list_execution_semantics
