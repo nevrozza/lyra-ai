@@ -1437,6 +1437,52 @@ mod tests {
     }
 
     #[test]
+    fn previous_result_binding_is_version_pinned_and_requires_actual_same_stage_history(){
+        let template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}},
+                {"id":"ref","label":"Reference","required":false,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"Generator","inputs":{"prompt":"","reference":""}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}}
+            },"outputs":[{"node":"2","media_type":"image/png","extension":"png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}],"ref":[{"node":"1","input":"reference"}]},
+            "asset_min_counts":{"ref":0}
+        })).unwrap();
+        let mut p=plan();p.steps.truncate(1);p.decision_modes.clear();
+        let id=p.steps[0].id.clone();
+        let Action::Generate{operation,revision,inputs,..}=&mut p.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="v1".into();
+        inputs.clear();inputs.insert("prompt".into(),Binding::Literal{value:json!("first")});
+        p.graph_templates=vec![template.clone()];
+        let a="a".repeat(64);let b="b".repeat(64);
+        let mut revised=p.steps[0].action.clone();
+        if let Action::Generate{inputs,..}=&mut revised{
+            inputs.insert("ref".into(),Binding::PreviousResult{version:0,assets:vec![a.clone()]});
+        }
+        let mut bad=p.clone();bad.steps[0].action=revised.clone();
+        assert!(Run::new(bad).is_err());
+        let mut run=Run::new(p.clone()).unwrap();
+        run.pause();assert!(run.revise_action(&id,&p.revision,"v2",revised.clone()).is_err());run.resume().unwrap();
+        let d=run.begin(&id,"images",&template.catalog()).unwrap();
+        run.complete(&id,d.attempt,items(&[&a])).unwrap();
+        run.pause();
+        let mut wrong=revised.clone();
+        if let Action::Generate{inputs,..}=&mut wrong{inputs.insert("ref".into(),Binding::PreviousResult{version:0,assets:vec![b.clone()]});}
+        assert!(run.revise_action(&id,&p.revision,"v2",wrong).is_err());
+        run.revise_action(&id,&p.revision,"v2",revised).unwrap();
+        run.resume().unwrap();
+        let d=run.begin(&id,"images",&template.catalog()).unwrap();
+        assert_eq!(d.inputs["ref"],json!([a.clone()]));
+        run.complete(&id,d.attempt,items(&[&b])).unwrap();
+        run.pause();run.retry(&id).unwrap();run.resume().unwrap();
+        let d=run.begin(&id,"images",&template.catalog()).unwrap();
+        assert_eq!(d.inputs["ref"],json!([a]));
+        assert_eq!(run.versions(&id).len(),2);
+    }
+
+    #[test]
     fn generation_restore_keeps_definition_history_and_invalidates_only_descendants(){
         let mut p=plan();p.steps.truncate(1);p.decision_modes.clear();
         let source=p.steps[0].id.clone();
