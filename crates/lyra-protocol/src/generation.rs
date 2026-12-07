@@ -16,7 +16,7 @@ pub enum Failure {
     Startup, StartupTimeout, ProcessExited, Inventory, LiveGraph,
     ReferenceBinding, DiskSpace, Submit, PromptRejected, Poll, Execution,
     OutOfMemory, MissingDependency, MissingFile, InvalidInput, Deadline,
-    UnknownHistory, OutputMissing, OutputInvalid, OutputTransfer, Cleanup,
+    UnknownHistory, OutputMissing, OutputInvalid, OutputTransfer, OutputLimit, OutputHttp, OutputRead, OutputStage, OutputContainer, Cleanup,
     ReferenceTransfer, Unknown,
 }
 impl Failure {
@@ -56,6 +56,11 @@ impl Failure {
             Self::OutputMissing=>"Generation finished, but a declared saved output was missing from ComfyUI history.",
             Self::OutputInvalid=>"ComfyUI returned an invalid output descriptor, format or container.",
             Self::OutputTransfer=>"Generation finished, but artifact download or staging failed.",
+            Self::OutputLimit=>"Generated artifact exceeds the file or batch limit. Check Compute output limits or simplify the asset.",
+            Self::OutputHttp=>"ComfyUI could not serve the saved artifact over its local view API.",
+            Self::OutputRead=>"ComfyUI artifact response was interrupted, incomplete or timed out.",
+            Self::OutputStage=>"Compute could not write or read the temporary artifact file.",
+            Self::OutputContainer=>"Downloaded artifact is empty or is not a supported self-contained container.",
             Self::Cleanup=>"Compute could not verify generator cleanup; local recovery is required.",
             Self::ReferenceTransfer=>"Generation reference upload failed or exceeded Compute limits.",
             Self::Unknown=>"Generation failed; inspect Compute diagnostics.",
@@ -67,7 +72,7 @@ impl Failure {
         Self::Startup,Self::StartupTimeout,Self::ProcessExited,Self::Inventory,Self::LiveGraph,
         Self::ReferenceBinding,Self::DiskSpace,Self::Submit,Self::PromptRejected,Self::Poll,Self::Execution,
         Self::OutOfMemory,Self::MissingDependency,Self::MissingFile,Self::InvalidInput,Self::Deadline,
-        Self::UnknownHistory,Self::OutputMissing,Self::OutputInvalid,Self::OutputTransfer,Self::Cleanup,
+        Self::UnknownHistory,Self::OutputMissing,Self::OutputInvalid,Self::OutputTransfer,Self::OutputLimit,Self::OutputHttp,Self::OutputRead,Self::OutputStage,Self::OutputContainer,Self::Cleanup,
         Self::ReferenceTransfer,Self::Unknown,
     ];
 }
