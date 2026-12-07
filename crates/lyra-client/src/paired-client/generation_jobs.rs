@@ -389,7 +389,28 @@ impl Store{
         let live=self.lock()?;
         let mut rows:Vec<_>=live.saved.receipts.values().filter(|r|r.scope.project_id==project&&r.scope.chat_id==chat).collect();
         rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
-        serde_json::to_value(rows).map_err(invalid)
+        // Derive presentation ownership from the durable pipeline journal,
+        // not from UI polling order. Keep the receipt and all APIs intact.
+        let mut owners=BTreeMap::new();
+        for p in live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat){
+            for event in &p.events{
+                match event{
+                    PipelineEvent::Begin{step,job_id,..}|PipelineEvent::ExternalEdit{step,job_id,..}=>{
+                        owners.insert(job_id.as_str(),(p.scope.job_id.as_str(),step.as_str()));
+                    },
+                    _=>{}
+                }
+            }
+        }
+        let rows=rows.into_iter().map(|r|{
+            let mut value=serde_json::to_value(r).map_err(invalid)?;
+            if let Some((run,step))=owners.get(r.scope.job_id.as_str()){
+                value["pipeline_run_id"]=json!(run);
+                value["pipeline_step_id"]=json!(step);
+            }
+            Ok(value)
+        }).collect::<io::Result<Vec<_>>>()?;
+        Ok(json!(rows))
     }
     pub(super) fn agent_list(&self,project:&str,chat:&str)->io::Result<Value>{
         if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid generation chat scope"));}
@@ -1450,12 +1471,13 @@ impl PipelineRecord{
                 _=>("unsupported",0,0),
             };
             let history=self.events.iter().filter_map(|event|match event{
-                PipelineEvent::Begin{step,job_id,..} if step==&s.id=>Some(job_id),
+                PipelineEvent::Begin{step,job_id,..}|PipelineEvent::ExternalEdit{step,job_id,..} if step==&s.id=>Some(job_id),
                 _=>None,
             }).collect::<Vec<_>>();
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "initial_inputs":self.plan.steps.iter().find(|original|original.id==s.id).and_then(|original|match &original.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None}),
                 "needs_inputs":replay.run.needs_inputs(&s.id),
                 "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
