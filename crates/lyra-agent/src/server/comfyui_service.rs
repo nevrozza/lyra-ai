@@ -230,6 +230,12 @@ impl Service {
             "max_count":limits.max_count,"max_file_bytes":limits.max_file_mib*MIB,"max_total_bytes":limits.max_total_mib*MIB}))
     }
 
+    pub(super) fn output_capability(&self)->Result<serde_json::Value,String>{
+        let (file,total)=self.output_limits()?;
+        Ok(serde_json::json!({"max_file_bytes":file,"max_total_bytes":total,
+            "max_png_bytes":file.min(lyra_protocol::generation::ARTIFACT_MAX_PREVIEW),
+            "download_timeout_seconds":120}))
+    }
     pub(super) fn output_limits(&self)->Result<(usize,usize),String>{
         let limits=Settings::load(&self.settings).map_err(|e|e.to_string())?.output_limits;
         limits.validate()?;
