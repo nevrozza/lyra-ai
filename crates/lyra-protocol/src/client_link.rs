@@ -134,7 +134,28 @@ pub fn valid_generation_references(items:&[GenerationReference])->bool{
         &&items.iter().map(|r|r.data.len()).try_fold(0usize,usize::checked_add)
             .is_some_and(|n|n<=4*((GENERATION_REFERENCE_MAX_BYTES+2)/3)+12)
 }
+pub const INSTALLED_GRAPH_POLICY:&str="installed_nodes_v1";
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphAssetSource{pub chat_id:String,pub job_id:String,pub format:ReferenceFormat}
+pub fn installed_graph(graph:&Value)->bool{graph["policy"]==INSTALLED_GRAPH_POLICY}
+pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSource>,String>{
+    if !installed_graph(graph){return Ok(BTreeMap::new())}
+    let sources:BTreeMap<String,GraphAssetSource>=match graph.get("assets"){
+        Some(value)=>serde_json::from_value(value.clone()).map_err(|_|"Invalid graph asset sources")?,
+        None=>BTreeMap::new(),
+    };
+    if sources.len()>GENERATION_UPLOAD_MAX_COUNT||sources.iter().any(|(id,source)|
+        id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||
+        !text_id(&source.chat_id)||!text_id(&source.job_id)||!source.format.valid()){
+        return Err("Invalid graph asset source identity or format".into())
+    }
+    Ok(sources)
+}
 impl GenerationSubmission {
+    pub fn accepts_references(&self)->bool{
+        matches!(self,Self::Registered{..})||matches!(self,Self::Client{graph,..} if installed_graph(graph))
+    }
     pub fn valid(&self)->bool {
         fn digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
         match self {
@@ -258,10 +279,10 @@ impl Request {
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid(),
             (Role::Client, Self::GenerationStartWithReferences{project_id,chat_id,job_id,submission,references})=>
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid()
-                    &&matches!(submission,GenerationSubmission::Registered{..})&&valid_generation_references(references),
+                    &&submission.accepts_references()&&valid_generation_references(references),
             (Role::Client, Self::GenerationUploadBegin{project_id,chat_id,job_id,submission,references})=>
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&submission.valid()
-                    &&matches!(submission,GenerationSubmission::Registered{..})&&valid_reference_upload(references),
+                    &&submission.accepts_references()&&valid_reference_upload(references),
             (Role::Client, Self::GenerationUploadChunk{project_id,chat_id,job_id,index,offset,data})=>
                 text_id(project_id)&&text_id(chat_id)&&text_id(job_id)&&(*index as usize)<GENERATION_UPLOAD_MAX_COUNT
                     &&*offset<GENERATION_UPLOAD_MAX_FILE as u64&&*offset%(GENERATION_CHUNK_BYTES as u64)==0&&valid_reference_chunk(data),
