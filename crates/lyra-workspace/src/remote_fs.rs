@@ -306,7 +306,8 @@ impl Root {
         self.check()?;check_access()
     }
 
-    pub fn read(&self, relative: &Path, limit: u64) -> io::Result<(PathBuf, Vec<u8>)> {
+    /// Open a regular file through the same pinned-root checks as read().
+    pub fn open_read(&self, relative: &Path) -> io::Result<(PathBuf, fs::File)> {
         let target = self.resolve(relative, false)?;
         #[cfg(unix)]
         let file = self.open_relative(&target, false)?;
@@ -314,6 +315,12 @@ impl Root {
         let file = open_file(&target)?;
         check_handle(&file, &self.handle)?;
         if !file.metadata()?.is_file() { return Err(denied("Only regular remote files can be read")); }
+        self.check()?;
+        Ok((target,file))
+    }
+
+    pub fn read(&self, relative: &Path, limit: u64) -> io::Result<(PathBuf, Vec<u8>)> {
+        let (target,file)=self.open_read(relative)?;
         let mut bytes = Vec::new();
         file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit { return Err(denied("Remote file exceeds guarded read limit")); }

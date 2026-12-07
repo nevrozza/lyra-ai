@@ -107,7 +107,7 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
     let nodes=graph["nodes"].as_object().filter(|n|!n.is_empty()&&n.len()<=128).ok_or("Invalid installed graph node count")?;
     if serde_json::to_vec(graph).map_err(|e|e.to_string())?.len()>256*1024{return Err("Installed graph too large".into())}
     let sources=graph_asset_sources(graph)?;
-    let assets=sources.iter().map(|(id,source)|(id.clone(),source.format.clone())).collect::<BTreeMap<_,_>>();
+    let assets=sources.iter().map(|(id,source)|(id.clone(),source.format().clone())).collect::<BTreeMap<_,_>>();
     let requested:Vec<Output>=serde_json::from_value(graph["outputs"].clone()).map_err(|_|"Invalid installed graph output declarations")?;
     if requested.is_empty()||requested.len()>32{return Err("Declare one to 32 saved outputs".into())}
     let mut normalized=graph.clone();

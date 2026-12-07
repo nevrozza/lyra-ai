@@ -136,8 +136,33 @@ pub fn valid_generation_references(items:&[GenerationReference])->bool{
 }
 pub const INSTALLED_GRAPH_POLICY:&str="installed_nodes_v1";
 #[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(untagged)]
+pub enum GraphAssetSource{
+    Generated(GeneratedGraphAsset),
+    ProjectFile(ProjectGraphAsset),
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GraphAssetSource{pub chat_id:String,pub job_id:String,pub format:ReferenceFormat}
+pub struct GeneratedGraphAsset{pub chat_id:String,pub job_id:String,pub format:ReferenceFormat}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGraphAsset{pub root_id:String,pub path:String,pub format:ReferenceFormat}
+impl GraphAssetSource{
+    pub fn format(&self)->&ReferenceFormat{match self{Self::Generated(s)=>&s.format,Self::ProjectFile(s)=>&s.format}}
+    fn valid(&self)->bool{
+        self.format().valid()&&match self{
+            Self::Generated(s)=>text_id(&s.chat_id)&&text_id(&s.job_id),
+            Self::ProjectFile(s)=>valid_project_graph_file(s),
+        }
+    }
+}
+pub fn valid_project_graph_file(source:&ProjectGraphAsset)->bool{
+    source.format.valid()&&(source.root_id=="primary"||text_id(&source.root_id))&&
+        !source.path.is_empty()&&source.path.len()<=1024&&
+        source.path.split('/').all(|part|!part.is_empty()&&!part.starts_with('.')&&!part.ends_with(['.',' '])&&
+            !part.chars().any(|c|c.is_control()||matches!(c,'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*')))&&
+        crate::generation::filename_extension(&source.path)==Some(source.format.extension.as_str())
+}
 pub fn installed_graph(graph:&Value)->bool{graph["policy"]==INSTALLED_GRAPH_POLICY}
 pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSource>,String>{
     if !installed_graph(graph){return Ok(BTreeMap::new())}
@@ -147,10 +172,26 @@ pub fn graph_asset_sources(graph:&Value)->Result<BTreeMap<String,GraphAssetSourc
     };
     if sources.len()>GENERATION_UPLOAD_MAX_COUNT||sources.iter().any(|(id,source)|
         id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||
-        !text_id(&source.chat_id)||!text_id(&source.job_id)||!source.format.valid()){
+        !source.valid()){
         return Err("Invalid graph asset source identity or format".into())
     }
     Ok(sources)
+}
+#[cfg(test)]
+#[test]
+fn graph_asset_sources_support_project_files_and_preserve_generated_sources(){
+    let id="a".repeat(64);
+    let mut graph=serde_json::json!({"policy":INSTALLED_GRAPH_POLICY,"assets":{
+        (id.clone()):{"root_id":"primary","path":"assets/reference.png","format":{"media_type":"image/png","extension":"png"}},
+        ("b".repeat(64)):{"chat_id":"c".repeat(32),"job_id":"d".repeat(32),"format":{"media_type":"model/gltf-binary","extension":"glb"}}
+    }});
+    let sources=graph_asset_sources(&graph).unwrap();
+    assert!(matches!(sources.get(&id),Some(GraphAssetSource::ProjectFile(_))));
+    assert!(matches!(sources.get(&"b".repeat(64)),Some(GraphAssetSource::Generated(_))));
+    for path in ["../secret.png","/absolute.png",".git/secret.png","assets/reference.jpg"]{
+        graph["assets"][&id]["path"]=serde_json::json!(path);
+        assert!(graph_asset_sources(&graph).is_err());
+    }
 }
 impl GenerationSubmission {
     pub fn accepts_references(&self)->bool{

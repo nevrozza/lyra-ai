@@ -139,6 +139,16 @@ temporary graph yourself, without registration. The graph envelope is:
 "outputs":[{"node":"exact output node ID","extension":"glb","media_type":"model/gltf-binary"}]}.
 Choose actual output nodes from the live schema. Omit history_key to discover
 saved files matching the declared extension in that node's successful history.
+For existing project files (PNG references, meshes, animations, etc.), use
+generation_reference_file with the approved root_id, relative path, selected
+Compute node_id, project/chat IDs and explicit format. Use its returned
+loader_input directly as the receiving node input and merge its assets map
+into the graph envelope. Client snapshots the original bytes at launch,
+checks the SHA256 again and uploads to Compute's private input directory.
+Do not ask the owner to manually copy files into ComfyUI or substitute
+example.png. If the file needs cropping or other processing, delegate that
+work within the project first, then prepare the resulting file. Do not invent
+paths or hashes. The local filename is not a Compute filename.
 For a previous successful generation result, declare assets keyed by the exact
 artifact SHA256: {"chat_id":"source chat","job_id":"source job",
 "format":{"media_type":"image/png","extension":"png"}} and set the receiving

@@ -1328,7 +1328,7 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
                 state.generation_jobs.start_cloud(Scope{project_id,chat_id,job_id},node_id,submission,reservation,admission,after_sequence).map_err(failed)
             }else{
                 let handle=generation_handle(state,&project_id,&chat_id,&node_id)?;
-                state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor).map_err(failed)
+                state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor,Some(&state.projects)).map_err(failed)
             }
         }
         GenerationAction::DraftCreate{project_id,chat_id,job_id,node_id,submission}=>{
@@ -1353,7 +1353,7 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
             let scope=Scope{project_id,chat_id,job_id};
             let (node,submission,anchor)=state.generation_jobs.draft_definition(&scope,revision,actor).map_err(failed)?;
             let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
-            state.generation_jobs.start_revision(scope,node,submission,handle,anchor,actor,Some(revision)).map_err(failed)
+            state.generation_jobs.start_revision(scope,node,submission,handle,anchor,actor,Some(revision),Some(&state.projects)).map_err(failed)
         }
         GenerationAction::DraftControl{project_id,chat_id,job_id,revision,controller}=>{
             if actor!=super::generation_jobs::Actor::Manual{return Err(failed("Only the owner can change draft control"));}
@@ -1857,7 +1857,7 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-const GENERATION_TOOLS:&[&str]=&["generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
+const GENERATION_TOOLS:&[&str]=&["generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
 fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
 fn generation_tools()->Vec<Value>{
     let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
@@ -1868,6 +1868,11 @@ fn generation_tools()->Vec<Value>{
     capabilities["properties"]["query"]=json!({"type":"string","maxLength":128,"description":"Search installed class names and model/component choices"});
     capabilities["properties"]["offset"]=json!({"type":"integer","minimum":0});
     capabilities["properties"]["classes"]=json!({"type":"array","maxItems":16,"items":{"type":"string","maxLength":256},"description":"Exact class names whose full sanitized schemas are needed"});
+    let mut reference_file=node.clone();
+    reference_file["properties"]["root_id"]=json!({"type":"string","description":"Approved root ID from the project; primary for its main directory"});
+    reference_file["properties"]["path"]=json!({"type":"string","maxLength":1024,"description":"Relative file path under the approved root"});
+    reference_file["properties"]["format"]=json!({"type":"object","properties":{"media_type":{"type":"string"},"extension":{"type":"string"}},"required":["media_type","extension"],"additionalProperties":false});
+    reference_file["required"]=json!(["client_project_id","chat_id","node_id","root_id","path","format"]);
     let mut validate=node.clone();validate["properties"]["graph"]=json!({"type":"object","description":"ComfyUI API-format graph or installed_nodes_v1 envelope {policy,nodes,outputs,assets}; checked by Compute"});
     validate["required"]=json!(["client_project_id","chat_id","node_id","graph"]);
     let mut job=base.clone();job["properties"]["job_id"]=id.clone();job["required"]=json!(["client_project_id","chat_id","job_id"]);
@@ -1921,7 +1926,8 @@ fn generation_tools()->Vec<Value>{
         json!({"name":"pipeline_decision_submit","description":"Submit a typed selection or review for the exact current gate attempt and pipeline revision. Only owner-delegated orchestrator gates accept this. Invalid selection, pause, takeover, restart and invalidated results reject stale decisions. Reject stops auto advance. Never bypass a revoked decision.","inputSchema":decide}),
         json!({"name":"pipeline_decision_cancel","description":"Release your pending decision attempt without approving or changing outputs. The owner can take control instead. Use the exact current revision and attempt.","inputSchema":claim}),
         json!({"name":"generation_capabilities","description":"Discover generation capabilities. In installed_nodes_v1 an empty registered catalog is normal: search installed classes/model choices with query, follow next_offset if present, request exact schemas with classes (small targeted searches may return schemas automatically), then compose and validate a temporary graph. A missing schema is not a missing node. Compute can discover inventory automatically. Execution requires owner opt-in.","inputSchema":capabilities,"annotations":{"readOnlyHint":true}}),
-        json!({"name":"generation_validate","description":"Validate a temporary graph. In installed_nodes_v1 submit {policy: installed_nodes_v1,nodes: API-format graph,outputs:[{node,extension,media_type,history_key?}],assets?:{sha256:{chat_id,job_id,format:{media_type,extension}}}}. Put {lyra_asset:sha256} in the loader input to stage a previous generation result. Omit history_key for automatic output discovery by extension. Returns normalized graph and revision. Never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_reference_file","description":"Prepare an existing file in an approved project root as a local Compute generation reference. Returns exact asset_id, assets map and loader_input for installed_nodes_v1. No manual upload, no API disclosure, no file mutation. At generation start the original bytes are rechecked and staged automatically. Use this for project PNG references, meshes, animation files or other supported formats.","inputSchema":reference_file,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_validate","description":"Validate a temporary graph. In installed_nodes_v1 submit {policy: installed_nodes_v1,nodes: API-format graph,outputs:[{node,extension,media_type,history_key?}],assets?:{sha256:{chat_id,job_id,format:{media_type,extension}}}}. Use generation_reference_file for project files, or previous successful generation receipts. Put {lyra_asset:sha256} in the loader input and include the returned assets map. Omit history_key for automatic output discovery by extension. Returns normalized graph and revision. Never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
         json!({"name":"generation_draft_create","description":"Create a persistent visible editable draft without dispatching. Use the same submission schema as generation_start. Default controller is orchestrator. Inspect the returned draft_revision before update or start. Owner can take control.","inputSchema":start.clone()}),
         json!({"name":"generation_draft_read","description":"Read the current definition of an orchestrator-controlled draft. Fails if owner has taken control or it has already started.","inputSchema":job.clone(),"annotations":{"readOnlyHint":true}}),
@@ -2047,6 +2053,9 @@ mod autonomous_inventory_tests{
 struct GenValidate{client_project_id:String,chat_id:String,node_id:String,graph:Value}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GenReferenceFile{client_project_id:String,chat_id:String,node_id:String,root_id:String,path:String,format:lyra_protocol::client_link::ReferenceFormat}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GenStart{client_project_id:String,chat_id:String,node_id:String,job_id:String,submission:lyra_protocol::client_link::GenerationSubmission}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2077,6 +2086,15 @@ async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,
             fields.insert("action".into(),json!(name.strip_prefix("pipeline_").unwrap()));
             let input:PipelineAction=gen_args(value)?;
             pipeline_action_as(state,input,Actor::Orchestrator).await.map_err(|(_,e)|e)
+        }
+        "generation_reference_file"=>{
+            let a:GenReferenceFile=gen_args(args)?;
+            generation_handle(state,&a.client_project_id,&a.chat_id,&a.node_id).map_err(|(_,e)|e)?;
+            let state=state.clone();
+            tokio::task::spawn_blocking(move||{
+                let source=lyra_protocol::client_link::ProjectGraphAsset{root_id:a.root_id,path:a.path,format:a.format};
+                super::generation_jobs::describe_project_reference(&state.projects,&a.client_project_id,&a.node_id,source).map_err(|e|e.to_string())
+            }).await.map_err(|e|e.to_string())?
         }
         "generation_capabilities"=>{
             let a:GenNode=gen_args(args)?;

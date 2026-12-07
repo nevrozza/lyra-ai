@@ -369,6 +369,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                                         value["client_graph_policy"]=json!(lyra_protocol::client_link::INSTALLED_GRAPH_POLICY);
                                         value["installed_nodes"]=app.generation_workflows.installed_capabilities()?;
                                         value["client_graph_references"]=json!(true);
+                                        value["project_file_references"]=json!(true);
                                     }
                                     if let Err(error)=discovery{value["inventory_error"]=json!(error);}
                                     Ok::<_,String>(value)
