@@ -135,6 +135,11 @@ fn asset_id(v:&Value)->Option<&str>{
     if obj.len()!=1{return None}
     obj.get("lyra_asset")?.as_str()
 }
+fn asset_list(v:&Value)->Option<&Vec<Value>>{
+    let obj=v.as_object()?;
+    if obj.len()!=1{return None}
+    obj.get("lyra_asset_list")?.as_array()
+}
 fn bounded_number(spec:&Value,n:f64)->bool{
     n.is_finite()&&spec[1]["min"].as_f64().is_none_or(|min|n>=min)&&spec[1]["max"].as_f64().is_none_or(|max|n<=max)
 }
@@ -186,6 +191,15 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
             let ok=if let Some(id)=asset_id(value){
                 if !matches!(ty,"STRING"|"COMBO")||!assets.contains_key(id){return Err(format!("Invalid or undeclared staged asset input: {class}.{field} ({ty}); use a filename loader, not a typed mesh socket"))}
                 used_assets.insert(id);
+                true
+            }else if let Some(items)=asset_list(value){
+                if ty!="STRING"||items.len()>lyra_protocol::client_link::GENERATION_UPLOAD_MAX_COUNT{return Err("Asset collection needs a STRING filename-list loader".into())}
+                let mut unique=BTreeSet::new();
+                for item in items{
+                    let id=item.as_str().ok_or("Invalid collection asset identity")?;
+                    if !assets.contains_key(id)||!unique.insert(id){return Err("Undeclared or duplicate collection asset".into())}
+                    used_assets.insert(id);
+                }
                 true
             }else if let Some(pair)=value.as_array(){
                 if dynamic_combo(spec){return Err(format!("Dynamic selector must be a literal option: {class}.{field}"))}
@@ -248,6 +262,13 @@ impl Checked{
                     *value=if spec[1]["file_upload"]==true&&choice_values(spec).is_some_and(|choices|choices.contains(&alias)){
                         alias
                     }else{json!(filename)};
+                }else if let Some(items)=asset_list(value){
+                    let names=items.iter().map(|item|{
+                        let id=item.as_str().ok_or("Invalid collection asset")?;
+                        let format=formats.get(id).ok_or("Missing staged collection asset")?;
+                        Ok(format!("{id}.{}",format.extension))
+                    }).collect::<Result<Vec<_>,&str>>()?;
+                    *value=json!(serde_json::to_string(&names).map_err(|e|e.to_string())?);
                 }
             }
         }
