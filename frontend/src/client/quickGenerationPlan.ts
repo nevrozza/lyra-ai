@@ -1,5 +1,5 @@
 type Scalar=string|number|boolean;
-type OperationSnapshot={id:string;revision:string;label:string;output_media_types:string[]};
+type OperationSnapshot={id:string;revision:string;label:string;output_media_types:string[];fields?:{id:string;control:{kind:string}}[]};
 type Submission={kind:'registered';operation_id:string;revision:string;values:Record<string,Scalar>}|{kind:'client';graph:unknown;revision:string};
 export function quickGenerationPlan(runId:string,label:string,submission:Submission,operation?:OperationSnapshot){
  const title=label.trim()||(submission.kind==='registered'?operation?.label:'Свой workflow')||'Генерация';
@@ -7,9 +7,12 @@ export function quickGenerationPlan(runId:string,label:string,submission:Submiss
  const common={schema_version:1,id:runId,revision:runId,label:title};
  if(submission.kind==='registered'){
   if(!operation||operation.id!==submission.operation_id||operation.revision!==submission.revision)throw new Error('Workflow изменился. Обнови каталог.');
-  return {...common,registered_operations:[operation],steps:[{id:'generate',label:operation.label,action:{
+  // Only the canonical prompt field declared as text in the live catalog.
+  // Never infer semantic roles from arbitrary text/asset fields or raw graphs.
+  const prompt=operation.fields?.some(f=>f.id==='prompt'&&f.control.kind==='text')&&typeof submission.values.prompt==='string'?submission.values.prompt:undefined;
+  return {...common,...(prompt!==undefined?{shared:{prompt,references:[]}}:{}),registered_operations:[operation],steps:[{id:'generate',label:operation.label,action:{
    kind:'generate',source:'source',operation:operation.id,revision:operation.revision,
-   inputs:Object.fromEntries(Object.entries(submission.values).map(([field,value])=>[field,{kind:'literal',value}]))
+   inputs:Object.fromEntries(Object.entries(submission.values).map(([field,value])=>[field,field==='prompt'&&prompt!==undefined?{kind:'shared_prompt',suffix:''}:{kind:'literal',value}]))
   }}]};
  }
  const graph=submission.graph as {policy?:string;outputs?:{media_type:string}[]};
