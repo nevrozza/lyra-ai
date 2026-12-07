@@ -166,7 +166,7 @@ function editableAction(step:Step):Step['action']{
  }
  return action;
 }
-type Step={fixed_graph?:unknown;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Step={fixed_graph?:boolean;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -255,6 +255,11 @@ function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved
   <button type="button" disabled={blocked} onClick={()=>void connect()}>{busy?'Соединяем…':live?'Добавить к пайплайну':'Соединить и сохранить'}</button>
  </div>;
 }
+function FixedGraphDetails({run,step}:{run:Run;step:Step}){
+ const [open,setOpen]=useState(false);
+ const query=useQuery({queryKey:['pipeline-fixed-graph',run.scope.project_id,run.scope.chat_id,run.scope.job_id,run.revision,step.id],queryFn:({signal})=>clientRequest<{graph:unknown}>(pipelinePath,{action:'fixed_graph',project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id,revision:run.revision,step:step.id},signal),enabled:open,retry:false});
+ return <details className="generation-details" open={open} onToggle={e=>setOpen(e.currentTarget.open)}><summary>Workflow JSON</summary>{open&&(query.isError?<p className="secondary">{err(query.error)}</p>:query.data?<pre className="react-message-text">{JSON.stringify(query.data.graph,null,2)}</pre>:<small className="secondary">Загрузка workflow…</small>)}</details>;
+}
 export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly:boolean;receipts?:GenerationReceipt[];status?:Status}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action'];graph?:string}|null>(null);
@@ -277,6 +282,15 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  const roots=useQuery({queryKey:['pipeline-export-roots',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<ExportRoot[]>('/local/generation-pipeline',{action:'export_roots',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.kind==='export'),retry:false});
  const [workTarget,setWorkTarget]=useState<Record<string,string>>({});
  const targets=useQuery({queryKey:['pipeline-work-targets',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<WorkTarget[]>('/local/generation-pipeline',{action:'work_targets',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.action.access==='work'),refetchInterval:5000,retry:false});
+ async function beginEdit(step:Step){
+  if(pending||readOnly)return;
+  if(!step.fixed_graph){setEdit({step:step.id,revision:run.revision,action:editableAction(step)});return;}
+  setPending(true);setError('');
+  try{
+   const row=await clientRequest<{graph:unknown}>(pipelinePath,{action:'fixed_graph',...scope,revision:run.revision,step:step.id});
+   setEdit({step:step.id,revision:run.revision,action:editableAction(step),graph:JSON.stringify(row.graph,null,2)});
+  }catch(e){setError(err(e));}finally{setPending(false);}
+ }
  async function downloadOriginal(job:string,asset:GenerationFileAsset){
   if(pending||readOnly)return;setPending(true);setError('');
   try{
@@ -432,7 +446,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
      <button type="button" disabled={pending||!refinement[id]?.trim()} onClick={()=>{if(window.confirm('Переработать промпт и включить автоматическое продвижение?'))void act({action:'decide',decision:{kind:'refine_prompt',step:step.id,field,feedback:refinement[id]}});}}>Переработать промпт и продолжить</button>
     </div></details>;
    })}
-   {step.fixed_graph!=null&&edit?.step!==step.id&&<details className="generation-details"><summary>Workflow JSON</summary><pre className="react-message-text">{JSON.stringify(step.fixed_graph,null,2)}</pre></details>}
+   {step.fixed_graph&&edit?.step!==step.id&&<FixedGraphDetails run={run} step={step}/>}
    {step.kind==='generate'&&step.needs_inputs&&<p className="secondary">Заполни обязательные входы этапа перед запуском. Автопродвижение дождётся параметров.</p>}
    {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&<div className="generation-fields">{([false,true] as const).map(advanced=>{
     const fields=step.input_fields!.filter(f=>!!f.advanced===advanced);
@@ -443,7 +457,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    });
    return advanced?<details key="advanced-summary" className="generation-details"><summary>Дополнительно ({fields.length})</summary>{content}</details>:<div key="basic-summary" className="generation-fields">{content}</div>;
    })}</div>}
-   {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent'||step.kind==='terminal')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step),...(step.fixed_graph!=null?{graph:JSON.stringify(step.fixed_graph,null,2)}:{})})}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
+   {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent'||step.kind==='terminal')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>void beginEdit(step)}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
    {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='terminal')&&['succeeded','failed','cancelled'].includes(step.state)&&edit?.step!==step.id&&<div className="generation-actions">
     {!!step.generation_versions?.length&&step.input_fields?.some(f=>f.control.kind==='assets')&&<button type="button" className="unload" onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>Доработать результат</button>}
     <button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап с теми же параметрами? Старые результаты сохранятся, зависимые этапы станут неактуальными. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'repeat',step:step.id}},undefined,undefined,step.id);}}>{step.kind==='terminal'?'Повторить команду':'Перегенерировать'}</button>
