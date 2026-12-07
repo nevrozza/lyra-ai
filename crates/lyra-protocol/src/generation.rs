@@ -12,7 +12,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Failure {
     Admission, Permission, ManualComfyUi, Settings, PinnedOllama, PinnedStrata,
-    TextIsolation, Startup, StartupTimeout, ProcessExited, Inventory, LiveGraph,
+    TextIsolation, OllamaState, OllamaUnload, StrataState, StrataBusy, StrataUnload, StrataVerify, StrataRestart,
+    Startup, StartupTimeout, ProcessExited, Inventory, LiveGraph,
     ReferenceBinding, DiskSpace, Submit, PromptRejected, Poll, Execution,
     OutOfMemory, MissingDependency, MissingFile, InvalidInput, Deadline,
     UnknownHistory, OutputMissing, OutputInvalid, OutputTransfer, Cleanup,
@@ -28,6 +29,13 @@ impl Failure {
             Self::PinnedOllama=>"GPU preparation failed: an external or pinned Ollama runner is still loaded.",
             Self::PinnedStrata=>"GPU preparation failed: RustingStrata is pinned; unpin it to permit generation.",
             Self::TextIsolation=>"GPU preparation failed: Lyra could not release or verify the text-model runners.",
+            Self::OllamaState=>"GPU preparation failed: Ollama runner state could not be verified.",
+            Self::OllamaUnload=>"GPU preparation failed: Ollama did not confirm release of its managed models.",
+            Self::StrataState=>"GPU preparation failed: RustingStrata state or API is unavailable.",
+            Self::StrataBusy=>"GPU preparation failed: RustingStrata did not confirm an idle runner and empty request queue.",
+            Self::StrataUnload=>"GPU preparation failed: RustingStrata native model unload failed.",
+            Self::StrataVerify=>"GPU preparation failed: RustingStrata did not confirm that its model memory was released.",
+            Self::StrataRestart=>"GPU preparation failed: legacy RustingStrata empty-engine restart failed.",
             Self::Startup=>"ComfyUI startup failed: inspect the local process log in Compute.",
             Self::StartupTimeout=>"ComfyUI did not become ready before the startup deadline.",
             Self::ProcessExited=>"Managed ComfyUI exited before generation finished; inspect its local process log.",
@@ -55,7 +63,8 @@ impl Failure {
     }
     pub const ALL:&'static [Self]=&[
         Self::Admission,Self::Permission,Self::ManualComfyUi,Self::Settings,Self::PinnedOllama,Self::PinnedStrata,
-        Self::TextIsolation,Self::Startup,Self::StartupTimeout,Self::ProcessExited,Self::Inventory,Self::LiveGraph,
+        Self::TextIsolation,Self::OllamaState,Self::OllamaUnload,Self::StrataState,Self::StrataBusy,Self::StrataUnload,Self::StrataVerify,Self::StrataRestart,
+        Self::Startup,Self::StartupTimeout,Self::ProcessExited,Self::Inventory,Self::LiveGraph,
         Self::ReferenceBinding,Self::DiskSpace,Self::Submit,Self::PromptRejected,Self::Poll,Self::Execution,
         Self::OutOfMemory,Self::MissingDependency,Self::MissingFile,Self::InvalidInput,Self::Deadline,
         Self::UnknownHistory,Self::OutputMissing,Self::OutputInvalid,Self::OutputTransfer,Self::Cleanup,
