@@ -2861,6 +2861,42 @@ impl Store{
 #[cfg(test)]
 mod pipeline_tests{
     use super::*;
+    #[test]
+    fn pipeline_documentation_reads_fresh_bounded_markdown_from_project(){
+        let dir=tempfile::tempdir().unwrap();
+        let base=dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("art_generation/nested")).unwrap();
+        fs::write(base.join("art_generation/style.md"),"watercolor").unwrap();
+        fs::write(base.join("art_generation/nested/views.MD"),"orthographic").unwrap();
+        fs::write(base.join("art_generation/ignore.png"),"not markdown").unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&base).unwrap();
+        let paths=vec!["art_generation".into(),"art_generation/style.md".into()];
+        let first=read_documentation(&root,&paths,||Ok(())).unwrap();
+        assert!(first.contains("watercolor")&&first.contains("orthographic"));
+        assert!(!first.contains("not markdown"));
+        assert_eq!(first.matches("watercolor").count(),1);
+        fs::write(base.join("art_generation/style.md"),"pixel art").unwrap();
+        let second=read_documentation(&root,&paths,||Ok(())).unwrap();
+        assert!(second.contains("pixel art")&&!second.contains("watercolor"));
+        assert!(read_documentation(&root,&paths,||Err(invalid("Revoked"))).is_err());
+        assert!(read_documentation(&root,&["../secret.md".into()],||Ok(())).is_err());
+        assert!(read_documentation(&root,&["art_generation/missing.md".into()],||Ok(())).is_err());
+        fs::write(base.join("art_generation/style.md"),"x".repeat(DOCUMENTATION_BYTES)).unwrap();
+        assert!(read_documentation(&root,&paths,||Ok(())).is_err());
+    }
+    #[test]
+    fn pipeline_documentation_appends_only_to_declared_prompt_and_checks_field_limit(){
+        let (mut plan,_)=plan();
+        let op=catalog().operation("image.checkpoint",&"d".repeat(64)).unwrap().clone();
+        plan.registered_operations=vec![op.clone()];
+        let gp::Action::Generate{inputs,..}=&mut plan.steps[0].action else{panic!()};
+        inputs.insert("prompt".into(),gp::Binding::SharedPrompt{suffix:String::new()});
+        plan.documentation.insert("concepts".into(),vec!["style.md".into()]);
+        let mut values=serde_json::from_value::<serde_json::Map<String,Value>>(json!({"prompt":"Knight"})).unwrap();
+        apply_documentation(&plan,"concepts",&mut values,&op,"\n\nPixel art").unwrap();
+        assert_eq!(values["prompt"],"Knight\n\nPixel art");
+        assert!(apply_documentation(&plan,"concepts",&mut values,&op,&"x".repeat(DOCUMENTATION_BYTES)).is_err());
+    }
     use lyra_protocol::client_link::{Link,Role};
     fn scope()->Scope{Scope{project_id:"a".repeat(32),chat_id:"b".repeat(32),job_id:"c".repeat(32)}}
     fn plan()->(gp::Plan,BTreeMap<String,String>){
