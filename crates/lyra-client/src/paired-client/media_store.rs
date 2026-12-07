@@ -436,7 +436,7 @@ pub(crate) fn open_generation_blob(base:&Path,project:&str,id:&str,media:&str,ex
     verify_generation_file(&mut file,id,media,byte_size)?;
     Ok(file)
 }
-fn verify_generation_file(file:&mut fs::File,id:&str,media:&str,byte_size:usize)->io::Result<()>{
+pub(crate) fn verify_generation_file(file:&mut fs::File,id:&str,media:&str,byte_size:usize)->io::Result<()>{
     if file.metadata()?.len()!=byte_size as u64||!lyra_protocol::generation::artifact_size_valid(media,byte_size)||!hex_identity(id,64){return Err(invalid("Generated asset length or identity mismatch"));}
     file.seek(SeekFrom::Start(0))?;
     if media=="image/png"{
