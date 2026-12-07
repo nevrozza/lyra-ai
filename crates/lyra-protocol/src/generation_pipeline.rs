@@ -147,7 +147,7 @@ impl GraphTemplate {
         let mut graph = self.graph.clone();
         let mut used = BTreeSet::new();
         let mut normalizations=Map::new();
-        let mut normalization_intents=BTreeMap::<&str,Option<&str>>::new();
+        let mut normalization_intents=BTreeMap::<String,Option<&str>>::new();
         for field in &self.operation.fields {
             let empty=Value::Array(vec![]);
             let value=match values.get(&field.id){
@@ -165,14 +165,14 @@ impl GraphTemplate {
                     let id = item.as_str().ok_or("Invalid artifact ID")?;
                     if !assets.contains_key(id) { return Err("Missing verified graph asset origin".into()); }
                     let intent=self.asset_normalize_to.get(&field.id).map(String::as_str);
-                    if normalization_intents.insert(id,intent).is_some_and(|previous|previous!=intent){return Err("Conflicting normalization for shared asset".into());}
+                    if normalization_intents.insert(id.to_owned(),intent).is_some_and(|previous|previous!=intent){return Err("Conflicting normalization for shared asset".into());}
                     if let Some(target)=self.asset_normalize_to.get(&field.id){
                         let media=assets[id]["format"]["media_type"].as_str().ok_or("Missing source media type")?;
                         if !crate::generation::normalization_allowed(media,target){return Err("Incompatible normalization source".into());}
                         if normalizations.get(id).is_some_and(|old|old.as_str()!=Some(target.as_str())){return Err("Conflicting normalization target".into());}
                         normalizations.insert(id.into(),Value::String(target.clone()));
                     }
-                    used.insert(id);
+                    used.insert(id.to_owned());
                     assigned.push(serde_json::json!({"lyra_asset": id}));
                 }
                 if self.asset_lists.contains(&field.id){
