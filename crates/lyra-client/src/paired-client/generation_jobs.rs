@@ -299,7 +299,7 @@ impl PipelineTemplate{
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
         if self.plan.steps.iter().any(|step|matches!(&step.action,gp::Action::Generate{inputs,..}
-            if inputs.values().any(|binding|matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
+            if inputs.values().any(|binding|matches!(binding,gp::Binding::PreviousResult{..})||matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
             return Err(invalid("Reusable templates cannot contain project-specific file pins"));
         }
         let sources=self.plan.steps.iter().filter_map(|s|match &s.action{
@@ -1221,7 +1221,7 @@ impl PipelineRecord{
         // agent/edit/asset stages, or silently enabling proposed auto modes.
         for step in &self.plan.steps{
             match &step.action{
-                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>{},
+                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}|gp::Binding::PreviousResult{..}))=>{},
                 gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
@@ -1234,7 +1234,7 @@ impl PipelineRecord{
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
-            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>Ok(()),
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}|gp::Binding::PreviousResult{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only supported generation and Agent actions can be revised")),
@@ -1612,7 +1612,11 @@ impl Store{
         // the next owner to select them again instead of retaining file paths.
         for step in &mut plan.steps{
             if let gp::Action::Generate{inputs,..}=&mut step.action{
-                for binding in inputs.values_mut(){
+                let original=record.plan.steps.iter().find(|s|s.id==step.id).and_then(|s|match &s.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None});
+                for (field,binding) in inputs.iter_mut(){
+                    if matches!(binding,gp::Binding::PreviousResult{..}){
+                        *binding=original.and_then(|inputs|inputs.get(field)).cloned().unwrap_or(gp::Binding::ProjectFiles{files:vec![]});
+                    }
                     if let gp::Binding::ProjectFiles{files}=binding{files.clear();}
                 }
             }
@@ -1692,8 +1696,18 @@ impl Store{
         let live=self.lock()?;
         let mut result:BTreeMap<String,InputReference>=BTreeMap::new();let mut total=0usize;
         for (field,binding) in inputs{
-            let gp::Binding::Artifacts{from}=binding else{continue};
-            let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
+            let (artifacts,historical_job)=match binding{
+                gp::Binding::Artifacts{from}=>{
+                    let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
+                    (artifacts,None)
+                },
+                gp::Binding::PreviousResult{version,..}=>{
+                    let result=replay.run.versions(step).get(*version).ok_or_else(||invalid("Unknown previous result"))?;
+                    let job=replay.generation_versions.get(step).and_then(|jobs|jobs.get(*version)).ok_or_else(||invalid("Missing previous generation receipt"))?;
+                    (&result.artifacts,Some(job.as_str()))
+                },
+                _=>continue,
+            };
             let Some(lyra_protocol::generation::Control::Assets{media_types,max_count})=op.fields.iter().find(|f|f.id==*field).map(|f|&f.control) else{return Err(invalid("Artifact input not declared by destination"));};
             let ids=values.get(field).and_then(Value::as_array).filter(|a|!a.is_empty()&&a.len()<=*max_count as usize).ok_or_else(||invalid("Invalid artifact reference count"))?;
             for item in ids{
@@ -1707,7 +1721,8 @@ impl Store{
             // hashes from arbitrary project media or another run are not enough.
             let mut found:Option<(ReferenceFormat,usize)>=None;
             for receipt in record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
-                .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded){
+                .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
+                    &&historical_job.is_none_or(|job|r.scope.job_id==job)){
                 let candidate=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
                     if !asset.valid(){return Err(invalid("Invalid source artifact manifest"));}
                     Some((ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size()))
@@ -1757,10 +1772,17 @@ impl Store{
             }
         }
         for reference in references{
+            let historical_jobs=inputs.values().filter_map(|binding|match binding{
+                gp::Binding::PreviousResult{version,assets} if assets.contains(&reference.id)=>replay.generation_versions.get(step).and_then(|v|v.get(*version)),
+                _=>None,
+            }).collect::<BTreeSet<_>>();
+            if historical_jobs.len()>1{return Err(invalid("Conflicting historical artifact origins"));}
+            let historical_job=historical_jobs.into_iter().next();
             let origin=record.events.iter().filter_map(|e|match e{
                 PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),
                 _=>None
             }).find(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
+                &&historical_job.is_none_or(|job|&r.scope.job_id==job)
                 &&(r.image_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&reference.format==ReferenceFormat::png())
                     ||r.file_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&a.media_type()==reference.format.media_type&&a.extension()==reference.format.extension)))
                 .ok_or_else(||invalid("Missing pipeline artifact origin"))?;
