@@ -1459,7 +1459,7 @@ impl PipelineRecord{
                 "needs_inputs":replay.run.needs_inputs(&s.id),
                 "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
-                "asset_min_counts":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_min_counts),_=>None},
+                "asset_min_counts":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|t.operation.fields.iter().filter_map(|f|t.asset_bounds(&f.id).and_then(|(min,max)|(min!=max).then(|| (f.id.clone(),min)))).collect::<BTreeMap<_,_>>()),_=>None},
                 "asset_normalize_to":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_normalize_to),_=>None},
                 "generation_versions":replay.generation_versions.get(&s.id).map(|jobs|jobs.iter().enumerate().filter_map(|(index,job)|{
                     let v=replay.run.versions(&s.id).get(index)?;
