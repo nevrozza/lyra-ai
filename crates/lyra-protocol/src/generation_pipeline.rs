@@ -54,6 +54,9 @@ pub struct GraphTemplate {
     /// A single STRING input accepting a JSON array of staged filenames.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asset_lists: Vec<String>,
+    /// Per-input normalization target, applied after verification on Compute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_normalize_to: BTreeMap<String,String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +114,10 @@ impl GraphTemplate {
                 || (*min==0&&self.operation.fields.iter().any(|f|f.id==*id&&f.required))){
             return Err("Invalid asset count or collection declaration".into());
         }
+        if self.asset_normalize_to.iter().any(|(id,target)|{
+            let Some(crate::generation::Control::Assets{media_types,..})=self.operation.fields.iter().find(|f|f.id==*id).map(|f|&f.control) else{return true};
+            crate::generation::normalization_extension(target).is_none()||media_types.iter().any(|m|m.split_once('/').map(|x|x.0)!=target.split_once('/').map(|x|x.0))
+        }){return Err("Invalid media normalization declaration".into());}
         let mut targets = BTreeSet::new();
         for field in &self.operation.fields {
             let bindings = self.bindings.get(&field.id).ok_or("Missing graph field binding")?;
@@ -139,6 +146,7 @@ impl GraphTemplate {
         let values = self.operation.normalize_inputs(values)?;
         let mut graph = self.graph.clone();
         let mut used = BTreeSet::new();
+        let mut normalizations=Map::new();
         for field in &self.operation.fields {
             let empty=Value::Array(vec![]);
             let value=match values.get(&field.id){
@@ -154,6 +162,12 @@ impl GraphTemplate {
                 for item in items {
                     let id = item.as_str().ok_or("Invalid artifact ID")?;
                     if !assets.contains_key(id) { return Err("Missing verified graph asset origin".into()); }
+                    if let Some(target)=self.asset_normalize_to.get(&field.id){
+                        let media=assets[id]["format"]["media_type"].as_str().ok_or("Missing source media type")?;
+                        if !crate::generation::normalization_allowed(media,target){return Err("Incompatible normalization source".into());}
+                        if normalizations.get(id).is_some_and(|old|old!=target.as_str()){return Err("Conflicting normalization target".into());}
+                        normalizations.insert(id.into(),Value::String(target.clone()));
+                    }
                     used.insert(id);
                     assigned.push(serde_json::json!({"lyra_asset": id}));
                 }
@@ -176,6 +190,7 @@ impl GraphTemplate {
             node.as_object_mut().ok_or("Invalid node")?.remove("_meta");
         }
         if !assets.is_empty() { graph["assets"] = Value::Object(assets.clone()); }
+        if !normalizations.is_empty(){graph["normalizations"]=Value::Object(normalizations);}
         crate::client_link::graph_asset_sources(&graph)?;
         if serde_json::to_vec(&graph).map_err(|e| e.to_string())?.len() > 256 * 1024 {
             return Err("Resolved graph exceeds Compute graph limit".into());
