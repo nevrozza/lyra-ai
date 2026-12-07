@@ -210,7 +210,7 @@ type GenerationCatalog={schema_version:number;tabs:{id:string;label:string;opera
 function GenerationWorkflows({running}:{running:boolean}){
   const query=useOwner<GenerationCatalog>('generation-workflows','/local/generation-workflows');
   const action=useOwnerMutation('generation-workflows');
-  const inventory=useOwner<{inventory_status:string;inventory?:{nodes:{class_type:string}[];models:{loader:string;input:string;name:string;client_workflow_supported:boolean}[]}}>('generation-capabilities','/local/generation-capabilities');
+  const inventory=useOwner<{inventory_status:string;client_graph_policy?:string;installed_nodes?:Record<string,unknown>|null;inventory?:{nodes:{class_type:string}[];models:{loader:string;input:string;name:string;client_workflow_supported:boolean}[]}}>('generation-capabilities','/local/generation-capabilities');
   const [draft,setDraft]=useState('');
   const [error,setError]=useState('');
   const disabled=!ownerReady()||query.isError||query.isPending||action.pending;
@@ -245,12 +245,12 @@ function GenerationWorkflows({running}:{running:boolean}){
     <div className="react-editor-body">
       <QueryState data={query.data} pending={query.isPending} error={query.error}>
         {query.data?.tabs.map(tab=><section key={tab.id}><strong>{tab.label}</strong>{tab.operations.map(op=><div key={op.id} className="launcher-row"><div className="launcher-row-copy"><strong>{op.label}</strong><p className="secondary">{op.id} · {op.revision.slice(0,8)}</p>{op.description&&<p className="secondary">{op.description}</p>}</div><button type="button" className="unload" disabled={disabled} onClick={()=>void remove(op)}>Удалить</button></div>)}</section>)}
-        {query.data&&operations.length===0&&<p className="secondary">Нет зарегистрированных workflow.</p>}
+        {query.data&&operations.length===0&&<p className="secondary">Нет зарегистрированных workflow. В автономном режиме регистрация не требуется.</p>}
       </QueryState>
       <div className="strata-engine-controls"><strong>Инвентарь моделей</strong><button type="button" className="unload" disabled={disabled||!running} onClick={async()=>{if((await action.perform('/local/generation-workflows',{action:'refresh_inventory'})).ok)await inventory.refetch();}}>Обновить</button></div>
       <QueryState data={inventory.data} pending={inventory.isPending} error={inventory.error}>
-        {inventory.data?.inventory?<><p className="secondary">Последняя проверка · {inventory.data.inventory.nodes.length} нод для автоматической проверки Client-графов</p>
-        <details><summary>Модели и компоненты ({inventory.data.inventory.models.length})</summary>{inventory.data.inventory.models.map(m=><div key={m.loader+':'+m.input+':'+m.name} className="secondary">{m.name} · {m.loader}{m.client_workflow_supported?' · Client':' · Через доверенный workflow'}</div>)}</details></>:<p className="secondary">Запусти ComfyUI и обнови инвентарь.</p>}
+        {inventory.data?.inventory?<><p className="secondary">Последняя проверка · {inventory.data.client_graph_policy==='installed_nodes_v1'?`${Object.keys(inventory.data.installed_nodes??{}).length} установленных классов для автономных графов`:`${inventory.data.inventory.nodes.length} нод ограниченного режима`}</p>
+        <details><summary>Модели и компоненты ({inventory.data.inventory.models.length})</summary>{inventory.data.inventory.models.map(m=><div key={m.loader+':'+m.input+':'+m.name} className="secondary">{m.name} · {m.loader}{inventory.data?.client_graph_policy==='installed_nodes_v1'?'':m.client_workflow_supported?' · Ограниченный граф':' · Через доверенный workflow'}</div>)}</details></>:<p className="secondary">Запусти ComfyUI и обнови инвентарь.</p>}
       </QueryState>
       <ApiGraphImport disabled={disabled} onBuild={json=>{setDraft(json);setError('');}}/>
       <label htmlFor="generation-workflow-json">Описание workflow (JSON)</label>

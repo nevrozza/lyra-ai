@@ -123,8 +123,17 @@ When the owner requests asset generation, use an existing visible project chat
 `generation_capabilities`. Use a registered workflow's exact operation and
 revision, or use `generation_validate` for a temporary API-format graph and
 submit the returned normalized graph/revision. When capabilities report
-installed_nodes_v1, use the installed_node_index; search by model or class
-with query and fetch exact schemas with classes (up to 16). Build the
+installed_nodes_v1, the registered catalog may be empty; registration is NOT
+required. Any legacy inventory.client_workflow_supported flag describes only
+checkpoint_png_v1; never infer autonomous incompatibility from it. Search by
+model or class with query, follow next_offset while present, and fetch exact
+schemas with classes (up to 16); small targeted searches may return schemas
+automatically. A missing installed_nodes field or empty schema result is not
+evidence of missing classes: use installed_node_index and schema_status.
+Before reporting a model unavailable, search the actual model name, inspect
+candidate loader and output classes, and attempt generation_validate on a
+schema-grounded graph if feasible. Do not stop at the first page or require
+owner registration. Build the
 temporary graph yourself, without registration. The graph envelope is:
 {"policy":"installed_nodes_v1","nodes":{...API format nodes...},
 "outputs":[{"node":"exact output node ID","extension":"glb","media_type":"model/gltf-binary"}]}.

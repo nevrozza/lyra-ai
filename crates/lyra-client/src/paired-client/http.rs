@@ -1920,7 +1920,7 @@ fn generation_tools()->Vec<Value>{
         json!({"name":"pipeline_decision_begin","description":"Claim a ready Select or Review gate only when its actual owner-selected decision_mode is orchestrator. Returns the exact attempt and candidate image references. Inspect actual pixels with generation_read_image or read_orchestrator_image before deciding. Never infer visual quality from IDs.","inputSchema":advance}),
         json!({"name":"pipeline_decision_submit","description":"Submit a typed selection or review for the exact current gate attempt and pipeline revision. Only owner-delegated orchestrator gates accept this. Invalid selection, pause, takeover, restart and invalidated results reject stale decisions. Reject stops auto advance. Never bypass a revoked decision.","inputSchema":decide}),
         json!({"name":"pipeline_decision_cancel","description":"Release your pending decision attempt without approving or changing outputs. The owner can take control instead. Use the exact current revision and attempt.","inputSchema":claim}),
-        json!({"name":"generation_capabilities","description":"Discover registered workflows and installed node index on authorized Compute. Search by model or class using query and paginate with offset; request exact class schemas with classes. With installed_nodes_v1, Compute can start ComfyUI to discover inventory automatically. Execution requires owner opt-in.","inputSchema":capabilities,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_capabilities","description":"Discover generation capabilities. In installed_nodes_v1 an empty registered catalog is normal: search installed classes/model choices with query, follow next_offset if present, request exact schemas with classes (small targeted searches may return schemas automatically), then compose and validate a temporary graph. A missing schema is not a missing node. Compute can discover inventory automatically. Execution requires owner opt-in.","inputSchema":capabilities,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_validate","description":"Validate a temporary graph. In installed_nodes_v1 submit {policy: installed_nodes_v1,nodes: API-format graph,outputs:[{node,extension,media_type,history_key?}],assets?:{sha256:{chat_id,job_id,format:{media_type,extension}}}}. Put {lyra_asset:sha256} in the loader input to stage a previous generation result. Omit history_key for automatic output discovery by extension. Returns normalized graph and revision. Never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
         json!({"name":"generation_draft_create","description":"Create a persistent visible editable draft without dispatching. Use the same submission schema as generation_start. Default controller is orchestrator. Inspect the returned draft_revision before update or start. Owner can take control.","inputSchema":start.clone()}),
@@ -1942,24 +1942,105 @@ struct GenChat{client_project_id:String,chat_id:String}
 #[serde(deny_unknown_fields)]
 struct GenNode{client_project_id:String,chat_id:String,node_id:String,query:Option<String>,offset:Option<usize>,classes:Option<Vec<String>>}
 fn agent_generation_inventory(mut value:Value,query:Option<&str>,offset:usize,classes:&[String])->Result<Value,String>{
+    const INDEX_BYTES:usize=32*1024;
+    const SCHEMA_BYTES:usize=64*1024;
     if query.is_some_and(|q|q.len()>128)||classes.len()>16||classes.iter().any(|c|c.is_empty()||c.len()>256){
         return Err("Invalid installed node search".into())
     }
-    let Some(nodes)=value.as_object_mut().and_then(|v|v.remove("installed_nodes")) else{return Ok(value)};
-    let Some(nodes)=nodes.as_object() else{value["installed_nodes"]=Value::Null;return Ok(value)};
-    let query=query.unwrap_or("").to_lowercase();
-    let matches=nodes.iter().filter(|(class,schema)|query.is_empty()||class.to_lowercase().contains(&query)||schema.to_string().to_lowercase().contains(&query)).map(|(class,_)|class).collect::<Vec<_>>();
-    let next=offset.saturating_add(100);
-    value["installed_node_index"]=json!({"total":matches.len(),"offset":offset,"classes":matches.iter().skip(offset).take(100).collect::<Vec<_>>(),
-        "next_offset":(next<matches.len()).then_some(next)});
+    if value["client_graph_policy"]!=lyra_protocol::client_link::INSTALLED_GRAPH_POLICY{return Ok(value)}
+    // The old inventory is specifically for the restricted checkpoint policy.
+    // Never mix its negative compatibility flags with autonomous discovery.
+    if let Some(obj)=value.as_object_mut(){obj.remove("inventory");}
+    value["autonomous_discovery"]=json!({
+        "policy":"installed_nodes_v1",
+        "registration_required":false,
+        "instructions":"Compose a temporary graph from installed classes. Search by model or class using query; request exact schemas with classes. Class names alone are not schemas. Validate the composed graph before starting. An empty registered catalog is normal and does not block this mode."
+    });
+    let nodes=value.as_object_mut().and_then(|v|v.remove("installed_nodes"));
+    let Some(nodes)=nodes.as_ref().and_then(Value::as_object) else{
+        value["installed_node_index"]=json!({"status":"unavailable","instructions":"Inspect inventory_error and retry discovery when Compute is idle. No conclusion about model compatibility is possible yet."});
+        return Ok(value)
+    };
+    let needle=query.unwrap_or("").trim().to_lowercase();
+    let matches=nodes.iter().filter(|(class,schema)|needle.is_empty()||class.to_lowercase().contains(&needle)||schema.to_string().to_lowercase().contains(&needle)).map(|(class,_)|class).collect::<Vec<_>>();
     let mut selected=serde_json::Map::new();
     for class in classes{
         let schema=nodes.get(class).ok_or_else(||format!("Unknown installed node class: {class}"))?;
         selected.insert(class.clone(),schema.clone());
     }
-    if serde_json::to_vec(&selected).map_err(|e|e.to_string())?.len()>256*1024{return Err("Requested node schemas too large; request fewer classes".into())}
-    value["installed_nodes"]=Value::Object(selected);
+    if !classes.is_empty()&&serde_json::to_vec(&selected).map_err(|e|e.to_string())?.len()>256*1024{return Err("Requested node schemas too large; request fewer classes".into())}
+    // Small targeted searches can return usable schemas immediately.
+    if classes.is_empty()&&!needle.is_empty()&&matches.len()<=8&&offset==0{
+        for class in &matches{selected.insert((*class).clone(),nodes[*class].clone());}
+        if serde_json::to_vec(&selected).map_err(|e|e.to_string())?.len()>SCHEMA_BYTES{selected.clear();}
+    }
+    // A compact class-name index, not hundreds of full schemas. Bound by
+    // serialized bytes rather than an artificial 100-class first page.
+    if classes.is_empty()||query.is_some()||offset!=0{
+        let mut page=Vec::new();let mut bytes=2usize;
+        for class in matches.iter().skip(offset).take(2048){
+            let size=serde_json::to_vec(class).map_err(|e|e.to_string())?.len()+1;
+            if bytes+size>INDEX_BYTES{break}
+            bytes+=size;page.push(*class);
+        }
+        let end=offset.saturating_add(page.len());
+        let next=(end<matches.len()).then_some(end);
+        value["installed_node_index"]=json!({"status":"available","total":matches.len(),"total_installed":nodes.len(),"query":query.unwrap_or(""),"offset":offset,
+            "returned":page.len(),"complete":offset==0&&next.is_none(),"classes":page,"next_offset":next,
+            "instructions":if next.is_some(){"More classes exist: repeat generation_capabilities with the same query and next_offset, or narrow the search."}else{"All matches in this search have been returned. Use classes to inspect exact schemas if needed."}});
+    }
+    if selected.is_empty(){
+        value["schema_status"]=json!({"status":"not_requested","instructions":"Pass classes with exact names from the index. Missing schemas are not missing nodes."});
+    }else{
+        value["schema_status"]=json!({"status":"available","returned":selected.len()});
+        value["installed_nodes"]=Value::Object(selected);
+    }
     Ok(value)
+}
+
+#[cfg(test)]
+mod autonomous_inventory_tests{
+    use super::*;
+    fn response()->Value{
+        let mut nodes=serde_json::Map::new();
+        for i in 0..736{nodes.insert(format!("Class{i:04}"),json!({"input":{},"output":[]}));}
+        nodes.insert("CustomMeshLoader".into(),json!({"input":{"required":{"model":[["mesh-model"],{}]}},"output":["MESH"]}));
+        nodes.insert("CustomMeshExport".into(),json!({"input":{"required":{"mesh":["MESH",{}]}},"output":[],"output_node":true}));
+        json!({"client_graph_policy":"installed_nodes_v1","catalog":{"tabs":[]},"inventory":{"models":[{"name":"mesh-model","client_workflow_supported":false}]},"installed_nodes":nodes})
+    }
+    #[test]fn complete_compact_index_and_no_legacy_false_flags(){
+        let value=agent_generation_inventory(response(),None,0,&[]).unwrap();
+        assert_eq!(value["installed_node_index"]["total_installed"],738);
+        assert_eq!(value["installed_node_index"]["returned"],738);
+        assert_eq!(value["installed_node_index"]["complete"],true);
+        assert!(value["installed_node_index"]["next_offset"].is_null());
+        assert!(value.get("inventory").is_none());
+        assert!(value.get("installed_nodes").is_none());
+        assert_eq!(value["schema_status"]["status"],"not_requested");
+        assert_eq!(value["autonomous_discovery"]["registration_required"],false);
+    }
+    #[test]fn targeted_model_search_returns_exact_schema_and_explicit_classes_are_supported(){
+        let value=agent_generation_inventory(response(),Some("mesh-model"),0,&[]).unwrap();
+        assert_eq!(value["installed_node_index"]["total"],1);
+        assert!(value["installed_nodes"]["CustomMeshLoader"].is_object());
+        let exact=agent_generation_inventory(response(),None,0,&["CustomMeshExport".into()]).unwrap();
+        assert!(exact["installed_nodes"]["CustomMeshExport"].is_object());
+        assert!(exact.get("installed_node_index").is_none());
+        assert!(agent_generation_inventory(response(),None,0,&["Missing".into()]).is_err());
+    }
+    #[test]fn large_index_paginates_without_losing_matches_and_legacy_mode_is_unchanged(){
+        let mut value=response();
+        let nodes=value["installed_nodes"].as_object_mut().unwrap();
+        for i in 0..500{nodes.insert(format!("Long{i:04}{}","x".repeat(200)),json!({}));}
+        let page=agent_generation_inventory(value.clone(),None,0,&[]).unwrap();
+        let next=page["installed_node_index"]["next_offset"].as_u64().unwrap() as usize;
+        assert!(next>0&&next<1238);
+        let second=agent_generation_inventory(value,None,next,&[]).unwrap();
+        assert_eq!(second["installed_node_index"]["offset"],next);
+        assert_ne!(page["installed_node_index"]["classes"][0],second["installed_node_index"]["classes"][0]);
+        let legacy=json!({"client_graph_policy":"checkpoint_png_v1","inventory":{"models":[{"client_workflow_supported":false}]}});
+        assert_eq!(agent_generation_inventory(legacy.clone(),None,0,&[]).unwrap(),legacy);
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
