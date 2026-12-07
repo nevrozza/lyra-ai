@@ -289,6 +289,9 @@ fn normalize_references(app:&App,graph:&Value,directory:&std::path::Path,formats
     use std::process::{Command,Stdio};
     let targets=lyra_protocol::client_link::graph_asset_normalizations(graph)?;
     let mut sizes=Vec::new();
+    let limits=app.comfyui_service.reference_upload_capability()?;
+    let max_file=limits["max_file_bytes"].as_u64().and_then(|v|usize::try_from(v).ok()).ok_or("Missing media file budget")?;
+    let max_total=limits["max_total_bytes"].as_u64().and_then(|v|usize::try_from(v).ok()).ok_or("Missing media batch budget")?;
     for (id,format) in formats{
         if stopped(app,cancel){return Err("Media conversion cancelled".into())}
         let input=directory.join(format!("{id}.{}",format.extension));
@@ -299,7 +302,9 @@ fn normalize_references(app:&App,graph:&Value,directory:&std::path::Path,formats
             usize::try_from(std::fs::metadata(&input).map_err(|e|e.to_string())?.len()).map_err(|_|"Invalid staged file size")?
         }else{
             let target=target.ok_or("Missing normalization target")?;
-            let limit=lyra_protocol::generation::artifact_file_limit(target).min(lyra_protocol::client_link::GENERATION_UPLOAD_MAX_FILE);
+            let remaining=max_total.saturating_sub(sizes.iter().copied().sum::<usize>());
+            let limit=lyra_protocol::generation::artifact_file_limit(target).min(max_file).min(remaining);
+            if limit==0{return Err("Normalized media exceeds remaining transfer budget".into())}
             check_reference_disk_space(directory,limit)?;
             let mut command=if target=="image/png"{
                 let mut cmd=Command::new(app.comfyui_service.generation_python()?);
@@ -310,14 +315,15 @@ fn normalize_references(app:&App,graph:&Value,directory:&std::path::Path,formats
                 let mut cmd=Command::new(media_ffmpeg()?);
                 // Only stdin is readable by FFmpeg. Disallow network, playlists,
                 // external references, and arbitrary demuxer probing.
-                cmd.args(["-hide_banner","-loglevel","error","-nostdin","-max_alloc","268435456","-protocol_whitelist","pipe","-f",demuxer,"-i","pipe:0","-map_metadata","-1","-map_chapters","-1","-threads","2"]);
+                cmd.args(["-hide_banner","-loglevel","error","-nostdin","-xerror","-max_alloc","268435456","-protocol_whitelist","pipe","-f",demuxer,"-i","pipe:0","-map_metadata","-1","-map_chapters","-1","-threads","2"]);
                 if target=="audio/wav"{
                     cmd.args(["-map","0:a:0","-vn","-sn","-dn","-c:a","pcm_s16le","-f","wav"]);
                 }else if target=="video/mp4"{
-                    cmd.args(["-map","0:v:0","-map","0:a:0?","-sn","-dn","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-movflags","frag_keyframe+empty_moov","-f","mp4"]);
+                    cmd.args(["-map","0:v:0","-map","0:a:0?","-sn","-dn","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-movflags","+faststart","-f","mp4"]);
                 }else{return Err("Unsupported normalization target".into())}
-                let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&output).map_err(|e|e.to_string())?;
-                cmd.args(["-fs",&limit.to_string(),"pipe:1"]).stdin(Stdio::from(File::open(&input).map_err(|e|e.to_string())?)).stdout(Stdio::from(file));
+                // Input is a restricted pipe; output is our private, derived
+                // path and can be seeked to finalize WAV/MP4 headers.
+                cmd.args(["-n","-fs",&limit.to_string()]).arg(&output).stdin(Stdio::from(File::open(&input).map_err(|e|e.to_string())?)).stdout(Stdio::null());
                 cmd
             };
             command.current_dir(directory).env("TMP",directory).env("TEMP",directory).env("TMPDIR",directory).stderr(Stdio::null());
@@ -366,7 +372,11 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         if installed_revision.is_some()&&!formats.is_empty(){
             let directory=input.as_ref().ok_or("Missing staged reference directory")?;
             at(Failure::ReferenceBinding,stage_3d_upload_aliases(directory.path(),&formats))?;
-            if graph.get("normalizations").is_some(){at(Failure::ReferenceBinding,normalize_references(app,&graph,directory.path(),&formats,cancel))?;}
+            if graph.get("normalizations").is_some(){
+                let result=normalize_references(app,&graph,directory.path(),&formats,cancel);
+                if stopped(app,cancel){return Ok(false)}
+                at(Failure::ReferenceBinding,result)?;
+            }
         }
         let (output_path,root)=at(Failure::OutputStage,app.comfyui_service.generation_output_root())?;
         at(Failure::Startup,app.comfyui_service.start_with_directories(restricted,installed_revision.is_some(),input,Some(&output_path), || !stopped(app, cancel)))?;
