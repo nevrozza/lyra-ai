@@ -203,7 +203,7 @@ internal sealed class ClientTray : ApplicationContext
                 }
                 if(quitting||!ready)return;
                 var hex=BitConverter.ToString(Encoding.UTF8.GetBytes(string.Join("\0",paths))).Replace("-","");
-                var result=Encoding.ASCII.GetBytes("PICK_FILES\n"+hex+"\n");
+                var result=Encoding.ASCII.GetBytes("FILS\n"+hex+"\n");
                 await child.StandardInput.BaseStream.WriteAsync(result,0,result.Length);
                 await child.StandardInput.BaseStream.FlushAsync();
             }
