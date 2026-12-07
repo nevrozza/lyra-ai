@@ -334,6 +334,9 @@ pub enum AgentOutput {
 pub enum Binding {
     Literal { value: Value },
     Artifacts { from: String },
+    /// A concrete successful version of this very step. Not a DAG dependency.
+    /// Only owner revision of an existing run may choose historical artifacts.
+    PreviousResult { version: usize, assets: Vec<String> },
     /// Approved project-relative source files, pinned to verified bytes.
     /// Empty is an intentionally unconfigured owner input, not a path fallback.
     ProjectFiles { files: Vec<ProjectFileReference> },
@@ -430,6 +433,15 @@ impl Plan {
                                 || files.iter().any(|f| !f.valid() || !crate::generation::asset_media_matches(media_types,&f.source.format.media_type))
                                 || files.iter().map(|f| &f.asset_id).collect::<BTreeSet<_>>().len() != files.len() {
                                 return Err("Invalid project file inputs or asset count".into());
+                            }
+                        }
+                        if let Binding::PreviousResult {version,assets} = binding {
+                            let template=self.graph_template(operation,revision).ok_or("Previous results require a portable graph template")?;
+                            if *version>=MAX_RESULT_VERSIONS||assets.is_empty()
+                                || !template.asset_bounds(field).is_some_and(|(min,max)|(min..=max).contains(&assets.len()))
+                                || assets.iter().any(|id|id.len()!=64||!id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
+                                || assets.iter().collect::<BTreeSet<_>>().len()!=assets.len(){
+                                return Err("Invalid previous-result selection or field".into());
                             }
                         }
                         if let Binding::Summary { from } = binding {
@@ -569,6 +581,10 @@ fn valid_artifacts(artifacts: &[Artifact]) -> bool {
 impl Run {
     pub fn new(plan: Plan) -> Result<Self, String> {
         plan.validate()?;
+        if plan.steps.iter().any(|s|matches!(&s.action,Action::Generate{inputs,..}
+            if inputs.values().any(|b|matches!(b,Binding::PreviousResult{..})))){
+            return Err("A new pipeline cannot reference historical results".into());
+        }
         let states = plan.steps.iter().map(|s| (s.id.clone(), State::Pending)).collect();
         let definition_revisions = plan.steps.iter().map(|s| (s.id.clone(), plan.revision.clone())).collect();
         Ok(Self { plan, states, next_attempt: 1, versions: BTreeMap::new(), intervention: None, dispatched_work: BTreeSet::new(), decision_modes: BTreeMap::new(), decisions: BTreeMap::new(), paused: false, cancellation_requests: BTreeMap::new(), previous_plans: Vec::new(), definition_revisions })
@@ -657,6 +673,16 @@ impl Run {
         }
         if affected.iter().any(|step| matches!(self.state(step), Some(State::Running { .. }))) {
             return Err("Wait for affected pipeline jobs before revising".into());
+        }
+        if let Action::Generate{inputs,..}=&action{
+            for binding in inputs.values(){
+                if let Binding::PreviousResult{version,assets}=binding{
+                    let result=self.versions(id).get(*version).ok_or("Unknown previous generation version")?;
+                    if assets.iter().any(|asset|!result.artifacts.iter().any(|a|&a.0==asset)){
+                        return Err("Previous-result asset is not in this stage version".into());
+                    }
+                }
+            }
         }
         let mut next = self.plan.clone();
         let revised = next.steps.iter_mut().find(|step| step.id == id).ok_or("Unknown pipeline step")?;
@@ -782,6 +808,14 @@ impl Run {
                         return Err("Select the required compatible project files first".into());
                     }
                     Value::Array(files.iter().map(|f| Value::String(f.asset_id.clone())).collect())
+                }
+                Binding::PreviousResult { version,assets } => {
+                    let result=self.versions(id).get(*version).ok_or("Unknown previous generation version")?;
+                    if !self.plan.graph_template(operation,revision).and_then(|t|t.asset_bounds(key)).is_some_and(|(min,max)|(min..=max).contains(&assets.len()))
+                        || assets.is_empty() || assets.iter().any(|id|!result.artifacts.iter().any(|a|&a.0==id)){
+                        return Err("Invalid previous generation input".into());
+                    }
+                    Value::Array(assets.iter().cloned().map(Value::String).collect())
                 }
                 Binding::Artifacts { from } => {
                     if !op.fields.iter().any(|f| f.id == *key && matches!(&f.control, crate::generation::Control::Assets { .. })) {
