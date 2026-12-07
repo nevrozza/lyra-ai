@@ -5,6 +5,7 @@ use std::{collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom,Write},sync::Ar
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use lyra_protocol::client_link::{GenerationReference,ReferenceFormat,GENERATION_REFERENCE_MAX_BYTES,valid_generation_references};
 use serde_json::{Map, Value};
+use lyra_protocol::generation::{Failure,public_failure_message};
 use tokio::sync::watch;
 use crate::{comfyui::{ComfyUi, JobState}, context, ollama};
 use super::{App, inference_admission, providers::Provider};
@@ -40,6 +41,23 @@ pub(super) enum Outcome {
     Completed(Vec<GeneratedImage>),
     Cancelled,
 }
+
+fn public_error(stage:Failure,error:String)->String{
+    // Keep details on the machine that owns the process. Across the paired
+    // link only exact, fixed messages are permitted.
+    if public_failure_message(&error).is_some(){return error}
+    eprintln!("Generation {:?}: {error}",stage);
+    let code=match error.as_str(){
+        "Stop the manually started ComfyUI before a Lyra generation job"=>Failure::ManualComfyUi,
+        "Unload external or pinned Ollama runners before generation"=>Failure::PinnedOllama,
+        "Unpin RustingStrata before generation"=>Failure::PinnedStrata,
+        "Managed ComfyUI exited"=>Failure::ProcessExited,
+        "ComfyUI HTTP 400"|"ComfyUI HTTP 422" if stage==Failure::Submit=>Failure::PromptRejected,
+        _=>stage,
+    };
+    code.message().into()
+}
+fn at<T>(stage:Failure,result:Result<T,String>)->Result<T,String>{result.map_err(|error|public_error(stage,error))}
 
 fn stopped(app: &App, cancel: &watch::Receiver<bool>) -> bool {
     app.task.borrow().closed() || *cancel.borrow() || cancel.has_changed().is_err()
@@ -93,22 +111,23 @@ fn execute_outputs(
     if cancelled() { return Ok(Outcome::Cancelled); }
     // Fail before dispatch if the system temporary volume cannot hold the
     // maximum staged result. This is a preflight, not a disk reservation.
-    check_reference_disk_space(&std::env::temp_dir(),max_total)?;
-    let id = client.submit_approved(graph)?;
+    at(Failure::DiskSpace,check_reference_disk_space(&std::env::temp_dir(),max_total))?;
+    let id = at(Failure::Submit,client.submit_approved(graph))?;
     let mut unknown_since = None;
     loop {
         if cancelled() { return Ok(Outcome::Cancelled); }
-        if Instant::now() >= deadline { return Err("ComfyUI generation deadline exceeded".into()); }
-        match client.state(&id)? {
+        if Instant::now() >= deadline { return Err(Failure::Deadline.message().into()); }
+        let (state,diagnostic)=at(Failure::Poll,client.state_diagnostic(&id))?;
+        match state {
             JobState::Queued => { unknown_since = None; progress(Progress::Queued); }
             JobState::Running => { unknown_since = None; progress(Progress::Running); }
             JobState::Succeeded => break,
-            JobState::Failed => return Err("ComfyUI generation failed; inspect Compute log".into()),
+            JobState::Failed => return Err(diagnostic.unwrap_or(Failure::Execution).message().into()),
             JobState::Cancelled => return Ok(Outcome::Cancelled),
             JobState::Unknown => {
                 let since = unknown_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= Duration::from_secs(10) {
-                    return Err("ComfyUI job outcome unknown; never resubmit automatically".into());
+                    return Err(Failure::UnknownHistory.message().into());
                 }
             }
         }
@@ -117,21 +136,21 @@ fn execute_outputs(
     progress(Progress::Downloading);
     // Outputs use anonymous files on the system temporary volume.
     // Free space is a preflight check, not an atomic disk reservation.
-    check_reference_disk_space(&std::env::temp_dir(),max_total)?;
+    at(Failure::DiskSpace,check_reference_disk_space(&std::env::temp_dir(),max_total))?;
     let mut images = Vec::new();
     let mut bytes = 0usize;
     for output_spec in output_specs{
         if cancelled(){return Ok(Outcome::Cancelled);}
-        if Instant::now()>=deadline{return Err("Generation deadline exceeded while retrieving outputs".into());}
-        let outputs=client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension)?;
-        if outputs.is_empty(){return Err("ComfyUI returned no saved outputs for a declared output binding".into());}
+        if Instant::now()>=deadline{return Err(Failure::Deadline.message().into());}
+        let outputs=at(Failure::OutputInvalid,client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension))?;
+        if outputs.is_empty(){return Err(Failure::OutputMissing.message().into());}
         if images.len()+outputs.len()>64{return Err("Too many generated artifacts".into());}
         for output in outputs {
         if cancelled() { return Ok(Outcome::Cancelled); }
         let result=client.download_artifact(&output,&output_spec.media_type,(max_total-bytes).min(max_file),||cancelled()||Instant::now()>=deadline);
         if cancelled(){return Ok(Outcome::Cancelled);}
-        if Instant::now()>=deadline{return Err("Generation deadline exceeded while retrieving outputs".into());}
-        let image=result?;
+        if Instant::now()>=deadline{return Err(Failure::Deadline.message().into());}
+        let image=at(Failure::OutputTransfer,result)?;
         if image.media_type != output_spec.media_type { return Err("Registered workflow returned an unexpected media type".into()); }
         bytes=bytes.checked_add(image.byte_size).filter(|n|*n<=max_total).ok_or("Output batch exceeds staging limit")?;
         images.push(GeneratedImage{filename:output.filename().into(),media_type:image.media_type,file:image.file,byte_size:image.byte_size,sha256:image.sha256});
@@ -202,13 +221,13 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
     let formats=references.formats.clone();
     let prepared = (|| {
         if stopped(app, cancel) { return Ok(false); }
-        app.comfyui_service.check_generation_start()?;
+        at(Failure::Settings,app.comfyui_service.check_generation_start())?;
         progress.send_replace(Progress::ReleasingTextModels);
-        release_text_models(app)?;
+        at(Failure::TextIsolation,release_text_models(app))?;
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
         let input=if installed_revision.is_some()&&references.directory.is_none(){Some(reference_directory()?)}else{references.directory};
-        app.comfyui_service.start_with_policy(restricted,installed_revision.is_some(),input, || !stopped(app, cancel))?;
+        at(Failure::Startup,app.comfyui_service.start_with_policy(restricted,installed_revision.is_some(),input, || !stopped(app, cancel)))?;
         Ok::<_, String>(true)
     })();
     match prepared {
@@ -220,30 +239,30 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         let client = loop {
             if stopped(app, cancel) { return Ok(Outcome::Cancelled); }
-            if Instant::now() >= deadline { return Err("ComfyUI API startup timed out".into()); }
-            let client = app.comfyui_service.generation_client()?;
+            if Instant::now() >= deadline { return Err(Failure::StartupTimeout.message().into()); }
+            let client = at(Failure::Startup,app.comfyui_service.generation_client())?;
             if client.health().is_ok() { break client; }
             std::thread::sleep(Duration::from_millis(400));
         };
-        let inventory=client.object_info()?;
-        if !restricted&&!has_references { app.generation_workflows.observe_inventory(&inventory)?; }
+        let inventory=at(Failure::Inventory,client.object_info())?;
+        if !restricted&&!has_references { at(Failure::Inventory,app.generation_workflows.observe_inventory(&inventory))?; }
         let graph=if let Some(revision)=&installed_revision{
-            if !app.comfyui_service.autonomous_enabled()?{return Err("Autonomous generation permission revoked".into())}
-            let checked=super::generation_workflows::Store::check_live_installed(&graph,&inventory)?;
-            if &checked.revision!=revision{return Err("Installed graph revision changed".into())}
-            let bound=checked.bind(&formats)?;
-            super::generation_workflows::validate_inventory(&bound,&inventory)?;
+            if !at(Failure::Permission,app.comfyui_service.autonomous_enabled())?{return Err(Failure::Permission.message().into())}
+            let checked=at(Failure::LiveGraph,super::generation_workflows::Store::check_live_installed(&graph,&inventory))?;
+            if &checked.revision!=revision{return Err(Failure::LiveGraph.message().into())}
+            let bound=at(Failure::ReferenceBinding,checked.bind(&formats))?;
+            at(Failure::LiveGraph,super::generation_workflows::validate_inventory(&bound,&inventory))?;
             bound
         }else if restricted {
-            super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory))?.into_graph()
+            at(Failure::LiveGraph,super::client_workflows::validate(&graph,&super::client_workflows::Inventory::observe(&inventory)))?.into_graph()
         } else {
             if let Some((id,revision))=output_specs.first().and_then(|s|s.registered.as_ref()){
-                app.generation_workflows.check_live_registration(id,revision,&inventory)?;
+                at(Failure::LiveGraph,app.generation_workflows.check_live_registration(id,revision,&inventory))?;
             }
-            super::generation_workflows::validate_inventory(&graph,&inventory)?;
+            at(Failure::LiveGraph,super::generation_workflows::validate_inventory(&graph,&inventory))?;
             graph
         };
-        execute_outputs(&client, graph, &output_specs, app.comfyui_service.output_limits()?, || stopped(app, cancel),
+        execute_outputs(&client, graph, &output_specs, at(Failure::Settings,app.comfyui_service.output_limits())?, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
     progress.send_replace(Progress::ReleasingGenerator);
@@ -418,14 +437,14 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         progress.send_replace(Progress::Waiting);
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
         let admission = tokio::select! {
-            guard = inference_admission::acquire(&app) => guard?,
+            guard = inference_admission::acquire(&app) => at(Failure::Admission,guard)?,
             _ = cancel.wait_for(|value| *value) => return Ok(Outcome::Cancelled),
         };
         if stopped(&app, &cancel) { return Ok(Outcome::Cancelled); }
         // Resolve again under admission: an owner may have replaced/removed
         // the workflow while this job was waiting.
-        if !app.comfyui_service.paired_generation_enabled()? {return Err("Paired generation permission was revoked".into());}
-        let graph = submission.prepare(&app)?;
+        if !at(Failure::Permission,app.comfyui_service.paired_generation_enabled())? {return Err(Failure::Permission.message().into());}
+        let graph = at(Failure::LiveGraph,submission.prepare(&app))?;
         let output_specs=match &submission{
             Submission::Registered{operation,revision,..}=>app.generation_workflows.output_specs(operation,revision)?,
             Submission::Client{graph,..} if lyra_protocol::client_link::installed_graph(graph)=>app.generation_workflows.validate_installed(graph)?.outputs,
@@ -435,7 +454,7 @@ fn spawn_images(app:Arc<App>,submission:Submission,mut cancel:watch::Receiver<bo
         let restricted=matches!(&submission,Submission::Client{..})&&installed_revision.is_none();
         let references=match submission{Submission::Registered{references,..}|Submission::Client{references,..}=>references};
         if !app.task.send_if_modified(|state| state.begin_generation()) {
-            return Err("Compute is busy".into());
+            return Err(Failure::Admission.message().into());
         }
         drop(admission);
         let store = app.clone();
@@ -491,6 +510,24 @@ mod tests {
 
     fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
 
+    #[test]
+    fn public_generation_errors_keep_specific_known_cause_without_local_data(){
+        assert_eq!(public_error(Failure::Settings,"Stop the manually started ComfyUI before a Lyra generation job".into()),Failure::ManualComfyUi.message());
+        assert_eq!(public_error(Failure::TextIsolation,"Unpin RustingStrata before generation".into()),Failure::PinnedStrata.message());
+        assert_eq!(public_error(Failure::LiveGraph,"private file path".into()),Failure::LiveGraph.message());
+        assert_eq!(public_error(Failure::Submit,"ComfyUI HTTP 400".into()),Failure::PromptRejected.message());
+    }
+    #[test]
+    fn failed_execution_returns_native_error_category(){
+        let entry=bytes(json!({(ID):{"status":{"status_str":"error","messages":[["execution_error",{"exception_type":"torch.OutOfMemoryError","exception_message":"private data"}]]}}}));
+        let (client,thread)=mock(vec![
+            ("POST /prompt ",bytes(json!({"prompt_id":ID}))),
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[]}))),
+            ("GET /history/",entry),
+        ]);
+        assert_eq!(execute_images(&client,graph(),||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap_err(),Failure::OutOfMemory.message());
+        thread.join().unwrap();
+    }
     #[test]
     fn staged_directory_is_private_owned_and_disk_check_fails_closed(){
         let dir=reference_directory().unwrap();
