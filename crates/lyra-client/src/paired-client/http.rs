@@ -1328,7 +1328,7 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
                 state.generation_jobs.start_cloud(Scope{project_id,chat_id,job_id},node_id,submission,reservation,admission,after_sequence).map_err(failed)
             }else{
                 let handle=generation_handle(state,&project_id,&chat_id,&node_id)?;
-                state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor,&state.projects).map_err(failed)
+                state.generation_jobs.start(Scope{project_id,chat_id,job_id},node_id,submission,handle,after_sequence,actor,Some(&state.projects)).map_err(failed)
             }
         }
         GenerationAction::DraftCreate{project_id,chat_id,job_id,node_id,submission}=>{
@@ -1353,7 +1353,7 @@ async fn generation_action_as(state:&Shared,input:GenerationAction,actor:super::
             let scope=Scope{project_id,chat_id,job_id};
             let (node,submission,anchor)=state.generation_jobs.draft_definition(&scope,revision,actor).map_err(failed)?;
             let handle=generation_handle(state,&scope.project_id,&scope.chat_id,&node)?;
-            state.generation_jobs.start_revision(scope,node,submission,handle,anchor,actor,Some(revision),&state.projects).map_err(failed)
+            state.generation_jobs.start_revision(scope,node,submission,handle,anchor,actor,Some(revision),Some(&state.projects)).map_err(failed)
         }
         GenerationAction::DraftControl{project_id,chat_id,job_id,revision,controller}=>{
             if actor!=super::generation_jobs::Actor::Manual{return Err(failed("Only the owner can change draft control"));}
