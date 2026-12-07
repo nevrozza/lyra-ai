@@ -25,8 +25,8 @@ import {projectTargets,externalTargetReasons} from './project-targets';
 import {externalChatConsentKey,hasExternalChatConsent,rememberExternalChatConsent} from './external-chat-consent';
 import {CreateProjectDialog,ProjectSettingsDialog,McpChatApprovals} from './Projects';
 import {WorkImages} from '../components/WorkImages';
-import {GenerationCard,GenerationDraft,useGenerationReceipts} from './GenerationWidget';
-import {PipelineCard,PipelineDraft,usePipelineRuns} from './PipelineWidget';
+import {GenerationCard,useGenerationReceipts} from './GenerationWidget';
+import {PipelineCard,GenerationEntry,usePipelineRuns} from './PipelineWidget';
 import type {WorkImageAsset,ImageScope} from '../api/types';
 import {WorkAttachmentDraft} from './WorkAttachmentDraft';
 import {checkAttachments,checkChatQuality,encodeAttachment,type DraftImage,type ChatImageQuality} from './work-attachments';
@@ -118,14 +118,16 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const pipelineRows=pipelines.data??[];
  const pipelineJobs=new Set(pipelineRows.flatMap(run=>run.steps.flatMap(step=>[...(step.previous_jobs??[]),...(step.job_id?[step.job_id]:[]),...(step.generation_versions??[]).map(v=>v.job_id)])));
  const generationRows=allGenerationRows.filter(r=>!r.pipeline_run_id&&!pipelineJobs.has(r.scope.job_id));
- const [pipelineDraft,setPipelineDraft]=useState<string>();
  const [generationDraft,setGenerationDraft]=useState<string>();
  const showGenerationDraft=generationDraft===id+'/'+chatId;
  const generationReadOnly=archiveView||!project?.enabled||!!chat?.archived;
  const position=(anchor:number)=>{let pos=-1;for(let i=0;i<turns.length;i++){if((turns[i].sequence??0)<=anchor)pos=i;}return pos;};
- const generationAt=(index:number)=>generationRows.filter(r=>position(r.after_sequence??0)===index);
- const pipelineAt=(index:number)=>pipelineRows.filter(r=>position(r.after_sequence??0)===index);
- const pipelineCards=(index:number)=>pipelineAt(index).map(run=><PipelineCard key={run.scope.job_id} run={run} receipts={allGenerationRows} status={status} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>);
+ // Legacy receipts remain readable in their original form, interleaved by
+ // creation time with native generation chains. Never replay or rewrite history.
+ const generationCards=(index:number)=>[
+  ...pipelineRows.filter(r=>position(r.after_sequence??0)===index).map(run=>({id:run.scope.job_id,created:run.created_ms,element:<PipelineCard key={run.scope.job_id} run={run} receipts={allGenerationRows} status={status} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>})),
+  ...generationRows.filter(r=>position(r.after_sequence??0)===index).map(receipt=>({id:receipt.scope.job_id,created:receipt.created_ms,element:<GenerationCard key={receipt.scope.job_id} receipt={receipt} status={status} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>})),
+ ].sort((a,b)=>a.created-b.created||a.id.localeCompare(b.id)).map(r=>r.element);
  const inlineApprovals=visible&&!archiveView&&!query.isError&&chat&&data?.chat_id===chatId
   ?(status?.approvals??[]).filter(a=>a.backend==='mcp'&&a.project_id===id&&!!a.task_id&&turns.some(t=>t.mode==='work'&&t.task_id===a.task_id&&(t.status==='running'||t.status==='stopping')))
   :[];
@@ -137,7 +139,6 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const group=groups.find(g=>g.id===chat?.group_id);
  const groupBusy=!!group&&!!data?.chats.some(c=>c.group_id===group.id&&['queued','running','stopping','unknown','attention'].includes(c.status??''));
  const draftKey=id+'/'+(chatId??'');
- const showPipelineDraft=pipelineDraft===draftKey;
  const draft=drafts[draftKey]??empty;
  const mode=draft.mode??chat?.mode??selection?.mode??'work';
  const images=draft.images??[];
@@ -356,9 +357,8 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
      <div className="compute-reading-wrap">
      <div className="react-messages" data-following={following} ref={viewport} onScroll={e=>{const el=e.currentTarget;if(!el.clientHeight)return;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;setFollowing(follow.current);}}>
       <div className="client-message-list" ref={messageList}><HistoryDisclosureContext.Provider value={'client:'+draftKey}>
-      {pipelineCards(-1)}
-      {generationAt(-1).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
-      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||(!turns.length&&!generationRows.length&&!pipelineRows.length&&!showGenerationDraft&&!showPipelineDraft)?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map((t,turnIndex)=>{
+      {generationCards(-1)}
+      {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||(!turns.length&&!generationRows.length&&!pipelineRows.length&&!showGenerationDraft)?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map((t,turnIndex)=>{
        const live=t.status==='running'||t.status==='stopping'||!!t.summary_pending;
        const traces=live?t.progress?.ui_tools??t.ui_tools??[]:t.ui_tools??[];
        const ordered=traces.some(row=>row.kind!==undefined);
@@ -414,14 +414,12 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
            <p className="secondary">Проверь и заверши задачи, от которых зависит эта проверка. Затем попроси оркестратора создать новое назначение. Заблокированная задача не будет повторена автоматически.</p>
           </>}
         </div>}
-        {pipelineCards(turnIndex)}
-        {generationAt(turnIndex).map(r=><GenerationCard key={r.scope.job_id} receipt={r} status={status} readOnly={generationReadOnly}/>)}
+        {generationCards(turnIndex)}
        </Fragment>;
       })}
-      {chat&&pipelines.isError&&<p className="settings-feedback" data-error="true">Пайплайны: {pipelines.error.message}</p>}
-      {chat&&showPipelineDraft&&!generationReadOnly&&<PipelineDraft key={draftKey} project={id} chat={chat.id} status={status} onClose={()=>setPipelineDraft(undefined)}/>}
+      {chat&&pipelines.isError&&<p className="settings-feedback" data-error="true">Генерации: {pipelines.error.message}</p>}
       {chat&&generation.isError&&<p className="settings-feedback" data-error="true">История генераций: {generation.error.message} <button type="button" className="unload" onClick={()=>void generation.refetch()}>Повторить</button></p>}
-      {chat&&showGenerationDraft&&!generationReadOnly&&<GenerationDraft key={draftKey} project={id} chat={chat.id} status={status} disabled={!!group?.archived||!!project?.issue||!status?.workspace_access||query.isError} onClose={()=>setGenerationDraft(undefined)}/>}
+      {chat&&showGenerationDraft&&!generationReadOnly&&<GenerationEntry key={draftKey} project={id} chat={chat.id} status={status} disabled={!!group?.archived||!!project?.issue||!status?.workspace_access||query.isError} onClose={()=>setGenerationDraft(undefined)}/>}
       </HistoryDisclosureContext.Provider></div>
      </div>
      {!following&&<button type="button" className="unload project-scroll-bottom" aria-label="К последним сообщениям" title="К последним сообщениям" onClick={()=>{follow.current=true;setFollowing(true);if(viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight;}}>↓</button>}
@@ -431,7 +429,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
      onPaste={e=>{if(pending||busy||groupBusy||draft.request)return;const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();addImages(files);}}}
      onDragOver={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();e.dataTransfer.dropEffect=pending||busy||groupBusy||draft.request?'none':'copy';}}}
      onDrop={e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();addImages(Array.from(e.dataTransfer.files));}}}>
-     {!showGenerationDraft&&<div className="generation-actions"><button type="button" className="unload" disabled={!status?.workspace_access||!!project?.issue||!!chat.archived||!!group?.archived||query.isError} onClick={()=>{setGenerationDraft(id+'/'+chatId);follow.current=true;setFollowing(true);}}>＋ Генерация</button>{!showPipelineDraft&&<button type="button" className="unload" disabled={!status?.workspace_access||!!project?.issue||!!chat.archived||!!group?.archived||query.isError} onClick={()=>{setPipelineDraft(draftKey);follow.current=true;setFollowing(true);}}>＋ Пайплайн</button>}</div>}
+     {!showGenerationDraft&&<div className="generation-actions"><button type="button" className="unload" disabled={!status?.workspace_access||!!project?.issue||!!chat.archived||!!group?.archived||query.isError} onClick={()=>{setGenerationDraft(id+'/'+chatId);follow.current=true;setFollowing(true);}}>＋ Генерация</button></div>}
      {draft.error&&<p className="settings-feedback" data-error="true" role="alert">{draft.error}</p>}
      {execution&&!stoppingComposer?<ActiveChatInput disabled={!status||query.isError||pending||execution.status==='stopping'||(execution.mode==='work'&&execution.status==='running'&&execution.remote_project_id!=null)}
        onStop={active?.request_id===execution.request_id?()=>void stop():execution.task_id&&execution.mode==='work'&&['queued','running','stopping'].includes(execution.status)?()=>void resolveWork(execution):undefined}

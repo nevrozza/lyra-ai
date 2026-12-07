@@ -32,6 +32,9 @@ pub struct Plan {
     /// Portable installed-node graphs, scoped to this plan rather than a Compute registry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graph_templates: Vec<GraphTemplate>,
+    /// Catalog snapshots are presentation/port metadata, never execution grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registered_operations: Vec<crate::generation::Operation>,
     /// Proposed defaults; the trusted owner/runner authorizes automatic modes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decision_modes: BTreeMap<String, DecisionMode>,
@@ -84,6 +87,10 @@ pub struct CompositionInput {
 pub struct GraphTemplate {
     pub operation: crate::generation::Operation,
     pub graph: Value,
+    /// Exact custom workflow from the quick-generation editor. Revalidated by
+    /// Compute on every dispatch; unlike a portable graph, it has no bindings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_graph: bool,
     pub bindings: BTreeMap<String, Vec<GraphInput>>,
     /// Explicit integer controls that the owner can randomize, independent of node names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -106,6 +113,7 @@ pub struct GraphInput {
     pub input: String,
 }
 
+fn is_false(value:&bool)->bool{!*value}
 impl GraphTemplate {
     pub fn catalog(&self) -> crate::generation::Catalog {
         crate::generation::Catalog {
@@ -121,6 +129,31 @@ impl GraphTemplate {
     }
     pub fn validate(&self) -> Result<(), String> {
         self.catalog().validate()?;
+        if self.fixed_graph{
+            if !self.operation.fields.is_empty()||!self.bindings.is_empty()||!self.randomize_fields.is_empty()
+                ||!self.asset_min_counts.is_empty()||!self.asset_lists.is_empty()||!self.asset_normalize_to.is_empty()
+                ||!self.graph.is_object()||serde_json::to_vec(&self.graph).map_err(|e|e.to_string())?.len()>256*1024{
+                return Err("Invalid fixed workflow template".into());
+            }
+            if crate::client_link::installed_graph(&self.graph){
+                let nodes=self.graph["nodes"].as_object().filter(|n|!n.is_empty()&&n.len()<=128).ok_or("Invalid fixed graph nodes")?;
+                let outputs=self.graph["outputs"].as_array().filter(|v|!v.is_empty()&&v.len()<=32).ok_or("Invalid fixed graph outputs")?;
+                let mut media=BTreeSet::new();
+                for output in outputs{
+                    let node=output["node"].as_str().ok_or("Missing output node")?;
+                    let ty=output["media_type"].as_str().ok_or("Missing output type")?;
+                    let ext=output["extension"].as_str().ok_or("Missing output extension")?;
+                    if !nodes.contains_key(node)||!crate::generation::artifact_format(ty,ext){return Err("Invalid fixed graph output".into())}
+                    media.insert(ty);
+                }
+                if media!=self.operation.output_media_types.iter().map(String::as_str).collect::<BTreeSet<_>>(){return Err("Fixed graph output types differ".into())}
+                crate::client_link::graph_asset_sources(&self.graph)?;
+                crate::client_link::graph_asset_normalizations(&self.graph)?;
+            }else if self.operation.output_media_types!=["image/png"]||self.graph.get("policy").is_some(){
+                return Err("Invalid restricted checkpoint workflow".into())
+            }
+            return Ok(())
+        }
         let root = self.graph.as_object().ok_or("Expected graph template envelope")?;
         if self.graph["policy"] != crate::client_link::INSTALLED_GRAPH_POLICY
             || root.keys().any(|k| !matches!(k.as_str(), "policy" | "nodes" | "outputs"))
@@ -184,6 +217,10 @@ impl GraphTemplate {
     pub fn materialize(&self, values: &Map<String, Value>, assets: &Map<String, Value>) -> Result<Value, String> {
         self.validate()?;
         let values = self.operation.normalize_inputs(values)?;
+        if self.fixed_graph{
+            if !values.is_empty()||!assets.is_empty(){return Err("Fixed workflow cannot accept additional bindings".into())}
+            return Ok(self.graph.clone())
+        }
         let mut graph = self.graph.clone();
         let mut used = BTreeSet::new();
         let mut normalizations=Map::new();
@@ -449,14 +486,21 @@ impl Step {
 }
 
 impl Plan {
+    pub fn operation_schema(&self,operation:&str,revision:&str)->Option<&crate::generation::Operation>{
+        self.graph_template(operation,revision).map(|t|&t.operation)
+            .or_else(||self.registered_operations.iter().find(|o|o.id==operation&&o.revision==revision))
+    }
+    pub fn has_fixed_asset_pins(&self)->bool{
+        self.graph_templates.iter().any(|t|t.fixed_graph&&crate::client_link::graph_asset_sources(&t.graph).is_ok_and(|assets|!assets.is_empty()))
+    }
     /// Typed ports are derived from real portable operation fields. Unknown
     /// registered operation schemas are deliberately not guessed.
     pub fn composition_outputs(&self)->Vec<CompositionOutput>{
         let mut outputs=BTreeMap::<String,CompositionOutput>::new();
         for step in &self.steps{
             let port=match &step.action{
-                Action::Generate{operation,revision,..}=>self.graph_template(operation,revision).map(|t|CompositionOutput{
-                    step:step.id.clone(),label:step.label.clone(),kind:"artifacts",media_types:t.operation.output_media_types.clone(),min:None,max:None,
+                Action::Generate{operation,revision,..}=>self.operation_schema(operation,revision).map(|op|CompositionOutput{
+                    step:step.id.clone(),label:step.label.clone(),kind:"artifacts",media_types:op.output_media_types.clone(),min:None,max:None,
                 }),
                 Action::Terminal{outputs:files,..}=>Some(CompositionOutput{
                     step:step.id.clone(),label:step.label.clone(),kind:"artifacts",media_types:files.iter().map(|o|o.media_type.clone()).collect::<BTreeSet<_>>().into_iter().collect(),min:Some(files.len()),max:Some(files.len()),
@@ -477,13 +521,13 @@ impl Plan {
         let mut ports=Vec::new();
         for step in &self.steps{
             let Action::Generate{operation,revision,inputs,..}=&step.action else{continue};
-            let Some(template)=self.graph_template(operation,revision) else{continue};
-            for field in &template.operation.fields{
+            let Some(op)=self.operation_schema(operation,revision) else{continue};
+            for field in &op.fields{
                 // Only externally supplied fields, not internal dependencies.
                 if matches!(inputs.get(&field.id),Some(Binding::Artifacts{..}|Binding::Summary{..}|Binding::PreviousResult{..})){continue}
                 let (kind,media_types,min,max)=match &field.control{
-                    crate::generation::Control::Assets{media_types,..}=>{
-                        let (min,max)=template.asset_bounds(&field.id).unwrap_or((1,1));
+                    crate::generation::Control::Assets{media_types,max_count}=>{
+                        let (min,max)=self.graph_template(operation,revision).and_then(|t|t.asset_bounds(&field.id)).unwrap_or((1,*max_count as usize));
                         ("artifacts",media_types.clone(),Some(min),Some(max))
                     },
                     crate::generation::Control::Text{..}=>("summary",vec![],None,None),
@@ -499,6 +543,7 @@ impl Plan {
     /// IDs and source aliases. No runtime receipts or permissions are copied.
     pub fn compose(&self,right:&Plan,link:&CompositionLink,revision:&str,label:&str)->Result<(Plan,BTreeMap<String,String>),String>{
         self.validate()?;right.validate()?;
+        if right.has_fixed_asset_pins(){return Err("Appended templates cannot contain fixed asset pins".into())}
         if !token(revision)||revision==self.revision||!bounded_text(label,256){return Err("Invalid composition revision or label".into())}
         let output=self.composition_outputs().into_iter().find(|p|p.step==link.from).ok_or("Unknown or untyped pipeline output")?;
         let input=right.composition_inputs().into_iter().find(|p|p.step==link.to&&p.field==link.field).ok_or("Unknown or internally connected pipeline input")?;
@@ -517,6 +562,11 @@ impl Plan {
             return Err("Registered operation conflicts with an existing portable operation".into());
         }
         let mut next=self.clone();
+        for op in &right.registered_operations{
+            if let Some(old)=next.registered_operations.iter().find(|o|o.id==op.id&&o.revision==op.revision){
+                if serde_json::to_value(old).map_err(|e|e.to_string())?!=serde_json::to_value(op).map_err(|e|e.to_string())?{return Err("Conflicting registered operation schemas".into())}
+            }else{next.registered_operations.push(op.clone());}
+        }
         let prefix=(0..=MAX_STEPS).map(|i|format!("module{i}-")).find(|p|{
             !self.steps.iter().any(|s|s.id.starts_with(p.as_str()))
             &&!self.graph_templates.iter().any(|t|t.operation.id.starts_with(p.as_str()))
@@ -601,6 +651,12 @@ impl Plan {
         for template in &self.graph_templates {
             template.validate()?;
             if !template_ids.insert(template.operation.id.as_str()) { return Err("Duplicate graph template operation".into()); }
+        }
+        if self.registered_operations.len()>MAX_STEPS{return Err("Too many registered operation schemas".into())}
+        let mut registered=BTreeSet::new();
+        for op in &self.registered_operations{
+            crate::generation::Catalog{schema_version:crate::generation::SCHEMA_VERSION,tabs:vec![crate::generation::Tab{id:"pipeline".into(),label:"Pipeline".into(),operations:vec![op.clone()]}]}.validate()?;
+            if template_ids.contains(op.id.as_str())||!registered.insert((&op.id,&op.revision)){return Err("Conflicting registered operation schema".into())}
         }
         let mut seen = BTreeSet::new();
         for step in &self.steps {
@@ -880,6 +936,30 @@ impl Run {
     }
 
     pub fn revise_action(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action) -> Result<(), String> {
+        self.revise_action_inner(id,expected_revision,revision,action,None)
+    }
+
+    /// The caller validates the replacement graph against the same live Compute.
+    /// The runtime will validate it again before any dispatch.
+    pub fn revise_fixed_graph(&mut self,id:&str,expected_revision:&str,revision:&str,graph:Value)->Result<(),String>{
+        let Action::Generate{source,operation,revision:old_revision,..}=&self.step(id)?.action else{return Err("Not a generation stage".into())};
+        let old=self.plan.graph_template(operation,old_revision).filter(|t|t.fixed_graph).ok_or("Only exact custom workflows can be replaced")?;
+        let mut template=old.clone();
+        let source=source.clone();
+        template.operation.id=format!("fixed-{revision}");
+        template.operation.revision=revision.into();
+        template.operation.output_media_types=if crate::client_link::installed_graph(&graph){
+            graph["outputs"].as_array().ok_or("Missing graph outputs")?.iter()
+                .map(|o|o["media_type"].as_str().map(str::to_owned).ok_or("Missing output media type"))
+                .collect::<Result<BTreeSet<_>,_>>()?.into_iter().collect()
+        }else{vec!["image/png".into()]};
+        template.graph=graph;
+        template.validate()?;
+        let action=Action::Generate{source,operation:template.operation.id.clone(),revision:revision.into(),inputs:BTreeMap::new()};
+        self.revise_action_inner(id,expected_revision,revision,action,Some(template))
+    }
+
+    fn revise_action_inner(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action,replacement:Option<GraphTemplate>) -> Result<(), String> {
         if !self.paused { return Err("Pause the pipeline before revising a step".into()); }
         if self.plan.revision != expected_revision { return Err("Stale pipeline plan revision".into()); }
         if !token(revision) || revision == expected_revision
@@ -912,6 +992,12 @@ impl Run {
         let mut next = self.plan.clone();
         let revised = next.steps.iter_mut().find(|step| step.id == id).ok_or("Unknown pipeline step")?;
         revised.action = action;
+        if let Some(template)=replacement{
+            // Preserve definitions still used by other stages; old snapshots
+            // remain in previous_plans and successful receipts.
+            next.graph_templates.retain(|t|next.steps.iter().any(|s|matches!(&s.action,Action::Generate{operation,revision,..} if operation==&t.operation.id&&revision==&t.operation.revision)));
+            next.graph_templates.push(template);
+        }
         next.revision = revision.to_owned();
         next.validate()?;
         // Validation occurs before changing any state. Changing the action can
@@ -953,12 +1039,13 @@ impl Run {
     pub fn needs_inputs(&self, id: &str) -> bool {
         let Ok(step) = self.step(id) else { return false; };
         let Action::Generate { operation, revision, inputs, .. } = &step.action else { return false; };
-        let Some(template) = self.plan.graph_template(operation, revision) else { return false; };
-        template.operation.fields.iter().any(|field| match inputs.get(&field.id) {
-            Some(Binding::ProjectFiles { files }) => !template.asset_bounds(&field.id).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
+        let Some(op) = self.plan.operation_schema(operation, revision) else { return false; };
+        let template=self.plan.graph_template(operation,revision);
+        op.fields.iter().any(|field| match inputs.get(&field.id) {
+            Some(Binding::ProjectFiles { files }) => !template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
             Some(Binding::Literal { value }) if field.required => value.is_null()
                 || value.as_str().is_some_and(|s| s.trim().is_empty()),
-            None => template.asset_bounds(&field.id).is_some_and(|(min,_)|min>0)||field.required && field.default.is_none(),
+            None => template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,_)|min>0)||field.required && field.default.is_none(),
             _ => false,
         })
     }
@@ -1521,6 +1608,57 @@ mod tests {
         crate::generation::Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
+
+    #[test]
+    fn quick_generation_uses_catalog_fields_and_typed_outputs(){
+        let catalog=catalog();
+        let op=catalog.operation("illustration.generate","1").unwrap().clone();
+        let p:Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"quick","revision":"v1","label":"Character",
+            "registered_operations":[op],
+            "steps":[{"id":"generate","label":"Generate","action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"literal","value":"Knight"}}}}]
+        })).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.composition_outputs()[0].media_types,vec!["image/png"]);
+        assert!(p.composition_inputs().iter().any(|port|port.field=="prompt"&&port.kind=="summary"));
+        let mut run=Run::new(p.clone()).unwrap();
+        let d=run.begin("generate","compute",&catalog).unwrap();
+        assert_eq!(d.inputs["prompt"],"Knight");assert_eq!(d.inputs["width"],1024);
+        run.complete("generate",d.attempt,items(&["first"])).unwrap();
+        run.pause();run.retry("generate").unwrap();run.resume().unwrap();
+        let d=run.begin("generate","compute",&catalog).unwrap();
+        run.complete("generate",d.attempt,items(&["second"])).unwrap();
+        assert_eq!(run.versions("generate").len(),2);
+        let right=composition_fixture("image/png");
+        let (combined,_)=p.compose(&right,&CompositionLink{from:"generate".into(),to:"generate".into(),field:"refs".into()},"v2","Combined").unwrap();
+        assert_eq!(combined.steps.len(),4);
+        assert_eq!(combined.registered_operations.len(),1);
+    }
+    #[test]
+    fn fixed_quick_graph_can_be_revised_without_losing_results(){
+        let graph=json!({"1":{"class_type":"SaveImage","inputs":{"filename_prefix":"before"}}});
+        let p:Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"quick","revision":"v1","label":"Custom",
+            "graph_templates":[{"fixed_graph":true,"graph":graph,"bindings":{},
+                "operation":{"id":"custom","revision":"v1","label":"Custom","fields":[],"output_media_types":["image/png"]}}],
+            "steps":[{"id":"generate","label":"Generate","action":{"kind":"generate","source":"compute","operation":"custom","revision":"v1","inputs":{}}}]
+        })).unwrap();
+        let t=p.graph_template("custom","v1").unwrap();
+        assert_eq!(t.materialize(&Map::new(),&Map::new()).unwrap(),graph);
+        let mut run=Run::new(p).unwrap();
+        let catalog=run.plan().graph_template("custom","v1").unwrap().catalog();
+        let d=run.begin("generate","compute",&catalog).unwrap();
+        run.complete("generate",d.attempt,items(&["first"])).unwrap();
+        run.pause();
+        let changed=json!({"1":{"class_type":"SaveImage","inputs":{"filename_prefix":"after"}}});
+        run.revise_fixed_graph("generate","v1","v2",changed.clone()).unwrap();
+        assert_eq!(run.versions("generate").len(),1);
+        assert_eq!(run.state("generate"),Some(&State::Pending));
+        assert_eq!(run.plan().graph_template("fixed-v2","v2").unwrap().materialize(&Map::new(),&Map::new()).unwrap(),changed);
+        assert_eq!(run.previous_plans()[0].graph_template("custom","v1").unwrap().graph,graph);
+        run.resume().unwrap();
+        assert!(run.ready().contains(&Ready::Generate("generate".into())));
+    }
 
     #[test]
     fn portable_graph_prunes_only_unused_unbound_editor_nodes(){

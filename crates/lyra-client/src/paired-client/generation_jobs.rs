@@ -304,6 +304,7 @@ pub(super) struct PipelineTemplate{
 impl PipelineTemplate{
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
+        if self.plan.has_fixed_asset_pins(){return Err(invalid("A fixed workflow with concrete asset pins cannot be shared as a reusable template; expose portable asset fields first"));}
         if self.plan.steps.iter().any(|step|matches!(&step.action,gp::Action::Generate{inputs,..}
             if inputs.values().any(|binding|matches!(binding,gp::Binding::PreviousResult{..})||matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
             return Err(invalid("Reusable templates cannot contain project-specific file pins or historical result bindings"));
@@ -934,6 +935,48 @@ mod tests{
     fn submission()->GenerationSubmission{GenerationSubmission::Registered{operation_id:"image.checkpoint".into(),revision:"d".repeat(64),values:Default::default()}}
     fn status(s:&Scope,state:&str)->Value{json!({"project_id":s.project_id,"chat_id":s.chat_id,"job_id":s.job_id,"state":state})}
     #[test]
+    fn unified_generation_draft_persists_controls_and_discard_tombstone(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(1);plan.decision_modes.clear();plan.modules.clear();
+        let op=catalog().operation("image.checkpoint",&"d".repeat(64)).unwrap().clone();
+        plan.registered_operations=vec![op];
+        let row=store.pipeline_create(scope.clone(),plan.clone(),sources.clone(),7,Actor::Manual).unwrap();
+        assert_eq!(row["draft_control_available"],true);
+        assert_eq!(row["steps"][0]["input_fields"][0]["id"],"prompt");
+        assert_eq!(row["composition_outputs"][0]["media_types"],json!(["image/png"]));
+        let changed=store.pipeline_decide(&scope,0,PipelineDecision::DraftControl{controller:Actor::Orchestrator}).unwrap();
+        assert_eq!(changed["actor"],"orchestrator");assert_eq!(changed["revision"],1);
+        assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
+        let discarded=store.pipeline_decide(&scope,1,PipelineDecision::DiscardDraft).unwrap();
+        assert_eq!(discarded["discarded"],true);
+        assert!(store.pipeline_source(&scope,2,"concepts",Actor::Orchestrator).is_err());
+        assert!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().is_empty());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert!(store.pipeline_create(scope.clone(),plan,sources,7,Actor::Manual).is_err());
+        assert!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn fixed_graph_asset_pins_are_instance_only(){
+        let graph=json!({"policy":"installed_nodes_v1",
+            "nodes":{"1":{"class_type":"LoadImage","inputs":{"image":{"lyra_asset":"a".repeat(64)}}},"2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+            "outputs":[{"node":"2","media_type":"image/png","extension":"png"}],
+            "assets":{("a".repeat(64)):{"root_id":"primary","path":"ref.png","format":{"media_type":"image/png","extension":"png"}}}});
+        let plan:gp::Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"quick","revision":"v1","label":"Custom",
+            "graph_templates":[{"fixed_graph":true,"graph":graph,"bindings":{},
+                "operation":{"id":"custom","revision":"v1","label":"Custom","fields":[],"output_media_types":["image/png"]}}],
+            "steps":[{"id":"generate","label":"Generate","action":{"kind":"generate","source":"compute","operation":"custom","revision":"v1","inputs":{}}}]
+        })).unwrap();
+        plan.validate().unwrap();
+        assert!(plan.has_fixed_asset_pins());
+        assert!(PipelineTemplate{schema_version:1,plan:plan.clone()}.validate().is_err());
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let row=store.pipeline_create(scope.clone(),plan,BTreeMap::from([("compute".into(),"pc:test".into())]),0,Actor::Manual).unwrap();
+        assert_eq!(row["template_save_available"],false);
+        assert_eq!(store.pipeline_graph(&scope,0,"generate",Actor::Manual,"pc:test").unwrap().unwrap(),graph);
+    }
+    #[test]
     fn project_reference_snapshot_checks_path_bytes_and_budget(){
         let dir=tempfile::tempdir().unwrap();
         let root=lyra_workspace::remote_fs::Root::capture(&dir.path().canonicalize().unwrap()).unwrap();
@@ -1144,8 +1187,11 @@ enum PipelineEvent{
     Restore{step:String,version:usize},
     ExternalEdit{step:String,original_job:String,job_id:String,images:Vec<String>},
     Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
+    ReviseFixedGraph{step:String,expected_revision:String,new_revision:String,graph:Value},
     AppendModule{template:gp::Plan,link:gp::CompositionLink,revision:String,label:String},
     AutoChanged,
+    DraftControllerChanged,
+    DraftDiscarded,
     DecisionMode{step:String,mode:gp::DecisionMode},
     DecisionBegin{step:String},
     DecisionApply{step:String,attempt:u32,decision:GateDecision},
@@ -1218,6 +1264,11 @@ struct Replay{
     exports:BTreeMap<String,(u32,String,String,String,String)>,
 }
 impl PipelineRecord{
+    fn discarded(&self)->bool{matches!(self.events.last(),Some(PipelineEvent::DraftDiscarded))}
+    fn unstarted_generation(run:&gp::Run,jobs:&BTreeMap<String,(String,u32)>)->bool{
+        run.plan().steps.len()==1&&jobs.is_empty()&&matches!(&run.plan().steps[0].action,gp::Action::Generate{..})
+            &&matches!(run.state(&run.plan().steps[0].id),Some(gp::State::Pending))
+    }
     fn validate(&self)->io::Result<()>{
         if !self.scope.valid()||self.events.len()>MAX_PIPELINE_EVENTS||self.sources.len()>64
             ||self.sources.values().any(|v|v.is_empty()||v.len()>256){
@@ -1257,7 +1308,9 @@ impl PipelineRecord{
         let mut ids=BTreeSet::new();
         let mut work=BTreeMap::new();
         let mut exports=BTreeMap::new();
+        let mut discarded=false;
         for event in &self.events{
+            if discarded{return Err(invalid("Discarded generation cannot be revived"));}
             match event{
                 PipelineEvent::Begin{step,source,catalog,job_id}=>{
                     if !hex(job_id,32)||!ids.insert(job_id.clone())
@@ -1313,6 +1366,9 @@ impl PipelineRecord{
                     self.validate_action(action)?;
                     run.revise_action(step,expected_revision,new_revision,action.clone()).map_err(invalid)?;
                 }
+                PipelineEvent::ReviseFixedGraph{step,expected_revision,new_revision,graph}=>{
+                    run.revise_fixed_graph(step,expected_revision,new_revision,graph.clone()).map_err(invalid)?;
+                },
                 PipelineEvent::AppendModule{template,link,revision,label}=>{
                     PipelineTemplate{schema_version:1,plan:template.clone()}.validate()?;
                     let aliases=run.append_module(template,link,revision,label).map_err(invalid)?;
@@ -1321,6 +1377,10 @@ impl PipelineRecord{
                     }
                 }
                 PipelineEvent::AutoChanged=>{},
+                PipelineEvent::DraftControllerChanged|PipelineEvent::DraftDiscarded=>{
+                    if !Self::unstarted_generation(&run,&jobs){return Err(invalid("Only unstarted generation drafts can be changed or discarded"));}
+                    discarded=matches!(event,PipelineEvent::DraftDiscarded);
+                },
                 PipelineEvent::DecisionMode{step,mode}=>{
                     run.set_decision_mode(step,*mode).map_err(invalid)?;
                 }
@@ -1501,9 +1561,10 @@ impl PipelineRecord{
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "fixed_graph":matches!(&s.action,gp::Action::Generate{operation,revision,..} if replay.run.plan().graph_template(operation,revision).is_some_and(|t|t.fixed_graph)),
                 "initial_inputs":replay.run.initial_step(&s.id).and_then(|original|match &original.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None}),
                 "needs_inputs":replay.run.needs_inputs(&s.id),
-                "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
+                "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().operation_schema(operation,revision).map(|o|o.fields.iter().filter(|f|replay.run.plan().graph_template(operation,revision).is_some()||!matches!(&f.control,lyra_protocol::generation::Control::Assets{..})).collect::<Vec<_>>()),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
                 "asset_min_counts":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|t.operation.fields.iter().filter_map(|f|t.asset_bounds(&f.id).and_then(|(min,max)|(min!=max).then(|| (f.id.clone(),min)))).collect::<BTreeMap<_,_>>()),_=>None},
                 "asset_normalize_to":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_normalize_to),_=>None},
@@ -1543,7 +1604,7 @@ impl PipelineRecord{
         let done=rows.iter().all(|r|r["state"]=="succeeded");
         Ok(json!({"scope":self.scope,"actor":self.actor,"label":replay.run.plan().label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
-            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs()}))
+            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
     }
 }
 
@@ -1558,6 +1619,9 @@ pub(super) enum PipelineDecision{
     Revise{step:String,action:gp::Action},
     /// Owner edits without a separate pause/resume round-trip. Disarms auto.
     Configure{step:String,action:gp::Action},
+    ConfigureGraph{step:String,graph:Value},
+    DraftControl{controller:Actor},
+    DiscardDraft,
     Repeat{step:String},
     RestoreDirect{step:String,version:usize},
     RefinePrompt{step:String,field:String,feedback:String},
@@ -1582,7 +1646,7 @@ impl Store{
     pub(super) fn pipeline_list(&self,project:&str,chat:&str)->io::Result<Value>{
         if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid pipeline chat"));}
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,project,chat)?;
-        let mut rows=live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat).collect::<Vec<_>>();
+        let mut rows=live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat&&!p.discarded()).collect::<Vec<_>>();
         rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
         Ok(json!(rows.into_iter().map(|p|p.view(&live.saved.receipts)).collect::<io::Result<Vec<_>>>()?))
     }
@@ -1593,6 +1657,7 @@ impl Store{
         if live.closing{return Err(invalid("Client is stopping"));}
         if live.saved.receipts.contains_key(&scope.job_id){return Err(invalid("Pipeline identity belongs to a generation"));}
         if let Some(old)=live.saved.pipelines.get(&scope.job_id){
+            if old.discarded(){return Err(invalid("Generation draft was discarded"));}
             if old.scope==scope&&old.actor==actor&&old.sources==record.sources&&serde_json::to_value(&old.plan).map_err(invalid)?==serde_json::to_value(&record.plan).map_err(invalid)?{
                 return old.view(&live.saved.receipts);
             }
@@ -1761,7 +1826,7 @@ impl Store{
         let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),p);self.update(&mut live,next)
     }
     fn pipeline_record<'a>(live:&'a Live,scope:&Scope,revision:usize)->io::Result<&'a PipelineRecord>{
-        live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision)
+        live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope&&p.events.len()==revision&&!p.discarded())
             .ok_or_else(||invalid("Pipeline changed or unavailable; refresh it"))
     }
     pub(super) fn pipeline_source(&self,scope:&Scope,revision:usize,step:&str,actor:Actor)->io::Result<(String,String)>{
@@ -2411,6 +2476,15 @@ impl Store{
         if ids.is_empty()||ids!=actual{return Err(invalid("Historical image manifest mismatch"));}
         Ok((receipt,ids))
     }
+    pub(super) fn pipeline_fixed_graph(&self,scope:&Scope,revision:usize,step:&str)->io::Result<Value>{
+        let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
+        let record=Self::pipeline_record(&live,scope,revision)?;
+        let replay=record.replay()?;
+        let def=replay.run.plan().steps.iter().find(|s|s.id==step).ok_or_else(||invalid("Unknown generation step"))?;
+        let gp::Action::Generate{operation,revision,..}=&def.action else{return Err(invalid("Not a generation stage"));};
+        let template=replay.run.plan().graph_template(operation,revision).filter(|t|t.fixed_graph).ok_or_else(||invalid("Not an exact custom workflow"))?;
+        Ok(json!({"graph":template.graph}))
+    }
     pub(super) fn pipeline_generation_version(&self,scope:&Scope,step:&str,version:usize)->io::Result<Value>{
         let live=self.lock()?;
         let record=live.saved.pipelines.get(&scope.job_id).filter(|p|&p.scope==scope).ok_or_else(||invalid("Unknown pipeline"))?;
@@ -2527,6 +2601,22 @@ impl Store{
                 let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
                 return record.view(&live.saved.receipts);
             },
+            PipelineDecision::ConfigureGraph{step,graph}=>{
+                let r=record.replay()?;
+                if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
+                    return Err(invalid("Wait for the active stage before changing its workflow"));
+                }
+                let paused=r.run.paused();
+                let expected_revision=r.run.plan().revision.clone();
+                let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+                let new_revision=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+                record.auto=false;record.auto_error=None;
+                if !paused{record.append(PipelineEvent::Pause)?;}
+                record.append(PipelineEvent::ReviseFixedGraph{step,expected_revision,new_revision,graph})?;
+                if !paused{record.append(PipelineEvent::Resume)?;}
+                let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+                return record.view(&live.saved.receipts);
+            },
             PipelineDecision::Repeat{step}=>{
                 let r=record.replay()?;
                 if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
@@ -2606,7 +2696,19 @@ impl Store{
             other=>other,
         };
         let event=match decision{
-            PipelineDecision::Configure{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
+            PipelineDecision::Configure{..}|PipelineDecision::ConfigureGraph{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
+            PipelineDecision::DraftControl{controller}=>{
+                let r=record.replay()?;
+                if !PipelineRecord::unstarted_generation(&r.run,&r.jobs){return Err(invalid("Only unstarted generation drafts can transfer control"));}
+                record.actor=controller;record.auto=false;record.auto_error=None;
+                PipelineEvent::DraftControllerChanged
+            },
+            PipelineDecision::DiscardDraft=>{
+                let r=record.replay()?;
+                if !PipelineRecord::unstarted_generation(&r.run,&r.jobs){return Err(invalid("Only unstarted generation drafts can be discarded"));}
+                record.auto=false;record.auto_error=None;
+                PipelineEvent::DraftDiscarded
+            },
             PipelineDecision::Select{step,images}=>PipelineEvent::Select{step,images},
             PipelineDecision::Approve{step}=>PipelineEvent::Approve{step},
             PipelineDecision::Reject{step,feedback}=>{
