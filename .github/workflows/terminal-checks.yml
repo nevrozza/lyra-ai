@@ -106,6 +106,9 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked -p lyra-agent managed_media_bundle_is_private_ephemeral_and_disabled_in_restricted_mode
       - run: cargo +stable test --locked -p lyra-agent inventory_preserves_list_execution_semantics
+      - run: cargo +stable test --locked -p lyra-agent color_widget_accepts_only_hex_rgb_literals
+      - run: cargo +stable test --locked -p lyra-protocol previous_result_binding_is_version_pinned_and_requires_actual_same_stage_history
+      - run: cargo +stable test --locked -p lyra-client previous_result_is_resolved_from_its_exact_child_and_not_a_standalone_card
   native-shared-build:
     # Keep positive rootless sandbox coverage on a compatible kernel.
     runs-on: ubuntu-22.04
