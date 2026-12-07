@@ -2744,6 +2744,36 @@ mod pipeline_tests{
     }
 
     #[test]
+    fn owner_feedback_revises_the_prompt_agent_and_rearms_pipeline_without_old_summary(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps.insert(0,gp::Step{id:"prompt".into(),label:"Prompt".into(),after:vec![],action:gp::Action::Agent{
+            target:gp::AgentTarget::Orchestrator,access:gp::AgentAccess::Inspect,instruction:"Write a prompt in the fixed art style".into(),from:vec![],output:gp::AgentOutput::Completion}});
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":8192,"multiline":true}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"prompt":""}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}]}
+        })).unwrap();
+        let gp::Action::Generate{operation,revision,inputs,..}=&mut plan.steps[1].action else{panic!()};
+        *operation="portable".into();*revision="1".into();inputs.insert("prompt".into(),gp::Binding::Summary{from:"prompt".into()});
+        plan.graph_templates=vec![template];
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        let ticket=store.pipeline_agent_begin(&scope,1,"prompt".into(),None).unwrap();
+        store.pipeline_agent_finish(&scope,2,"prompt".into(),ticket["attempt"].as_u64().unwrap() as u32,AgentResult::Complete{summary:"Original generated prompt".into()},false).unwrap();
+        assert!(store.pipeline_decide(&scope,2,PipelineDecision::RefinePrompt{step:"concepts".into(),field:"prompt".into(),feedback:"Longer scarf".into()}).is_err());
+        let row=store.pipeline_decide(&scope,3,PipelineDecision::RefinePrompt{step:"concepts".into(),field:"prompt".into(),feedback:"Longer scarf".into()}).unwrap();
+        assert_eq!(row["auto"],true);assert_eq!(row["paused"],false);
+        assert_eq!(row["steps"][0]["state"],"pending");assert_eq!(row["steps"][0]["agent_summary"],Value::Null);
+        let instruction=row["steps"][0]["action"]["instruction"].as_str().unwrap();
+        assert!(instruction.contains("fixed art style")&&instruction.contains("Original generated prompt")&&instruction.contains("Longer scarf"));
+        assert_eq!(row["steps"][1]["ready"],false);
+    }
+    #[test]
     fn pipeline_summary_binding_replays_the_successful_text_version(){
         let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
         let (mut plan,sources)=plan();
