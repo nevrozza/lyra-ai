@@ -429,7 +429,8 @@ impl Plan {
                                 template.operation.fields.iter().find(|f| f.id == *field).map(|f| &f.control) else {
                                 return Err("Project file binding requires an asset field".into());
                             };
-                            if (!files.is_empty() && !template.asset_bounds(field).is_some_and(|(min,max)|(min..=max).contains(&files.len())))
+                            // An incomplete selection can be saved. Readiness and begin still enforce the minimum.
+                            if !template.asset_bounds(field).is_some_and(|(_,max)|files.len()<=max)
                                 || files.iter().any(|f| !f.valid() || !crate::generation::asset_media_matches(media_types,&f.source.format.media_type))
                                 || files.iter().map(|f| &f.asset_id).collect::<BTreeSet<_>>().len() != files.len() {
                                 return Err("Invalid project file inputs or asset count".into());
@@ -1307,6 +1308,50 @@ mod tests {
         template.bindings.get_mut("prompt").unwrap().pop();
         template.graph["nodes"]["2"]["inputs"]["images"]=json!(["missing",0]);
         assert!(template.materialize(values.as_object().unwrap(),&Map::new()).is_err());
+    }
+
+    #[test]
+    fn partial_reference_selection_can_be_saved_but_not_dispatched(){
+        let template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"refs","label":"References","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":3}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"ListLoader","inputs":{"files":"[]"}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}}
+            },"outputs":[{"node":"2","media_type":"image/png","extension":"png"}]},
+            "bindings":{"refs":[{"node":"1","input":"files"}]},"asset_lists":["refs"],
+            "asset_min_counts":{"refs":3}
+        })).unwrap();
+        let mut p=plan();p.steps.truncate(1);p.decision_modes.clear();
+        let step=p.steps[0].id.clone();
+        let make_pin=|ch:&str|->ProjectFileReference{serde_json::from_value(json!({
+            "asset_id":ch.repeat(64),"source":{"root_id":"primary","path":format!("{ch}.png"),
+                "format":{"media_type":"image/png","extension":"png"}}
+        })).unwrap()};
+        let mut files=vec![make_pin("a")];
+        let Action::Generate{operation,revision,inputs,..}=&mut p.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="v1".into();
+        inputs.clear();inputs.insert("refs".into(),Binding::ProjectFiles{files:files.clone()});
+        p.graph_templates=vec![template.clone()];
+        let mut run=Run::new(p.clone()).unwrap();
+        assert!(run.needs_inputs(&step));assert!(run.ready().is_empty());
+        assert!(run.begin(&step,"images",&template.catalog()).is_err());
+        let mut action=p.steps[0].action.clone();
+        files.push(make_pin("b"));files.push(make_pin("c"));
+        if let Action::Generate{inputs,..}=&mut action{
+            inputs.insert("refs".into(),Binding::ProjectFiles{files:files.clone()});
+        }
+        run.pause();run.revise_action(&step,&p.revision,"edited",action.clone()).unwrap();run.resume().unwrap();
+        assert!(!run.needs_inputs(&step));
+        let dispatch=run.begin(&step,"images",&template.catalog()).unwrap();
+        assert_eq!(dispatch.inputs["refs"],json!(["a".repeat(64),"b".repeat(64),"c".repeat(64)]));
+        files.push(make_pin("d"));
+        if let Action::Generate{inputs,..}=&mut action{
+            inputs.insert("refs".into(),Binding::ProjectFiles{files});
+        }
+        p.steps[0].action=action;
+        assert!(p.validate().is_err());
     }
 
     #[test]
