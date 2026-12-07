@@ -164,9 +164,9 @@ fn execute_outputs(
     Ok(Outcome::Completed(images))
 }
 
-/// Returns both the job outcome and proof of managed-process cleanup. Once
-/// started, this process belongs exclusively to this job; terminating it
-/// on cancellation/error is not a global interrupt of a shared server.
+/// The verified reference upload is private to the admitted generation. A
+/// successful job may retain its dedicated process; failure/cancellation
+/// still requires confirmed process termination.
 #[derive(Default)]
 pub(super) struct StagedReferences{
     pub(super) formats:BTreeMap<String,ReferenceFormat>,
@@ -682,6 +682,21 @@ mod tests {
     }
 
     fn bytes(value: Value) -> Vec<u8> { serde_json::to_vec(&value).unwrap() }
+
+    #[test]
+    fn generation_reuse_requires_verified_idle_queue(){
+        let (client,thread)=mock(vec![
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[]}))),
+            ("GET /queue ",bytes(json!({"queue_running":[],"queue_pending":[[1,ID]]}))),
+            ("GET /queue ",bytes(json!({"queue_running":[[1,ID]],"queue_pending":[]}))),
+            ("GET /queue ",bytes(json!({"queue_running":[]}))),
+        ]);
+        assert!(client.queue_idle().unwrap());
+        assert!(!client.queue_idle().unwrap());
+        assert!(!client.queue_idle().unwrap());
+        assert!(client.queue_idle().is_err());
+        thread.join().unwrap();
+    }
 
     #[test]
     fn public_generation_errors_keep_specific_known_cause_without_local_data(){
