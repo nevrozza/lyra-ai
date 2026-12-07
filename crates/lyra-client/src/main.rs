@@ -469,6 +469,13 @@ async fn serve(data: PathBuf, stores: Vec<ClientStore>, port: u16, desktop: bool
                 let frame=match &request {
                     b"STOP\n"=>break,
                     b"MENU\n"=>desktop_state.launcher.take(),
+                    b"PICK_FILES\n"=>{
+                        let mut result=String::new();
+                        if (&mut input).take(524290).read_line(&mut result).is_err()||!result.ends_with('\n'){break}
+                        result.pop();
+                        if desktop_state.launcher.files_result(&result).is_err(){break}
+                        continue;
+                    },
                     b"PICK\n"=>{
                         let mut result=String::new();
                         if (&mut input).take(65538).read_line(&mut result).is_err()||!result.ends_with('\n'){break}
