@@ -16,7 +16,7 @@ type CompositionInput=CompositionPort&{step_label:string;field:string};
 type CompositionPorts={inputs:CompositionInput[];outputs:CompositionPort[];sources:string[]};
 type SharedContext={prompt:string;references:ReferencePin[]};
 const emptyShared=():SharedContext=>({prompt:'',references:[]});
-const sharedConsumers=(steps:{action:{inputs?:Record<string,InputBinding>}}[],kind:string)=>steps.filter(s=>Object.values(s.action.inputs??{}).some(b=>b?.kind===kind));
+const sharedConsumers=<T extends {action:{inputs?:Record<string,InputBinding>}},>(steps:T[],kind:string)=>steps.filter(s=>Object.values(s.action.inputs??{}).some(b=>b?.kind===kind));
 type TemplatePlan={shared?:SharedContext;label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string;instruction?:string;command?:string;inputs?:Record<string,InputBinding>}}[]};
 type TemplateFile={schema_version:1;plan:TemplatePlan};
 type TemplateRow={id:string;label:string;steps:number};
@@ -201,19 +201,19 @@ function SharedContextEditor({value,project,chat,node,hasPrompt,hasReferences,di
   <small className="secondary">Применяется только к этапам, использующим общий контекст. Собственные входы и результаты предыдущих этапов не заменяются.</small>
  </div>;
 }
-function RunSharedEditor({run,disabled,onSave}:{run:Run;disabled:boolean;onSave:(shared:SharedContext)=>void}){
+function RunSharedEditor({run,disabled,onSave}:{run:Run;disabled:boolean;onSave:(shared:SharedContext)=>Promise<boolean>}){
  const value=run.shared??emptyShared();
  const [draft,setDraft]=useState<SharedContext|null>(null);
  const [revision,setRevision]=useState(run.revision);
  const prompt=sharedConsumers(run.steps,'shared_prompt');
- const references=sharedConsumers(run.steps,'shared_references') as Step[];
+ const references=sharedConsumers(run.steps,'shared_references');
  if(!prompt.length&&!references.length)return null;
  const node=references.find(s=>s.source_node&&!s.source_node.startsWith('api:'))?.source_node??'';
  return <div className="generation-details generation-fields">
   <strong>Общий контекст</strong>
   {draft?<><SharedContextEditor value={draft} project={run.scope.project_id} chat={run.scope.chat_id} node={node} hasPrompt={!!prompt.length} hasReferences={!!references.length} disabled={disabled||revision!==run.revision} onChange={setDraft}/>
    {revision!==run.revision&&<small className="secondary">Пайплайн изменился. Открой редактирование заново.</small>}
-   <div className="generation-actions"><button type="button" className="unload" onClick={()=>setDraft(null)}>Отмена</button><button type="button" disabled={disabled||revision!==run.revision} onClick={()=>{onSave(draft);setDraft(null);}}>Сохранить</button></div></>:<>
+   <div className="generation-actions"><button type="button" className="unload" onClick={()=>setDraft(null)}>Отмена</button><button type="button" disabled={disabled||revision!==run.revision} onClick={()=>{void onSave(draft).then(ok=>{if(ok)setDraft(null);});}}>Сохранить</button></div></>:<>
    {!!prompt.length&&<p style={{whiteSpace:'pre-wrap'}}>{value.prompt||'Промпт не задан'}</p>}
    {!!references.length&&<small className="secondary">Референсы: {value.references.length}</small>}
    <button type="button" className="unload" disabled={disabled} onClick={()=>{setRevision(run.revision);setDraft(value);}}>Изменить</button></>}
@@ -381,7 +381,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   }catch(e){setError(err(e));}finally{setPending(false);}
  }
  async function act(payload:Record<string,unknown>,file?:File,asset?:GenerationFileAsset,launchStep?:string){
-  if(pending||readOnly)return;setPending(true);setError('');
+  if(pending||readOnly)return false;setPending(true);setError('');
   try{
    if(file){
     const extension=artifactExtension(asset);
@@ -408,12 +408,13 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
      clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===launched.scope.job_id?launched:r));
     }
    }
-  }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
+   return true;
+  }catch(e){setError(err(e));return false;}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
  }
  return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
  <div className="generation-body">
  {!compact&&<PipelineViewSwitch view={view} onChange={setView} disabled={pending||!!edit}/>}
-  {!readOnly&&<RunSharedEditor run={run} disabled={pending||run.running||!!edit} onSave={shared=>void act({action:'decide',decision:{kind:'configure_shared',shared}})}/>}
+  {!readOnly&&<RunSharedEditor run={run} disabled={pending||run.running||!!edit} onSave={shared=>act({action:'decide',decision:{kind:'configure_shared',shared}})}/>}
   {!readOnly&&run.draft_control_available&&<details className="generation-details"><summary>Управление черновиком</summary><div className="generation-fields"><div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={run.actor==='manual'} disabled={pending||run.actor==='manual'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'manual'}})}>Вручную</button><button type="button" className="unload" aria-pressed={run.actor==='orchestrator'} disabled={pending||run.actor==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'orchestrator'}})}>Оркестратор</button></div><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'discard_draft'}})}>Удалить черновик</button></div></details>}
  {!readOnly&&run.template_save_available!==false&&<details className="generation-details"><summary>Сохранение в библиотеку</summary><div className="generation-fields">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
