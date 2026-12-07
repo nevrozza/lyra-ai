@@ -1864,6 +1864,10 @@ fn generation_tools()->Vec<Value>{
     let base=json!({"type":"object","properties":{"client_project_id":id,"chat_id":id},"required":["client_project_id","chat_id"],"additionalProperties":false});
     let mut node=base.clone();node["properties"]["node_id"]=json!({"type":"string","minLength":1,"maxLength":256});
     node["required"]=json!(["client_project_id","chat_id","node_id"]);
+    let mut capabilities=node.clone();
+    capabilities["properties"]["query"]=json!({"type":"string","maxLength":128,"description":"Search installed class names and model/component choices"});
+    capabilities["properties"]["offset"]=json!({"type":"integer","minimum":0});
+    capabilities["properties"]["classes"]=json!({"type":"array","maxItems":16,"items":{"type":"string","maxLength":256},"description":"Exact class names whose full sanitized schemas are needed"});
     let mut validate=node.clone();validate["properties"]["graph"]=json!({"type":"object","description":"ComfyUI API-format graph or installed_nodes_v1 envelope {policy,nodes,outputs,assets}; checked by Compute"});
     validate["required"]=json!(["client_project_id","chat_id","node_id","graph"]);
     let mut job=base.clone();job["properties"]["job_id"]=id.clone();job["required"]=json!(["client_project_id","chat_id","job_id"]);
@@ -1916,7 +1920,7 @@ fn generation_tools()->Vec<Value>{
         json!({"name":"pipeline_decision_begin","description":"Claim a ready Select or Review gate only when its actual owner-selected decision_mode is orchestrator. Returns the exact attempt and candidate image references. Inspect actual pixels with generation_read_image or read_orchestrator_image before deciding. Never infer visual quality from IDs.","inputSchema":advance}),
         json!({"name":"pipeline_decision_submit","description":"Submit a typed selection or review for the exact current gate attempt and pipeline revision. Only owner-delegated orchestrator gates accept this. Invalid selection, pause, takeover, restart and invalidated results reject stale decisions. Reject stops auto advance. Never bypass a revoked decision.","inputSchema":decide}),
         json!({"name":"pipeline_decision_cancel","description":"Release your pending decision attempt without approving or changing outputs. The owner can take control instead. Use the exact current revision and attempt.","inputSchema":claim}),
-        json!({"name":"generation_capabilities","description":"Discover registered workflows and installed node schemas on authorized Compute. With installed_nodes_v1, Compute can start ComfyUI to discover inventory automatically. Execution requires owner opt-in.","inputSchema":node,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"generation_capabilities","description":"Discover registered workflows and installed node index on authorized Compute. Search by model or class using query and paginate with offset; request exact class schemas with classes. With installed_nodes_v1, Compute can start ComfyUI to discover inventory automatically. Execution requires owner opt-in.","inputSchema":capabilities,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_validate","description":"Validate a temporary graph. In installed_nodes_v1 submit {policy: installed_nodes_v1,nodes: API-format graph,outputs:[{node,extension,media_type,history_key?}],assets?:{sha256:{chat_id,job_id,format:{media_type,extension}}}}. Put {lyra_asset:sha256} in the loader input to stage a previous generation result. Omit history_key for automatic output discovery by extension. Returns normalized graph and revision. Never install code or bypass validation.","inputSchema":validate,"annotations":{"readOnlyHint":true}}),
         json!({"name":"generation_start","description":"Start one generation in an existing visible project chat. Use exact registered operation/revision/values or the normalized client graph/revision returned by validation. Supply a stable 32-character lowercase hex job_id. Requires existing project/Compute grants and owner opt-in. The same receipt powers the chat widget. Do not retry with a new ID after uncertainty. Only generate in response to owner-directed work.","inputSchema":start.clone()}),
         json!({"name":"generation_draft_create","description":"Create a persistent visible editable draft without dispatching. Use the same submission schema as generation_start. Default controller is orchestrator. Inspect the returned draft_revision before update or start. Owner can take control.","inputSchema":start.clone()}),
@@ -1936,7 +1940,27 @@ fn generation_tools()->Vec<Value>{
 struct GenChat{client_project_id:String,chat_id:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GenNode{client_project_id:String,chat_id:String,node_id:String}
+struct GenNode{client_project_id:String,chat_id:String,node_id:String,query:Option<String>,offset:Option<usize>,classes:Option<Vec<String>>}
+fn agent_generation_inventory(mut value:Value,query:Option<&str>,offset:usize,classes:&[String])->Result<Value,String>{
+    if query.is_some_and(|q|q.len()>128)||classes.len()>16||classes.iter().any(|c|c.is_empty()||c.len()>256){
+        return Err("Invalid installed node search".into())
+    }
+    let Some(nodes)=value.as_object_mut().and_then(|v|v.remove("installed_nodes")) else{return Ok(value)};
+    let Some(nodes)=nodes.as_object() else{value["installed_nodes"]=Value::Null;return Ok(value)};
+    let query=query.unwrap_or("").to_lowercase();
+    let matches=nodes.iter().filter(|(class,schema)|query.is_empty()||class.to_lowercase().contains(&query)||schema.to_string().to_lowercase().contains(&query)).map(|(class,_)|class).collect::<Vec<_>>();
+    let next=offset.saturating_add(100);
+    value["installed_node_index"]=json!({"total":matches.len(),"offset":offset,"classes":matches.iter().skip(offset).take(100).collect::<Vec<_>>(),
+        "next_offset":(next<matches.len()).then_some(next)});
+    let mut selected=serde_json::Map::new();
+    for class in classes{
+        let schema=nodes.get(class).ok_or_else(||format!("Unknown installed node class: {class}"))?;
+        selected.insert(class.clone(),schema.clone());
+    }
+    if serde_json::to_vec(&selected).map_err(|e|e.to_string())?.len()>256*1024{return Err("Requested node schemas too large; request fewer classes".into())}
+    value["installed_nodes"]=Value::Object(selected);
+    Ok(value)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenValidate{client_project_id:String,chat_id:String,node_id:String,graph:Value}
@@ -1975,7 +1999,8 @@ async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,
         }
         "generation_capabilities"=>{
             let a:GenNode=gen_args(args)?;
-            generation_action_as(state,GenerationAction::Capabilities{project_id:a.client_project_id,chat_id:a.chat_id,node_id:a.node_id},Actor::Orchestrator).await.map_err(|(_,e)|e)
+            let value=generation_action_as(state,GenerationAction::Capabilities{project_id:a.client_project_id,chat_id:a.chat_id,node_id:a.node_id},Actor::Orchestrator).await.map_err(|(_,e)|e)?;
+            agent_generation_inventory(value,a.query.as_deref(),a.offset.unwrap_or(0),a.classes.as_deref().unwrap_or(&[]))
         }
         "generation_validate"=>{
             let a:GenValidate=gen_args(args)?;
