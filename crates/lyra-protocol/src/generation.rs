@@ -270,7 +270,7 @@ pub enum Control {
     Boolean,
     Select { choices: Vec<Choice> },
     /// References to already admitted uploads/artifacts, never paths or URLs.
-    Assets { media_types: Vec<String>, max_count: u32 },
+    Assets { media_types: Vec<String>, #[serde(default="default_asset_max_count")] max_count: u32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -323,6 +323,7 @@ pub fn normalization_extension(target:&str)->Option<&'static str>{
 pub fn normalization_allowed(source:&str,target:&str)->bool{
     normalization_extension(target).is_some()&&artifact_media_type(source)&&source.split_once('/').map(|x|x.0)==target.split_once('/').map(|x|x.0)
 }
+fn default_asset_max_count()->u32{crate::client_link::GENERATION_UPLOAD_MAX_COUNT as u32}
 fn asset_media_types(values:&[String])->bool{
     !values.is_empty()&&values.len()<=32&&values.iter().all(|s|artifact_media_type(s)||matches!(s.as_str(),"image/*"|"audio/*"|"video/*"))
         &&values.iter().collect::<BTreeSet<_>>().len()==values.len()
