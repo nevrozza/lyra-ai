@@ -476,6 +476,7 @@ async fn read(State(app): State<Arc<App>>) -> Result<Json<Catalog>, HttpError> {
 async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>, HttpError> {
     tokio::task::spawn_blocking(move || {
         let mut value=app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?)?;
+        value["output_limits"]=app.comfyui_service.output_capability()?;
         if app.comfyui_service.autonomous_enabled()?{
             value["client_graph_policy"]=serde_json::json!(lyra_protocol::client_link::INSTALLED_GRAPH_POLICY);
             value["installed_nodes"]=app.generation_workflows.installed_capabilities()?;

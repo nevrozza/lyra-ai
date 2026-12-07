@@ -22,10 +22,59 @@ fn safe_choice(v:&Value)->bool{
 fn type_name(spec:&Value)->Option<&str>{
     if choice_values(spec).is_some(){Some("COMBO")}else{spec.get(0)?.as_str()}
 }
-fn input_spec<'a>(def:&'a Value,input:&str)->Option<&'a Value>{
-    def["input"]["required"].get(input).or_else(||def["input"]["optional"].get(input))
+fn dynamic_combo(spec:&Value)->bool{
+    matches!(spec.get(0).and_then(Value::as_str),Some("COMFY_DYNAMICCOMBO_V3"|"DYNAMIC_COMBO"))
 }
-fn sanitized_spec(spec:&Value)->Option<Value>{
+fn selected_option<'a>(spec:&'a Value,value:&Value)->Option<&'a Value>{
+    if !value.is_string()||!safe_choice(value){return None}
+    spec[1]["options"].as_array()?.iter().find(|o|o["key"]==*value)
+}
+fn expanded_inputs<'a>(schema:&'a Value,inputs:&serde_json::Map<String,Value>,prefix:&str,depth:usize,out:&mut BTreeMap<String,(&'a Value,bool)>)->Result<(),String>{
+    if depth>8{return Err("Dynamic input nesting exceeds limit".into())}
+    for section in ["required","optional"]{
+        if let Some(fields)=schema[section].as_object(){
+            for (field,spec) in fields{
+                let key=format!("{prefix}{field}");
+                if !name(&key)||out.len()>=128||out.insert(key.clone(),(spec,section=="required")).is_some(){
+                    return Err("Invalid or duplicate dynamic input schema".into())
+                }
+                if dynamic_combo(spec){
+                    if let Some(value)=inputs.get(&key){
+                        let option=selected_option(spec,value).ok_or_else(||format!("Invalid dynamic option: {key}"))?;
+                        expanded_inputs(&option["inputs"],inputs,&format!("{key}."),depth+1,out)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn sanitized_spec(spec:&Value)->Option<Value>{sanitized_spec_at(spec,0)}
+fn sanitized_spec_at(spec:&Value,depth:usize)->Option<Value>{
+    if depth>8{return None}
+    if dynamic_combo(spec){
+        let raw=spec[1]["options"].as_array()?;
+        if raw.is_empty()||raw.len()>128{return None}
+        let mut options=Vec::new();
+        for option in raw{
+            if !option["key"].is_string()||!safe_choice(&option["key"]){continue}
+            let mut input=serde_json::Map::new();
+            for section in ["required","optional"]{
+                let mut fields=serde_json::Map::new();
+                if let Some(source)=option["inputs"][section].as_object(){
+                    if source.len()>128{return None}
+                    for (field,spec) in source{
+                        if !name(field){return None}
+                        fields.insert(field.clone(),sanitized_spec_at(spec,depth+1)?);
+                    }
+                }
+                input.insert(section.into(),Value::Object(fields));
+            }
+            options.push(json!({"key":option["key"],"inputs":input}));
+        }
+        if options.is_empty(){return None}
+        return Some(json!([spec[0],{"options":options}]))
+    }
     let ty=type_name(spec).filter(|s|name(s))?;
     let mut options=serde_json::Map::new();
     for key in ["min","max","step","default","multiline"]{
@@ -88,6 +137,7 @@ fn bounded_number(spec:&Value,n:f64)->bool{
     n.is_finite()&&spec[1]["min"].as_f64().is_none_or(|min|n>=min)&&spec[1]["max"].as_f64().is_none_or(|max|n<=max)
 }
 fn literal(spec:&Value,v:&Value)->bool{
+    if dynamic_combo(spec){return selected_option(spec,v).is_some()}
     if let Some(values)=choice_values(spec){return safe_choice(v)&&values.contains(v)}
     match type_name(spec){
         Some("STRING")=>v.as_str().is_some_and(|s|s.len()<=32768&&!s.contains('\0')),
@@ -119,18 +169,21 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
         let class=node["class_type"].as_str().ok_or("Missing class type")?;
         let def=raw.get(class).filter(|d|visible_node(d)).ok_or_else(||format!("Installed node unavailable: {class}"))?;
         let inputs=node["inputs"].as_object().filter(|m|m.len()<=128).ok_or("Missing or excessive node inputs")?;
-        if def["input"]["required"].as_object().is_some_and(|required|required.keys().any(|name|!inputs.contains_key(name))){
-            return Err(format!("Missing required input: {class}"))
+        let mut expanded=BTreeMap::new();
+        expanded_inputs(&def["input"],inputs,"",0,&mut expanded)?;
+        if let Some((field,_))=expanded.iter().find(|(field,(_,required))|*required&&!inputs.contains_key(*field)){
+            return Err(format!("Missing required input: {class}.{field}"))
         }
         let mut deps=Vec::new();
         for (field,value) in inputs{
-            let spec=input_spec(def,field).ok_or_else(||format!("Unknown input: {class}.{field}"))?;
+            let (spec,_)=expanded.get(field).copied().ok_or_else(||format!("Unknown input: {class}.{field}"))?;
             let ty=type_name(spec).ok_or("Unknown input type")?;
             let ok=if let Some(id)=asset_id(value){
                 if !matches!(ty,"STRING"|"COMBO")||!assets.contains_key(id){return Err("Invalid or undeclared staged asset input".into())}
                 used_assets.insert(id);
                 true
             }else if let Some(pair)=value.as_array(){
+                if dynamic_combo(spec){return Err(format!("Dynamic selector must be a literal option: {class}.{field}"))}
                 if pair.len()!=2{return Err("Expected typed node link".into())}
                 let target=pair[0].as_str().ok_or("Invalid node link")?;
                 let slot=pair[1].as_u64().and_then(|n|usize::try_from(n).ok()).ok_or("Invalid output slot")?;
@@ -210,6 +263,28 @@ mod tests{
         assert!(checked.bind(&BTreeMap::new()).is_err());
         assert_eq!(checked.bind(&checked.assets).unwrap()["1"]["inputs"]["image"],format!("{}.png","a".repeat(64)));
         assert_eq!(checked.revision,validate(&checked.graph,&info).unwrap().revision);
+    }
+    #[test]fn dynamic_combo_schema_selects_only_active_branch_and_preserves_safe_metadata(){
+        let mut raw=raw();
+        raw["CustomExport"]["input"]["required"]["mode"]=json!(["COMFY_DYNAMICCOMBO_V3",{"options":[
+            {"key":"midpoint","inputs":{"required":{},"optional":{}}},
+            {"key":"qem","inputs":{"required":{"weight":["FLOAT",{"min":0,"max":1}]},"optional":{"clamp":["BOOLEAN",{}]},"hidden":{"secret":"PRIVATE"}}}
+        ]}]);
+        let mut graph=graph();
+        graph["nodes"]["3"]["inputs"]["mode"]=json!("midpoint");
+        assert!(validate(&graph,&raw).is_ok());
+        let info=inventory(&raw).unwrap();
+        assert!(!info.to_string().contains("PRIVATE"));
+        assert!(validate(&graph,&info).is_ok());
+        graph["nodes"]["3"]["inputs"]["mode.weight"]=json!(0.5);
+        assert!(validate(&graph,&raw).is_err());
+        graph["nodes"]["3"]["inputs"]["mode"]=json!("qem");
+        assert!(validate(&graph,&raw).is_ok());
+        assert!(validate(&graph,&info).is_ok());
+        graph["nodes"]["3"]["inputs"]["mode.weight"]=json!(2);
+        assert!(validate(&graph,&raw).is_err());
+        graph["nodes"]["3"]["inputs"]["mode"]=json!("unknown");
+        assert!(validate(&graph,&raw).is_err());
     }
     #[test]fn rejects_unknown_nodes_fields_types_and_unavailable_models(){
         for (node,input,value) in [("1","image",json!({"lyra_asset":"b".repeat(64)})),("1","strength",json!(1000)),

@@ -365,6 +365,7 @@ async fn serve_epoch(mut link: HostLink, data: &Path, host: Arc<Host>, local: &A
                                 let result=tokio::task::spawn_blocking(move||{
                                     let mut value=app.generation_workflows.capabilities(app.comfyui_service.reference_upload_capability()?)?;
                                     value["execution_enabled"]=json!(app.comfyui_service.paired_generation_enabled()?);
+                                    value["output_limits"]=app.comfyui_service.output_capability()?;
                                     if app.comfyui_service.autonomous_enabled()?{
                                         value["client_graph_policy"]=json!(lyra_protocol::client_link::INSTALLED_GRAPH_POLICY);
                                         value["installed_nodes"]=app.generation_workflows.installed_capabilities()?;
