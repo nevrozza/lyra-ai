@@ -41,6 +41,22 @@ pub struct Plan {
     /// Presentation-only contiguous modules; the runner still uses the DAG.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<PipelineModule>,
+    #[serde(default, skip_serializing_if = "SharedContext::is_empty")]
+    pub shared: SharedContext,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SharedContext {
+    pub prompt: String,
+    pub references: Vec<ProjectFileReference>,
+}
+impl SharedContext {
+    pub fn is_empty(&self)->bool{self.prompt.is_empty()&&self.references.is_empty()}
+    fn validate(&self)->Result<(),String>{
+        if self.prompt.len()>32768||self.prompt.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\t'))||self.references.len()>MAX_ARTIFACTS
+            ||self.references.iter().any(|r|!r.valid())||self.references.iter().map(|r|&r.asset_id).collect::<BTreeSet<_>>().len()!=self.references.len(){return Err("Invalid shared pipeline context".into())} Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -443,6 +459,9 @@ pub enum AgentOutput {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Binding {
     Literal { value: Value },
+    /// Explicit semantic input designation; never inferred from arbitrary field names.
+    SharedPrompt { #[serde(default)] suffix: String },
+    SharedReferences { #[serde(default)] extra: Vec<ProjectFileReference> },
     Artifacts { from: String },
     /// A concrete successful version of this very step. Not a DAG dependency.
     /// Only owner revision of an existing run may choose historical artifacts.
@@ -486,6 +505,24 @@ impl Step {
 }
 
 impl Plan {
+    pub fn effective_binding(&self,binding:&Binding)->Result<Binding,String>{
+        Ok(match binding{
+            Binding::SharedPrompt{suffix}=>{
+                let value=if self.shared.prompt.trim().is_empty(){suffix.clone()}else if suffix.trim().is_empty(){self.shared.prompt.clone()}else{format!("{}\n\n{}",self.shared.prompt,suffix)};
+                Binding::Literal{value:Value::String(value)}
+            },
+            Binding::SharedReferences{extra}=>{
+                let mut files=self.shared.references.clone();
+                for pin in extra{
+                    if let Some(old)=files.iter().find(|f|f.asset_id==pin.asset_id){
+                        if serde_json::to_value(old).map_err(|e|e.to_string())?!=serde_json::to_value(pin).map_err(|e|e.to_string())?{return Err("Conflicting shared reference identity".into())}
+                    }else{files.push(pin.clone());}
+                }
+                Binding::ProjectFiles{files}
+            },
+            _=>binding.clone(),
+        })
+    }
     pub fn operation_schema(&self,operation:&str,revision:&str)->Option<&crate::generation::Operation>{
         self.graph_template(operation,revision).map(|t|&t.operation)
             .or_else(||self.registered_operations.iter().find(|o|o.id==operation&&o.revision==revision))
@@ -524,7 +561,7 @@ impl Plan {
             let Some(op)=self.operation_schema(operation,revision) else{continue};
             for field in &op.fields{
                 // Only externally supplied fields, not internal dependencies.
-                if matches!(inputs.get(&field.id),Some(Binding::Artifacts{..}|Binding::Summary{..}|Binding::PreviousResult{..})){continue}
+                if matches!(inputs.get(&field.id),Some(Binding::Artifacts{..}|Binding::Summary{..}|Binding::PreviousResult{..}|Binding::SharedPrompt{..}|Binding::SharedReferences{..})){continue}
                 let (kind,media_types,min,max)=match &field.control{
                     crate::generation::Control::Assets{media_types,max_count}=>{
                         let (min,max)=self.graph_template(operation,revision).and_then(|t|t.asset_bounds(&field.id)).unwrap_or((1,*max_count as usize));
@@ -543,6 +580,7 @@ impl Plan {
     /// IDs and source aliases. No runtime receipts or permissions are copied.
     pub fn compose(&self,right:&Plan,link:&CompositionLink,revision:&str,label:&str)->Result<(Plan,BTreeMap<String,String>),String>{
         self.validate()?;right.validate()?;
+        if !right.shared.references.is_empty(){return Err("Appended shared references must be portable".into())}
         if right.has_fixed_asset_pins(){return Err("Appended templates cannot contain fixed asset pins".into())}
         if !token(revision)||revision==self.revision||!bounded_text(label,256){return Err("Invalid composition revision or label".into())}
         let output=self.composition_outputs().into_iter().find(|p|p.step==link.from).ok_or("Unknown or untyped pipeline output")?;
@@ -554,7 +592,7 @@ impl Plan {
             return Err("Incompatible pipeline port counts".into())
         }
         if right.steps.iter().any(|s|matches!(&s.action,Action::Generate{inputs,..}
-            if inputs.values().any(|b|matches!(b,Binding::PreviousResult{..})||matches!(b,Binding::ProjectFiles{files} if !files.is_empty())))){
+            if inputs.values().any(|b|matches!(b,Binding::PreviousResult{..})||matches!(b,Binding::ProjectFiles{files} if !files.is_empty())||matches!(b,Binding::SharedReferences{extra} if !extra.is_empty())))){
             return Err("Appended modules must be portable templates".into());
         }
         if right.steps.iter().any(|s|matches!(&s.action,Action::Generate{operation,revision,..}
@@ -562,6 +600,9 @@ impl Plan {
             return Err("Registered operation conflicts with an existing portable operation".into());
         }
         let mut next=self.clone();
+        // Preserve the outer context; only adopt the right default if the left
+        // has no prompt consumers, so appending cannot change prior results.
+        if next.shared.prompt.is_empty()&&!self.steps.iter().any(|s|matches!(&s.action,Action::Generate{inputs,..} if inputs.values().any(|b|matches!(b,Binding::SharedPrompt{..})))){next.shared.prompt=right.shared.prompt.clone();}
         for op in &right.registered_operations{
             if let Some(old)=next.registered_operations.iter().find(|o|o.id==op.id&&o.revision==op.revision){
                 if serde_json::to_value(old).map_err(|e|e.to_string())?!=serde_json::to_value(op).map_err(|e|e.to_string())?{return Err("Conflicting registered operation schemas".into())}
@@ -632,6 +673,7 @@ impl Plan {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.shared.validate()?;
         if self.schema_version != VERSION || !token(&self.id) || !token(&self.revision)
             || !bounded_text(&self.label, 256) || self.steps.is_empty() || self.steps.len() > MAX_STEPS
             || serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > MAX_PLAN {
@@ -676,6 +718,13 @@ impl Plan {
                         return Err("Pipeline graph template revision unavailable".into());
                     }
                     for (field, binding) in inputs {
+                        if matches!(binding,Binding::SharedPrompt{..}){
+                            let Some(crate::generation::Control::Text{max_length,..})=self.operation_schema(operation,revision).and_then(|op|op.fields.iter().find(|f|f.id==*field)).map(|f|&f.control) else{return Err("Shared prompt requires a declared text field".into())};
+                            let Binding::Literal{value}=self.effective_binding(binding)? else{unreachable!()};
+                            if value.as_str().is_none_or(|s|s.chars().count()>*max_length as usize){return Err("Shared prompt exceeds field limit".into())}
+                        }
+                        let effective=self.effective_binding(binding)?;
+                        let binding=&effective;
                         if let Binding::ProjectFiles { files } = binding {
                             let Some(template) = self.graph_template(operation, revision) else {
                                 return Err("Project file inputs require a portable graph template".into());
@@ -935,6 +984,26 @@ impl Run {
         Ok(sources)
     }
 
+    pub fn revise_shared(&mut self,expected_revision:&str,revision:&str,shared:SharedContext)->Result<(),String>{
+        if !self.paused||self.plan.revision!=expected_revision||!token(revision)||revision==expected_revision
+            ||self.previous_plans.iter().any(|p|p.revision==revision)||self.previous_plans.len()+1>=MAX_PLAN_REVISIONS{return Err("Invalid shared context revision".into())}
+        let mut next=self.plan.clone();next.shared=shared;next.revision=revision.into();next.validate()?;
+        let mut affected=BTreeSet::new();
+        for step in &self.plan.steps{
+            if let Action::Generate{inputs,..}=&step.action{
+                for binding in inputs.values().filter(|b|matches!(b,Binding::SharedPrompt{..}|Binding::SharedReferences{..})){
+                    if serde_json::to_value(self.plan.effective_binding(binding)?).map_err(|e|e.to_string())?!=serde_json::to_value(next.effective_binding(binding)?).map_err(|e|e.to_string())?{
+                        affected.extend(self.affected(&step.id));break;
+                    }
+                }
+            }
+        }
+        if affected.iter().any(|id|matches!(self.state(id),Some(State::Running{..})))||self.intervention.as_ref().is_some_and(|edit|!affected.is_disjoint(&self.affected(&edit.step))){return Err("Finish affected stages before changing shared inputs".into())}
+        self.previous_plans.push(std::mem::replace(&mut self.plan,next));
+        for id in affected{self.definition_revisions.insert(id.clone(),revision.into());self.invalidate(id);}
+        Ok(())
+    }
+
     pub fn revise_action(&mut self, id: &str, expected_revision: &str, revision: &str, action: Action) -> Result<(), String> {
         self.revise_action_inner(id,expected_revision,revision,action,None)
     }
@@ -1041,13 +1110,15 @@ impl Run {
         let Action::Generate { operation, revision, inputs, .. } = &step.action else { return false; };
         let Some(op) = self.plan.operation_schema(operation, revision) else { return false; };
         let template=self.plan.graph_template(operation,revision);
-        op.fields.iter().any(|field| match inputs.get(&field.id) {
+        op.fields.iter().any(|field| {
+            let effective=match inputs.get(&field.id).map(|b|self.plan.effective_binding(b)).transpose(){Ok(v)=>v,Err(_)=>return true};
+            match effective.as_ref() {
             Some(Binding::ProjectFiles { files }) => !template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
             Some(Binding::Literal { value }) if field.required => value.is_null()
                 || value.as_str().is_some_and(|s| s.trim().is_empty()),
             None => template.and_then(|t|t.asset_bounds(&field.id)).is_some_and(|(min,_)|min>0)||field.required && field.default.is_none(),
             _ => false,
-        })
+        }})
     }
 
     fn is_ready(&self, step: &Step) -> bool {
@@ -1089,7 +1160,8 @@ impl Run {
         let op = catalog.operation(operation, revision).ok_or("Pipeline operation revision unavailable")?;
         let mut values = Map::new();
         for (key, binding) in inputs {
-            let value = match binding {
+            let effective=self.plan.effective_binding(binding)?;
+            let value = match &effective {
                 Binding::Literal { value } => {
                     // Asset values must come from trusted staged outputs, not
                     // arbitrary strings invented inside the plan.
@@ -1138,6 +1210,7 @@ impl Run {
                     if artifacts.is_empty() { return Err("Pipeline dependency has no artifact output".into()); }
                     Value::Array(artifacts.iter().map(|a| Value::String(a.0.clone())).collect())
                 }
+                Binding::SharedPrompt{..}|Binding::SharedReferences{..}=>return Err("Unresolved shared context".into()),
             };
             values.insert(key.clone(), value);
         }
@@ -1609,6 +1682,58 @@ mod tests {
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
+    #[test]
+    fn shared_pipeline_prompt_is_resolved_and_revisions_invalidate_consumers(){
+        let catalog=catalog();
+        let op=catalog.operation("illustration.generate","1").unwrap().clone();
+        let p:Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"shared","revision":"v1","label":"Character",
+            "shared":{"prompt":"Knight","references":[]},
+            "registered_operations":[op],
+            "steps":[
+                {"id":"first","label":"First","action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"shared_prompt"}}}},
+                {"id":"second","label":"Second","after":["first"],"action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"shared_prompt"}}}},
+                {"id":"independent","label":"Independent","action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"literal","value":"Other"}}}}
+            ]
+        })).unwrap();
+        let mut run=Run::new(p).unwrap();
+        for (id,prompt) in [("first","Knight"),("second","Knight"),("independent","Other")]{
+            let d=run.begin(id,"compute",&catalog).unwrap();assert_eq!(d.inputs["prompt"],prompt);
+            run.complete(id,d.attempt,items(&[id])).unwrap();
+        }
+        run.pause();
+        run.revise_shared("v1","v2",SharedContext{prompt:"Paladin".into(),references:vec![]}).unwrap();
+        assert_eq!(run.state("first"),Some(&State::Pending));assert_eq!(run.state("second"),Some(&State::Pending));
+        assert!(matches!(run.state("independent"),Some(State::Succeeded(_))));
+        assert_eq!(run.versions("first").len(),1);
+        run.resume().unwrap();
+        assert_eq!(run.begin("first","compute",&catalog).unwrap().inputs["prompt"],"Paladin");
+    }
+    #[test]
+    fn shared_pipeline_references_are_typed_and_inherited_across_modules(){
+        let mut left=composition_fixture("image/png");let mut right=composition_fixture("image/png");
+        let pin:ProjectFileReference=serde_json::from_value(json!({"asset_id":"a".repeat(64),"source":{"root_id":"primary","path":"ref.png","format":{"media_type":"image/png","extension":"png"}}})).unwrap();
+        left.shared.references=vec![pin.clone()];
+        let Action::Generate{inputs,..}=&mut left.steps[0].action else{panic!()};
+        inputs.insert("refs".into(),Binding::SharedReferences{extra:vec![pin.clone()]});
+        left.validate().unwrap();
+        let mut run=Run::new(left.clone()).unwrap();
+        let d=run.begin("generate","compute",&left.graph_templates[0].catalog()).unwrap();
+        assert_eq!(d.inputs["refs"],json!(["a".repeat(64)]));
+        // A second module can use its own generated-image port and a shared
+        // reference slot at another stage without a separate composition edge.
+        let mut extra=right.steps[0].clone();extra.id="shared-ref".into();extra.after=vec!["review".into()];
+        let Action::Generate{inputs,..}=&mut extra.action else{panic!()};
+        inputs.insert("refs".into(),Binding::SharedReferences{extra:vec![]});right.steps.push(extra);
+        let link=CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()};
+        let (combined,_)=left.compose(&right,&link,"v2","Combined").unwrap();
+        let Action::Generate{inputs,..}=&combined.steps.last().unwrap().action else{panic!()};
+        let Binding::ProjectFiles{files}=combined.effective_binding(&inputs["refs"]).unwrap() else{panic!()};
+        assert_eq!(files.len(),1);assert_eq!(files[0].asset_id,pin.asset_id);
+        let mut wrong=combined.clone();wrong.shared.references[0].source.format.media_type="model/gltf-binary".into();wrong.shared.references[0].source.format.extension="glb".into();
+        assert!(wrong.validate().is_err());
+        assert!(!combined.composition_inputs().iter().any(|p|p.step==combined.steps.last().unwrap().id&&p.field=="refs"));
+    }
     #[test]
     fn quick_generation_uses_catalog_fields_and_typed_outputs(){
         let catalog=catalog();

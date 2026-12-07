@@ -304,9 +304,10 @@ pub(super) struct PipelineTemplate{
 impl PipelineTemplate{
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
+        if !self.plan.shared.references.is_empty(){return Err(invalid("Reusable templates cannot contain shared project reference pins"));}
         if self.plan.has_fixed_asset_pins(){return Err(invalid("A fixed workflow with concrete asset pins cannot be shared as a reusable template; expose portable asset fields first"));}
         if self.plan.steps.iter().any(|step|matches!(&step.action,gp::Action::Generate{inputs,..}
-            if inputs.values().any(|binding|matches!(binding,gp::Binding::PreviousResult{..})||matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
+            if inputs.values().any(|binding|matches!(binding,gp::Binding::PreviousResult{..})||matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())||matches!(binding,gp::Binding::SharedReferences{extra} if !extra.is_empty())))){
             return Err(invalid("Reusable templates cannot contain project-specific file pins or historical result bindings"));
         }
         let sources=self.plan.steps.iter().filter_map(|s|match &s.action{
@@ -1188,6 +1189,7 @@ enum PipelineEvent{
     ExternalEdit{step:String,original_job:String,job_id:String,images:Vec<String>},
     Revise{step:String,expected_revision:String,new_revision:String,action:gp::Action},
     ReviseFixedGraph{step:String,expected_revision:String,new_revision:String,graph:Value},
+    ReviseShared{expected_revision:String,new_revision:String,shared:gp::SharedContext},
     AppendModule{template:gp::Plan,link:gp::CompositionLink,revision:String,label:String},
     AutoChanged,
     DraftControllerChanged,
@@ -1280,7 +1282,7 @@ impl PipelineRecord{
         // agent/edit/asset stages, or silently enabling proposed auto modes.
         for step in &self.plan.steps{
             match &step.action{
-                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>{},
+                gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::SharedPrompt{..}|gp::Binding::SharedReferences{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>{},
                 gp::Action::Select{..}|gp::Action::Review{..}|gp::Action::Export{..}|gp::Action::Terminal{..}=>{},
                 gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
                 gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>{},
@@ -1293,7 +1295,7 @@ impl PipelineRecord{
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
-            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}|gp::Binding::PreviousResult{..}))=>Ok(()),
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::SharedPrompt{..}|gp::Binding::SharedReferences{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}|gp::Binding::PreviousResult{..}))=>Ok(()),
             gp::Action::Terminal{command,from,outputs,timeout_secs} if gp::terminal_definition_valid(command,from,outputs,*timeout_secs)=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
@@ -1366,6 +1368,7 @@ impl PipelineRecord{
                     self.validate_action(action)?;
                     run.revise_action(step,expected_revision,new_revision,action.clone()).map_err(invalid)?;
                 }
+                PipelineEvent::ReviseShared{expected_revision,new_revision,shared}=>{run.revise_shared(expected_revision,new_revision,shared.clone()).map_err(invalid)?;},
                 PipelineEvent::ReviseFixedGraph{step,expected_revision,new_revision,graph}=>{
                     run.revise_fixed_graph(step,expected_revision,new_revision,graph.clone()).map_err(invalid)?;
                 },
@@ -1604,7 +1607,7 @@ impl PipelineRecord{
         let done=rows.iter().all(|r|r["state"]=="succeeded");
         Ok(json!({"scope":self.scope,"actor":self.actor,"label":replay.run.plan().label,"plan_id":self.plan.id,"plan_revision":replay.run.plan().revision,"auto":self.auto,"auto_error":self.auto_error,
             "revision":self.events.len(),"after_sequence":self.after_sequence,"created_ms":self.created_ms,"paused":replay.run.paused(),"running":running,
-            "done":done,"steps":rows,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
+            "done":done,"steps":rows,"shared":replay.run.plan().shared,"modules":replay.run.plan().modules,"composition_outputs":replay.run.plan().composition_outputs(),"template_save_available":!replay.run.plan().has_fixed_asset_pins(),"discarded":self.discarded(),"draft_control_available":!self.discarded()&&Self::unstarted_generation(&replay.run,&replay.jobs)}))
     }
 }
 
@@ -1620,6 +1623,7 @@ pub(super) enum PipelineDecision{
     /// Owner edits without a separate pause/resume round-trip. Disarms auto.
     Configure{step:String,action:gp::Action},
     ConfigureGraph{step:String,graph:Value},
+    ConfigureShared{shared:gp::SharedContext},
     DraftControl{controller:Actor},
     DiscardDraft,
     Repeat{step:String},
@@ -1752,6 +1756,7 @@ impl Store{
         let replay=record.replay()?;
         let mut plan=replay.run.plan().clone();
         plan.label=label;
+        plan.shared.references.clear();
         // Project files are instance-specific: a portable library entry asks
         // the next owner to select them again instead of retaining file paths.
         for step in &mut plan.steps{
@@ -1762,6 +1767,7 @@ impl Store{
                         *binding=original.and_then(|inputs|inputs.get(field)).cloned().unwrap_or(gp::Binding::ProjectFiles{files:vec![]});
                     }
                     if let gp::Binding::ProjectFiles{files}=binding{files.clear();}
+                     if let gp::Binding::SharedReferences{extra}=binding{extra.clear();}
                 }
             }
         }
@@ -1908,8 +1914,8 @@ impl Store{
         // picker. At launch start_inner opens and hashes them again with the
         // current project/Compute grants; no arbitrary filename is submitted.
         for binding in inputs.values(){
-            if let gp::Binding::ProjectFiles{files}=binding{
-                for file in files{
+            if let gp::Binding::ProjectFiles{files}=replay.run.plan().effective_binding(binding).map_err(invalid)?{
+                for file in &files{
                     let value=serde_json::to_value(&file.source).map_err(invalid)?;
                     if assets.get(&file.asset_id).is_some_and(|old|old!=&value){return Err(invalid("Conflicting project reference identity"));}
                     assets.insert(file.asset_id.clone(),value);
@@ -2601,6 +2607,19 @@ impl Store{
                 let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
                 return record.view(&live.saved.receipts);
             },
+            PipelineDecision::ConfigureShared{shared}=>{
+                let r=record.replay()?;
+                if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){return Err(invalid("Wait for the active stage before changing shared inputs"));}
+                let paused=r.run.paused();let expected_revision=r.run.plan().revision.clone();
+                let mut random=[0u8;16];getrandom::fill(&mut random).map_err(invalid)?;
+                let new_revision=random.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+                record.auto=false;record.auto_error=None;
+                if !paused{record.append(PipelineEvent::Pause)?;}
+                record.append(PipelineEvent::ReviseShared{expected_revision,new_revision,shared})?;
+                if !paused{record.append(PipelineEvent::Resume)?;}
+                let mut next=live.saved.clone();next.pipelines.insert(scope.job_id.clone(),record.clone());self.update(&mut live,next)?;
+                return record.view(&live.saved.receipts);
+            },
             PipelineDecision::ConfigureGraph{step,graph}=>{
                 let r=record.replay()?;
                 if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))){
@@ -2696,7 +2715,7 @@ impl Store{
             other=>other,
         };
         let event=match decision{
-            PipelineDecision::Configure{..}|PipelineDecision::ConfigureGraph{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
+            PipelineDecision::Configure{..}|PipelineDecision::ConfigureGraph{..}|PipelineDecision::ConfigureShared{..}|PipelineDecision::Repeat{..}|PipelineDecision::RestoreDirect{..}|PipelineDecision::RefinePrompt{..}=>return Err(invalid("Invalid interactive pipeline transition")),
             PipelineDecision::DraftControl{controller}=>{
                 let r=record.replay()?;
                 if !PipelineRecord::unstarted_generation(&r.run,&r.jobs){return Err(invalid("Only unstarted generation drafts can transfer control"));}
@@ -2843,6 +2862,52 @@ mod pipeline_tests{
         let mut unsafe_template=saved.clone();
         unsafe_template["plan"]["steps"][0]["action"]["inputs"]["ref"]["files"]=row["steps"][0]["action"]["inputs"]["ref"]["files"].clone();
         assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(unsafe_template).unwrap()).is_err());
+    }
+    #[test]
+    fn shared_pipeline_context_persists_and_strips_reference_pins_from_library(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(1);plan.decision_modes.clear();plan.modules.clear();
+        let node=sources["images"].clone();
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256,"multiline":true}},
+                {"id":"ref","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"LoadImage","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Generator","inputs":{"prompt":"","image":["1",0]}},"3":{"class_type":"SaveImage","inputs":{"images":["2",0]}}},
+                "outputs":[{"node":"3","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"2","input":"prompt"}],"ref":[{"node":"1","input":"image"}]}
+        })).unwrap();
+        let gp::Action::Generate{operation,revision,inputs,..}=&mut plan.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="1".into();
+        *inputs=BTreeMap::from([("prompt".into(),gp::Binding::SharedPrompt{suffix:"".into()}),("ref".into(),gp::Binding::SharedReferences{extra:vec![]})]);
+        plan.graph_templates=vec![template];
+        let row=store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        assert_eq!(row["steps"][0]["needs_inputs"],true);assert_eq!(row["steps"][0]["ready"],false);
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        let hash="a".repeat(64);
+        let pin:gp::ProjectFileReference=serde_json::from_value(json!({"asset_id":hash,"source":{"root_id":"primary","path":"art/reference.png","format":{"media_type":"image/png","extension":"png"}}})).unwrap();
+        let shared=gp::SharedContext{prompt:"new concept".into(),references:vec![pin]};
+        assert!(store.pipeline_decide(&scope,0,PipelineDecision::ConfigureShared{shared:shared.clone()}).is_err());
+        let row=store.pipeline_decide(&scope,1,PipelineDecision::ConfigureShared{shared}).unwrap();
+        assert_eq!(row["auto"],false);assert_eq!(row["paused"],false);assert_eq!(row["steps"][0]["ready"],true);
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":hash}));
+        assert_eq!(graph["assets"][&hash]["path"],"art/reference.png");
+        let template_id="1".repeat(32);
+        store.pipeline_template_save(&scope,revision,template_id.clone(),"Reusable".into()).unwrap();
+        let saved=store.pipeline_template_read(&template_id).unwrap();
+        assert_eq!(saved["plan"]["shared"]["references"],json!([]));
+        assert_eq!(saved["plan"]["shared"]["prompt"],"new concept");
+        assert_eq!(saved["plan"]["steps"][0]["action"]["inputs"]["ref"]["kind"],"shared_references");
+        let mut unsafe_template=saved.clone();
+        unsafe_template["plan"]["shared"]["references"]=row["shared"]["references"].clone();
+        assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(unsafe_template).unwrap()).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
     }
     #[test]
     fn composed_library_and_live_append_preserve_receipts_without_extra_permissions(){
