@@ -446,7 +446,7 @@ final class ClientApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             let paths = panel.runModal() == .OK ? panel.urls.map { $0.path } : []
             let hex = paths.joined(separator: "\u{0}").utf8.map { String(format: "%02x", Int($0)) }.joined()
             guard ready, !quitting, let input = parentInput else { return }
-            do { try input.write(contentsOf: Data(("PICK_FILES\n" + hex + "\n").utf8)) }
+            do { try input.write(contentsOf: Data(("FILS\n" + hex + "\n").utf8)) }
             catch { fail("Could not return selected files.") }
             return
         }
