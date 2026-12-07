@@ -147,7 +147,7 @@ export function LauncherSettings(){
 }
 
 type ReferenceLimits={max_count:number;max_file_mib:number;max_total_mib:number};
-type ComfySettings={python:string|null;directory:string|null;allow_paired_generation:boolean;allow_installed_node_graphs?:boolean;reference_limits:ReferenceLimits;output_limits:Omit<ReferenceLimits,'max_count'>};
+type ComfySettings={python:string|null;directory:string|null;generation_directory?:string|null;allow_paired_generation:boolean;allow_installed_node_graphs?:boolean;reference_limits:ReferenceLimits;output_limits:Omit<ReferenceLimits,'max_count'>};
 type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string};
 export function ComfyUiSettings(){
   const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
@@ -156,7 +156,7 @@ export function ComfyUiSettings(){
   if(!ownerPage())return null;
   const view=query.data;
   const current=view&&{...view.settings,...draft};
-  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory||current.allow_paired_generation!==view.settings.allow_paired_generation||current.allow_installed_node_graphs!==view.settings.allow_installed_node_graphs||JSON.stringify(current.reference_limits)!==JSON.stringify(view.settings.reference_limits)||JSON.stringify(current.output_limits)!==JSON.stringify(view.settings.output_limits)));
+  const dirty=!!(current&&view&&(current.python!==view.settings.python||current.directory!==view.settings.directory||current.generation_directory!==view.settings.generation_directory||current.allow_paired_generation!==view.settings.allow_paired_generation||current.allow_installed_node_graphs!==view.settings.allow_installed_node_graphs||JSON.stringify(current.reference_limits)!==JSON.stringify(view.settings.reference_limits)||JSON.stringify(current.output_limits)!==JSON.stringify(view.settings.output_limits)));
   const active=!!view&&view.status!=='stopped';
   const disabled=!ownerReady()||query.isError||action.pending;
   const status=view?({stopped:'Остановлен',starting:'Запускается…',running:'API доступен',unavailable:'API недоступен',recovery_required:'Требуется остановка'}[view.status]):'—';
@@ -174,6 +174,9 @@ export function ComfyUiSettings(){
             <input id="comfyui-python" value={current.python??''} spellCheck={false} placeholder="Абсолютный путь к python.exe / python" disabled={disabled||active} onChange={e=>setDraft(old=>({...old,python:e.target.value||null}))}/>
             <label htmlFor="comfyui-directory">Папка ComfyUI</label>
             <input id="comfyui-directory" value={current.directory??''} spellCheck={false} placeholder="Папка с main.py" disabled={disabled||active} onChange={e=>setDraft(old=>({...old,directory:e.target.value||null}))}/>
+            <label htmlFor="comfyui-generation-directory">Папка данных генерации</label>
+            <input id="comfyui-generation-directory" value={current.generation_directory??''} spellCheck={false} placeholder="D:\AI\Lyra\Generation" disabled={disabled||active} onChange={e=>setDraft(old=>({...old,generation_directory:e.target.value||null}))}/>
+            <p className="secondary">Результаты, входные файлы, staging, временные файлы, журнал ComfyUI и стандартные кэши будут размещаться в этой папке. Явно настроенные кэши моделей сохраняют свои пути. Папка ComfyUI и пути к моделям не меняются. Пустое поле оставляет прежнее расположение.</p>
             <label><input type="checkbox" checked={current.allow_paired_generation??false} disabled={disabled||active} onChange={e=>setDraft(old=>({...old,allow_paired_generation:e.target.checked}))}/> Разрешить генерацию подключённым Client</label>
             <label><input type="checkbox" checked={current.allow_installed_node_graphs??false} disabled={disabled||active||!current.allow_paired_generation} onChange={e=>{const enabled=e.target.checked;if(enabled&&!window.confirm('Разрешить доверенным Client самостоятельно составлять графы из всех установленных нод? Custom nodes исполняют Python с правами процесса ComfyUI. Это не песочница: разрешай только на доверенном Compute с проверенными нодами.'))return;setDraft(old=>({...old,allow_installed_node_graphs:enabled}));}}/> Автономная генерация (установленные custom nodes)</label>
             <p className="secondary">Один раз разреши оркестратору использовать установленные модели и ноды. Он сам соберёт и проверит граф; регистрировать каждый workflow не нужно. Ноды внешних API отключены в этом режиме. Установленный Python-код и его доступ к системе остаются доверенными.</p>

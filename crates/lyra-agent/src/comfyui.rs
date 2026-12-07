@@ -74,13 +74,13 @@ impl ImageOutput {
 
     /// Read only a history-declared file within the fresh, pinned job root.
     /// No path supplied directly by the remote Client is accepted here.
-    pub(crate) fn stage_local(&self,root:&lyra_workspace::remote_fs::Root,media_type:&str,remaining:usize,interrupted:impl FnMut()->bool)->Result<Image,String>{
+    pub(crate) fn stage_local(&self,root:&lyra_workspace::remote_fs::Root,media_type:&str,remaining:usize,staging:&std::path::Path,interrupted:impl FnMut()->bool)->Result<Image,String>{
         let max=remaining.min(lyra_protocol::generation::artifact_file_limit(media_type));
         let relative=std::path::Path::new(&self.subfolder).join(&self.filename);
         let (_,file)=root.open_read(&relative).map_err(|e|output_error(Failure::OutputStage,e))?;
         let size=file.metadata().map_err(|e|output_error(Failure::OutputStage,e))?.len();
         if size>max as u64{return Err(output_error(Failure::OutputLimit,format!("saved artifact {size} exceeds {max} bytes")))}
-        let image=stage_artifact(file,media_type,max,interrupted)?;
+        let image=stage_artifact(file,media_type,max,staging,interrupted)?;
         if image.byte_size as u64!=size{return Err(output_error(Failure::OutputRead,"saved artifact length changed"))}
         root.check().map_err(|e|output_error(Failure::OutputStage,e))?;
         Ok(image)
@@ -101,9 +101,9 @@ fn output_error(reason:Failure,detail:impl std::fmt::Display)->String{
     eprintln!("Generation {:?}: {detail}",reason);
     reason.message().into()
 }
-fn stage_artifact(mut reader:impl Read,media_type:&str,max:usize,mut interrupted:impl FnMut()->bool)->Result<Image,String>{
+fn stage_artifact(mut reader:impl Read,media_type:&str,max:usize,staging:&std::path::Path,mut interrupted:impl FnMut()->bool)->Result<Image,String>{
     if !lyra_protocol::generation::artifact_media_type(media_type){return Err(Failure::OutputContainer.message().into());}
-    let mut file=tempfile::tempfile().map_err(|e|output_error(Failure::OutputStage,e))?;
+    let mut file=tempfile::tempfile_in(staging).map_err(|e|output_error(Failure::OutputStage,e))?;
     let mut buffer=vec![0u8;lyra_protocol::client_link::GENERATION_CHUNK_BYTES];
     let mut digest=ring::digest::Context::new(&ring::digest::SHA256);
     let mut byte_size=0usize;
@@ -327,7 +327,7 @@ impl ComfyUi {
 
     /// The output handle comes from successful history, not arbitrary paths.
     /// Keep bytes staged; the Client's existing write policy owns project saves.
-    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str,remaining:usize,timeout:Duration,interrupted:impl FnMut()->bool) -> Result<Image, String> {
+    pub fn download_artifact(&self, output: &ImageOutput,media_type:&str,remaining:usize,timeout:Duration,staging:&std::path::Path,interrupted:impl FnMut()->bool) -> Result<Image, String> {
         let max=remaining.min(lyra_protocol::generation::artifact_file_limit(media_type));
         if max==0{return Err(Failure::OutputLimit.message().into());}
         // Control requests use a short deadline. Large artifact bodies need
@@ -344,7 +344,7 @@ impl ComfyUi {
         if let Some(n)=length.filter(|n|*n>max as u64){
             return Err(output_error(Failure::OutputLimit,format!("Content-Length {n} exceeds {max} bytes")));
         }
-        let image=stage_artifact(response.into_reader(),media_type,max,interrupted)?;
+        let image=stage_artifact(response.into_reader(),media_type,max,staging,interrupted)?;
         if length.is_some_and(|n|n!=image.byte_size as u64){
             return Err(output_error(Failure::OutputRead,"response length mismatch"));
         }
@@ -362,16 +362,18 @@ mod tests {
         let bytes=b"\x89PNG\r\n\x1a\nreference";
         std::fs::write(dir.path().join("nested/result.png"),bytes).unwrap();
         let out=ImageOutput::parse(&json!({"filename":"result.png","subfolder":"nested","type":"output"})).unwrap();
-        let mut staged=out.stage_local(&root,"image/png",1024,||false).unwrap();
+        let staging=tempfile::tempdir().unwrap();
+        let mut staged=out.stage_local(&root,"image/png",1024,staging.path(),||false).unwrap();
+        assert_eq!(out.stage_local(&root,"image/png",1024,&staging.path().join("missing"),||false).unwrap_err(),Failure::OutputStage.message());
         let mut actual=Vec::new();staged.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
-        assert_eq!(out.stage_local(&root,"image/png",4,||false).unwrap_err(),Failure::OutputLimit.message());
+        assert_eq!(out.stage_local(&root,"image/png",4,dir.path(),||false).unwrap_err(),Failure::OutputLimit.message());
         assert!(ImageOutput::parse(&json!({"filename":"result.png","subfolder":"../","type":"output"})).is_err());
         #[cfg(unix)]{
             let outside=tempfile::tempdir().unwrap();
             std::fs::write(outside.path().join("secret.png"),bytes).unwrap();
             std::os::unix::fs::symlink(outside.path().join("secret.png"),dir.path().join("link.png")).unwrap();
             let link=ImageOutput::parse(&json!({"filename":"link.png","subfolder":"","type":"output"})).unwrap();
-            assert!(link.stage_local(&root,"image/png",1024,||false).is_err());
+            assert!(link.stage_local(&root,"image/png",1024,dir.path(),||false).is_err());
         }
     }
 
@@ -411,24 +413,24 @@ mod tests {
     #[test]
     fn staged_artifact_is_bounded_and_hashes_exact_binary_bytes(){
         let bytes=vec![42;lyra_protocol::client_link::GENERATION_CHUNK_BYTES+7];
-        let mut artifact=stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||false).unwrap();
+        let mut artifact=stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),&std::env::temp_dir(),||false).unwrap();
         assert_eq!(artifact.byte_size,bytes.len());
         let hash=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         assert_eq!(artifact.sha256,hash);
         let mut actual=Vec::new();artifact.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
-        assert_eq!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len()-1,||false).unwrap_err(),Failure::OutputLimit.message());
-        assert!(stage_artifact(&b""[..],"application/x-motion",10,||false).is_err());
-        assert!(stage_artifact(&b"bad png"[..],"image/png",32,||false).is_err());
-        assert_eq!(stage_artifact(&b"bad glb"[..],lyra_protocol::generation::GLB_MEDIA_TYPE,32,||false).unwrap_err(),Failure::OutputContainer.message());
-        assert!(stage_artifact(&b"opaque"[..],"invalid",32,||false).is_err());
+        assert_eq!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len()-1,&std::env::temp_dir(),||false).unwrap_err(),Failure::OutputLimit.message());
+        assert!(stage_artifact(&b""[..],"application/x-motion",10,&std::env::temp_dir(),||false).is_err());
+        assert!(stage_artifact(&b"bad png"[..],"image/png",32,&std::env::temp_dir(),||false).is_err());
+        assert_eq!(stage_artifact(&b"bad glb"[..],lyra_protocol::generation::GLB_MEDIA_TYPE,32,&std::env::temp_dir(),||false).unwrap_err(),Failure::OutputContainer.message());
+        assert!(stage_artifact(&b"opaque"[..],"invalid",32,&std::env::temp_dir(),||false).is_err());
         let mut checks=0;
-        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),||{checks+=1;checks>1}).is_err());
+        assert!(stage_artifact(bytes.as_slice(),"application/x-motion",bytes.len(),&std::env::temp_dir(),||{checks+=1;checks>1}).is_err());
     }
     #[test]
     fn http_output_download_respects_remaining_batch_budget(){
         let (client,thread)=mock(vec![("GET /view?","123456789".into())]);
         let output=ImageOutput::parse(&json!({"filename":"x.motion","subfolder":"","type":"output"})).unwrap();
-        assert_eq!(client.download_artifact(&output,"application/x-motion",8,Duration::from_secs(5),||false).unwrap_err(),Failure::OutputLimit.message());
+        assert_eq!(client.download_artifact(&output,"application/x-motion",8,Duration::from_secs(5),&std::env::temp_dir(),||false).unwrap_err(),Failure::OutputLimit.message());
         thread.join().unwrap();
     }
     #[test]

@@ -767,3 +767,31 @@ without transferring binary content into the orchestrator's context.
 Failed old receipts do not provide an authenticated artifact manifest, so
 arbitrary files in historical ComfyUI output directories cannot be recovered
 via this tool. Internal unsaved tensors are not exportable.
+
+### Compute generation storage
+
+The local ComfyUI configuration exposes an optional absolute
+`generation_directory` (for example `D:\AI\Lyra\Generation`). When set,
+Lyra creates and uses the following subdirectories:
+
+- `output`: persistent per-job `lyra-job-*` output directories.
+- `input`: manual ComfyUI input directory; paired reference uploads use
+  private directories under `temp` instead.
+- `temp`: reference upload staging, anonymous artifact staging, private
+  managed Python scratch, and ComfyUI temporary previews. Disk-space
+  checks use this volume. Temporary files keep their existing ownership
+  and cleanup semantics.
+- `cache`: Python bytecode and default common library caches; explicit
+  existing model cache environment variables are preserved.
+- `logs`: the managed ComfyUI process log.
+
+The Python executable, working directory and installed model locations are
+unchanged. Only child-process environment variables are configured;
+Windows-wide TEMP and other applications are not changed. If the selected
+storage becomes unavailable, generation reports failure instead of silently
+using the system temporary directory. Clearing the setting preserves the
+previous default behavior. Existing artifacts are not moved or deleted.
+
+This controls Lyra-managed generation data and the normal ComfyUI/Python
+storage paths, not arbitrary trusted custom node writes, explicit external
+caches, the operating system's paging, or the application's general settings.

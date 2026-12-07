@@ -136,7 +136,7 @@ impl Jobs{
             return self.get(&identity).map(Job::view);
         }
         let permit=self.reserve(&app,&identity)?;
-        let references=if references.is_empty(){generation_runtime::StagedReferences::default()}else{generation_runtime::decode_references(references)?};
+        let references=if references.is_empty(){generation_runtime::StagedReferences::default()}else{generation_runtime::decode_references(references,&app.comfyui_service.generation_temp_base()?)?};
         app.comfyui_service.check_reference_sizes(references.sizes()?)?;
         self.launch(app,identity,submission,references,permit,workers)
     }
@@ -162,7 +162,7 @@ impl Jobs{
             _=>return Err("Graph cannot receive references".into()),
         }
         app.comfyui_service.check_reference_sizes(references.iter().map(|r|r.byte_size))?;
-        let directory=generation_runtime::reference_directory()?;
+        let directory=generation_runtime::reference_directory(&app.comfyui_service.generation_temp_base()?)?;
         generation_runtime::check_reference_disk_space(directory.path(),references.iter().map(|r|r.byte_size).sum())?;
         let files=references.into_iter().map(|manifest|UploadFile::new(directory.path(),manifest)).collect::<Result<Vec<_>,_>>()?;
         self.seen.insert(identity.job.clone());

@@ -98,17 +98,17 @@ fn release_text_models(app: &App) -> Result<(), String> {
 
 #[cfg(test)]
 fn execute_images(client:&ComfyUi,graph:Value,cancelled:impl FnMut()->bool,progress:impl FnMut(Progress),deadline:Instant)->Result<Outcome,String>{
-    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],TEST_OUTPUT_LIMITS,None,cancelled,progress,deadline)
+    execute_outputs(client,graph,&[super::generation_workflows::OutputSpec::legacy_png()],TEST_OUTPUT_LIMITS,None,&std::env::temp_dir(),cancelled,progress,deadline)
 }
 fn execute_outputs(
-    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], limits:(usize,usize), output_root:Option<&lyra_workspace::remote_fs::Root>, mut cancelled: impl FnMut() -> bool,
+    client: &ComfyUi, graph: Value, output_specs:&[super::generation_workflows::OutputSpec], limits:(usize,usize), output_root:Option<&lyra_workspace::remote_fs::Root>, staging:&std::path::Path, mut cancelled: impl FnMut() -> bool,
     mut progress: impl FnMut(Progress), deadline: Instant,
 ) -> Result<Outcome, String> {
     let (max_file,max_total)=limits;
     if cancelled() { return Ok(Outcome::Cancelled); }
-    // Fail before dispatch if the system temporary volume cannot hold the
+    // Fail before dispatch if the configured staging volume cannot hold the
     // maximum staged result. This is a preflight, not a disk reservation.
-    at(Failure::DiskSpace,check_reference_disk_space(&std::env::temp_dir(),max_total))?;
+    at(Failure::DiskSpace,check_reference_disk_space(staging,max_total))?;
     let id = at(Failure::Submit,client.submit_approved(graph))?;
     let mut unknown_since = None;
     loop {
@@ -131,9 +131,9 @@ fn execute_outputs(
         std::thread::sleep(Duration::from_millis(250));
     }
     progress(Progress::Downloading);
-    // Outputs use anonymous files on the system temporary volume.
+    // Outputs use anonymous files on the configured staging volume.
     // Free space is a preflight check, not an atomic disk reservation.
-    at(Failure::DiskSpace,check_reference_disk_space(&std::env::temp_dir(),max_total))?;
+    at(Failure::DiskSpace,check_reference_disk_space(staging,max_total))?;
     let mut images = Vec::new();
     let mut bytes = 0usize;
     for output_spec in output_specs{
@@ -149,9 +149,9 @@ fn execute_outputs(
         let remaining=(max_total-bytes).min(max_file);
         let interrupted=||cancelled()||Instant::now()>=deadline;
         let result=if let Some(root)=output_root{
-            output.stage_local(root,&output_spec.media_type,remaining,interrupted)
+            output.stage_local(root,&output_spec.media_type,remaining,staging,interrupted)
         }else{
-            client.download_artifact(&output,&output_spec.media_type,remaining,timeout,interrupted)
+            client.download_artifact(&output,&output_spec.media_type,remaining,timeout,staging,interrupted)
         };
         if cancelled(){return Ok(Outcome::Cancelled);}
         if Instant::now()>=deadline{return Err(Failure::Deadline.message().into());}
@@ -185,8 +185,8 @@ impl StagedReferences{
 }
 /// A directory is owned by exactly one upload or managed process, and
 /// disappears on cancellation, failure or release of the process.
-pub(super) fn reference_directory()->Result<tempfile::TempDir,String>{
-    tempfile::Builder::new().prefix("lyra-generation-").tempdir().map_err(|e|e.to_string())
+pub(super) fn reference_directory(base:&std::path::Path)->Result<tempfile::TempDir,String>{
+    tempfile::Builder::new().prefix("lyra-generation-").tempdir_in(base).map_err(|e|e.to_string())
 }
 #[cfg(unix)]
 fn available_reference_space(path:&std::path::Path)->std::io::Result<u64>{
@@ -232,7 +232,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
         at(Failure::TextIsolation,release_text_models(app))?;
         if stopped(app, cancel) { return Ok(false); }
         progress.send_replace(Progress::Starting);
-        let input=if installed_revision.is_some()&&references.directory.is_none(){Some(reference_directory()?)}else{references.directory};
+        let input=if installed_revision.is_some()&&references.directory.is_none(){Some(reference_directory(&app.comfyui_service.generation_temp_base()?)?)}else{references.directory};
         let (output_path,root)=at(Failure::OutputStage,app.comfyui_service.generation_output_root())?;
         at(Failure::Startup,app.comfyui_service.start_with_directories(restricted,installed_revision.is_some(),input,Some(&output_path), || !stopped(app, cancel)))?;
         output_root=Some(root);
@@ -275,7 +275,7 @@ fn run_reserved(app: &App, graph: Value, output_specs:Vec<super::generation_work
             at(Failure::LiveGraph,super::generation_workflows::validate_inventory(&graph,&inventory))?;
             graph
         };
-        execute_outputs(&client, graph, &output_specs, at(Failure::Settings,app.comfyui_service.output_limits())?, output_root.as_ref(), || stopped(app, cancel),
+        execute_outputs(&client, graph, &output_specs, at(Failure::Settings,app.comfyui_service.output_limits())?, output_root.as_ref(), &at(Failure::DiskSpace,app.comfyui_service.generation_temp_base())?, || stopped(app, cancel),
             |phase| { progress.send_replace(phase); }, Instant::now() + JOB_TIMEOUT)
     })();
     progress.send_replace(Progress::ReleasingGenerator);
@@ -317,7 +317,7 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
             let result=(||{
                 store.comfyui_service.check_generation_start()?;
                 release_text_models(&store)?;
-                store.comfyui_service.start_with_policy(false,true,Some(reference_directory()?),||!store.task.borrow().closed())?;
+                store.comfyui_service.start_with_policy(false,true,Some(reference_directory(&store.comfyui_service.generation_temp_base()?)?),||!store.task.borrow().closed())?;
                 started=true;
                 let deadline=Instant::now()+STARTUP_TIMEOUT;
                 loop{
@@ -374,9 +374,9 @@ pub(super) fn spawn_registered_images(
     spawn_images(app,Submission::Registered{operation,revision,values,references:StagedReferences::default()},cancel,progress)
 }
 
-pub(super) fn decode_references(items:Vec<GenerationReference>)->Result<StagedReferences,String>{
+pub(super) fn decode_references(items:Vec<GenerationReference>,base:&std::path::Path)->Result<StagedReferences,String>{
     if !valid_generation_references(&items){return Err("Invalid reference manifest".into());}
-    let directory=reference_directory()?;
+    let directory=reference_directory(base)?;
     check_reference_disk_space(directory.path(),items.iter().map(|r|r.data.len()/4*3).sum())?;
     let mut total=0usize;let mut formats=BTreeMap::new();
     for item in items{
@@ -543,7 +543,9 @@ mod tests {
     }
     #[test]
     fn staged_directory_is_private_owned_and_disk_check_fails_closed(){
-        let dir=reference_directory().unwrap();
+        let base=tempfile::tempdir().unwrap();
+        let dir=reference_directory(base.path()).unwrap();
+        assert!(dir.path().starts_with(base.path()));
         assert!(check_reference_disk_space(dir.path(),0).is_ok());
         assert!(check_reference_disk_space(&dir.path().join("missing"),0).is_err());
         let path=dir.path().to_owned();
@@ -558,18 +560,18 @@ mod tests {
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII=").unwrap();
         let make=|bytes:&[u8]|GenerationReference{id:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""),data:STANDARD.encode(bytes),format:None};
         let item=make(&png);
-        let staged=decode_references(vec![item.clone()]).unwrap();
+        let staged=decode_references(vec![item.clone()],&std::env::temp_dir()).unwrap();
         assert_eq!(std::fs::read(staged.directory.as_ref().unwrap().path().join(format!("{}.png",item.id))).unwrap(),png);
-        let mut bad=item.clone();bad.id="f".repeat(64);assert!(decode_references(vec![bad]).is_err());
-        let mut bad=item.clone();bad.id="../test.png".into();assert!(decode_references(vec![bad]).is_err());
-        assert!(decode_references(vec![item.clone(),item]).is_err());
+        let mut bad=item.clone();bad.id="f".repeat(64);assert!(decode_references(vec![bad],&std::env::temp_dir()).is_err());
+        let mut bad=item.clone();bad.id="../test.png".into();assert!(decode_references(vec![bad],&std::env::temp_dir()).is_err());
+        assert!(decode_references(vec![item.clone(),item],&std::env::temp_dir()).is_err());
         let mut huge=png.clone();huge[16..20].copy_from_slice(&4097u32.to_be_bytes());
-        assert!(decode_references(vec![make(&huge)]).is_err());
-        assert!(decode_references(vec![make(b"not png")]).is_err());
+        assert!(decode_references(vec![make(&huge)],&std::env::temp_dir()).is_err());
+        assert!(decode_references(vec![make(b"not png")],&std::env::temp_dir()).is_err());
         let mut custom=make(b"opaque custom data");custom.format=Some(ReferenceFormat{media_type:"application/x-motion".into(),extension:"motion".into()});
-        let staged=decode_references(vec![custom.clone()]).unwrap();
+        let staged=decode_references(vec![custom.clone()],&std::env::temp_dir()).unwrap();
         assert_eq!(std::fs::read(staged.directory.as_ref().unwrap().path().join(format!("{}.motion",custom.id))).unwrap(),b"opaque custom data");
-        custom.format.as_mut().unwrap().extension="../bad".into();assert!(decode_references(vec![custom]).is_err());
+        custom.format.as_mut().unwrap().extension="../bad".into();assert!(decode_references(vec![custom],&std::env::temp_dir()).is_err());
     }
 
     #[test]
@@ -610,7 +612,7 @@ mod tests {
         ]);
         let specs=vec![OutputSpec{media_type:"image/png".into(),node:Some("1".into()),history_key:"images".into(),registered:None,extension:"png".into()},
             OutputSpec{media_type:"application/x-motion".into(),node:Some("1".into()),history_key:"motions".into(),registered:None,extension:"motion".into()}];
-        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,TEST_OUTPUT_LIMITS,None,||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
+        let Outcome::Completed(files)=execute_outputs(&client,graph(),&specs,TEST_OUTPUT_LIMITS,None,&std::env::temp_dir(),||false,|_|{},Instant::now()+Duration::from_secs(10)).unwrap() else{panic!("expected artifacts")};
         assert_eq!(files.len(),2);
         let mut actual=Vec::new();(&files[0].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,png);
         actual.clear();(&files[1].file).read_to_end(&mut actual).unwrap();assert_eq!(actual,motion);
