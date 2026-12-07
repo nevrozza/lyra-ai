@@ -476,10 +476,8 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
             let mut started=false;
             let result=(||{
                 store.comfyui_service.check_generation_start()?;
-                if !store.ollama_service.benchmark_runners()?.is_empty()||store.strata_models.benchmark_resident(&store)?.is_some(){
-                    return Err("Generation inventory is not cached; refresh it on Compute when text models are unloaded".into())
-                }
-                store.comfyui_service.start_with_policy(false,true,Some(reference_directory(&store.comfyui_service.generation_temp_base()?)?),||!store.task.borrow().closed())?;
+                let cpu_only=!store.ollama_service.benchmark_runners()?.is_empty()||store.strata_models.benchmark_resident(&store)?.is_some();
+                store.comfyui_service.start_inventory(cpu_only,reference_directory(&store.comfyui_service.generation_temp_base()?)?,||!store.task.borrow().closed())?;
                 started=true;
                 let deadline=Instant::now()+STARTUP_TIMEOUT;
                 loop{
