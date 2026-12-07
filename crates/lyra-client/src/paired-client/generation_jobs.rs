@@ -403,11 +403,11 @@ impl Store{
         let row=Self::checked_draft(&live,scope,revision,actor)?;
         Ok((row.node_id.clone(),serde_json::from_value(row.submission.clone()).map_err(invalid)?,row.after_sequence))
     }
-    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,projects:&super::projects::Live)->io::Result<Value>{
+    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,projects:Option<&super::projects::Live>)->io::Result<Value>{
         self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None,projects)
     }
-    pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,projects:&super::projects::Live)->io::Result<Value>{
-        self.start_inner(scope,node_id,submission,Transport::Compute(handle),after_sequence,actor,expected,None,vec![],Some(projects))
+    pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,projects:Option<&super::projects::Live>)->io::Result<Value>{
+        self.start_inner(scope,node_id,submission,Transport::Compute(handle),after_sequence,actor,expected,None,vec![],projects)
     }
     pub(super) fn start_cloud(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission,anchor:u64)->io::Result<Value>{
         self.start_inner(scope,node_id,submission,Transport::Cloud(reservation,admission),anchor,Actor::Manual,None,None,vec![],None)
@@ -894,7 +894,7 @@ mod tests{
             reply.send(Outcome::Ok(json!({"released":true}))).unwrap();
             let _=host.recv().await;
         });
-        store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual).unwrap();
+        store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual,None).unwrap();
         tokio::time::timeout(Duration::from_secs(5),async{while !store.lock().unwrap().active.is_empty(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
         let row=store.list(&s.project_id,&s.chat_id).unwrap();
         assert_eq!(row[0]["state"],"succeeded");
@@ -908,7 +908,7 @@ mod tests{
         assert!(store.image_asset(&s,&"f".repeat(64)).is_err());
         let mut refs=MediaReferences::new();mark_media_references(dir.path(),&mut refs).unwrap();
         assert!(refs[&s.project_id].contains(asset));
-        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual).unwrap()["state"],"succeeded");
+        assert_eq!(store.start(s.clone(),"pc:test".into(),submission(),client.handle(),2,Actor::Manual,None).unwrap()["state"],"succeeded");
         drop(client);peer.await.unwrap();
         assert_eq!(Store::open(dir.path()).unwrap().list(&s.project_id,&s.chat_id).unwrap()[0]["state"],"succeeded");
     }
