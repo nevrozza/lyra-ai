@@ -158,6 +158,24 @@ impl Settings {
     }
 }
 
+// Materialize only release-embedded code in a fresh private directory. The
+// extra-path config is relative to that directory, so no user ComfyUI files
+// or custom-node installations are overwritten or permanently modified.
+const MANAGED_MEDIA_SOURCE:&str=include_str!("comfy_media_nodes.py");
+fn configure_managed_media(command:&mut Command,base:&Path,enabled:bool,input:Option<&Path>)->Result<Option<tempfile::TempDir>,String>{
+    command.env_remove("LYRA_STAGED_INPUT_DIRECTORY");
+    if !enabled{return Ok(None)}
+    let owned=tempfile::Builder::new().prefix("lyra-media-nodes-").tempdir_in(base).map_err(|e|e.to_string())?;
+    let package=owned.path().join("custom_nodes").join("lyra_managed_media");
+    fs::create_dir_all(&package).map_err(|e|e.to_string())?;
+    fs::write(package.join("__init__.py"),MANAGED_MEDIA_SOURCE).map_err(|e|e.to_string())?;
+    let config=owned.path().join("paths.yaml");
+    fs::write(&config,"lyra_managed_media:\n  custom_nodes: custom_nodes\n").map_err(|e|e.to_string())?;
+    command.arg("--extra-model-paths-config").arg(&config);
+    if let Some(input)=input{command.env("LYRA_STAGED_INPUT_DIRECTORY",input);}
+    Ok(Some(owned))
+}
+
 struct Running {
     child: ManagedChild,
     address: SocketAddr,
@@ -165,6 +183,7 @@ struct Running {
     // Keep the private input directory alive until the owned process stops.
     _input:Option<tempfile::TempDir>,
     _process_temp:Option<tempfile::TempDir>,
+    _managed_media:Option<tempfile::TempDir>,
 }
 
 #[derive(Default)]
@@ -357,6 +376,8 @@ impl Service {
         if restricted { command.args(["--disable-all-custom-nodes", "--disable-api-nodes"]); }
         else if installed { command.arg("--disable-api-nodes"); }
         let process_temp=settings.configure_storage(&mut command,input.as_ref().map(|dir|dir.path()),output)?;
+        let managed_base=settings.storage_subdir("temp")?.unwrap_or_else(std::env::temp_dir);
+        let managed_media=configure_managed_media(&mut command,&managed_base,!restricted,if installed{input.as_ref().map(|dir|dir.path())}else{None})?;
         let log=settings.log_path(&self.log);
         if settings.generation_directory.is_some(){settings.storage_subdir("logs")?;}
         let stdout = fs::File::create(log).map_err(|e| e.to_string())?;
@@ -367,7 +388,7 @@ impl Service {
         // The socket has to be released before Python binds it.
         drop(socket);
         let child = ManagedChild::spawn(&mut command).map_err(|e| format!("Не удалось запустить ComfyUI: {e}"))?;
-        state.running = Some(Running { child, address, started: Instant::now(), _input:input, _process_temp:process_temp });
+        state.running = Some(Running { child, address, started: Instant::now(), _input:input, _process_temp:process_temp, _managed_media:managed_media });
         state.error = None;
         Ok(())
     }
@@ -471,6 +492,27 @@ mod tests {
         let cap=service.reference_upload_capability().unwrap();
         assert_eq!(cap["max_count"],2);assert_eq!(cap["max_file_bytes"],3*MIB);assert_eq!(cap["max_total_bytes"],4*MIB);
         assert!(service.check_reference_sizes([3*MIB,2*MIB]).is_err());
+    }
+
+    #[test]
+    fn managed_media_bundle_is_private_ephemeral_and_disabled_in_restricted_mode(){
+        let base=tempfile::tempdir().unwrap();
+        let settings=setup(base.path());
+        let input=tempfile::tempdir_in(base.path()).unwrap();
+        let mut command=settings.command(12345).unwrap();
+        let bundle=configure_managed_media(&mut command,base.path(),true,Some(input.path())).unwrap().unwrap();
+        let path=bundle.path().to_owned();
+        assert_eq!(fs::read_to_string(path.join("custom_nodes/lyra_managed_media/__init__.py")).unwrap(),MANAGED_MEDIA_SOURCE);
+        assert!(fs::read_to_string(path.join("paths.yaml")).unwrap().contains("custom_nodes: custom_nodes"));
+        let args:Vec<_>=command.as_std().get_args().collect();
+        let index=args.iter().position(|v|*v==std::ffi::OsStr::new("--extra-model-paths-config")).unwrap();
+        assert_eq!(args[index+1],path.join("paths.yaml").as_os_str());
+        assert!(command.as_std().get_envs().any(|(key,value)|key=="LYRA_STAGED_INPUT_DIRECTORY"&&value==Some(input.path().as_os_str())));
+        drop(bundle);assert!(!path.exists());
+        let mut restricted=settings.command(12345).unwrap();
+        assert!(configure_managed_media(&mut restricted,base.path(),false,Some(input.path())).unwrap().is_none());
+        assert!(!restricted.as_std().get_args().any(|a|a=="--extra-model-paths-config"));
+        assert!(restricted.as_std().get_envs().any(|(key,value)|key=="LYRA_STAGED_INPUT_DIRECTORY"&&value.is_none()));
     }
 
     #[test]

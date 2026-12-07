@@ -85,6 +85,27 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked -p lyra-workspace native_terminal_ -- --ignored --nocapture
+  managed-media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python crates/lyra-agent/tests/comfy_media_nodes_test.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked -p lyra-agent managed_media_bundle_is_private_ephemeral_and_disabled_in_restricted_mode
+      - run: cargo +stable test --locked -p lyra-agent inventory_preserves_list_execution_semantics
   native-shared-build:
     # Keep positive rootless sandbox coverage on a compatible kernel.
     runs-on: ubuntu-22.04

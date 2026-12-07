@@ -108,7 +108,17 @@ pub(in super::super) fn inventory(raw:&Value)->Result<Value,String>{
             }
             inputs.insert(section.into(),Value::Object(fields));
         }
-        if supported{result.insert(class.clone(),json!({"input":inputs,"output":outputs,"output_node":def["output_node"]==true}));}
+        if supported{
+            let mut item=json!({"input":inputs,"output":outputs,"output_node":def["output_node"]==true});
+            // IMAGE and a list of IMAGE values have the same socket type in
+            // ComfyUI. Expose execution semantics separately so the planner
+            // does not mistake a mapped list for a tensor batch.
+            if let Some(flags)=def["output_is_list"].as_array().filter(|a|a.len()==outputs.len()&&a.iter().all(Value::is_boolean)){
+                item["output_is_list"]=json!(flags);
+            }
+            if let Some(flag)=def["input_is_list"].as_bool(){item["input_is_list"]=json!(flag);}
+            result.insert(class.clone(),item);
+        }
     }
     let result=Value::Object(result);
     if serde_json::to_vec(&result).map_err(|e|e.to_string())?.len()>4*1024*1024{return Err("Installed node inventory exceeds 4 MiB; reduce installed node set".into())}
@@ -398,6 +408,17 @@ mod tests{
         graph["nodes"]["1"]["inputs"]["viewport_state"]=json!({});
         graph["nodes"]["2"]["inputs"]["model_3d"]=json!({"lyra_asset":id});
         assert!(validate(&graph,&raw).is_err());
+    }
+    #[test]fn inventory_preserves_list_execution_semantics(){
+        let raw=json!({
+            "LyraLoadImageList":{"input":{"required":{"files":["STRING",{}]}},"output":["IMAGE","MASK"],"output_is_list":[true,true],"output_node":false},
+            "LyraLoadImageBatch":{"input":{"required":{"files":["STRING",{}]}},"output":["IMAGE","MASK"],"output_is_list":[false,false],"output_node":false},
+            "Bad":{"input":{"required":{}},"output":["IMAGE"],"output_is_list":[true,false],"output_node":false}
+        });
+        let result=inventory(&raw).unwrap();
+        assert_eq!(result["LyraLoadImageList"]["output_is_list"],json!([true,true]));
+        assert_eq!(result["LyraLoadImageBatch"]["output_is_list"],json!([false,false]));
+        assert!(result["Bad"].get("output_is_list").is_none());
     }
     #[test]fn disconnected_nodes_report_their_ids_and_classes(){
         let mut g=graph();
