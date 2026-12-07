@@ -362,7 +362,9 @@ mod tests {
         let bytes=b"\x89PNG\r\n\x1a\nreference";
         std::fs::write(dir.path().join("nested/result.png"),bytes).unwrap();
         let out=ImageOutput::parse(&json!({"filename":"result.png","subfolder":"nested","type":"output"})).unwrap();
-        let mut staged=out.stage_local(&root,"image/png",1024,dir.path(),||false).unwrap();
+        let staging=tempfile::tempdir().unwrap();
+        let mut staged=out.stage_local(&root,"image/png",1024,staging.path(),||false).unwrap();
+        assert_eq!(out.stage_local(&root,"image/png",1024,&staging.path().join("missing"),||false).unwrap_err(),Failure::OutputStage.message());
         let mut actual=Vec::new();staged.file.read_to_end(&mut actual).unwrap();assert_eq!(actual,bytes);
         assert_eq!(out.stage_local(&root,"image/png",4,dir.path(),||false).unwrap_err(),Failure::OutputLimit.message());
         assert!(ImageOutput::parse(&json!({"filename":"result.png","subfolder":"../","type":"output"})).is_err());
