@@ -962,3 +962,11 @@ An arbitrary text-to-image graph is not silently converted to image-to-image.
 
 Native COLOR schema literals are validated as six-digit RGB hexadecimal
 strings. This handles RenderMesh.background without node-specific exceptions.
+
+### Composable pipeline library modules
+
+The owner can compose two saved portable templates by selecting an output step and an external input field. The protocol derives typed ports from declared graph operations, Select/Review gates and Agent summaries. It rejects incompatible MIME families and known disjoint count ranges; actual artifact counts, formats, permissions and installed graph schemas are still checked at dispatch. Registered operations without saved portable schemas are not inferred. Composition copies definitions, namespaces appended steps, portable operation IDs and source aliases, rewrites internal dependencies and binds the selected port through the existing Artifacts or Summary binding. Later module roots wait for the preceding terminal stages, including manual gates. Modules are an optional contiguous ordered partition of the flat DAG for collapsible display. Multiple modules are built by repeated composition; existing plan limits remain in force.
+
+An idle live run can append a library template from a completed output. The append journal stores the portable module snapshot and link, preserving existing step IDs, receipts, version history and source assignments. The owner maps the new module's sources and auto-advance is disarmed. Replay rebuilds the same graph even if the original library template is deleted. Retrying an earlier stage invalidates downstream stages; retrying only the appended stage preserves upstream results. No permissions or execution grants are inherited from a template.
+
+The global library remains private by default. Owners may explicitly share individual template definitions with a specific project, and revoke access later. The read-only MCP tools pipeline_library_list, pipeline_library_read and pipeline_library_compose expose only shared definitions for the requested project/chat. Compose returns a new definition without saving or executing it. Sharing metadata is stored separately from exported template JSON. No runtime receipts, project-file pins or grants are transferred.
