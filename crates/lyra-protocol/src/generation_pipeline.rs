@@ -524,7 +524,7 @@ impl Plan {
     pub fn dynamic_reference_field(&self,step:&str)->Option<&str>{
         let Action::Generate{operation,revision,inputs,..}=&self.steps.iter().find(|s|s.id==step)?.action else{return None};
         let template=self.graph_template(operation,revision)?;
-        let mut fields=inputs.iter().filter(|(key,b)|matches!(b,Binding::SharedReferences{..})&&template.operation.fields.iter().any(|f|f.id.as_str()==key.as_str()&&matches!(&f.control,crate::generation::Control::Assets{media_types,..} if crate::generation::asset_media_matches(media_types,"image/png")||crate::generation::asset_media_matches(media_types,"image/jpeg")||crate::generation::asset_media_matches(media_types,"image/webp")))).map(|(key,_)|key.as_str());
+        let mut fields=inputs.iter().filter(|(key,b)|matches!(b,Binding::SharedReferences{..})&&template.operation.fields.iter().any(|f|f.id.as_str()==key.as_str()&&matches!(&f.control,crate::generation::Control::Assets{media_types,..} if media_types.iter().any(|media|media.starts_with("image/"))))).map(|(key,_)|key.as_str());
         let field=fields.next()?;if fields.next().is_some(){None}else{Some(field)}
     }
     pub fn effective_stage_binding(&self,step:&str,field:&str,binding:&Binding,dynamic:&[ProjectFileReference])->Result<Binding,String>{
