@@ -15,8 +15,8 @@ type Capabilities={catalog:{schema_version:number;tabs:{id:string;label:string;o
 type Submission={kind:'registered';operation_id:string;revision:string;values:Record<string,Scalar>}|{kind:'client';graph:unknown;revision:string};
 type Validated={graph:unknown;revision:string;policy:string};
 type Scope={project_id:string;chat_id:string;job_id:string};
-export type GenerationReceipt={pipeline_run_id?:string;pipeline_step_id?:string;scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission;draft_revision?:number;after_sequence?:number;created_ms:number;updated_ms:number;state:'draft'|'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[];file_assets?:GenerationFileAsset[]};
-const phases:Record<string,string>={submitting:'Отправка задания',uploading:'Передача входных файлов',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение результатов',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
+export type GenerationReceipt={pipeline_run_id?:string;pipeline_step_id?:string;scope:Scope;node_id:string;actor?:'manual'|'orchestrator';submission:Submission|{kind:'terminal';revision:string;action:{kind:'terminal';command:string;from:string[];outputs:{name:string;media_type:string}[];timeout_secs:number};stdout_tail:string;stderr_tail:string};draft_revision?:number;after_sequence?:number;created_ms:number;updated_ms:number;state:'draft'|'active'|'succeeded'|'cancelled'|'failed'|'unknown';phase:string;cancel_requested:boolean;error?:string|null;image_assets:WorkImageAsset[];file_assets?:GenerationFileAsset[]};
+const phases:Record<string,string>={terminal_preparing:'Подготовка файлов на Client',terminal_approval:'Ожидает разрешения терминала',terminal_running:'Выполнение на Client',terminal_failed:'Ошибка терминала',submitting:'Отправка задания',uploading:'Передача входных файлов',waiting:'В очереди Compute',releasing_text_models:'Освобождение памяти',starting:'Запуск ComfyUI',queued:'В очереди генерации',running:'Генерация',downloading:'Получение результатов',releasing_generator:'Освобождение ресурсов',receiving:'Сохранение в Client',completed:'Готово'};
 const states={draft:'Черновик',active:'Выполняется',succeeded:'Готово',cancelled:'Отменено',failed:'Ошибка',unknown:'Исход неизвестен'};
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
 const queryKey=(project:string,chat:string)=>['client-owner','generation',project,chat];
@@ -67,7 +67,7 @@ function formValues(operation:Operation,draft:Record<string,Scalar|undefined>):R
 }
 export function GenerationDraft({project,chat,status,disabled,onClose,initial}:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void;initial?:GenerationReceipt}){
  const nodes=initial?nodeOptions(status,project):generationSources(status,project);
- const [source,setSource]=useState(initial?.node_id??nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>(initial?.submission.kind??'registered');
+ const [source,setSource]=useState(initial?.node_id??nodes[0]?.id??''),[kind,setKind]=useState<'registered'|'client'>(initial?.submission.kind==='client'?'client':'registered');
  const [selection,setSelection]=useState(initial?.submission.kind==='registered'?initial.submission.operation_id+':'+initial.submission.revision:''),[values,setValues]=useState<Record<string,Scalar|undefined>>(initial?.submission.kind==='registered'?initial.submission.values:{});
  const [raw,setRaw]=useState(initial?.submission.kind==='client'?JSON.stringify(initial.submission.graph,null,2):''),[checked,setChecked]=useState<Validated>(),[error,setError]=useState(''),[pending,setPending]=useState(false);
  const [attempt,setAttempt]=useState<{job_id:string;node_id:string;submission:Submission;saveDraft:boolean}>();
@@ -165,7 +165,7 @@ export function GenerationCard({receipt,status,readOnly,embedded=false}:{receipt
    clientQueries.setQueryData<GenerationReceipt[]>(queryKey(receipt.scope.project_id,receipt.scope.chat_id),old=>old?.map(r=>r.scope.job_id===row.scope.job_id?{...r,...row}:r));setEditing(undefined);
   }catch(e){setError(errorText(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:queryKey(receipt.scope.project_id,receipt.scope.chat_id)});}
  }
- const title=receipt.phase==='external_edit'?'Внешнее редактирование':receipt.submission.kind==='registered'?receipt.submission.operation_id:'Пользовательский workflow';
+ const title=receipt.submission.kind==='terminal'?'Терминал на Client':receipt.phase==='external_edit'?'Внешнее редактирование':receipt.submission.kind==='registered'?receipt.submission.operation_id:'Пользовательский workflow';
  async function cancel(){
   if(pending||receipt.cancel_requested||readOnly)return;
   setPending(true);setError('');
@@ -179,11 +179,16 @@ export function GenerationCard({receipt,status,readOnly,embedded=false}:{receipt
   {!embedded&&<header className="generation-header"><div><strong>Генерация · {title}</strong><small className="secondary">{receipt.actor==='orchestrator'?'Оркестратор':'Вручную'} · {source} · {new Date(receipt.created_ms).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</small></div><span className="generation-status" role="status">{active&&<span className="project-spinner" aria-hidden="true"/>}{states[receipt.state]}</span></header>}
   <div className={embedded?"generation-fields":"generation-body"}>
    {active&&<><div className="generation-progress" role="progressbar" aria-label={phases[receipt.phase]??'Выполняется'}><span/></div><p className="secondary">{receipt.cancel_requested?(cloud?'Отмена запрошена; API может завершить генерацию':'Останавливаем…'):cloud?'Запрос во внешний API':phases[receipt.phase]??receipt.phase}</p></>}
-   {!embedded&&<details className="generation-details"><summary>{receipt.phase==='external_edit'?'Параметры исходной генерации':'Параметры задания'}</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>}
+   {!embedded&&<details className="generation-details"><summary>{receipt.phase==='external_edit'?'Параметры исходной генерации':'Параметры задания'}</summary>{receipt.submission.kind==='registered'?<dl className="generation-params">{Object.entries(receipt.submission.values).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{String(v)}</dd></div>)}</dl>:<pre>{JSON.stringify(receipt.submission.kind==='terminal'?receipt.submission.action:receipt.submission.graph,null,2)}</pre>}<p className="secondary">Ревизия: {receipt.submission.revision.slice(0,12)}</p></details>}
+   {receipt.submission.kind==='terminal'&&(receipt.submission.stdout_tail||receipt.submission.stderr_tail)&&<details className="generation-details" open={receipt.state==='failed'||undefined}>
+    <summary>Вывод терминала</summary>
+    {receipt.submission.stdout_tail&&<><small className="secondary">stdout · последние строки</small><pre className="react-message-text">{receipt.submission.stdout_tail}</pre></>}
+    {receipt.submission.stderr_tail&&<><small className="secondary">stderr · последние строки</small><pre className="react-message-text">{receipt.submission.stderr_tail}</pre></>}
+   </details>}
    {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets}/>}
    {receipt.file_assets?.map(asset=><div key={asset.id} className="generation-fields"><strong>Файл · {artifactExtension(asset).toUpperCase()}</strong><small className="secondary">{(asset.byte_size/1048576).toFixed(2)} МиБ · {asset.mime_type}</small><button type="button" className="unload" disabled={pending} onClick={async()=>{setPending(true);setError('');try{await downloadGenerationFile(receipt.scope,asset);}catch(e){setError(errorText(e));}finally{setPending(false);}}}>Скачать оригинал</button></div>)}
    {(receipt.error||error)&&<p className="settings-feedback" data-error="true" role="alert">{error||receipt.error}</p>}
-   {receipt.state==='unknown'&&<p className="secondary">{cloud?'Проверь расход средств и историю провайдера перед повтором.':'Проверь Compute перед новой генерацией.'} Задание автоматически не повторяется.</p>}
+   {receipt.state==='unknown'&&<p className="secondary">{cloud?'Проверь расход средств и историю провайдера перед повтором.':receipt.submission.kind==='terminal'?'Проверь результат выполнения на Client перед повтором.':'Проверь Compute перед новой генерацией.'} Задание автоматически не повторяется.</p>}
    {draft&&!readOnly&&<>
     <div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={!manual} disabled={pending||!manual} onClick={()=>void draftAction('draft_control','orchestrator')}>Оркестратор</button><button type="button" className="unload" aria-pressed={manual} disabled={pending||manual} onClick={()=>void draftAction('draft_control','manual')}>Вручную</button></div>
     <p className="secondary">{manual?'Ты управляешь черновиком.':'Оркестратор управляет черновиком. Переключись на ручной режим, чтобы изменить параметры.'} · Ревизия {revision}</p>
