@@ -190,6 +190,28 @@ impl GraphTemplate {
             }
         }
         if used.len() != assets.len() { return Err("Unused verified graph asset".into()); }
+        // A portable template's declared outputs are its execution contract.
+        // ComfyUI exports can contain unused editor branches. Remove only
+        // unreachable nodes with no exposed input; never discard an owner's
+        // parameter or declared output to make an invalid graph pass.
+        let mut pending=graph["outputs"].as_array().ok_or("Missing outputs")?.iter()
+            .map(|o|o["node"].as_str().ok_or("Missing output node").map(str::to_owned))
+            .collect::<Result<Vec<_>,_>>()?;
+        let nodes=graph["nodes"].as_object_mut().ok_or("Missing nodes")?;
+        let mut reachable=BTreeSet::new();
+        while let Some(id)=pending.pop(){
+            if !reachable.insert(id.clone()){continue}
+            let inputs=nodes.get(&id).and_then(|n|n["inputs"].as_object()).ok_or_else(||format!("Missing graph node or inputs: {id}"))?;
+            for value in inputs.values(){
+                if let Some(pair)=value.as_array().filter(|a|a.len()==2&&a[1].as_u64().is_some()){
+                    if let Some(source)=pair[0].as_str(){pending.push(source.to_owned());}
+                }
+            }
+        }
+        let disconnected=self.bindings.values().flatten().filter(|target|!reachable.contains(&target.node))
+            .map(|target|format!("{}.{}",target.node,target.input)).collect::<Vec<_>>();
+        if !disconnected.is_empty(){return Err(format!("Disconnected graph input bindings: {}",disconnected.join(", ")));}
+        nodes.retain(|id,_|reachable.contains(id));
         for node in graph["nodes"].as_object_mut().ok_or("Missing nodes")?.values_mut() {
             node.as_object_mut().ok_or("Invalid node")?.remove("_meta");
         }
@@ -1226,6 +1248,32 @@ mod tests {
         crate::generation::Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
+
+    #[test]
+    fn portable_graph_prunes_only_unused_unbound_editor_nodes(){
+        let mut template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"Generator","inputs":{"prompt":""}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}},
+                "3":{"class_type":"UnusedLoader","inputs":{"text":""}},
+                "4":{"class_type":"UnusedBranch","inputs":{"input":["3",0]}}
+            },"outputs":[{"node":"2","media_type":"image/png","extension":"png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}]}
+        })).unwrap();
+        let values=json!({"prompt":"concept"});
+        let graph=template.materialize(values.as_object().unwrap(),&Map::new()).unwrap();
+        assert_eq!(graph["nodes"].as_object().unwrap().len(),2);
+        assert!(graph["nodes"].get("3").is_none());
+        assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"concept");
+        template.bindings.get_mut("prompt").unwrap().push(GraphInput{node:"3".into(),input:"text".into()});
+        assert!(template.materialize(values.as_object().unwrap(),&Map::new()).unwrap_err().contains("3.text"));
+        template.bindings.get_mut("prompt").unwrap().pop();
+        template.graph["nodes"]["2"]["inputs"]["images"]=json!(["missing",0]);
+        assert!(template.materialize(values.as_object().unwrap(),&Map::new()).is_err());
+    }
 
     #[test]
     fn collection_inputs_accept_variable_counts_and_normalize_only_declared_media() {
