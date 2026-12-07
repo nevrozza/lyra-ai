@@ -272,7 +272,7 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
         }
         if let Ok(client)=app.comfyui_service.generation_client(){
             let store=app.clone();
-            let result=tokio::task::spawn_blocking(move||store.generation_workflows.ensure_inventory(||client.object_info())).await.map_err(|e|e.to_string())?;
+            let result=tokio::task::spawn_blocking(move||store.generation_workflows.observe_inventory(&client.object_info()?)).await.map_err(|e|e.to_string())?;
             drop(admission);
             return result
         }
@@ -281,10 +281,12 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
         drop(admission);
         let store=app.clone();
         let worker=tokio::task::spawn_blocking(move||{
+            let mut started=false;
             let result=(||{
                 store.comfyui_service.check_generation_start()?;
                 release_text_models(&store)?;
                 store.comfyui_service.start_with_policy(false,true,Some(reference_directory()?),||!store.task.borrow().closed())?;
+                started=true;
                 let deadline=Instant::now()+STARTUP_TIMEOUT;
                 loop{
                     if store.task.borrow().closed(){return Err("Compute is stopping".into())}
@@ -294,6 +296,7 @@ pub(super) async fn ensure_inventory(app:Arc<App>)->Result<(),String>{
                     std::thread::sleep(Duration::from_millis(400));
                 }
             })();
+            if !started{return (result,true)}
             match store.comfyui_service.stop(){Ok(())=>(result,true),Err(e)=>(Err(format!("Inventory cleanup: {e}")),false)}
         }).await;
         let (result,clean)=worker.unwrap_or_else(|e|(Err(format!("Inventory worker failed: {e}")),false));
