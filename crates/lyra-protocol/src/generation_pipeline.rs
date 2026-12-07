@@ -77,7 +77,7 @@ impl GraphTemplate {
     pub fn asset_bounds(&self, id:&str)->Option<(usize,usize)>{
         let field=self.operation.fields.iter().find(|f|f.id==id)?;
         let crate::generation::Control::Assets{max_count,..}=&field.control else{return None};
-        Some((self.asset_min_counts.get(id).copied().unwrap_or(*max_count) as usize,*max_count as usize))
+        Some((self.asset_min_counts.get(id).copied().unwrap_or_else(||if self.asset_lists.iter().any(|f|f==id){u32::from(field.required)}else{*max_count}) as usize,*max_count as usize))
     }
     pub fn validate(&self) -> Result<(), String> {
         self.catalog().validate()?;
@@ -147,11 +147,13 @@ impl GraphTemplate {
         let mut graph = self.graph.clone();
         let mut used = BTreeSet::new();
         let mut normalizations=Map::new();
+        let mut normalization_intents=BTreeMap::<&str,Option<&str>>::new();
         for field in &self.operation.fields {
             let empty=Value::Array(vec![]);
             let value=match values.get(&field.id){
                 Some(value)=>value,
                 None if self.asset_bounds(&field.id).is_some_and(|(min,_)|min==0)=>&empty,
+                None if self.asset_bounds(&field.id).is_some()=>return Err("Missing required asset input".into()),
                 None=>continue,
             };
             let targets = &self.bindings[&field.id];
@@ -162,6 +164,8 @@ impl GraphTemplate {
                 for item in items {
                     let id = item.as_str().ok_or("Invalid artifact ID")?;
                     if !assets.contains_key(id) { return Err("Missing verified graph asset origin".into()); }
+                    let intent=self.asset_normalize_to.get(&field.id).map(String::as_str);
+                    if normalization_intents.insert(id,intent).is_some_and(|previous|previous!=intent){return Err("Conflicting normalization for shared asset".into());}
                     if let Some(target)=self.asset_normalize_to.get(&field.id){
                         let media=assets[id]["format"]["media_type"].as_str().ok_or("Missing source media type")?;
                         if !crate::generation::normalization_allowed(media,target){return Err("Incompatible normalization source".into());}
@@ -191,7 +195,7 @@ impl GraphTemplate {
         }
         if !assets.is_empty() { graph["assets"] = Value::Object(assets.clone()); }
         if !normalizations.is_empty(){graph["normalizations"]=Value::Object(normalizations);}
-        crate::client_link::graph_asset_sources(&graph)?;
+        crate::client_link::graph_asset_normalizations(&graph)?;
         if serde_json::to_vec(&graph).map_err(|e| e.to_string())?.len() > 256 * 1024 {
             return Err("Resolved graph exceeds Compute graph limit".into());
         }
@@ -681,7 +685,7 @@ impl Run {
             Some(Binding::ProjectFiles { files }) => !template.asset_bounds(&field.id).is_some_and(|(min,max)|(min..=max).contains(&files.len())),
             Some(Binding::Literal { value }) if field.required => value.is_null()
                 || value.as_str().is_some_and(|s| s.trim().is_empty()),
-            None => field.required && field.default.is_none(),
+            None => template.asset_bounds(&field.id).is_some_and(|(min,_)|min>0)||field.required && field.default.is_none(),
             _ => false,
         })
     }
@@ -1222,6 +1226,44 @@ mod tests {
         crate::generation::Catalog::from_json(include_bytes!("../fixtures/generation-catalog.json")).unwrap()
     }
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
+
+    #[test]
+    fn collection_inputs_accept_variable_counts_and_normalize_only_declared_media() {
+        let template:GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"collection","revision":"v1","label":"Concept","output_media_types":["image/png"],"fields":[
+                {"id":"refs","label":"References","required":false,"control":{"kind":"assets","media_types":["image/*"],"max_count":64}}
+            ]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{
+                "1":{"class_type":"ListLoader","inputs":{"files":"[]"}},
+                "2":{"class_type":"Save","inputs":{"images":["1",0]}}
+            },"outputs":[{"node":"2","media_type":"image/png","extension":"png"}]},
+            "bindings":{"refs":[{"node":"1","input":"files"}]},"asset_lists":["refs"],
+            "asset_normalize_to":{"refs":"image/png"}
+        })).unwrap();
+        assert_eq!(template.asset_bounds("refs"),Some((0,64)));
+        let empty=template.materialize(&Map::new(),&Map::new()).unwrap();
+        assert_eq!(empty["nodes"]["1"]["inputs"]["files"],json!({"lyra_asset_list":[]}));
+        let a="a".repeat(64);let b="b".repeat(64);
+        let assets=json!({(a.clone()):{"root_id":"primary","path":"art/A.JPG","format":{"media_type":"image/jpeg","extension":"jpg"}},
+            (b.clone()):{"root_id":"primary","path":"art/B.webp","format":{"media_type":"image/webp","extension":"webp"}}});
+        let values=json!({"refs":[b,a]});
+        let graph=template.materialize(values.as_object().unwrap(),assets.as_object().unwrap()).unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["files"],json!({"lyra_asset_list":[b,a]}));
+        assert_eq!(graph["normalizations"][&a],"image/png");
+        let mut invalid=template.clone();invalid.asset_normalize_to.insert("refs".into(),"audio/wav".into());
+        assert!(invalid.validate().is_err());
+        let mut slots=template.clone();
+        slots.asset_lists.clear();slots.asset_min_counts.insert("refs".into(),1);
+        let crate::generation::Control::Assets{max_count,..}=&mut slots.operation.fields[0].control else{panic!()};
+        *max_count=2;
+        slots.graph["nodes"]["1"]["inputs"]["second"]=json!("");
+        slots.bindings.get_mut("refs").unwrap().push(GraphInput{node:"1".into(),input:"second".into()});
+        let one=json!({"refs":[a]});let only=json!({(a.clone()):assets[&a].clone()});
+        let graph=slots.materialize(one.as_object().unwrap(),only.as_object().unwrap()).unwrap();
+        assert!(graph["nodes"]["1"]["inputs"].get("second").is_none());
+        slots.asset_min_counts.clear();
+        assert!(slots.materialize(one.as_object().unwrap(),only.as_object().unwrap()).is_err());
+    }
 
     #[test]
     fn interactive_graph_waits_for_owner_inputs_and_fans_out_scalar_controls() {
