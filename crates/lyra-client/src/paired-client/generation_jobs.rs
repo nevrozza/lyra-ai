@@ -11,6 +11,43 @@ use tokio::sync::watch;
 use crate::pi_runner::media_store::{self,ImageAsset,FileAsset,MediaReferences};
 
 struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
+
+fn snapshot_project_file(root:&lyra_workspace::remote_fs::Root,source:&lyra_protocol::client_link::ProjectGraphAsset,limit:usize,check:impl Fn()->io::Result<()>)->io::Result<InputReference>{
+    use std::io::Write;
+    if !lyra_protocol::client_link::valid_project_graph_file(source)||!super::api_workspace::validate_path(&source.path,false){
+        return Err(invalid("Invalid project reference path or format"));
+    }
+    check()?;
+    let (_,mut input)=root.open_read(Path::new(&source.path))?;
+    let limit=limit.min(lyra_protocol::generation::artifact_file_limit(&source.format.media_type));
+    let mut snapshot=tempfile::tempfile()?;
+    let mut digest=Sha256::new();let mut size=0usize;
+    let mut buffer=vec![0u8;GENERATION_CHUNK_BYTES];
+    loop{
+        check()?;
+        let n=input.read(&mut buffer)?;
+        if n==0{break}
+        size=size.checked_add(n).filter(|n|*n<=limit).ok_or_else(||invalid("Project reference exceeds transfer budget"))?;
+        snapshot.write_all(&buffer[..n])?;
+        digest.update(&buffer[..n]);
+    }
+    let id=format!("{:x}",digest.finalize());
+    media_store::verify_generation_file(&mut snapshot,&id,&source.format.media_type,size)?;
+    root.check()?;check()?;
+    Ok(InputReference{id,format:source.format.clone(),byte_size:size,file:snapshot})
+}
+fn project_reference(projects:&super::projects::Live,project:&str,node:&str,source:&lyra_protocol::client_link::ProjectGraphAsset,limit:usize)->io::Result<InputReference>{
+    let _lease=super::workspace_locks::project_lease(project,false)?;
+    let (admission,_,primary,_)=projects.compute_work_access(project,node)?;
+    let extras=projects.additional_roots(project,&admission)?;
+    let root=if source.root_id=="primary"{&primary}else{&extras.iter().find(|r|r.id==source.root_id).ok_or_else(||invalid("Unknown approved reference root"))?.guard};
+    snapshot_project_file(root,source,limit,||admission.check())
+}
+pub(super) fn describe_project_reference(projects:&super::projects::Live,project:&str,node:&str,source:lyra_protocol::client_link::ProjectGraphAsset)->io::Result<Value>{
+    let reference=project_reference(projects,project,node,&source,GENERATION_UPLOAD_MAX_FILE)?;
+    Ok(json!({"asset_id":reference.id,"byte_size":reference.byte_size,"source":source,
+        "loader_input":{"lyra_asset":reference.id},"assets":{(reference.id):source}}))
+}
 const MAX_RECEIPTS:usize=512;
 const MAX_STORE_BYTES:usize=16*1024*1024;
 pub(super) const MAX_IMAGE:usize=lyra_protocol::generation::ARTIFACT_MAX_PREVIEW;
@@ -366,16 +403,16 @@ impl Store{
         let row=Self::checked_draft(&live,scope,revision,actor)?;
         Ok((row.node_id.clone(),serde_json::from_value(row.submission.clone()).map_err(invalid)?,row.after_sequence))
     }
-    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor)->io::Result<Value>{
-        self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None)
+    pub(super) fn start(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,projects:&super::projects::Live)->io::Result<Value>{
+        self.start_revision(scope,node_id,submission,handle,after_sequence,actor,None,projects)
     }
-    pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>)->io::Result<Value>{
-        self.start_inner(scope,node_id,submission,Transport::Compute(handle),after_sequence,actor,expected,None,vec![])
+    pub(super) fn start_revision(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,handle:Handle,after_sequence:u64,actor:Actor,expected:Option<u64>,projects:&super::projects::Live)->io::Result<Value>{
+        self.start_inner(scope,node_id,submission,Transport::Compute(handle),after_sequence,actor,expected,None,vec![],Some(projects))
     }
     pub(super) fn start_cloud(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,reservation:super::api_catalog::Reservation,admission:super::node_access::Admission,anchor:u64)->io::Result<Value>{
-        self.start_inner(scope,node_id,submission,Transport::Cloud(reservation,admission),anchor,Actor::Manual,None,None,vec![])
+        self.start_inner(scope,node_id,submission,Transport::Cloud(reservation,admission),anchor,Actor::Manual,None,None,vec![],None)
     }
-    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,transport:Transport,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<InputReference>)->io::Result<Value>{
+    fn start_inner(self:&Arc<Self>,scope:Scope,node_id:String,submission:GenerationSubmission,transport:Transport,after_sequence:u64,actor:Actor,expected:Option<u64>,pipeline:Option<(usize,PipelineRecord)>,references:Vec<InputReference>,projects:Option<&super::projects::Live>)->io::Result<Value>{
         if !scope.valid()||!submission.valid(){return Err(invalid("Invalid generation identity or definition"));}
         let cloud_body=match &transport{
             Transport::Cloud(reservation,admission)=>{
@@ -412,13 +449,22 @@ impl Store{
         if live.active.len()>=4||live.active.keys().any(|id|live.saved.receipts.get(id).is_some_and(|r|r.node_id==node_id)){
             return Err(invalid("Generation already active on selected node"));
         }
-        // Resolve only exact successful source receipts in the same project.
+        // Resolve successful source receipts or pinned project files in the same project.
         // Do this under the same store lock, after the idempotent retry check.
         let references=if let GenerationSubmission::Client{graph,..}=&submission{
             if !references.is_empty(){return Err(invalid("Unexpected implicit client graph references"))}
             let sources=lyra_protocol::client_link::graph_asset_sources(graph).map_err(invalid)?;
             let mut resolved=Vec::new();let mut total=0usize;
             for (id,source) in sources{
+                let source=match source{
+                    lyra_protocol::client_link::GraphAssetSource::ProjectFile(source)=>{
+                        let reference=project_reference(projects.ok_or_else(||invalid("Project reference access unavailable"))?,&scope.project_id,&node_id,&source,GENERATION_UPLOAD_MAX_BYTES.saturating_sub(total))?;
+                        if reference.id!=id{return Err(invalid("Project reference changed after preparation; describe and validate again"))}
+                        total=total.checked_add(reference.byte_size).filter(|n|*n<=GENERATION_UPLOAD_MAX_BYTES).ok_or_else(||invalid("Graph input byte budget exceeded"))?;
+                        resolved.push(reference);continue;
+                    },
+                    lyra_protocol::client_link::GraphAssetSource::Generated(source)=>source,
+                };
                 let origin=live.saved.receipts.get(&source.job_id).filter(|r|r.scope.project_id==scope.project_id&&r.scope.chat_id==source.chat_id&&r.state==State::Succeeded)
                     .ok_or_else(||invalid("Unknown completed source generation in this project"))?;
                 let (format,size)=if let Some(asset)=origin.image_assets.iter().find(|a|a.id()==id&&a.valid()&&a.media_type()=="image/png"){
@@ -1503,7 +1549,7 @@ impl Store{
         let child=Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id};
         let submission=GenerationSubmission::Registered{operation_id:dispatch.operation,revision:dispatch.revision,values:dispatch.inputs};
         let anchor=record.after_sequence;
-        self.start_inner(child,node.into(),submission,transport,anchor,actor,None,Some((revision,record)),references)?;
+        self.start_inner(child,node.into(),submission,transport,anchor,actor,None,Some((revision,record)),references,None)?;
         let live=self.lock()?;
         live.saved.pipelines.get(&scope.job_id).ok_or_else(||invalid("Pipeline disappeared"))?.view(&live.saved.receipts)
     }
