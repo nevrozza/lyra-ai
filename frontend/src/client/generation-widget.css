@@ -30,3 +30,19 @@
 @media(prefers-reduced-motion:reduce){.generation-progress span{animation:none;width:100%;opacity:.6}}
 .generation-widget .work-image-grid{margin:0}
 @media(max-width:600px){.generation-header,.generation-body{padding:10px}.generation-header{flex-wrap:wrap}.generation-params>div{grid-template-columns:1fr;gap:2px}}
+
+/* Blueprint is an ordered view of the existing modules, not a graph editor. */
+.generation-blueprint{display:grid;gap:24px;min-width:0;padding:12px 8px;border:1px solid var(--line-subtle);border-radius:10px;background-image:radial-gradient(var(--line-subtle) 1px,transparent 1px);background-size:12px 12px}
+.generation-blueprint-node{position:relative;min-width:0;width:min(100%,520px);justify-self:center;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;background:var(--surface-raised)}
+.generation-blueprint-node:not(:first-child)::before{content:"";position:absolute;left:50%;bottom:100%;height:24px;width:2px;background:var(--muted);opacity:.65;pointer-events:none}
+.generation-blueprint-node:not(:last-child)::after{content:"";position:absolute;left:calc(50% - 3px);top:calc(100% + 17px);width:6px;height:6px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg);pointer-events:none}
+.generation-blueprint-node>summary{display:flex;align-items:center;gap:9px;padding:12px;cursor:pointer;list-style:none;overflow-wrap:anywhere}
+.generation-blueprint-node>summary::-webkit-details-marker{display:none}
+.generation-blueprint-node>summary>span:nth-child(2){min-width:0;display:grid;gap:4px;flex:1}
+.generation-blueprint-node>summary strong{font-size:.87rem}
+.generation-blueprint-node>summary small{font-size:.75rem}
+.generation-blueprint-node>summary::after{content:"›";font-size:1.15rem;color:var(--muted)}
+.generation-blueprint-node[open]>summary::after{transform:rotate(90deg)}
+.generation-blueprint-dot{width:9px;height:9px;border:2px solid var(--muted);border-radius:50%;flex:none}
+.generation-blueprint-content{padding:10px;border-top:1px solid var(--line-subtle)}
+.generation-blueprint-node>summary:focus-visible{outline:2px solid var(--muted);outline-offset:2px;border-radius:10px}

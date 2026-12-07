@@ -1,6 +1,7 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {appendReferencePins,appendReferenceSources,moveReference,sameReference,type ReferenceSource,type ReferencePin} from './pipelineReferenceSelection';
 import {useQuery} from '@tanstack/react-query';
+import {pipelineModules} from './pipelineBlueprint';
 import {clientRequest,downloadGenerationFile,uploadGenerationEdit,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
@@ -13,12 +14,50 @@ type PipelineModule={label:string;steps:string[]};
 type CompositionPort={step:string;label:string;kind:'artifacts'|'summary';media_types:string[];min?:number|null;max?:number|null};
 type CompositionInput=CompositionPort&{step_label:string;field:string};
 type CompositionPorts={inputs:CompositionInput[];outputs:CompositionPort[];sources:string[]};
-type TemplatePlan={label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string}}[]};
+type TemplatePlan={label:string;modules?:PipelineModule[];steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string;instruction?:string;command?:string;inputs?:Record<string,InputBinding>}}[]};
 type TemplateFile={schema_version:1;plan:TemplatePlan};
 type TemplateRow={id:string;label:string;steps:number};
 const libraryPath='/local/generation-pipeline/library';
 const libraryKey=['client-owner','pipeline-library'];
 const newId=()=>crypto.randomUUID().replaceAll('-','');
+type PipelineView='list'|'blueprint';
+function PipelineViewSwitch({view,onChange,disabled=false}:{view:PipelineView;onChange:(view:PipelineView)=>void;disabled?:boolean}){
+ return <div className="generation-switch" role="group" aria-label="Вид пайплайна">
+  <button type="button" className="unload" aria-pressed={view==='list'} disabled={disabled} onClick={()=>onChange('list')}>Список</button>
+  <button type="button" className="unload" aria-pressed={view==='blueprint'} disabled={disabled} onClick={()=>onChange('blueprint')}>Blueprint</button>
+ </div>;
+}
+function BlueprintChain({children}:{children:ReactNode}){
+ return <div className="generation-blueprint">{children}</div>;
+}
+function BlueprintNode({title,subtitle,children,open=false}:{title:string;subtitle:string;children:ReactNode;open?:boolean}){
+ return <details className="generation-blueprint-node" open={open}>
+  <summary><span className="generation-blueprint-dot" aria-hidden="true"/><span><strong>{title}</strong><small className="secondary">{subtitle}</small></span></summary>
+  <div className="generation-fields generation-blueprint-content">{children}</div>
+ </details>;
+}
+function DraftBlueprint({plan,disabled,onChange}:{plan:TemplatePlan;disabled:boolean;onChange:(plan:TemplatePlan)=>void}){
+ function updateStep(index:number,change:Partial<TemplatePlan['steps'][number]>){
+  onChange({...plan,steps:plan.steps.map((step,i)=>i===index?{...step,...change}:step)});
+ }
+ function updateAction(index:number,change:Partial<TemplatePlan['steps'][number]['action']>){
+  updateStep(index,{action:{...plan.steps[index].action,...change}});
+ }
+ return <BlueprintChain>{pipelineModules(plan.label,plan.steps,plan.modules).map((module,i)=><BlueprintNode key={module.steps[0]?.step.id??i} title={module.label} subtitle={module.steps.length+' этапов'}>
+  {module.steps.map(({step,index})=><div className="generation-details generation-fields" key={step.id??index}>
+   <small className="secondary">{index+1}. {step.action.kind}{step.action.operation?' · '+step.action.operation:''}</small>
+   <label className="generation-field">Название этапа<input value={step.label} maxLength={128} disabled={disabled} onChange={e=>updateStep(index,{label:e.target.value})}/></label>
+   {typeof step.action.instruction==='string'&&<label className="generation-field">Инструкция<textarea rows={3} value={step.action.instruction} disabled={disabled} onChange={e=>updateAction(index,{instruction:e.target.value})}/></label>}
+   {typeof step.action.command==='string'&&<label className="generation-field">Команда<textarea rows={3} value={step.action.command} disabled={disabled} onChange={e=>updateAction(index,{command:e.target.value})}/></label>}
+   {Object.entries(step.action.inputs??{}).map(([field,binding])=>{
+    if(!binding||binding.kind!=='literal')return null;
+    const value=binding.value;
+    const change=(next:unknown)=>updateAction(index,{inputs:{...step.action.inputs,[field]:{...binding,value:next}}});
+    return typeof value==='string'?<label key={field} className="generation-field">{field}<textarea rows={2} value={value} disabled={disabled} onChange={e=>change(e.target.value)}/></label>:typeof value==='boolean'?<label key={field}><input type="checkbox" checked={value} disabled={disabled} onChange={e=>change(e.target.checked)}/> {field}</label>:typeof value==='number'?<label key={field} className="generation-field">{field}<input type="number" step="any" value={value} disabled={disabled} onChange={e=>{if(e.target.value!==''&&Number.isFinite(e.target.valueAsNumber))change(e.target.valueAsNumber);}}/></label>:null;
+   })}
+  </div>)}
+ </BlueprintNode>)}</BlueprintChain>;
+}
 function templateSources(plan:TemplatePlan|undefined){
  return [...new Set((plan?.steps??[]).filter(s=>s.action.kind==='generate'&&typeof s.action.source==='string').map(s=>s.action.source!))];
 }
@@ -210,7 +249,7 @@ function portDescription(port:CompositionPort){
  const kind=port.kind==='summary'?'Текст':port.media_types.map(mediaLabel).join(', ');
  return kind+(port.min!=null&&port.max!=null?' · '+(port.min===port.max?port.min:port.min+'–'+port.max):'');
 }
-function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved,onAppended}:{leftId?:string;leftLabel:string;live?:Run;project:string;status?:Status;disabled:boolean;onSaved?:(row:TemplateRow)=>void;onAppended?:(run:Run)=>void}){
+function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved,onAppended,view='list'}:{leftId?:string;leftLabel:string;live?:Run;project:string;status?:Status;disabled:boolean;onSaved?:(row:TemplateRow)=>void;onAppended?:(run:Run)=>void;view?:PipelineView}){
  const [right,setRight]=useState(''),[from,setFrom]=useState(''),[to,setTo]=useState(''),[name,setName]=useState(''),[assign,setAssign]=useState<Record<string,string>>({});
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
  const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
@@ -240,12 +279,20 @@ function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved
    setRight('');setFrom('');setTo('');setName('');setAssign({});
   }catch(e){setError(err(e));}finally{setBusy(false);void clientQueries.invalidateQueries({queryKey:libraryKey});}
  }
- return <div className="generation-fields">
+ const leftFields=<>
   <small className="secondary">Первый пайплайн · {leftLabel}</small>
   <label className="generation-field">Выход первого пайплайна<select value={output?.step??''} disabled={disabled||busy} onChange={e=>{setFrom(e.target.value);setTo('');}}><option value="" disabled>Нет подходящего выхода</option>{outputs.map(p=><option key={p.step} value={p.step}>{p.label} · {portDescription(p)}</option>)}</select></label>
+  </>;
+ const rightFields=<>
   <label className="generation-field">Подключить пайплайн<select value={right} disabled={disabled||busy} onChange={e=>{setRight(e.target.value);setTo('');setAssign({});setError('');}}><option value="">Выбери из библиотеки</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select></label>
   {right&&<label className="generation-field">Вход второго пайплайна<select value={input?JSON.stringify([input.step,input.field]):''} disabled={disabled||busy||!candidates.length} onChange={e=>setTo(e.target.value)}><option value="" disabled>Нет совместимых входов</option>{candidates.map(p=><option key={JSON.stringify([p.step,p.field])} value={JSON.stringify([p.step,p.field])}>{p.step_label} · {p.label} ({portDescription(p)})</option>)}</select></label>}
   {right&&rightPorts.data&&!input&&<small className="secondary">У шаблона нет совместимого открытого входа. Для подключения нужен объявленный тип поля, а не скрытая константа графа.</small>}
+  </>;
+ return <div className="generation-fields">
+  {view==='blueprint'?<BlueprintChain>
+   <BlueprintNode title={leftLabel} subtitle="Выход пайплайна" open>{leftFields}</BlueprintNode>
+   <BlueprintNode title={library.data?.find(t=>t.id===right)?.label??'Добавить пайплайн'} subtitle={input?'Совместимый вход':'Выбрать следующий модуль'} open>{rightFields}</BlueprintNode>
+  </BlueprintChain>:<>{leftFields}{rightFields}</>}
   {input&&output&&<p className="secondary">{output.label} → {input.step_label} / {input.label}. {output.kind==='artifacts'&&'Фактические форматы и количество файлов проверяются при запуске. Новые этапы дождутся завершения предыдущих.'}</p>}
   {right&&<label className="generation-field">Название цепочки<input maxLength={128} value={name} placeholder={title} disabled={disabled||busy} onChange={e=>setName(e.target.value)}/></label>}
   {!!live&&sourceIds.map(id=><label key={id} className="generation-field">Источник нового модуля · {id}<select value={assign[id]??''} disabled={disabled||busy} onChange={e=>setAssign(old=>({...old,[id]:e.target.value}))}><option value="">Выбери Compute или API</option>{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
@@ -268,6 +315,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  const compact=run.steps.length===1&&run.steps[0].kind==='generate';
  const [templateName,setTemplateName]=useState<string|null>(null),[savedTemplate,setSavedTemplate]=useState('');
  const [composeOpen,setComposeOpen]=useState(false);
+ const [view,setView]=useState<PipelineView>('list');
  async function saveTemplate(){
   if(pending||readOnly||!templateName?.trim())return;
   setPending(true);setError('');setSavedTemplate('');
@@ -329,7 +377,8 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  }
  return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
  <div className="generation-body">
- {!readOnly&&run.draft_control_available&&<details className="generation-details"><summary>Управление черновиком</summary><div className="generation-fields"><div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={run.actor==='manual'} disabled={pending||run.actor==='manual'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'manual'}})}>Вручную</button><button type="button" className="unload" aria-pressed={run.actor==='orchestrator'} disabled={pending||run.actor==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'orchestrator'}})}>Оркестратор</button></div><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'discard_draft'}})}>Удалить черновик</button></div></details>}
+ {!compact&&<PipelineViewSwitch view={view} onChange={setView} disabled={pending||!!edit}/>}
+  {!readOnly&&run.draft_control_available&&<details className="generation-details"><summary>Управление черновиком</summary><div className="generation-fields"><div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={run.actor==='manual'} disabled={pending||run.actor==='manual'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'manual'}})}>Вручную</button><button type="button" className="unload" aria-pressed={run.actor==='orchestrator'} disabled={pending||run.actor==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'orchestrator'}})}>Оркестратор</button></div><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'discard_draft'}})}>Удалить черновик</button></div></details>}
  {!readOnly&&run.template_save_available!==false&&<div className="generation-details">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
    <label className="generation-field">Название шаблона<input value={templateName} maxLength={128} disabled={pending} onChange={e=>setTemplateName(e.target.value)}/></label>
@@ -339,8 +388,8 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   {savedTemplate&&<small className="secondary" role="status">{savedTemplate}</small>}
  </div>}
  {!readOnly&&!run.running&&!!run.composition_outputs?.some(p=>run.steps.some(s=>s.id===p.step&&s.state==='succeeded'))&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
-  <summary>Добавить этапы из библиотеки</summary>
-  {composeOpen&&<PipelineComposer live={run} leftLabel={run.label} project={scope.project_id} status={status} disabled={pending||!!edit} onAppended={next=>{
+  <summary>{view==='blueprint'?'+ Добавить пайплайн':'Добавить этапы из библиотеки'}</summary>
+  {composeOpen&&<PipelineComposer live={run} leftLabel={run.label} project={scope.project_id} status={status} disabled={pending||!!edit} view={view} onAppended={next=>{
    clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setComposeOpen(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});
   }}/>}
@@ -506,12 +555,17 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    </div>}
   </section>;
  };
- return run.modules?.length?run.modules.map(module=>{
-  const steps=module.steps.flatMap(id=>{const index=run.steps.findIndex(s=>s.id===id);return index<0?[]:[{step:run.steps[index],index}];});
-  const done=steps.filter(s=>s.step.state==='succeeded').length;
-  return <details key={module.steps[0]} className="generation-details" open><summary>{module.label} · {done}/{steps.length} этапов</summary><div className="generation-fields">{steps.map(({step,index})=>renderStep(step,index))}</div></details>;
- }):run.steps.map(renderStep);
- })()}
+ const modules=pipelineModules(run.label,run.steps,run.modules);
+  if(view==='blueprint'&&!compact)return <BlueprintChain>{modules.map((module,i)=>{
+   const done=module.steps.filter(s=>s.step.state==='succeeded').length;
+   const active=module.steps.some(({step})=>step.ready||step.state==='running'||step.id===edit?.step);
+   return <BlueprintNode key={module.steps[0]?.step.id??i} title={module.label} subtitle={done+'/'+module.steps.length+' этапов'+(active?' · Активен':'')} open={active}>{module.steps.map(({step,index})=>renderStep(step,index))}</BlueprintNode>;
+  })}</BlueprintChain>;
+  return run.modules?.length?modules.map((module,i)=>{
+   const done=module.steps.filter(s=>s.step.state==='succeeded').length;
+   return <details key={module.steps[0]?.step.id??i} className="generation-details" open><summary>{module.label} · {done}/{module.steps.length} этапов</summary><div className="generation-fields">{module.steps.map(({step,index})=>renderStep(step,index))}</div></details>;
+  }):run.steps.map(renderStep);
+  })()}
  {error&&<p className="settings-feedback" data-error="true">{error}</p>}
  {!readOnly&&(!compact||run.paused||run.auto)&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:run.paused?'resume':'pause'}})}>{run.paused?'Продолжить':'Пауза'}</button></div>}
  </div></section>;
@@ -520,7 +574,9 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
  const [raw,setRaw]=useState(''),[pending,setPending]=useState(false),[error,setError]=useState(''),[id,setId]=useState<string>();
  const [selected,setSelected]=useState(''),[notice,setNotice]=useState(''),[libraryBusy,setLibraryBusy]=useState(false);
  const [composeOpen,setComposeOpen]=useState(false);
+ const [view,setView]=useState<PipelineView>('list');
  const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
+ const selectedPreview=useQuery({queryKey:[...libraryKey,'blueprint',selected],queryFn:({signal})=>clientRequest<TemplateFile>(libraryPath,{action:'read',id:selected},signal),enabled:view==='blueprint'&&!!selected,retry:false});
  const nodes=generationSources(status,project);
  let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
  try{const value=JSON.parse(raw);if(typeof value?.plan?.label==='string'&&Array.isArray(value.plan.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&Object.values(value.sources).every(v=>typeof v==='string')&&value.plan.steps.every((s:unknown)=>{
@@ -584,18 +640,21 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(project,chat)});}
  }
  return <section className="generation-widget"><header className="generation-header"><strong>Библиотека генераций</strong><div className="generation-actions">{onQuick&&<button type="button" className="unload" disabled={frozen} onClick={onQuick}>Быстрая генерация</button>}<button type="button" className="unload" disabled={pending||libraryBusy} onClick={onClose}>Закрыть</button></div></header><div className="generation-body">
-  <div className="generation-details"><strong>Шаблоны</strong><div className="generation-fields">
+  <PipelineViewSwitch view={view} onChange={setView} disabled={frozen}/>
+   <div className="generation-details"><strong>Шаблоны</strong><div className="generation-fields">
    <select aria-label="Шаблон генерации" value={selected} disabled={frozen} onChange={e=>setSelected(e.target.value)}><option value="">Выбери шаблон</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select>
    {library.isError&&<p className="secondary">{err(library.error)}</p>}
+   {view==='blueprint'&&selected&&selectedPreview.data&&<BlueprintChain>{pipelineModules(selectedPreview.data.plan.label,selectedPreview.data.plan.steps,selectedPreview.data.plan.modules).map((module,i)=><BlueprintNode key={module.steps[0]?.step.id??i} title={module.label} subtitle={module.steps.length+' этапов'}>{module.steps.map(({step,index})=><small className="secondary" key={step.id}>{index+1}. {step.label}</small>)}</BlueprintNode>)}</BlueprintChain>}
+   {view==='blueprint'&&selected&&selectedPreview.isError&&<p className="secondary">{err(selectedPreview.error)}</p>}
    <div className="generation-actions"><button type="button" disabled={frozen||!selected} onClick={()=>void libraryAction('read',selected)}>Использовать</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('export',selected)}>Экспорт JSON</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('delete',selected)}>Удалить</button></div>
    {selected&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
-    <summary>Соединить с другим шаблоном</summary>
-    {composeOpen&&<PipelineComposer key={selected} leftId={selected} leftLabel={library.data?.find(t=>t.id===selected)?.label??'Выбранный шаблон'} project={project} status={status} disabled={frozen} onSaved={row=>{setSelected(row.id);setComposeOpen(false);setNotice('Цепочка сохранена: '+row.label+'. Нажми «Использовать» или подключи следующий шаблон.');}}/>}
+    <summary>{view==='blueprint'?'+ Добавить пайплайн':'Соединить с другим шаблоном'}</summary>
+    {composeOpen&&<PipelineComposer key={selected} leftId={selected} leftLabel={library.data?.find(t=>t.id===selected)?.label??'Выбранный шаблон'} project={project} status={status} disabled={frozen} view={view} onSaved={row=>{setSelected(row.id);setComposeOpen(false);setNotice('Цепочка сохранена: '+row.label+'. Нажми «Использовать» или подключи следующий шаблон.');}}/>}
    </details>}
    <label className="generation-field">Импорт шаблона JSON<input type="file" accept=".json,application/json" disabled={frozen} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file)void importTemplate(file);}}/></label>
    {notice&&<p className="secondary" role="status">{notice}</p>}
   </div></div>
-  {parsed&&<div className="generation-details"><strong>{parsed.plan.label}</strong>{parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
+  {parsed&&<div className="generation-details generation-fields"><strong>{parsed.plan.label}</strong>{view==='blueprint'?<DraftBlueprint plan={parsed.plan} disabled={frozen} onChange={plan=>setRaw(JSON.stringify({...parsed!,plan},null,2))}/>:parsed.plan.steps.map((s,i)=><p key={i} className="secondary">{i+1}. {s.label} · {s.action.kind}{s.action.operation?' · '+s.action.operation:''}</p>)}
    {sources.map(source=><label key={source} className="generation-field">Источник · {source}<select value={parsed!.sources[source]??''} disabled={frozen} onChange={e=>setRaw(JSON.stringify({...parsed,sources:{...parsed!.sources,[source]:e.target.value}},null,2))}><option value="">Выбери Compute или API</option>{parsed!.sources[source]&&!nodes.some(n=>n.id===parsed!.sources[source])&&<option value={parsed!.sources[source]}>Недоступная нода</option>}{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
    {parsed.plan.steps.filter(s=>s.action.kind==='generate'&&s.action.source&&parsed!.sources[s.action.source]?.startsWith('api:')).map(s=><button type="button" key={s.id} className="unload" disabled={frozen} onClick={()=>{if(window.confirm('Настроить этап '+s.label+' для GPT Image? Параметры прежнего workflow будут заменены; промпт сохранится.'))void configureCloud(s.id,s.action.source!);}}>Настроить API · {s.label}</button>)}
    {missing&&<p className="secondary">Назначь источники генерации. Совместимость workflow проверяется при запуске этапа.</p>}
