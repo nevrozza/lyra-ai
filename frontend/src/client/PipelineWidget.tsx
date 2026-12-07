@@ -6,7 +6,7 @@ import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 import type {Status} from './types';
-import {GenerationCard,generationSources,type GenerationReceipt} from './GenerationWidget';
+import {GenerationCard,GenerationDraft,generationSources,type GenerationReceipt} from './GenerationWidget';
 import {PipelineTerminalApprovals} from './Projects';
 
 type PipelineModule={label:string;steps:string[]};
@@ -166,8 +166,8 @@ function editableAction(step:Step):Step['action']{
  }
  return action;
 }
-type Step={initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
-type Run={modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
+type Step={fixed_graph?:unknown;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Run={template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -260,6 +260,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
  const [refinement,setRefinement]=useState<Record<string,string>>({});
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
+ const compact=run.steps.length===1&&run.steps[0].kind==='generate';
  const [templateName,setTemplateName]=useState<string|null>(null),[savedTemplate,setSavedTemplate]=useState('');
  const [composeOpen,setComposeOpen]=useState(false);
  async function saveTemplate(){
@@ -303,9 +304,9 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    }
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
  }
- return <section className="generation-widget"><header className="generation-header"><div><strong>Пайплайн · {run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'} · {run.steps.filter(s=>s.state==='succeeded').length}/{run.steps.length} этапов</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':'Ожидает действия'}</span></header>
+ return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':'Ожидает действия'}</span></header>
  <div className="generation-body">
- {!readOnly&&<div className="generation-details">
+ {!readOnly&&run.template_save_available!==false&&<div className="generation-details">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
    <label className="generation-field">Название шаблона<input value={templateName} maxLength={128} disabled={pending} onChange={e=>setTemplateName(e.target.value)}/></label>
    <small className="secondary">Сохраняются текущие определения этапов и параметры, без изображений, выбранных файлов проекта, истории и привязки к Compute. Проверь промпты перед передачей шаблона другим людям.</small>
@@ -314,14 +315,14 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   {savedTemplate&&<small className="secondary" role="status">{savedTemplate}</small>}
  </div>}
  {!readOnly&&!run.running&&!!run.composition_outputs?.some(p=>run.steps.some(s=>s.id===p.step&&s.state==='succeeded'))&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
-  <summary>Подключить пайплайн из библиотеки</summary>
+  <summary>Добавить этапы из библиотеки</summary>
   {composeOpen&&<PipelineComposer live={run} leftLabel={run.label} project={scope.project_id} status={status} disabled={pending||!!edit} onAppended={next=>{
    clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setComposeOpen(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});
   }}/>}
  </details>}
  {run.auto_error&&<p className="secondary">{run.auto_error}</p>}
- {!readOnly&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка — по назначенному режиму</small></div>}
+ {!readOnly&&!compact&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка — по назначенному режиму</small></div>}
  {(()=>{const renderStep=(step:Step,i:number)=>{
   const selected=(selection[step.id]??[]).filter(id=>step.candidates.some(c=>c.asset.id===id));
   const receipt=receipts.find(r=>r.scope.job_id===step.job_id);
@@ -332,7 +333,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   const work=step.kind==='agent'&&step.action.access==='work';
   const choices=(targets.data??[]).flatMap(n=>(step.candidates.length?n.vision_models:n.models).map(model=>({id:JSON.stringify([n.id,model]),node:n.id,model,label:n.name+' · '+model})));
   const chosen=choices.find(c=>c.id===workTarget[step.id]);
-  return <section className="generation-details" key={step.id}><div className="generation-source-status"><strong>{i+1}. {step.label}</strong><small className="secondary">{labels[step.state]??step.state}</small></div>
+  return <section className={compact?"generation-fields":"generation-details"} key={step.id}>{!compact&&<div className="generation-source-status"><strong>{i+1}. {step.label}</strong><small className="secondary">{labels[step.state]??step.state}</small></div>}
    {step.detail&&<p className="secondary">{step.detail}</p>}
    {step.decision_origin&&<small className="secondary">Решение: {step.decision_origin==='orchestrator'?'Оркестратор':step.decision_origin==='lyra'?'Lyra':'Вручную'}</small>}
    {(step.kind==='select'||step.kind==='review')&&step.state==='pending'&&!readOnly&&<><div className="generation-switch" role="group" aria-label="Управление этапом"><button type="button" className="unload" aria-pressed={mode==='orchestrator'} disabled={pending||mode==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'orchestrator'}})}>Оркестратор</button><button type="button" className="unload" aria-pressed={mode==='lyra'} disabled={pending||mode==='lyra'} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'lyra'}})}>Lyra</button><button type="button" className="unload" aria-pressed={manual} disabled={pending||manual} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'manual'}})}>Вручную</button></div>{step.proposed_mode==='orchestrator'&&manual&&<small className="secondary">План предлагает оркестратора. Требуется твой выбор.</small>}{mode==='orchestrator'&&<p className="secondary">{step.decision_attempt?'Оркестратор получил этап на анализ.':step.ready?'Ожидает решения оркестратора.':'Оркестратор сможет решить после завершения зависимостей.'} Переключись на ручной режим, чтобы отозвать решение.</p>}{mode==='lyra'&&<p className="secondary">{step.decision_attempt?'Vision-модель анализирует изображения.':!run.auto?'Включи автоматическое продвижение для анализа.':'Ожидает готовности и свободной Vision-модели.'} Сначала локальный Compute; если доступных локальных моделей нет, разрешённый API может получить изображения. Ручной режим отзывает решение.</p>}</>}
@@ -421,6 +422,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
      <button type="button" disabled={pending||!refinement[id]?.trim()} onClick={()=>{if(window.confirm('Переработать промпт и включить автоматическое продвижение?'))void act({action:'decide',decision:{kind:'refine_prompt',step:step.id,field,feedback:refinement[id]}});}}>Переработать промпт и продолжить</button>
     </div></details>;
    })}
+   {step.fixed_graph!=null&&<details className="generation-details"><summary>Workflow JSON</summary><pre className="react-message-text">{JSON.stringify(step.fixed_graph,null,2)}</pre></details>}
    {step.kind==='generate'&&step.needs_inputs&&<p className="secondary">Заполни обязательные входы этапа перед запуском. Автопродвижение дождётся параметров.</p>}
    {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&<div className="generation-fields">{([false,true] as const).map(advanced=>{
     const fields=step.input_fields!.filter(f=>!!f.advanced===advanced);
@@ -467,7 +469,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
     <div className="generation-actions"><button type="button" className="unload" onClick={()=>setEdit(null)}>Закрыть</button><button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}})}>Сохранить параметры</button>{(step.kind==='generate'||step.kind==='terminal')&&!run.paused&&!step.source_node?.startsWith('api:')&&<button type="button" disabled={pending||run.running||edit.revision!==run.revision} onClick={()=>void act({action:'decide',decision:{kind:'configure',step:step.id,action:edit.action}},undefined,undefined,step.id)}>Сохранить и запустить</button>}</div>
    </div>}
    {step.kind==='generate'&&step.source_node?.startsWith('api:')&&<p className="secondary">Внешний API · отправка промпта провайдеру, возможна оплата. Автопродвижение не запускает этот этап.</p>}
-   {step.ready&&!run.paused&&!readOnly&&(step.kind==='generate'||step.kind==='terminal')&&!run.running&&edit?.step!==step.id&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':'Запустить этап'}</button></div>}
+   {step.ready&&!run.paused&&!readOnly&&(step.kind==='generate'||step.kind==='terminal')&&!run.running&&edit?.step!==step.id&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':compact?'Сгенерировать':'Запустить этап'}</button></div>}
    {((step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&step.kind!=='terminal'||settledGate)&&<div className="generation-fields">
     {settledGate&&<small className="secondary">{step.kind==='select'?'Выбранный результат':'Одобренный результат'}</small>}
     {step.candidates.filter(c=>!settledGate||step.images.includes(c.asset.id)).map(c=><div key={c.asset.id}>
@@ -486,10 +488,10 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  }):run.steps.map(renderStep);
  })()}
  {error&&<p className="settings-feedback" data-error="true">{error}</p>}
- {!readOnly&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:run.paused?'resume':'pause'}})}>{run.paused?'Продолжить':'Пауза'}</button></div>}
+ {!readOnly&&(!compact||run.paused||run.auto)&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:run.paused?'resume':'pause'}})}>{run.paused?'Продолжить':'Пауза'}</button></div>}
  </div></section>;
 }
-export function PipelineDraft({project,chat,status,onClose}:{project:string;chat:string;status?:Status;onClose:()=>void}){
+export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=false}:{project:string;chat:string;status?:Status;onClose:()=>void;onQuick?:()=>void;disabled?:boolean}){
  const [raw,setRaw]=useState(''),[pending,setPending]=useState(false),[error,setError]=useState(''),[id,setId]=useState<string>();
  const [selected,setSelected]=useState(''),[notice,setNotice]=useState(''),[libraryBusy,setLibraryBusy]=useState(false);
  const [composeOpen,setComposeOpen]=useState(false);
@@ -518,7 +520,7 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
    setRaw(JSON.stringify({plan,sources:parsed.sources},null,2));setNotice('Настроен GPT Image. Проверь модель и промпт в JSON перед созданием.');
   }catch(e){setError(err(e));}finally{setLibraryBusy(false);}
  }
- const frozen=pending||libraryBusy||!!id;
+ const frozen=disabled||pending||libraryBusy||!!id;
  const missing=!!parsed&&sources.some(source=>!parsed!.sources[source]);
  function useTemplate(template:TemplateFile){
   setRaw(JSON.stringify({plan:template.plan,sources:{}},null,2));setNotice('Проверь параметры, инструкции и назначь Compute для каждого источника.'); 
@@ -546,7 +548,7 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
   }catch(e){setError(err(e));}finally{setLibraryBusy(false);void clientQueries.invalidateQueries({queryKey:libraryKey});}
  }
  async function create(){
-  if(pending||libraryBusy)return;setPending(true);setError('');
+  if(disabled||pending||libraryBusy)return;setPending(true);setError('');
   try{
    if(raw.length>2*1024*1024)throw new Error('План слишком большой.');
    const definition=JSON.parse(raw);
@@ -556,13 +558,13 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
    clientQueries.setQueryData<Run[]>(key(project,chat),old=>[...(old??[]).filter(r=>r.scope.job_id!==run.scope.job_id),run]);onClose();
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(project,chat)});}
  }
- return <section className="generation-widget"><header className="generation-header"><strong>Новый пайплайн</strong><button type="button" className="unload" disabled={pending||libraryBusy} onClick={onClose}>Закрыть</button></header><div className="generation-body">
-  <div className="generation-details"><strong>Библиотека пайплайнов</strong><div className="generation-fields">
-   <select aria-label="Шаблон пайплайна" value={selected} disabled={frozen} onChange={e=>setSelected(e.target.value)}><option value="">Выбери шаблон</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select>
+ return <section className="generation-widget"><header className="generation-header"><strong>Библиотека генераций</strong><div className="generation-actions">{onQuick&&<button type="button" className="unload" disabled={frozen} onClick={onQuick}>Быстрая генерация</button>}<button type="button" className="unload" disabled={pending||libraryBusy} onClick={onClose}>Закрыть</button></div></header><div className="generation-body">
+  <div className="generation-details"><strong>Шаблоны</strong><div className="generation-fields">
+   <select aria-label="Шаблон генерации" value={selected} disabled={frozen} onChange={e=>setSelected(e.target.value)}><option value="">Выбери шаблон</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select>
    {library.isError&&<p className="secondary">{err(library.error)}</p>}
    <div className="generation-actions"><button type="button" disabled={frozen||!selected} onClick={()=>void libraryAction('read',selected)}>Использовать</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('export',selected)}>Экспорт JSON</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('delete',selected)}>Удалить</button></div>
    {selected&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
-    <summary>Соединить с другим пайплайном</summary>
+    <summary>Соединить с другим шаблоном</summary>
     {composeOpen&&<PipelineComposer key={selected} leftId={selected} leftLabel={library.data?.find(t=>t.id===selected)?.label??'Выбранный шаблон'} project={project} status={status} disabled={frozen} onSaved={row=>{setSelected(row.id);setComposeOpen(false);setNotice('Цепочка сохранена: '+row.label+'. Нажми «Использовать» или подключи следующий шаблон.');}}/>}
    </details>}
    <label className="generation-field">Импорт шаблона JSON<input type="file" accept=".json,application/json" disabled={frozen} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file)void importTemplate(file);}}/></label>
@@ -576,6 +578,12 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
   <details className="generation-details"><summary>Дополнительно · план и источники (JSON)</summary><textarea rows={8} spellCheck={false} value={raw} disabled={frozen} onChange={e=>setRaw(e.target.value)} placeholder={'{"plan": {...}, "sources": {"images": "pc:..."}}'} /></details>
   <p className="secondary">Шаблон не переносит разрешения, результаты или активное автопродвижение. Проверяй инструкции Agent и параметры перед запуском. Work и Export требуют подтверждения.</p>
   {error&&<p className="settings-feedback" data-error="true">{error}</p>}
-  <div className="generation-actions"><button type="button" disabled={pending||libraryBusy||!parsed||missing} onClick={()=>void create()}>{id?'Повторить отправку':'Создать пайплайн'}</button>{id&&!pending&&<button type="button" className="unload" onClick={()=>{setId(undefined);setError('');}}>Редактировать новый черновик</button>}</div>
+  <div className="generation-actions"><button type="button" disabled={disabled||pending||libraryBusy||!parsed||missing} onClick={()=>void create()}>{id?'Повторить отправку':'Создать генерацию'}</button>{id&&!pending&&<button type="button" className="unload" onClick={()=>{setId(undefined);setError('');}}>Редактировать новый черновик</button>}</div>
  </div></section>;
+}
+
+/** One creation surface: quick by default, full templates on demand. */
+export function GenerationEntry(props:{project:string;chat:string;status?:Status;disabled:boolean;onClose:()=>void}){
+ const [library,setLibrary]=useState(false);
+ return library?<PipelineDraft {...props} onQuick={()=>setLibrary(false)}/>:<GenerationDraft {...props} onLibrary={()=>setLibrary(true)}/>;
 }
