@@ -77,7 +77,7 @@ impl GraphTemplate {
     pub fn asset_bounds(&self, id:&str)->Option<(usize,usize)>{
         let field=self.operation.fields.iter().find(|f|f.id==id)?;
         let crate::generation::Control::Assets{max_count,..}=&field.control else{return None};
-        Some((self.asset_min_counts.get(id).copied().unwrap_or_else(||if self.asset_lists.iter().any(|f|f==id){u32::from(field.required)}else{*max_count}) as usize,*max_count as usize))
+        Some((self.asset_min_counts.get(id).copied().unwrap_or_else(||if self.asset_lists.iter().any(|f|f==id){if field.required{1}else{0}}else{*max_count}) as usize,*max_count as usize))
     }
     pub fn validate(&self) -> Result<(), String> {
         self.catalog().validate()?;
@@ -169,7 +169,7 @@ impl GraphTemplate {
                     if let Some(target)=self.asset_normalize_to.get(&field.id){
                         let media=assets[id]["format"]["media_type"].as_str().ok_or("Missing source media type")?;
                         if !crate::generation::normalization_allowed(media,target){return Err("Incompatible normalization source".into());}
-                        if normalizations.get(id).is_some_and(|old|old!=target.as_str()){return Err("Conflicting normalization target".into());}
+                        if normalizations.get(id).is_some_and(|old|old.as_str()!=Some(target.as_str())){return Err("Conflicting normalization target".into());}
                         normalizations.insert(id.into(),Value::String(target.clone()));
                     }
                     used.insert(id);
