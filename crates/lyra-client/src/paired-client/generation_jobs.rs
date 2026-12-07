@@ -258,6 +258,10 @@ pub(super) struct PipelineTemplate{
 impl PipelineTemplate{
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
+        if self.plan.steps.iter().any(|step|matches!(&step.action,gp::Action::Generate{inputs,..}
+            if inputs.values().any(|binding|matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
+            return Err(invalid("Reusable templates cannot contain project-specific file pins"));
+        }
         let sources=self.plan.steps.iter().filter_map(|s|match &s.action{
             gp::Action::Generate{source,..}=>Some((source.clone(),"unassigned".into())),
             _=>None,
@@ -2367,6 +2371,51 @@ mod pipeline_tests{
         store.pipeline_create(scope.clone(),plan,BTreeMap::from([("images".into(),format!("api:{}", "a".repeat(32)))]),0,Actor::Manual).unwrap();
         store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
         assert!(store.pipeline_auto_next().unwrap().is_none());
+    }
+    #[test]
+    fn interactive_pipeline_configures_project_pins_and_clears_them_in_library(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(1);
+        let node=sources["images"].clone();
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256,"multiline":true}},
+                {"id":"ref","label":"Reference","required":true,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"LoadImage","inputs":{"image":"placeholder"}},
+                "2":{"class_type":"Generator","inputs":{"prompt":"","image":["1",0]}},"3":{"class_type":"SaveImage","inputs":{"images":["2",0]}}},
+                "outputs":[{"node":"3","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"2","input":"prompt"}],"ref":[{"node":"1","input":"image"}]}
+        })).unwrap();
+        let gp::Action::Generate{operation,revision,inputs,..}=&mut plan.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="1".into();
+        *inputs=BTreeMap::from([("prompt".into(),gp::Binding::Literal{value:json!("")}),("ref".into(),gp::Binding::ProjectFiles{files:vec![]})]);
+        plan.graph_templates=vec![template];
+        let mut action=plan.steps[0].action.clone();
+        let row=store.pipeline_create(scope.clone(),plan,sources,0,Actor::Orchestrator).unwrap();
+        assert_eq!(row["steps"][0]["needs_inputs"],true);assert_eq!(row["steps"][0]["ready"],false);
+        store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert!(store.pipeline_auto_next().unwrap().is_none());
+        let hash="a".repeat(64);
+        let pin:gp::ProjectFileReference=serde_json::from_value(json!({"asset_id":hash,"source":{"root_id":"primary","path":"art/reference.png","format":{"media_type":"image/png","extension":"png"}}})).unwrap();
+        let gp::Action::Generate{inputs,..}=&mut action else{panic!()};
+        inputs.insert("prompt".into(),gp::Binding::Literal{value:json!("new concept")});
+        inputs.insert("ref".into(),gp::Binding::ProjectFiles{files:vec![pin]});
+        assert!(store.pipeline_decide(&scope,0,PipelineDecision::Configure{step:"concepts".into(),action:action.clone()}).is_err());
+        let row=store.pipeline_decide(&scope,1,PipelineDecision::Configure{step:"concepts".into(),action}).unwrap();
+        assert_eq!(row["auto"],false);assert_eq!(row["paused"],false);assert_eq!(row["steps"][0]["ready"],true);
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Orchestrator,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["image"],json!({"lyra_asset":hash}));
+        assert_eq!(graph["assets"][&hash]["path"],"art/reference.png");
+        let template_id="1".repeat(32);
+        store.pipeline_template_save(&scope,revision,template_id.clone(),"Reusable".into()).unwrap();
+        let saved=store.pipeline_template_read(&template_id).unwrap();
+        assert_eq!(saved["plan"]["steps"][0]["action"]["inputs"]["ref"]["files"],json!([]));
+        assert_eq!(saved["plan"]["steps"][0]["action"]["inputs"]["prompt"]["value"],"new concept");
+        let mut unsafe_template=saved.clone();
+        unsafe_template["plan"]["steps"][0]["action"]["inputs"]["ref"]["files"]=row["steps"][0]["action"]["inputs"]["ref"]["files"].clone();
+        assert!(store.pipeline_template_import("2".repeat(32),serde_json::from_value(unsafe_template).unwrap()).is_err());
     }
     #[test]
     fn portable_library_snapshots_current_plan_without_execution_state(){
