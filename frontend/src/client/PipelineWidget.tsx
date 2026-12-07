@@ -167,7 +167,7 @@ function editableAction(step:Step):Step['action']{
  return action;
 }
 type Step={fixed_graph?:unknown;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
-type Run={template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
+type Run={discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -302,7 +302,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    }
    const metadata={...scope,revision:run.revision,...payload};
    const next=file?await uploadGenerationEdit<Run>({...metadata,extension:artifactExtension(asset)},file):await clientRequest<Run>('/local/generation-pipeline',metadata);
-   clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
+   clientQueries.setQueryData<Run[]>(key(scope.project_id,scope.chat_id),old=>next.discarded?old?.filter(r=>r.scope.job_id!==next.scope.job_id):old?.map(r=>r.scope.job_id===next.scope.job_id?next:r));
    setEdit(null);setSelection({});
    if(launchStep){
     const stage=next.steps.find(s=>s.id===launchStep);
@@ -313,8 +313,9 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    }
   }catch(e){setError(err(e));}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
  }
- return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':'Ожидает действия'}</span></header>
+ return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
  <div className="generation-body">
+ {!readOnly&&run.draft_control_available&&<details className="generation-details"><summary>Управление черновиком</summary><div className="generation-fields"><div className="generation-switch" role="group" aria-label="Управление черновиком"><button type="button" className="unload" aria-pressed={run.actor==='manual'} disabled={pending||run.actor==='manual'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'manual'}})}>Вручную</button><button type="button" className="unload" aria-pressed={run.actor==='orchestrator'} disabled={pending||run.actor==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'draft_control',controller:'orchestrator'}})}>Оркестратор</button></div><button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'discard_draft'}})}>Удалить черновик</button></div></details>}
  {!readOnly&&run.template_save_available!==false&&<div className="generation-details">
   {templateName===null?<button type="button" className="unload" disabled={pending} onClick={()=>{setTemplateName(run.label);setSavedTemplate('');}}>Сохранить в библиотеку</button>:<div className="generation-fields">
    <label className="generation-field">Название шаблона<input value={templateName} maxLength={128} disabled={pending} onChange={e=>setTemplateName(e.target.value)}/></label>
@@ -331,7 +332,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   }}/>}
  </details>}
  {run.auto_error&&<p className="secondary">{run.auto_error}</p>}
- {!readOnly&&!compact&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка — по назначенному режиму</small></div>}
+ {!readOnly&&(!compact||run.auto)&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка — по назначенному режиму</small></div>}
  {(()=>{const renderStep=(step:Step,i:number)=>{
   const selected=(selection[step.id]??[]).filter(id=>step.candidates.some(c=>c.asset.id===id));
   const receipt=receipts.find(r=>r.scope.job_id===step.job_id);
@@ -431,7 +432,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
      <button type="button" disabled={pending||!refinement[id]?.trim()} onClick={()=>{if(window.confirm('Переработать промпт и включить автоматическое продвижение?'))void act({action:'decide',decision:{kind:'refine_prompt',step:step.id,field,feedback:refinement[id]}});}}>Переработать промпт и продолжить</button>
     </div></details>;
    })}
-   {step.fixed_graph!=null&&<details className="generation-details"><summary>Workflow JSON</summary><pre className="react-message-text">{JSON.stringify(step.fixed_graph,null,2)}</pre></details>}
+   {step.fixed_graph!=null&&edit?.step!==step.id&&<details className="generation-details"><summary>Workflow JSON</summary><pre className="react-message-text">{JSON.stringify(step.fixed_graph,null,2)}</pre></details>}
    {step.kind==='generate'&&step.needs_inputs&&<p className="secondary">Заполни обязательные входы этапа перед запуском. Автопродвижение дождётся параметров.</p>}
    {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&<div className="generation-fields">{([false,true] as const).map(advanced=>{
     const fields=step.input_fields!.filter(f=>!!f.advanced===advanced);
