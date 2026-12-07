@@ -104,7 +104,6 @@ pub(super) fn pipeline_reference_describe(projects:&super::projects::Live,projec
 /// any contents. Only actual compatible regular files in that folder are used.
 pub(super) fn pipeline_native_references(projects:&super::projects::Live,project:&str,node:&str,paths:Vec<String>,folder:bool,types:Vec<String>,limit:usize)->io::Result<Value>{
     use lyra_protocol::client_link::ProjectGraphAsset;
-    use lyra_protocol::generation::asset_media_matches;
     if paths.is_empty()||paths.len()>GENERATION_UPLOAD_MAX_COUNT||limit==0||limit>GENERATION_UPLOAD_MAX_COUNT||types.len()>32{
         return Err(invalid("Invalid native reference selection"));
     }
@@ -114,12 +113,12 @@ pub(super) fn pipeline_native_references(projects:&super::projects::Live,project
     roots.extend(extras.iter().map(|r|(r.id.as_str(),&r.root,&r.guard)));
     let mut sources=Vec::new();
     for path in paths{
-        let absolute=Path::new(&path);
+        let absolute=Path::new(&path).canonicalize()?;
         let (root_id,base,guard)=roots.iter().find(|(_,base,_)|absolute.starts_with(base))
             .ok_or_else(||invalid("Selected path is outside approved project folders"))?;
         let relative=absolute.strip_prefix(base).map_err(invalid)?;
         let candidates=if folder{
-            let directory=if relative.as_os_str().is_empty(){guard.check()?;(*base).clone()}else{guard.resolve(relative,true)?};
+            let directory=if relative.as_os_str().is_empty(){guard.check()?;base.to_path_buf()}else{guard.resolve(relative,true)?};
             let mut candidates=Vec::new();
             for (index,entry) in fs::read_dir(directory)?.enumerate(){
                 if index>=4096{return Err(invalid("Choose a smaller reference folder"));}
@@ -1461,6 +1460,7 @@ impl PipelineRecord{
                 "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
                 "asset_min_counts":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_min_counts),_=>None},
+                "asset_normalize_to":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.asset_normalize_to),_=>None},
                 "generation_versions":replay.generation_versions.get(&s.id).map(|jobs|jobs.iter().enumerate().filter_map(|(index,job)|{
                     let v=replay.run.versions(&s.id).get(index)?;
                     Some(json!({"index":index,"job_id":job,"definition_revision":v.definition_revision,
