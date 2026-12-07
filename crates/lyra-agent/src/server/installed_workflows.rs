@@ -80,6 +80,8 @@ fn sanitized_spec_at(spec:&Value,depth:usize)->Option<Value>{
     for key in ["min","max","step","default","multiline"]{
         if spec[1][key].is_number()||spec[1][key].is_boolean(){options.insert(key.into(),spec[1][key].clone());}
     }
+    // The upload flag is a capability, not a path or an executable handler.
+    if spec[1]["file_upload"]==true{options.insert("file_upload".into(),json!(true));}
     let kind=if let Some(values)=choice_values(spec){json!(values.iter().filter(|v|safe_choice(v)).collect::<Vec<_>>())}else{json!(ty)};
     Some(json!([kind,options]))
 }
@@ -144,6 +146,9 @@ fn literal(spec:&Value,v:&Value)->bool{
         Some("INT")=>v.as_i64().is_some_and(|n|n.unsigned_abs()<=9_007_199_254_740_991&&bounded_number(spec,n as f64)),
         Some("FLOAT")=>v.as_f64().is_some_and(|n|bounded_number(spec,n)),
         Some("BOOLEAN")=>v.is_boolean(),
+        // Headless advanced 3D widgets accept an empty viewport state. Do not
+        // accept arbitrary paths, camera payloads or frontend render files.
+        Some("LOAD_3D")=>v.as_object().is_some_and(|state|state.is_empty()),
         _=>false,
     }
 }
@@ -179,7 +184,7 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
             let (spec,_)=expanded.get(field).copied().ok_or_else(||format!("Unknown input: {class}.{field}"))?;
             let ty=type_name(spec).ok_or("Unknown input type")?;
             let ok=if let Some(id)=asset_id(value){
-                if !matches!(ty,"STRING"|"COMBO")||!assets.contains_key(id){return Err("Invalid or undeclared staged asset input".into())}
+                if !matches!(ty,"STRING"|"COMBO")||!assets.contains_key(id){return Err(format!("Invalid or undeclared staged asset input: {class}.{field} ({ty}); use a filename loader, not a typed mesh socket"))}
                 used_assets.insert(id);
                 true
             }else if let Some(pair)=value.as_array(){
@@ -222,14 +227,27 @@ pub(in super::super) fn validate(graph:&Value,raw:&Value)->Result<Checked,String
     Ok(Checked{graph:normalized,revision,outputs,assets})
 }
 impl Checked{
-    pub(in super::super) fn bind(&self,formats:&BTreeMap<String,ReferenceFormat>)->Result<Value,String>{
+    pub(in super::super) fn bind(&self,formats:&BTreeMap<String,ReferenceFormat>,raw:&Value)->Result<Value,String>{
         if &self.assets!=formats{return Err("Staged references differ from validated graph".into())}
         let mut nodes=self.graph["nodes"].clone();
         for node in nodes.as_object_mut().ok_or("Missing graph nodes")?.values_mut(){
-            for value in node["inputs"].as_object_mut().ok_or("Missing inputs")?.values_mut(){
+            let class=node["class_type"].as_str().ok_or("Missing class type")?;
+            let def=raw.get(class).filter(|d|visible_node(d)).ok_or("Missing live node schema")?;
+            let inputs=node["inputs"].as_object_mut().ok_or("Missing inputs")?;
+            let mut expanded=BTreeMap::new();
+            expanded_inputs(&def["input"],inputs,"",0,&mut expanded)?;
+            for (field,value) in inputs{
                 if let Some(id)=asset_id(value){
                     let format=formats.get(id).ok_or("Missing staged reference")?;
-                    *value=json!(format!("{id}.{}",format.extension));
+                    let (spec,_)=expanded.get(field).copied().ok_or("Missing live input schema")?;
+                    let filename=format!("{id}.{}",format.extension);
+                    // ComfyUI's 3D upload widget lists input/3d-relative assets.
+                    // Select only a private staged alias actually advertised by
+                    // the live node; never accept an arbitrary client path.
+                    let alias=json!(format!("3d/{filename}"));
+                    *value=if spec[1]["file_upload"]==true&&choice_values(spec).is_some_and(|choices|choices.contains(&alias)){
+                        alias
+                    }else{json!(filename)};
                 }
             }
         }
@@ -260,8 +278,8 @@ mod tests{
         let checked=validate(&graph(),&raw).unwrap();
         assert_eq!(checked.outputs[0].history_key,"*");
         assert_eq!(checked.outputs[0].extension,"glb");
-        assert!(checked.bind(&BTreeMap::new()).is_err());
-        assert_eq!(checked.bind(&checked.assets).unwrap()["1"]["inputs"]["image"],format!("{}.png","a".repeat(64)));
+        assert!(checked.bind(&BTreeMap::new(),&raw).is_err());
+        assert_eq!(checked.bind(&checked.assets,&raw).unwrap()["1"]["inputs"]["image"],format!("{}.png","a".repeat(64)));
         assert_eq!(checked.revision,validate(&checked.graph,&info).unwrap().revision);
     }
     #[test]fn dynamic_combo_schema_selects_only_active_branch_and_preserves_safe_metadata(){
@@ -284,6 +302,45 @@ mod tests{
         graph["nodes"]["3"]["inputs"]["mode.weight"]=json!(2);
         assert!(validate(&graph,&raw).is_err());
         graph["nodes"]["3"]["inputs"]["mode"]=json!("unknown");
+        assert!(validate(&graph,&raw).is_err());
+    }
+    #[test]fn headless_3d_asset_binds_only_live_private_upload_choice(){
+        let id="a".repeat(64);
+        let mut raw=json!({
+          "MeshFileLoader":{"input":{"required":{
+            "model_file":[["none"],{"file_upload":true}],
+            "viewport_state":["LOAD_3D",{}],"width":["INT",{"min":1,"max":4096}],"height":["INT",{"min":1,"max":4096}]
+          }},"output":["FILE_3D"],"output_node":false},
+          "ParseMesh":{"input":{"required":{"model_3d":["FILE_3D"]}},"output":["MESH"],"output_node":false},
+          "SaveMesh":{"input":{"required":{"mesh":["MESH"]}},"output":[],"output_node":true}
+        });
+        let mut graph=json!({"policy":INSTALLED_GRAPH_POLICY,
+          "assets":{(id.clone()):{"chat_id":"b".repeat(32),"job_id":"c".repeat(32),"format":{"media_type":"model/gltf-binary","extension":"glb"}}},
+          "nodes":{
+            "1":{"class_type":"MeshFileLoader","inputs":{"model_file":{"lyra_asset":id},"viewport_state":{},"width":256,"height":256}},
+            "2":{"class_type":"ParseMesh","inputs":{"model_3d":["1",0]}},
+            "3":{"class_type":"SaveMesh","inputs":{"mesh":["2",0]}}
+          },"outputs":[{"node":"3","media_type":"model/gltf-binary","extension":"glb"}]});
+        let checked=validate(&graph,&raw).unwrap();
+        let info=inventory(&raw).unwrap();
+        assert_eq!(info["MeshFileLoader"]["input"]["required"]["model_file"][1]["file_upload"],true);
+        assert!(validate(&graph,&info).is_ok());
+        let filename=format!("{id}.glb");
+        assert_eq!(checked.bind(&checked.assets,&raw).unwrap()["1"]["inputs"]["model_file"],filename);
+        let alias=format!("3d/{id}.glb");
+        raw["MeshFileLoader"]["input"]["required"]["model_file"][0]=json!(["none",alias]);
+        let bound=checked.bind(&checked.assets,&raw).unwrap();
+        assert_eq!(bound["1"]["inputs"]["model_file"],alias);
+        let mut envelope=checked.graph.clone();
+        envelope["nodes"]=bound;
+        envelope.as_object_mut().unwrap().remove("assets");
+        assert!(validate(&envelope,&raw).is_ok());
+        raw["MeshFileLoader"]["input"]["required"]["model_file"][0]=json!(["none"]);
+        assert!(validate(&envelope,&raw).is_err());
+        graph["nodes"]["1"]["inputs"]["viewport_state"]=json!({"image":"../../private.png"});
+        assert!(validate(&graph,&raw).is_err());
+        graph["nodes"]["1"]["inputs"]["viewport_state"]=json!({});
+        graph["nodes"]["2"]["inputs"]["model_3d"]=json!({"lyra_asset":id});
         assert!(validate(&graph,&raw).is_err());
     }
     #[test]fn rejects_unknown_nodes_fields_types_and_unavailable_models(){
