@@ -746,3 +746,24 @@ Class names above are illustrative, not built-in adapters. Exact schemas and cho
 ### Project-file references for autonomous graphs
 
 When the selected Compute advertises project_file_references, call generation_reference_file with client_project_id, chat_id, node_id, root_id, path and format (media_type, extension). Use its returned assets map and loader_input in the installed_nodes_v1 envelope. The approved root is on the Client; a path must be relative to that root, not a filename on Compute. The descriptor contains a SHA256 identity and a root-relative path. At launch the Client rechecks the existing project/worker grant, takes a guarded project lease, copies the exact original bytes to private bounded disk staging, and rejects changed content. The existing reference chunk transport sends those bytes to the dedicated Compute input directory. No separate ComfyUI upload, project write, or API upload is needed. A busy project may need to finish its guarded work before snapshotting. This supports existing project files, not direct chat attachment imports or native pipeline temporary-graph stages.
+
+### Local artifact collection and project publication
+
+A managed generation receives a fresh `lyra-job-*` output directory under
+the installed ComfyUI output directory. Successful native prompt history
+must still identify each requested saved output. Compute stages only those
+declared files through a pinned directory handle, validates size and format,
+and hashes the original bytes. It does not retrieve the bytes through the
+loopback HTTP view API. The output directory is retained for local inspection;
+ordinary ComfyUI output disk usage remains the owner's responsibility.
+Existing output limits and paired chunk transport are unchanged.
+
+`generation_export` publishes an artifact from an exact successful
+project/chat/job receipt to a relative path under an approved project root.
+It checks file-mutation permission and uses guarded streaming no-clobber
+publication, including the original SHA256. The parent must exist and the
+extension must match. This enables export of intermediate and final assets
+without transferring binary content into the orchestrator's context.
+Failed old receipts do not provide an authenticated artifact manifest, so
+arbitrary files in historical ComfyUI output directories cannot be recovered
+via this tool. Internal unsaved tensors are not exportable.
