@@ -937,3 +937,28 @@ exclusion, real inventory metadata, path rejection and ordered collections.
 The Python test also exercises real tensor decoding when Pillow, NumPy and
 PyTorch are installed. Video registration in that test uses an API stub;
 a real ComfyUI run remains necessary for end-to-end verification.
+
+
+### Inline pipeline jobs and iterative generation
+
+Owner generation-list responses derive pipeline_run_id and pipeline_step_id
+from the durable Begin/ExternalEdit journal. This is presentation metadata:
+standalone generation cards omit those receipts, while pipeline stages render
+their own current receipt, progress, cancellation, outputs and version history.
+The original generation/status/export APIs remain available. Completed
+Select/Review gates retain a visible preview of their selected artifacts.
+
+An owner can revise a portable Generate action to bind an existing compatible
+Assets field to `{"kind":"previous_result","version":0,"assets":[sha256]}`.
+The version belongs to the same stage, is zero-based, and is not a DAG edge.
+A normal repeat retains its original bindings. Revisions check selected
+artifact membership and the runner resolves the exact successful historical
+receipt, reopens verified bytes and checks the destination media and transfer
+limits. Later successful attempts do not change the pinned version.
+New runs cannot contain historical bindings; saving a portable template
+restores the original binding or an unconfigured project-file input.
+The graph must already support the intended conditioning/editing input.
+An arbitrary text-to-image graph is not silently converted to image-to-image.
+
+Native COLOR schema literals are validated as six-digit RGB hexadecimal
+strings. This handles RenderMesh.background without node-specific exceptions.
