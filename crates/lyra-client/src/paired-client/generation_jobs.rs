@@ -2896,6 +2896,37 @@ impl Store{
 mod pipeline_tests{
     use super::*;
     #[test]
+    fn pipeline_live_references_read_fresh_images_and_ignore_other_files(){
+        let dir=tempfile::tempdir().unwrap();
+        let base=dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("style/nested")).unwrap();
+        let bytes=b"\x89PNG\r\n\x1a\nreference";
+        fs::write(base.join("style/a.png"),bytes).unwrap();
+        fs::write(base.join("style/nested/b.png"),bytes).unwrap();
+        fs::write(base.join("style/rules.md"),"not an image").unwrap();
+        let root=lyra_workspace::remote_fs::Root::capture(&base).unwrap();
+        let types=vec!["image/png".into()];
+        let paths=vec!["style".into(),"style/a.png".into()];
+        let first=read_live_images(&root,&paths,&types,||Ok(())).unwrap();
+        assert_eq!(first.len(),1);
+        assert_eq!(first[0].source.path,"style/a.png");
+        fs::write(base.join("style/nested/b.png"),b"\x89PNG\r\n\x1a\nupdated").unwrap();
+        let next=read_live_images(&root,&paths,&types,||Ok(())).unwrap();
+        assert_eq!(next.len(),2);
+        assert_eq!(next[0].asset_id,first[0].asset_id);
+        assert_ne!(next[0].asset_id,next[1].asset_id);
+        assert!(read_live_images(&root,&paths,&types,||Err(invalid("Revoked"))).is_err());
+        assert!(read_live_images(&root,&["style/missing.png".into()],&types,||Ok(())).is_err());
+        assert!(read_live_images(&root,&["../secret.png".into()],&types,||Ok(())).is_err());
+        #[cfg(unix)]{
+            let outside=tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("outside.png"),bytes).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("outside.png"),base.join("style/link.png")).unwrap();
+            assert!(read_live_images(&root,&["style/link.png".into()],&types,||Ok(())).is_err());
+        }
+    }
+
+    #[test]
     fn pipeline_documentation_reads_fresh_bounded_markdown_from_project(){
         let dir=tempfile::tempdir().unwrap();
         let base=dir.path().canonicalize().unwrap();
