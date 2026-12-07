@@ -1683,6 +1683,58 @@ mod tests {
     fn items(ids: &[&str]) -> Vec<Artifact> { ids.iter().map(|id| Artifact((*id).into())).collect() }
 
     #[test]
+    fn shared_pipeline_prompt_is_resolved_and_revisions_invalidate_consumers(){
+        let catalog=catalog();
+        let op=catalog.operation("illustration.generate","1").unwrap().clone();
+        let p:Plan=serde_json::from_value(json!({
+            "schema_version":1,"id":"shared","revision":"v1","label":"Character",
+            "shared":{"prompt":"Knight","references":[]},
+            "registered_operations":[op],
+            "steps":[
+                {"id":"first","label":"First","action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"shared_prompt"}}}},
+                {"id":"second","label":"Second","after":["first"],"action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"shared_prompt"}}}},
+                {"id":"independent","label":"Independent","action":{"kind":"generate","source":"compute","operation":"illustration.generate","revision":"1","inputs":{"prompt":{"kind":"literal","value":"Other"}}}}
+            ]
+        })).unwrap();
+        let mut run=Run::new(p).unwrap();
+        for (id,prompt) in [("first","Knight"),("second","Knight"),("independent","Other")]{
+            let d=run.begin(id,"compute",&catalog).unwrap();assert_eq!(d.inputs["prompt"],prompt);
+            run.complete(id,d.attempt,items(&[id])).unwrap();
+        }
+        run.pause();
+        run.revise_shared("v1","v2",SharedContext{prompt:"Paladin".into(),references:vec![]}).unwrap();
+        assert_eq!(run.state("first"),Some(&State::Pending));assert_eq!(run.state("second"),Some(&State::Pending));
+        assert!(matches!(run.state("independent"),Some(State::Succeeded(_))));
+        assert_eq!(run.versions("first").len(),1);
+        run.resume().unwrap();
+        assert_eq!(run.begin("first","compute",&catalog).unwrap().inputs["prompt"],"Paladin");
+    }
+    #[test]
+    fn shared_pipeline_references_are_typed_and_inherited_across_modules(){
+        let mut left=composition_fixture("image/png");let mut right=composition_fixture("image/png");
+        let pin:ProjectFileReference=serde_json::from_value(json!({"asset_id":"a".repeat(64),"source":{"root_id":"primary","path":"ref.png","format":{"media_type":"image/png","extension":"png"}}})).unwrap();
+        left.shared.references=vec![pin.clone()];
+        let Action::Generate{inputs,..}=&mut left.steps[0].action else{panic!()};
+        inputs.insert("refs".into(),Binding::SharedReferences{extra:vec![pin.clone()]});
+        left.validate().unwrap();
+        let mut run=Run::new(left.clone()).unwrap();
+        let d=run.begin("generate","compute",&left.graph_templates[0].catalog()).unwrap();
+        assert_eq!(d.inputs["refs"],json!(["a".repeat(64)]));
+        // A second module can use its own generated-image port and a shared
+        // reference slot at another stage without a separate composition edge.
+        let mut extra=right.steps[0].clone();extra.id="shared-ref".into();extra.after=vec!["review".into()];
+        let Action::Generate{inputs,..}=&mut extra.action else{panic!()};
+        inputs.insert("refs".into(),Binding::SharedReferences{extra:vec![]});right.steps.push(extra);
+        let link=CompositionLink{from:"choose".into(),to:"generate".into(),field:"refs".into()};
+        let (combined,_)=left.compose(&right,&link,"v2","Combined").unwrap();
+        let Action::Generate{inputs,..}=&combined.steps.last().unwrap().action else{panic!()};
+        let Binding::ProjectFiles{files}=combined.effective_binding(&inputs["refs"]).unwrap() else{panic!()};
+        assert_eq!(files.len(),1);assert_eq!(files[0].asset_id,pin.asset_id);
+        let mut wrong=combined.clone();wrong.shared.references[0].source.format.media_type="model/gltf-binary".into();wrong.shared.references[0].source.format.extension="glb".into();
+        assert!(wrong.validate().is_err());
+        assert!(!combined.composition_inputs().iter().any(|p|p.step==combined.steps.last().unwrap().id&&p.field=="refs"));
+    }
+    #[test]
     fn quick_generation_uses_catalog_fields_and_typed_outputs(){
         let catalog=catalog();
         let op=catalog.operation("illustration.generate","1").unwrap().clone();
