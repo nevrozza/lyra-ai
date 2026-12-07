@@ -1003,28 +1003,6 @@ mod tests{
     fn submission()->GenerationSubmission{GenerationSubmission::Registered{operation_id:"image.checkpoint".into(),revision:"d".repeat(64),values:Default::default()}}
     fn status(s:&Scope,state:&str)->Value{json!({"project_id":s.project_id,"chat_id":s.chat_id,"job_id":s.job_id,"state":state})}
     #[test]
-    fn unified_generation_draft_persists_controls_and_discard_tombstone(){
-        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
-        let (mut plan,sources)=plan();plan.steps.truncate(1);plan.decision_modes.clear();plan.modules.clear();
-        let op=catalog().operation("image.checkpoint",&"d".repeat(64)).unwrap().clone();
-        plan.registered_operations=vec![op];
-        let row=store.pipeline_create(scope.clone(),plan.clone(),sources.clone(),7,Actor::Manual).unwrap();
-        assert_eq!(row["draft_control_available"],true);
-        assert_eq!(row["steps"][0]["input_fields"][0]["id"],"prompt");
-        assert_eq!(row["composition_outputs"][0]["media_types"],json!(["image/png"]));
-        let changed=store.pipeline_decide(&scope,0,PipelineDecision::DraftControl{controller:Actor::Orchestrator}).unwrap();
-        assert_eq!(changed["actor"],"orchestrator");assert_eq!(changed["revision"],1);
-        assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
-        let discarded=store.pipeline_decide(&scope,1,PipelineDecision::DiscardDraft).unwrap();
-        assert_eq!(discarded["discarded"],true);
-        assert!(store.pipeline_source(&scope,2,"concepts",Actor::Orchestrator).is_err());
-        assert!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().is_empty());
-        drop(store);
-        let store=Store::open(dir.path()).unwrap();
-        assert!(store.pipeline_create(scope.clone(),plan,sources,7,Actor::Manual).is_err());
-        assert!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().is_empty());
-    }
-    #[test]
     fn fixed_graph_asset_pins_are_instance_only(){
         let graph=json!({"policy":"installed_nodes_v1",
             "nodes":{"1":{"class_type":"LoadImage","inputs":{"image":{"lyra_asset":"a".repeat(64)}}},"2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
@@ -2932,6 +2910,28 @@ mod pipeline_tests{
         store.pipeline_create(scope.clone(),plan,BTreeMap::from([("images".into(),format!("api:{}", "a".repeat(32)))]),0,Actor::Manual).unwrap();
         store.pipeline_decide(&scope,0,PipelineDecision::Auto{enabled:true}).unwrap();
         assert!(store.pipeline_auto_next().unwrap().is_none());
+    }
+    #[test]
+    fn unified_generation_draft_persists_controls_and_discard_tombstone(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(1);plan.decision_modes.clear();plan.modules.clear();
+        let op=catalog().operation("image.checkpoint",&"d".repeat(64)).unwrap().clone();
+        plan.registered_operations=vec![op];
+        let row=store.pipeline_create(scope.clone(),plan.clone(),sources.clone(),7,Actor::Manual).unwrap();
+        assert_eq!(row["draft_control_available"],true);
+        assert_eq!(row["steps"][0]["input_fields"][0]["id"],"prompt");
+        assert_eq!(row["composition_outputs"][0]["media_types"],json!(["image/png"]));
+        let changed=store.pipeline_decide(&scope,0,PipelineDecision::DraftControl{controller:Actor::Orchestrator}).unwrap();
+        assert_eq!(changed["actor"],"orchestrator");assert_eq!(changed["revision"],1);
+        assert!(store.pipeline_source(&scope,0,"concepts",Actor::Orchestrator).is_err());
+        let discarded=store.pipeline_decide(&scope,1,PipelineDecision::DiscardDraft).unwrap();
+        assert_eq!(discarded["discarded"],true);
+        assert!(store.pipeline_source(&scope,2,"concepts",Actor::Orchestrator).is_err());
+        assert!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().is_empty());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert!(store.pipeline_create(scope.clone(),plan,sources,7,Actor::Manual).is_err());
+        assert!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().is_empty());
     }
     #[test]
     fn interactive_pipeline_configures_project_pins_and_clears_them_in_library(){
