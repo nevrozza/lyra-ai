@@ -117,6 +117,7 @@ export function usePipelineRuns(project:string,chat:string|null,visible:boolean)
 export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
+ const [refinement,setRefinement]=useState<Record<string,string>>({});
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
  const [templateName,setTemplateName]=useState<string|null>(null),[savedTemplate,setSavedTemplate]=useState('');
  async function saveTemplate(){
@@ -244,12 +245,20 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
        <details className="generation-details"><summary>Параметры исходной генерации</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(historical.data.submission,null,2)}</pre></details>
        <small className="secondary">Ревизия определения: {step.generation_versions.find(v=>v.index===history.version)?.definition_revision}</small>
        {!readOnly&&!step.generation_versions.find(v=>v.index===history.version)?.active&&<>
-        {!run.paused?<p className="secondary">Поставь пайплайн на паузу, чтобы восстановить версию.</p>:<button type="button" className="unload" disabled={pending||run.running} onClick={()=>{if(window.confirm('Восстановить этот результат без генерации? Текущие параметры workflow останутся прежними. Зависимые результаты станут неактуальны; изменения файлов не отменяются.'))void act({action:'decide',decision:{kind:'restore',step:step.id,version:history.version}});}}>Восстановить версию {history.version+1}</button>}
+        <button type="button" className="unload" disabled={pending||run.running} onClick={()=>{if(window.confirm('Восстановить этот набор без генерации? Текущие параметры workflow останутся прежними. Зависимые результаты станут неактуальны; изменения файлов не отменяются.'))void act({action:'decide',decision:{kind:'restore_direct',step:step.id,version:history.version}});}}>Использовать версию {history.version+1}</button>
        </>}
       </>}
      </>}
     </div>
    </div>}
+   {step.kind==='generate'&&!readOnly&&!run.running&&!run.paused&&edit?.step!==step.id&&Object.entries(step.action.inputs??{}).filter(([field,b])=>b.kind==='summary'&&step.input_fields?.some(f=>f.id===field&&f.control.kind==='text')&&run.steps.some(a=>a.id===b.from&&a.kind==='agent'&&a.action.access==='inspect'&&a.action.output==='completion'&&a.state==='succeeded')).map(([field,b])=>{
+    const id=step.id+':'+field,agent=run.steps.find(a=>a.id===b.from);
+    return <details key={id} className="generation-details"><summary>Уточнить пожелания · {step.input_fields?.find(f=>f.id===field)?.label??field}</summary><div className="generation-fields">
+     <textarea rows={3} maxLength={8192} placeholder="Что нужно изменить в следующем варианте?" value={refinement[id]??''} disabled={pending} onChange={e=>setRefinement(old=>({...old,[id]:e.target.value}))}/>
+     <small className="secondary">{agent?.action.target==='orchestrator'?'Оркестратор должен обработать этот этап через MCP.':'Lyra переработает промпт через настроенный Agent-этап.'} Автопродвижение будет включено, предыдущие результаты сохранятся; ручные проверки останутся.</small>
+     <button type="button" disabled={pending||!refinement[id]?.trim()} onClick={()=>{if(window.confirm('Переработать промпт и включить автоматическое продвижение?'))void act({action:'decide',decision:{kind:'refine_prompt',step:step.id,field,feedback:refinement[id]}});}}>Переработать промпт и продолжить</button>
+    </div></details>;
+   })}
    {step.kind==='generate'&&step.needs_inputs&&<p className="secondary">Заполни обязательные входы этапа перед запуском. Автопродвижение дождётся параметров.</p>}
    {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&<div className="generation-fields">{step.input_fields.filter(f=>!f.advanced).map(f=>{
     const b=step.action.inputs?.[f.id];const value=b?.kind==='literal'?b.value:f.default;
