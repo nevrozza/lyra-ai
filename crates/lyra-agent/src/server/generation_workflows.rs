@@ -544,6 +544,19 @@ async fn change(State(app): State<Arc<App>>, Json(change): Json<Change>) -> Resu
 #[cfg(test)]
 mod tests {
     #[test]
+    fn generation_inventory_survives_restart_until_explicit_clear(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("workflows.json");
+        let store=Store::new(path.clone());
+        store.observe_inventory(&inventory()).unwrap();
+        drop(store);
+        let reopened=Store::new(path.clone());
+        assert!(reopened.has_inventory().unwrap());
+        assert_eq!(reopened.capabilities(serde_json::json!({})).unwrap()["inventory_status"],"last_observed");
+        reopened.clear_inventory();drop(reopened);
+        assert!(!Store::new(path).has_inventory().unwrap());
+    }
+    #[test]
     fn inventory_discovery_is_lazy_and_retries_after_failure_or_clear(){
         let dir=tempfile::tempdir().unwrap();
         let store=Store::new(dir.path().join("workflows.json"));
