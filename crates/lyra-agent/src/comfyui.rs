@@ -263,13 +263,22 @@ impl ComfyUi {
         let mut images = Vec::new();
         for (node_id,output) in outputs {
             if node.is_some_and(|id|id!=node_id.as_str()){continue;}
-            if let Some(items) = output.get(key) {
-                for item in items.as_array().ok_or("Invalid ComfyUI image list")? {
-                    // Preview files are not durable outputs.
-                    if item["type"] != "output" { continue; }
-                    if images.len() >= 64 { return Err("Too many ComfyUI outputs".into()); }
+            // Auto-discovery is restricted to the declared output node and
+            // exact extension. Never interpret text, URLs or temp previews.
+            let lists=if key=="*"{
+                if node.is_none(){return Err("Automatic output discovery requires an exact node".into())}
+                output.as_object().ok_or("Invalid output node history")?.values().filter_map(Value::as_array).collect::<Vec<_>>()
+            }else if let Some(items)=output.get(key){
+                vec![items.as_array().ok_or("Invalid ComfyUI output list")?]
+            }else{vec![]};
+            for list in lists{
+                for item in list{
+                    if item["type"]!="output"{continue}
+                    if key=="*"&&item["filename"].as_str().and_then(lyra_protocol::generation::filename_extension)!=Some(extension){continue}
                     let output=ImageOutput::parse(item)?;
-                    if lyra_protocol::generation::filename_extension(&output.filename)!=Some(extension){return Err("Unexpected output extension".into());}
+                    if lyra_protocol::generation::filename_extension(&output.filename)!=Some(extension){return Err("Unexpected output extension".into())}
+                    if images.contains(&output){continue}
+                    if images.len()>=64{return Err("Too many ComfyUI outputs".into())}
                     images.push(output);
                 }
             }
