@@ -245,7 +245,7 @@ function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved
   <label className="generation-field">Подключить пайплайн<select value={right} disabled={disabled||busy} onChange={e=>{setRight(e.target.value);setTo('');setAssign({});setError('');}}><option value="">Выбери из библиотеки</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select></label>
   {right&&<label className="generation-field">Вход второго пайплайна<select value={input?JSON.stringify([input.step,input.field]):''} disabled={disabled||busy||!candidates.length} onChange={e=>setTo(e.target.value)}><option value="" disabled>Нет совместимых входов</option>{candidates.map(p=><option key={JSON.stringify([p.step,p.field])} value={JSON.stringify([p.step,p.field])}>{p.step_label} · {p.label} ({portDescription(p)})</option>)}</select></label>}
   {right&&rightPorts.data&&!input&&<small className="secondary">У шаблона нет совместимого открытого входа. Для подключения нужен объявленный тип поля, а не скрытая константа графа.</small>}
-  {input&&output&&<p className="secondary">{output.label} → {input.step_label} / {input.label}. {output.kind==='artifacts'&&'Фактические форматы и количество файлов проверяются при запуске.'}</p>}
+  {input&&output&&<p className="secondary">{output.label} → {input.step_label} / {input.label}. {output.kind==='artifacts'&&'Фактические форматы и количество файлов проверяются при запуске. Новые этапы дождутся завершения предыдущих.'}</p>}
   {right&&<label className="generation-field">Название цепочки<input maxLength={128} value={name} placeholder={title} disabled={disabled||busy} onChange={e=>setName(e.target.value)}/></label>}
   {!!live&&sourceIds.map(id=><label key={id} className="generation-field">Источник нового модуля · {id}<select value={assign[id]??''} disabled={disabled||busy} onChange={e=>setAssign(old=>({...old,[id]:e.target.value}))}><option value="">Выбери Compute или API</option>{nodes.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select></label>)}
   <small className="secondary">{live?'Готовые этапы и история сохранятся. Автопродвижение будет выключено; новые этапы не запускаются автоматически.':'Исходные шаблоны не изменятся. Чтобы добавить третий модуль, соедини полученную цепочку со следующим шаблоном.'}</small>
@@ -481,6 +481,7 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
  const [selected,setSelected]=useState(''),[notice,setNotice]=useState(''),[libraryBusy,setLibraryBusy]=useState(false);
  const [composeOpen,setComposeOpen]=useState(false);
  const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
+ const shared=useQuery({queryKey:[...libraryKey,'shared',project,chat],queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'shared',project_id:project,chat_id:chat},signal),retry:false});
  const nodes=generationSources(status,project);
  let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
  try{const value=JSON.parse(raw);if(typeof value?.plan?.label==='string'&&Array.isArray(value.plan.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&Object.values(value.sources).every(v=>typeof v==='string')&&value.plan.steps.every((s:unknown)=>{
@@ -522,6 +523,15 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
    }
   }catch(e){setError(err(e));}finally{setLibraryBusy(false);void clientQueries.invalidateQueries({queryKey:libraryKey});}
  }
+ async function shareTemplate(enabled:boolean){
+  if(frozen||!selected)return;
+  if(enabled&&!window.confirm('Разрешить оркестратору этого проекта читать определение шаблона, включая промпты, инструкции и графы? История, файлы и разрешения не передаются.'))return;
+  setLibraryBusy(true);setError('');setNotice('');
+  try{
+   await clientRequest(libraryPath,{action:'share',project_id:project,chat_id:chat,id:selected,enabled});
+   setNotice(enabled?'Шаблон доступен оркестратору в этом проекте.':'Доступ оркестратора к шаблону отозван.');
+  }catch(e){setError(err(e));}finally{setLibraryBusy(false);void shared.refetch();}
+ }
  async function importTemplate(file:File){
   if(frozen)return;setLibraryBusy(true);setError('');setNotice('');
   try{
@@ -548,6 +558,8 @@ export function PipelineDraft({project,chat,status,onClose}:{project:string;chat
    <select aria-label="Шаблон пайплайна" value={selected} disabled={frozen} onChange={e=>setSelected(e.target.value)}><option value="">Выбери шаблон</option>{(library.data??[]).map(t=><option key={t.id} value={t.id}>{t.label} · {t.steps} этапов</option>)}</select>
    {library.isError&&<p className="secondary">{err(library.error)}</p>}
    <div className="generation-actions"><button type="button" disabled={frozen||!selected} onClick={()=>void libraryAction('read',selected)}>Использовать</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('export',selected)}>Экспорт JSON</button><button type="button" className="unload" disabled={frozen||!selected} onClick={()=>void libraryAction('delete',selected)}>Удалить</button></div>
+   {selected&&<label className="generation-field"><span><input type="checkbox" checked={!!shared.data?.some(t=>t.id===selected)} disabled={frozen||shared.isFetching||shared.isError||!shared.data} onChange={e=>void shareTemplate(e.target.checked)}/> Доступ оркестратору в этом проекте</span></label>}
+   {shared.isError&&<small className="secondary">{err(shared.error)}</small>}
    {selected&&<details className="generation-details" open={composeOpen} onToggle={e=>setComposeOpen(e.currentTarget.open)}>
     <summary>Соединить с другим пайплайном</summary>
     {composeOpen&&<PipelineComposer key={selected} leftId={selected} leftLabel={library.data?.find(t=>t.id===selected)?.label??'Выбранный шаблон'} project={project} status={status} disabled={frozen} onSaved={row=>{setSelected(row.id);setComposeOpen(false);setNotice('Цепочка сохранена: '+row.label+'. Нажми «Использовать» или подключи следующий шаблон.');}}/>}
