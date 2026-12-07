@@ -299,8 +299,8 @@ impl PipelineTemplate{
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
         if self.plan.steps.iter().any(|step|matches!(&step.action,gp::Action::Generate{inputs,..}
-            if inputs.values().any(|binding|matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
-            return Err(invalid("Reusable templates cannot contain project-specific file pins"));
+            if inputs.values().any(|binding|matches!(binding,gp::Binding::PreviousResult{..})||matches!(binding,gp::Binding::ProjectFiles{files} if !files.is_empty())))){
+            return Err(invalid("Reusable templates cannot contain project-specific file pins or historical result bindings"));
         }
         let sources=self.plan.steps.iter().filter_map(|s|match &s.action{
             gp::Action::Generate{source,..}=>Some((source.clone(),"unassigned".into())),
@@ -389,7 +389,28 @@ impl Store{
         let live=self.lock()?;
         let mut rows:Vec<_>=live.saved.receipts.values().filter(|r|r.scope.project_id==project&&r.scope.chat_id==chat).collect();
         rows.sort_by(|a,b|a.created_ms.cmp(&b.created_ms).then_with(||a.scope.job_id.cmp(&b.scope.job_id)));
-        serde_json::to_value(rows).map_err(invalid)
+        // Derive presentation ownership from the durable pipeline journal,
+        // not from UI polling order. Keep the receipt and all APIs intact.
+        let mut owners=BTreeMap::new();
+        for p in live.saved.pipelines.values().filter(|p|p.scope.project_id==project&&p.scope.chat_id==chat){
+            for event in &p.events{
+                match event{
+                    PipelineEvent::Begin{step,job_id,..}|PipelineEvent::ExternalEdit{step,job_id,..}=>{
+                        owners.insert(job_id.as_str(),(p.scope.job_id.as_str(),step.as_str()));
+                    },
+                    _=>{}
+                }
+            }
+        }
+        let rows=rows.into_iter().map(|r|{
+            let mut value=serde_json::to_value(r).map_err(invalid)?;
+            if let Some((run,step))=owners.get(r.scope.job_id.as_str()){
+                value["pipeline_run_id"]=json!(run);
+                value["pipeline_step_id"]=json!(step);
+            }
+            Ok(value)
+        }).collect::<io::Result<Vec<_>>>()?;
+        Ok(json!(rows))
     }
     pub(super) fn agent_list(&self,project:&str,chat:&str)->io::Result<Value>{
         if !hex(project,32)||!hex(chat,32){return Err(invalid("Invalid generation chat scope"));}
@@ -1213,7 +1234,7 @@ impl PipelineRecord{
     }
     fn validate_action(&self,action:&gp::Action)->io::Result<()>{
         match action{
-            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}))=>Ok(()),
+            gp::Action::Generate{source,inputs,..} if self.sources.contains_key(source)&&inputs.values().all(|v|matches!(v,gp::Binding::Literal{..}|gp::Binding::Summary{..}|gp::Binding::Artifacts{..}|gp::Binding::ProjectFiles{..}|gp::Binding::PreviousResult{..}))=>Ok(()),
             gp::Action::Agent{access:gp::AgentAccess::Inspect,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Work,output:gp::AgentOutput::PassThrough|gp::AgentOutput::Completion,..}=>Ok(()),
             _=>Err(invalid("Only supported generation and Agent actions can be revised")),
@@ -1450,12 +1471,13 @@ impl PipelineRecord{
                 _=>("unsupported",0,0),
             };
             let history=self.events.iter().filter_map(|event|match event{
-                PipelineEvent::Begin{step,job_id,..} if step==&s.id=>Some(job_id),
+                PipelineEvent::Begin{step,job_id,..}|PipelineEvent::ExternalEdit{step,job_id,..} if step==&s.id=>Some(job_id),
                 _=>None,
             }).collect::<Vec<_>>();
             rows.push(json!({"id":s.id,"label":s.label,"kind":kind,"state":state,"detail":detail,"ready":is_ready,
                 "job_id":job,"source_node":match &s.action{gp::Action::Generate{source,..}=>self.sources.get(source),_=>None},"images":images,"candidates":candidates,"min":min,"max":max,"previous_jobs":history,
                 "result_versions":replay.run.versions(&s.id).len(),"action":s.action,
+                "initial_inputs":self.plan.steps.iter().find(|original|original.id==s.id).and_then(|original|match &original.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None}),
                 "needs_inputs":replay.run.needs_inputs(&s.id),
                 "input_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.operation.fields),_=>None},
                 "randomize_fields":match &s.action{gp::Action::Generate{operation,revision,..}=>replay.run.plan().graph_template(operation,revision).map(|t|&t.randomize_fields),_=>None},
@@ -1590,7 +1612,11 @@ impl Store{
         // the next owner to select them again instead of retaining file paths.
         for step in &mut plan.steps{
             if let gp::Action::Generate{inputs,..}=&mut step.action{
-                for binding in inputs.values_mut(){
+                let original=record.plan.steps.iter().find(|s|s.id==step.id).and_then(|s|match &s.action{gp::Action::Generate{inputs,..}=>Some(inputs),_=>None});
+                for (field,binding) in inputs.iter_mut(){
+                    if matches!(binding,gp::Binding::PreviousResult{..}){
+                        *binding=original.and_then(|inputs|inputs.get(field)).cloned().unwrap_or(gp::Binding::ProjectFiles{files:vec![]});
+                    }
                     if let gp::Binding::ProjectFiles{files}=binding{files.clear();}
                 }
             }
@@ -1670,8 +1696,18 @@ impl Store{
         let live=self.lock()?;
         let mut result:BTreeMap<String,InputReference>=BTreeMap::new();let mut total=0usize;
         for (field,binding) in inputs{
-            let gp::Binding::Artifacts{from}=binding else{continue};
-            let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
+            let (artifacts,historical_job)=match binding{
+                gp::Binding::Artifacts{from}=>{
+                    let Some(gp::State::Succeeded(artifacts))=replay.run.state(from) else{return Err(invalid("Reference step not complete"));};
+                    (artifacts,None)
+                },
+                gp::Binding::PreviousResult{version,..}=>{
+                    let result=replay.run.versions(step).get(*version).ok_or_else(||invalid("Unknown previous result"))?;
+                    let job=replay.generation_versions.get(step).and_then(|jobs|jobs.get(*version)).ok_or_else(||invalid("Missing previous generation receipt"))?;
+                    (&result.artifacts,Some(job.as_str()))
+                },
+                _=>continue,
+            };
             let Some(lyra_protocol::generation::Control::Assets{media_types,max_count})=op.fields.iter().find(|f|f.id==*field).map(|f|&f.control) else{return Err(invalid("Artifact input not declared by destination"));};
             let ids=values.get(field).and_then(Value::as_array).filter(|a|!a.is_empty()&&a.len()<=*max_count as usize).ok_or_else(||invalid("Invalid artifact reference count"))?;
             for item in ids{
@@ -1685,7 +1721,8 @@ impl Store{
             // hashes from arbitrary project media or another run are not enough.
             let mut found:Option<(ReferenceFormat,usize)>=None;
             for receipt in record.events.iter().filter_map(|e|match e{PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),_=>None})
-                .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded){
+                .filter(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
+                    &&historical_job.is_none_or(|job|r.scope.job_id==job)){
                 let candidate=if let Some(asset)=receipt.file_assets.iter().find(|a|a.id()==id){
                     if !asset.valid(){return Err(invalid("Invalid source artifact manifest"));}
                     Some((ReferenceFormat{media_type:asset.media_type().into(),extension:asset.extension().into()},asset.byte_size()))
@@ -1735,10 +1772,17 @@ impl Store{
             }
         }
         for reference in references{
+            let historical_jobs=inputs.values().filter_map(|binding|match binding{
+                gp::Binding::PreviousResult{version,assets} if assets.contains(&reference.id)=>replay.generation_versions.get(step).and_then(|v|v.get(*version)),
+                _=>None,
+            }).collect::<BTreeSet<_>>();
+            if historical_jobs.len()>1{return Err(invalid("Conflicting historical artifact origins"));}
+            let historical_job=historical_jobs.into_iter().next();
             let origin=record.events.iter().filter_map(|e|match e{
                 PipelineEvent::Begin{job_id,..}|PipelineEvent::ExternalEdit{job_id,..}=>live.saved.receipts.get(job_id),
                 _=>None
             }).find(|r|r.scope.project_id==record.scope.project_id&&r.scope.chat_id==record.scope.chat_id&&r.state==State::Succeeded
+                &&historical_job.is_none_or(|job|&r.scope.job_id==job)
                 &&(r.image_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&reference.format==ReferenceFormat::png())
                     ||r.file_assets.iter().any(|a|a.id()==reference.id&&a.valid()&&a.media_type()==reference.format.media_type&&a.extension()==reference.format.extension)))
                 .ok_or_else(||invalid("Missing pipeline artifact origin"))?;
@@ -2659,6 +2703,65 @@ mod pipeline_tests{
         drop(store);
         let store=Store::open(dir.path()).unwrap();
         assert_eq!(store.pipeline_graph(&scope,3,"mesh",Actor::Orchestrator,&node).unwrap().unwrap(),graph);
+    }
+    #[test]
+    fn previous_result_is_resolved_from_its_exact_child_and_not_a_standalone_card(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();plan.steps.truncate(2);
+        let template:gp::GraphTemplate=serde_json::from_value(json!({
+            "operation":{"id":"portable","revision":"1","label":"Concept","fields":[
+                {"id":"prompt","label":"Prompt","required":true,"control":{"kind":"text","max_length":256}},
+                {"id":"reference","label":"Reference","required":false,"control":{"kind":"assets","media_types":["image/png"],"max_count":1}}
+            ],"output_media_types":["image/png"]},
+            "graph":{"policy":"installed_nodes_v1","nodes":{"1":{"class_type":"Generator","inputs":{"prompt":"","reference":"placeholder"}},
+                "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}},
+                "outputs":[{"node":"2","extension":"png","media_type":"image/png"}]},
+            "bindings":{"prompt":[{"node":"1","input":"prompt"}],"reference":[{"node":"1","input":"reference"}]},
+            "asset_min_counts":{"reference":0}
+        })).unwrap();
+        let gp::Action::Generate{operation,revision,..}=&mut plan.steps[0].action else{panic!()};
+        *operation="portable".into();*revision="1".into();plan.graph_templates=vec![template.clone()];
+        let bytes=b"\x89PNG\r\n\x1a\nprevious";
+        let asset=media_store::save_generated_image(dir.path(),&scope.project_id,bytes).unwrap();
+        let id=asset.id().to_owned();let job="1".repeat(32);
+        let mut record=PipelineRecord{scope:scope.clone(),actor:Actor::Manual,plan,sources,after_sequence:0,created_ms:0,events:vec![],auto:false,auto_error:None};
+        record.append(PipelineEvent::Begin{step:"concepts".into(),source:"images".into(),catalog:template.catalog(),job_id:job.clone()}).unwrap();
+        record.append(PipelineEvent::Complete{step:"concepts".into(),attempt:1,images:vec![id.clone()]}).unwrap();
+        record.append(PipelineEvent::Select{step:"choose".into(),images:vec![id.clone()]}).unwrap();
+        let receipt=Receipt{scope:Scope{project_id:scope.project_id.clone(),chat_id:scope.chat_id.clone(),job_id:job.clone()},node_id:"pc:test".into(),actor:Actor::Manual,draft_revision:0,
+            submission:json!({"kind":"registered","operation_id":"image.checkpoint","revision":"d".repeat(64),"values":{}}),after_sequence:0,created_ms:0,updated_ms:0,state:State::Succeeded,phase:"completed".into(),cancel_requested:false,error:None,image_assets:vec![asset],file_assets:vec![]};
+        let standalone="2".repeat(32);
+        let mut other=receipt.clone();other.scope.job_id=standalone.clone();
+        let mut action=record.plan.steps[0].action.clone();
+        let gp::Action::Generate{inputs,..}=&mut action else{panic!()};
+        inputs.insert("reference".into(),gp::Binding::PreviousResult{version:0,assets:vec![id.clone()]});
+        inputs.insert("prompt".into(),gp::Binding::Literal{value:json!("longer scarf")});
+        {
+            let mut live=store.lock().unwrap();
+            live.saved.receipts.insert(job.clone(),receipt.clone());
+            live.saved.receipts.insert(standalone.clone(),other);
+            live.saved.pipelines.insert(scope.job_id.clone(),record.clone());
+        }
+        let rows=store.list(&scope.project_id,&scope.chat_id).unwrap();
+        let rows=rows.as_array().unwrap();
+        assert_eq!(rows.iter().find(|r|r["scope"]["job_id"]==job).unwrap()["pipeline_run_id"],scope.job_id);
+        assert!(rows.iter().find(|r|r["scope"]["job_id"]==standalone).unwrap().get("pipeline_run_id").is_none());
+        let before=record.view(&store.lock().unwrap().saved.receipts).unwrap();
+        assert_eq!(before["steps"][1]["images"],json!([id.clone()]));
+        assert_eq!(before["steps"][1]["candidates"][0]["asset"]["id"],id);
+        let row=store.pipeline_decide(&scope,3,PipelineDecision::Configure{step:"concepts".into(),action}).unwrap();
+        assert_eq!(row["steps"][0]["state"],"pending");
+        assert_eq!(row["steps"][1]["state"],"pending");
+        let revision=row["revision"].as_u64().unwrap() as usize;
+        let node=record.sources["images"].clone();
+        let graph=store.pipeline_graph(&scope,revision,"concepts",Actor::Manual,&node).unwrap().unwrap();
+        assert_eq!(graph["nodes"]["1"]["inputs"]["reference"],json!({"lyra_asset":id}));
+        assert_eq!(graph["assets"][&id]["job_id"],job);
+        assert_eq!(graph["nodes"]["1"]["inputs"]["prompt"],"longer scarf");
+        store.pipeline_template_save(&scope,revision,"3".repeat(32),"Reusable".into()).unwrap();
+        assert_eq!(store.pipeline_template_read(&"3".repeat(32)).unwrap()["plan"]["steps"][0]["action"]["inputs"]["reference"],json!({"kind":"project_files","files":[]}));
+        {let mut live=store.lock().unwrap();live.saved.receipts.remove(&job);}
+        assert!(store.pipeline_graph(&scope,revision,"concepts",Actor::Manual,&node).is_err());
     }
     #[test]
     fn pipeline_reference_resolution_requires_a_successful_child_receipt(){

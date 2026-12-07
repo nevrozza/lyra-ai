@@ -113,9 +113,11 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const chat=data?.chats.find(c=>c.id===chatId);
  const turns=data?.turns??[];
  const generation=useGenerationReceipts(id,chatId,visible&&!!chat);
- const generationRows=generation.data??[];
+ const allGenerationRows=generation.data??[];
  const pipelines=usePipelineRuns(id,chatId,visible&&!!chat);
  const pipelineRows=pipelines.data??[];
+ const pipelineJobs=new Set(pipelineRows.flatMap(run=>run.steps.flatMap(step=>[...(step.previous_jobs??[]),...(step.job_id?[step.job_id]:[]),...(step.generation_versions??[]).map(v=>v.job_id)])));
+ const generationRows=allGenerationRows.filter(r=>!r.pipeline_run_id&&!pipelineJobs.has(r.scope.job_id));
  const [pipelineDraft,setPipelineDraft]=useState<string>();
  const [generationDraft,setGenerationDraft]=useState<string>();
  const showGenerationDraft=generationDraft===id+'/'+chatId;
@@ -123,7 +125,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  const position=(anchor:number)=>{let pos=-1;for(let i=0;i<turns.length;i++){if((turns[i].sequence??0)<=anchor)pos=i;}return pos;};
  const generationAt=(index:number)=>generationRows.filter(r=>position(r.after_sequence??0)===index);
  const pipelineAt=(index:number)=>pipelineRows.filter(r=>position(r.after_sequence??0)===index);
- const pipelineCards=(index:number)=>pipelineAt(index).map(run=><PipelineCard key={run.scope.job_id} run={run} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>);
+ const pipelineCards=(index:number)=>pipelineAt(index).map(run=><PipelineCard key={run.scope.job_id} run={run} receipts={allGenerationRows} status={status} readOnly={generationReadOnly||!!group?.archived||!status?.workspace_access||!!project?.issue}/>);
  const inlineApprovals=visible&&!archiveView&&!query.isError&&chat&&data?.chat_id===chatId
   ?(status?.approvals??[]).filter(a=>a.backend==='mcp'&&a.project_id===id&&!!a.task_id&&turns.some(t=>t.mode==='work'&&t.task_id===a.task_id&&(t.status==='running'||t.status==='stopping')))
   :[];

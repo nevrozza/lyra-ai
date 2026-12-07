@@ -5,7 +5,7 @@ import {clientQueries} from './state';
 import {WorkImages} from '../components/WorkImages';
 import type {WorkImageAsset} from '../api/types';
 import type {Status} from './types';
-import {generationSources} from './GenerationWidget';
+import {GenerationCard,generationSources,type GenerationReceipt} from './GenerationWidget';
 
 type TemplatePlan={label:string;steps:{id:string;label:string;action:{kind:string;source?:string;operation?:string}}[]};
 type TemplateFile={schema_version:1;plan:TemplatePlan};
@@ -28,7 +28,7 @@ type ExportRoot={id:string;root:string;identity:string;named_folders?:{name:stri
 type WorkTarget={id:string;name:string;models:string[];vision_models:string[]};
 type ReferenceSource={root_id:string;path:string;format:{media_type:string;extension:string}};
 type ReferencePin={asset_id:string;source:ReferenceSource};
-type InputBinding={kind:string;value?:unknown;from?:string;files?:ReferencePin[]};
+type InputBinding={kind:string;value?:unknown;from?:string;files?:ReferencePin[];version?:number;assets?:string[]};
 type InputField={id:string;label:string;description?:string;required?:boolean;advanced?:boolean;default?:unknown;control:{kind:string;min?:number;max?:number;max_length?:number;multiline?:boolean;choices?:{label:string;value:string}[];media_types?:string[];max_count?:number}};
 type ReferenceRoots={roots:{id:string;root:string}[];named_folders:{name:string;purpose:string;root_id:string;path:string}[]};
 type ReferenceEntry={name:string;path:string;directory:boolean};
@@ -144,7 +144,7 @@ function editableAction(step:Step):Step['action']{
  }
  return action;
 }
-type Step={asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Step={initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -152,7 +152,35 @@ const err=(e:unknown)=>e instanceof Error?e.message:String(e);
 export function usePipelineRuns(project:string,chat:string|null,visible:boolean){
  return useQuery({queryKey:key(project,chat??''),queryFn:({signal})=>clientRequest<Run[]>('/local/generation-pipeline',{action:'list',project_id:project,chat_id:chat},signal),enabled:visible&&!!project&&!!chat,retry:false,refetchInterval:visible?1500:false});
 }
-export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
+function PreviousResultPicker({step,field,binding,receipts,disabled,onChange}:{step:Step;field:InputField;binding:InputBinding;receipts:GenerationReceipt[];disabled:boolean;onChange:(binding:InputBinding)=>void}){
+ const versions=step.generation_versions??[];
+ const [version,setVersion]=useState(binding.version??versions[versions.length-1]?.index??0);
+ const [chosen,setChosen]=useState<string[]>(binding.kind==='previous_result'?binding.assets??[]:[]);
+ const current=versions.find(v=>v.index===version);
+ const receipt=receipts.find(r=>r.scope.job_id===current?.job_id&&r.state==='succeeded');
+ const allowed=(receipt?[...receipt.image_assets,...(receipt.file_assets??[])]:[]).filter(a=>mediaMatches(field.control.media_types??[],a.mime_type));
+ const selected=chosen.filter(id=>allowed.some(a=>a.id===id));
+ const max=field.control.max_count??1,min=Math.max(1,step.asset_min_counts?.[field.id]??max);
+ return <details className="generation-details">
+  <summary>Использовать предыдущий результат как вход</summary>
+  <div className="generation-fields">
+   <small className="secondary">Выбранные файлы этой версии будут переданы модели при новом запуске. Остальные параметры можно изменить отдельно.</small>
+   <select aria-label="Версия для повторной генерации" value={version} disabled={disabled} onChange={e=>{setVersion(Number(e.target.value));setChosen([]);}}>
+    {[...versions].reverse().map(v=><option key={v.index} value={v.index}>Версия {v.index+1}{v.active?' · текущая':''}</option>)}
+   </select>
+   {!receipt?<small className="secondary">Загрузка артефактов версии…</small>:!allowed.length?<small className="secondary">В этой версии нет файлов подходящего формата.</small>:allowed.map((a,i)=><div key={a.id} className="generation-fields">
+    {a.mime_type==='image/png'&&<WorkImages scope={receipt.scope} assets={receipt.image_assets.filter(image=>image.id===a.id)}/>}
+    <label><input type="checkbox" checked={selected.includes(a.id)} disabled={disabled||(!selected.includes(a.id)&&selected.length>=max&&max!==1)} onChange={e=>setChosen(old=>e.target.checked?(max===1?[a.id]:[...old,a.id]):old.filter(id=>id!==a.id))}/> {i+1}. {artifactExtension(a).toUpperCase()} · {(a.byte_size/1048576).toFixed(2)} МиБ</label>
+   </div>)}
+   <small className="secondary">Выбрано {selected.length} · нужно {min===max?min:min+'–'+max}</small>
+   <div className="generation-actions">
+    {binding.kind==='previous_result'&&<button type="button" className="unload" disabled={disabled} onClick={()=>onChange(step.initial_inputs?.[field.id]??{kind:'project_files',files:[]})}>Вернуть исходный источник</button>}
+    <button type="button" disabled={disabled||selected.length<min||selected.length>max} onClick={()=>onChange({kind:'previous_result',version,assets:selected})}>Использовать выбранное</button>
+   </div>
+  </div>
+ </details>;
+}
+export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly:boolean;receipts?:GenerationReceipt[];status?:Status}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[selection,setSelection]=useState<Record<string,string[]>>({}),[feedback,setFeedback]=useState<Record<string,string>>({});
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action']}|null>(null);
  const [refinement,setRefinement]=useState<Record<string,string>>({});
@@ -213,6 +241,8 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
  {!readOnly&&<div className="generation-source-status"><label><input type="checkbox" checked={!!run.auto} disabled={pending||(run.done&&!run.auto)} onChange={e=>void act({action:'decide',decision:{kind:'auto',enabled:e.target.checked}})}/> Автоматически запускать готовые этапы</label><small className="secondary">Выбор и проверка — по назначенному режиму</small></div>}
  {run.steps.map((step,i)=>{
   const selected=(selection[step.id]??[]).filter(id=>step.candidates.some(c=>c.asset.id===id));
+  const receipt=receipts.find(r=>r.scope.job_id===step.job_id);
+  const settledGate=(step.kind==='select'||step.kind==='review')&&step.state==='succeeded';
   const mode=step.decision_mode??'manual';
   const manual=mode==='manual';
   const priorAgents=run.steps.slice(0,i).filter(s=>s.kind==='agent');
@@ -260,8 +290,11 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    {step.decision_worker&&<small className="secondary">Vision · {step.decision_worker.model} · {step.decision_worker.node_id}</small>}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='summary').map(([field,b])=>{const source=run.steps.find(s=>s.id===b.from);return <details className="generation-details" key={field}><summary>{field} ← {source?.label??b.from}</summary>{source?.state==='succeeded'&&source.agent_summary?<p style={{whiteSpace:'pre-wrap'}}>{source.agent_summary}</p>:<p className="secondary">Ожидает актуального результата агента.</p>}</details>;})}
    {step.kind==='generate'&&Object.entries(step.action.inputs??{}).filter(([,b])=>b.kind==='artifacts').map(([field,b])=><p key={field} className="secondary">{field} ← артефакт этапа {run.steps.find(s=>s.id===b.from)?.label??b.from}</p>)}
-   {step.job_id&&<small className="secondary">Результат в карточке генерации · {step.job_id.slice(0,8)}</small>}
-   {step.previous_jobs&&step.previous_jobs.length>0&&<details className="generation-details"><summary>История запусков ({step.previous_jobs.length})</summary>{step.previous_jobs.map(id=><p key={id} className="secondary">{id.slice(0,8)}{id===step.job_id?' · текущая ссылка':' · прежний запуск'}</p>)}<p className="secondary">Изображения сохранены в карточках генерации этого чата.</p></details>}
+   {step.kind==='generate'&&step.job_id&&(receipt?<GenerationCard key={receipt.scope.job_id} receipt={receipt} status={status} readOnly={readOnly} embedded/>:<small className="secondary">Загрузка результата этапа…</small>)}
+   {step.previous_jobs&&step.previous_jobs.length>0&&<details className="generation-details"><summary>История запусков ({step.previous_jobs.length})</summary>{step.previous_jobs.map(id=>{
+    const past=receipts.find(r=>r.scope.job_id===id);
+    return <div key={id}><small className="secondary">{id.slice(0,8)}{id===step.job_id?' · текущий запуск':' · прежний запуск'}</small>{past&&id!==step.job_id&&['failed','cancelled','unknown'].includes(past.state)&&<p className="secondary">{past.error??past.state}</p>}</div>;
+   })}<p className="secondary">Успешные результаты доступны в версиях этого этапа.</p></details>}
    {step.generation_versions&&step.generation_versions.length>0&&<div className="generation-details">
     <strong>Версии результата ({step.generation_versions.length})</strong>
     <div className="generation-fields">
@@ -303,12 +336,13 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
     if(!fields.length)return null;
     const content=fields.map(f=>{
     const b=step.action.inputs?.[f.id];const value=b?.kind==='literal'?b.value:f.default;
-    return <div key={f.id}><small className="secondary">{f.label}</small>{b?.kind==='project_files'?<div>{(b.files??[]).length} файлов{step.asset_min_counts?.[f.id]===undefined?` / ${f.control.max_count}`:` (до ${f.control.max_count})`}</div>:b?.kind==='artifacts'||b?.kind==='summary'?<div>Из этапа: {run.steps.find(s=>s.id===b.from)?.label??b.from}</div>:<div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{typeof value==='boolean'?(value?'Да':'Нет'):value===undefined||value===null||value===''?'Не заполнено':String(value)}</div>}</div>;
+    return <div key={f.id}><small className="secondary">{f.label}</small>{b?.kind==='project_files'?<div>{(b.files??[]).length} файлов{step.asset_min_counts?.[f.id]===undefined?` / ${f.control.max_count}`:` (до ${f.control.max_count})`}</div>:b?.kind==='previous_result'?<div>Из своей версии {(b.version??0)+1} · {b.assets?.length??0} файлов</div>:b?.kind==='artifacts'||b?.kind==='summary'?<div>Из этапа: {run.steps.find(s=>s.id===b.from)?.label??b.from}</div>:<div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{typeof value==='boolean'?(value?'Да':'Нет'):value===undefined||value===null||value===''?'Не заполнено':String(value)}</div>}</div>;
    });
    return advanced?<details key="advanced-summary" className="generation-details"><summary>Дополнительно ({fields.length})</summary>{content}</details>:<div key="basic-summary" className="generation-fields">{content}</div>;
    })}</div>}
    {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
    {!readOnly&&!run.running&&step.kind==='generate'&&['succeeded','failed','cancelled'].includes(step.state)&&edit?.step!==step.id&&<div className="generation-actions">
+    {!!step.generation_versions?.length&&step.input_fields?.some(f=>f.control.kind==='assets')&&<button type="button" className="unload" onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>Доработать результат</button>}
     <button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Повторить этап с теми же параметрами? Старые результаты сохранятся, зависимые этапы станут неактуальными. Если исход задания неизвестен, сначала проверь Compute.'))void act({action:'decide',decision:{kind:'repeat',step:step.id}},undefined,undefined,step.id);}}>Перегенерировать</button>
     {!!step.randomize_fields?.length&&<button type="button" className="unload" disabled={pending} onClick={()=>{if(window.confirm('Получить новые варианты со случайными параметрами? Старые результаты сохранятся.'))void act({action:'decide',decision:{kind:'configure',step:step.id,action:randomInputs(step,editableAction(step))}},undefined,undefined,step.id);}}>Новые варианты</button>}
    </div>}
@@ -323,7 +357,8 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
      const update=(b:InputBinding)=>setEdit(old=>old?{...old,action:{...old.action,inputs:{...old.action.inputs,[field]:b}}}:null);
      const disabled=pending||run.running||edit.revision!==run.revision;
      return <div key={field} className="generation-field"><span>{definition?.label??field}{definition?.required?' *':''}</span>{definition?.description&&<small className="secondary">{definition.description}</small>}{step.asset_normalize_to?.[field]&&<small className="secondary">Автоконвертация на Compute → {step.asset_normalize_to[field]}</small>}
-      {binding.kind==='project_files'&&definition?<ReferencePicker project={scope.project_id} chat={scope.chat_id} node={step.source_node??''} field={definition} minCount={step.asset_min_counts?.[field]} files={binding.files??[]} disabled={disabled} onChange={files=>update({kind:'project_files',files})}/>:<>
+      {control?.kind==='assets'&&definition&&!!step.generation_versions?.length&&<PreviousResultPicker key={field+':'+edit.revision} step={step} field={definition} binding={binding} receipts={receipts} disabled={disabled} onChange={update}/>}
+      {binding.kind==='previous_result'?<small className="secondary">Вход: версия {(binding.version??0)+1}, {binding.assets?.length??0} файлов</small>:binding.kind==='project_files'&&definition?<ReferencePicker project={scope.project_id} chat={scope.chat_id} node={step.source_node??''} field={definition} minCount={step.asset_min_counts?.[field]} files={binding.files??[]} disabled={disabled} onChange={files=>update({kind:'project_files',files})}/>:<>
        {(binding.kind==='summary'||(binding.kind==='literal'&&(control?.kind==='text'||(!control&&typeof binding.value==='string'))))&&priorAgents.length>0&&<select aria-label={'Источник '+field} disabled={disabled} value={binding.kind==='summary'?binding.from??'':''} onChange={e=>{const from=e.target.value;const value=typeof binding.value==='string'?binding.value:(priorAgents.find(s=>s.id===binding.from)?.agent_summary??'');update(from?{kind:'summary',from}:{kind:'literal',value});}}><option value="">Вручную</option>{priorAgents.map(s=><option key={s.id} value={s.id}>Результат: {s.label}</option>)}</select>}
        {binding.kind==='artifacts'?<small className="secondary">Референс: {run.steps.find(s=>s.id===binding.from)?.label??binding.from} (артефакты предыдущего этапа)</small>:binding.kind==='summary'?<small className="secondary">Подставится актуальный успешный результат агента.</small>:control?.kind==='select'?<select disabled={disabled} value={String(binding.value??'')} onChange={e=>update({kind:'literal',value:e.target.value})}><option value="" disabled>Выбери значение</option>{control.choices?.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select>:control?.kind==='text'||typeof binding.value==='string'?<textarea rows={control?.multiline===false?1:3} maxLength={control?.max_length} disabled={disabled} value={String(binding.value??'')} onChange={e=>update({kind:'literal',value:e.target.value})}/>:control?.kind==='integer'||control?.kind==='number'||typeof binding.value==='number'?<input type="number" step={control?.kind==='integer'?1:'any'} min={control?.min} max={control?.max} disabled={disabled} value={typeof binding.value==='number'?binding.value:''} onChange={e=>update({kind:'literal',value:Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:null})}/>:control?.kind==='boolean'||typeof binding.value==='boolean'?<input type="checkbox" disabled={disabled} checked={binding.value===true} onChange={e=>update({kind:'literal',value:e.target.checked})}/>:<code>{JSON.stringify(binding.value)}</code>}
       </>}
@@ -338,13 +373,14 @@ export function PipelineCard({run,readOnly}:{run:Run;readOnly:boolean}){
    </div>}
    {step.kind==='generate'&&step.source_node?.startsWith('api:')&&<p className="secondary">Внешний API · отправка промпта провайдеру, возможна оплата. Автопродвижение не запускает этот этап.</p>}
    {step.ready&&!run.paused&&!readOnly&&step.kind==='generate'&&!run.running&&edit?.step!==step.id&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':'Запустить этап'}</button></div>}
-   {(step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&<div className="generation-fields">
-    {step.candidates.map(c=><div key={c.asset.id}>
+   {((step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'||settledGate)&&<div className="generation-fields">
+    {settledGate&&<small className="secondary">{step.kind==='select'?'Выбранный результат':'Одобренный результат'}</small>}
+    {step.candidates.filter(c=>!settledGate||step.images.includes(c.asset.id)).map(c=><div key={c.asset.id}>
      {c.asset.mime_type!=='image/png'?<div className="generation-fields"><strong>{artifactExtension(c.asset).toUpperCase()} · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать оригинал</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>} 
-     {step.kind==='select'&&!readOnly&&manual&&<label><input type="checkbox" checked={selected.includes(c.asset.id)} disabled={pending||(!selected.includes(c.asset.id)&&selected.length>=step.max)} onChange={e=>setSelection(old=>({...old,[step.id]:e.target.checked?[...selected,c.asset.id]:selected.filter(id=>id!==c.asset.id)}))}/> Выбрать</label>}
+     {step.kind==='select'&&!settledGate&&!readOnly&&manual&&<label><input type="checkbox" checked={selected.includes(c.asset.id)} disabled={pending||(!selected.includes(c.asset.id)&&selected.length>=step.max)} onChange={e=>setSelection(old=>({...old,[step.id]:e.target.checked?[...selected,c.asset.id]:selected.filter(id=>id!==c.asset.id)}))}/> Выбрать</label>}
     </div>)}
-    {!readOnly&&manual&&step.kind==='select'&&<button type="button" disabled={pending||selected.length<step.min||selected.length>step.max} onClick={()=>void act({action:'decide',decision:{kind:'select',step:step.id,images:selected}})}>Подтвердить выбор ({selected.length})</button>}
-    {!readOnly&&manual&&step.kind==='review'&&<><textarea rows={2} placeholder="Что нужно исправить" value={feedback[step.id]??''} onChange={e=>setFeedback(old=>({...old,[step.id]:e.target.value}))}/><div className="generation-actions"><button type="button" className="unload" disabled={pending||!feedback[step.id]?.trim()} onClick={()=>void act({action:'decide',decision:{kind:'reject',step:step.id,feedback:feedback[step.id]}})}>На доработку</button><button type="button" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'approve',step:step.id}})}>Одобрить</button></div></>}
+    {!settledGate&&!readOnly&&manual&&step.kind==='select'&&<button type="button" disabled={pending||selected.length<step.min||selected.length>step.max} onClick={()=>void act({action:'decide',decision:{kind:'select',step:step.id,images:selected}})}>Подтвердить выбор ({selected.length})</button>}
+    {!settledGate&&!readOnly&&manual&&step.kind==='review'&&<><textarea rows={2} placeholder="Что нужно исправить" value={feedback[step.id]??''} onChange={e=>setFeedback(old=>({...old,[step.id]:e.target.value}))}/><div className="generation-actions"><button type="button" className="unload" disabled={pending||!feedback[step.id]?.trim()} onClick={()=>void act({action:'decide',decision:{kind:'reject',step:step.id,feedback:feedback[step.id]}})}>На доработку</button><button type="button" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'approve',step:step.id}})}>Одобрить</button></div></>}
    </div>}
   </section>;
  })}
