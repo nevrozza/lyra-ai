@@ -122,6 +122,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/api-connections/key",post(set_api_key))
         .route("/local/connection-hints",post(connection_hint_action))
         .route("/local/api-connections/pi-context",post(set_api_pi_context))
+        .route("/local/api-connections/manual-models",post(set_api_manual_models))
         .route("/local/api-connections/concurrency",post(set_api_concurrency))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
@@ -508,6 +509,13 @@ async fn set_api_concurrency(State(state):State<Shared>,Json(input):Json<ApiConc
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ApiManualModels{id:String,models:Vec<String>}
+async fn set_api_manual_models(State(state):State<Shared>,Json(input):Json<ApiManualModels>)->Result<StatusCode,ApiError>{
+    state.api_catalog.set_manual_models(&input.id,input.models).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ApiPiContext{id:String,tokens:u32}
 async fn set_api_pi_context(State(state):State<Shared>,Json(input):Json<ApiPiContext>)->Result<StatusCode,ApiError>{
     state.api_catalog.set_pi_context(&input.id,input.tokens).map_err(failed)?;
@@ -796,7 +804,7 @@ fn chat_target(state:&StateData,input:&task_queue::ChatSend)->Result<(),String>{
     }
     if task_queue::api_node(&input.node_id){
         state.projects.api_access(&input.project_id,&input.node_id).map_err(|e|e.to_string())?;
-        if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover the exact API model first".into())}
+        if !state.api_catalog.accepts_model(&input.node_id,&input.model){return Err("Discover or configure the exact API model first".into())}
         return Ok(())
     }
     let handle=compute_chat_handle(state,input)?;
