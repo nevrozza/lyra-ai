@@ -6,8 +6,9 @@ import { useModelMutation, useSetting } from '../state/model-data';
 import { modelBusy } from './ModelDetails';
 import { CollapsiblePanel } from '../components/PanelCollapse';
 import { QueryState } from '../components/QueryState';
+import { Switch } from '../components/Switch';
 
-interface EngineSettings { executable: string | null; directory: string | null; context_tokens: number | null; backend?: string | null; threads?: number | null; extra_args?: string }
+interface EngineSettings { executable: string | null; directory: string | null; context_tokens: number | null; backend?: string | null; threads?: number | null; extra_args?: string; performance_recovery?: boolean | null }
 interface EngineView { settings: EngineSettings; detected_executable?: string; directory: string; status: string; url?: string; error?: string; log?: string }
 interface Catalog { directory: string; models: { name:string; file:string; ollama_model?:string; size_bytes?:number; status:string; can_reconnect:boolean }[]; available: {name:string;size_bytes:number}[] }
 const rs = '/model/rustingstrata';
@@ -65,6 +66,8 @@ function RustingStrata({run}:{run?:ModelActivity}) {
           </select>
           <label htmlFor="compute-rs-threads">Потоки CPU</label>
           <input id="compute-rs-threads" type="number" min={1} max={1024} step={1} placeholder="По умолчанию RS" value={current.threads??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,threads:event.target.value===''?null:Number(event.target.value)}))}/>
+          <label>Автовосстановление скорости</label>
+          <div><Switch label="Автоматическое восстановление производительности" checked={current.performance_recovery!==false} disabled={disabled||active} onChange={value=>setDraft(old=>({...old,performance_recovery:value}))}/><p className="secondary">При подтверждённом замедлении Compute может перезагрузить незакреплённую модель между запросами. Контекст и параметры сохраняются.</p></div>
           <details className="strata-disclosure rs-launch-advanced">
             <summary><span>Дополнительно</span><span className="secondary strata-disclosure-value">Аргументы запуска</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
             <div className="react-editor-body">

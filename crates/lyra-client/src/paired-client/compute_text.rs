@@ -13,7 +13,7 @@ fn id()->io::Result<String>{
 }
 struct Reader<'a>{
     handle:Handle,stream:String,runtime:tokio::runtime::Handle,
-    check:&'a dyn Fn()->io::Result<()>,stop:&'a AtomicBool,
+    check:&'a dyn Fn()->io::Result<()>,stop:&'a AtomicBool,on_recovery:&'a dyn Fn(&str),
     pending:std::io::Cursor<Vec<u8>>,ended:bool,terminal_error:Option<String>,long_poll:bool,
 }
 impl Reader<'_>{
@@ -29,7 +29,12 @@ impl Reader<'_>{
             if let Some(error)=value["error"].as_str(){self.terminal_error=Some(error.to_owned());return Err(invalid(error))}
             return Ok(None)
         }
-        if value["pending"]==true{return Ok(None)}
+        if value["pending"]==true{
+            if let Some(status @ ("recovering"|"reloaded"|"failed"|"skipped"))=value["performance_recovery"].as_str(){
+                (self.on_recovery)(status);
+            }
+            return Ok(None)
+        }
         let chunk=value["chunk"].as_str().filter(|s|s.len()<=24*1024).ok_or_else(||invalid("Invalid Compute stream chunk"))?;
         let bytes=STANDARD.decode(chunk).map_err(|_|invalid("Invalid Compute stream encoding"))?;
         if bytes.is_empty()||bytes.len()>16*1024{return Err(invalid("Invalid Compute stream chunk size"))}
@@ -71,16 +76,16 @@ impl Read for Reader<'_>{
 }
 /// Raw SSE bridge for the client agent. Preserve tool-call deltas and usage
 /// exactly; Pi, not Compute, will own the completion and tool loop.
-pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_tokens:u32,work:bool,thinking:Option<String>,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
+pub(super) fn inference_stream<T>(handle:Handle,project:&str,model:&str,context_tokens:u32,work:bool,thinking:Option<String>,body:Value,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,on_recovery:&dyn Fn(&str),consume:impl FnOnce(&mut dyn Read)->io::Result<T>)->io::Result<T>{
     let stream=id()?;
     if !lyra_protocol::client_link::valid_inference_request(&stream,project,model,&body){return Err(invalid("Invalid client inference request"))}
     let request=Request::InferenceStart{stream_id:stream.clone(),project_id:project.into(),model:model.into(),context_tokens,work,body,thinking};
-    with_stream(handle,stream,request,check,stop,|reader|consume(reader))
+    with_stream(handle,stream,request,check,stop,on_recovery,|reader|consume(reader))
 }
-fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
+fn with_stream<T>(handle:Handle,stream:String,request:Request,check:&dyn Fn()->io::Result<()>,stop:&AtomicBool,on_recovery:&dyn Fn(&str),consume:impl FnOnce(&mut Reader<'_>)->io::Result<T>)->io::Result<T>{
     check()?;
     if stop.load(Ordering::Acquire){return Err(invalid("Generation stopped locally"))}
-    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,pending:Default::default(),ended:false,terminal_error:None,long_poll:false};
+    let mut reader=Reader{handle,stream,runtime:tokio::runtime::Handle::current(),check,stop,on_recovery,pending:Default::default(),ended:false,terminal_error:None,long_poll:false};
     let start=reader.call(request);
     // An uncertain start must not leave a live remote stream behind.
     let response=match start{
@@ -147,7 +152,7 @@ mod tests{
         let out=tokio::time::timeout(Duration::from_secs(8),tokio::task::spawn_blocking(move||{
             let mut saw_partial=false;
             let stop=AtomicBool::new(false);
-            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,Some("low".into()),json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,|reader|{
+            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,Some("low".into()),json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,&|_|{},|reader|{
                 api_stream::parse_with_tools(reader,Protocol::Compatible,false,&stop,|out|{if out.text=="Part "{saw_partial=true;}})
             }).unwrap();
             assert!(saw_partial);out

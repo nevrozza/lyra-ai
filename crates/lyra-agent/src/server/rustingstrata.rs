@@ -1,6 +1,7 @@
 mod engine;
 mod benchmarks;
 mod gguf;
+pub(super) mod watchdog;
 
 pub(super) use gguf::ThinkingCapability;
 
@@ -243,6 +244,7 @@ pub(super) struct Models {
     data: PathBuf,
     state: Mutex<engine::State>,
     capabilities: Mutex<gguf::CapabilityCache>,
+    performance: Mutex<watchdog::Watchdog>,
 }
 
 impl Models {
@@ -251,6 +253,7 @@ impl Models {
             data,
             state: Mutex::default(),
             capabilities: Mutex::default(),
+            performance: Mutex::default(),
         }
     }
 
@@ -297,6 +300,58 @@ impl Models {
         }
         let reused = provider.prepare_model(model, tokens, &engine::api_load_options(&options))?;
         Ok(reused)
+    }
+
+    // Watchdog identity includes the exact model/context, server endpoint,
+    // manual options and calibration revision. No threshold is model-specific.
+    pub(super) fn performance_plan(&self, app: &App, provider: &PiProvider, model: &str, tokens: u32, reused: bool)
+        -> Option<(String,Option<watchdog::Incident>)> {
+        let settings=engine::Settings::load(&self.data).ok()?;
+        if !settings.performance_recovery() { return None; }
+        let record=app.strata_benchmarks.get(model).ok()?;
+        let key=serde_json::json!([model,tokens,provider.base_url,settings.tuning_identity(),record.strata_profile_options()]).to_string();
+        let incident=self.performance.lock().ok()?.take(&key,reused,self.pinned(),std::time::Instant::now());
+        Some((key,incident))
+    }
+
+    pub(super) fn performance_probe(&self, backend: &str) -> Option<watchdog::Probe> {
+        watchdog::Probe::open(&self.data.join("logs/rustingstrata.log"),backend)
+    }
+
+    pub(super) fn performance_observe(&self,key:&str,probe:watchdog::Probe)->Option<watchdog::Observation>{
+        let sample=probe.finish()?;
+        self.performance.lock().ok()?.observe(key,sample,std::time::Instant::now())
+    }
+
+    pub(super) fn performance_reloaded(&self,key:&str,incident:watchdog::Incident){
+        if let Ok(mut watchdog)=self.performance.lock(){watchdog.reloaded(key,incident,std::time::Instant::now());}
+    }
+
+    // Only the paired inference reservation may call this, before submitting
+    // a new round. Never stop the process, unpin, cancel a live request or
+    // change the selected model/context/options.
+    pub(super) fn recover_performance(&self, app:&App, provider:&PiProvider, model:&str, tokens:u32,
+        allowed:impl Fn()->bool)->Result<bool,String>{
+        let target=ModelRef::parse(model)?;
+        {
+            let mut state=self.state.lock().map_err(|e|e.to_string())?;
+            if state.pinned.is_some()||!allowed()||app.task.borrow().closed(){return Ok(false);}
+            let endpoint=state.endpoint().ok_or("RustingStrata is not running")?;
+            if provider.base_url!=format!("{endpoint}/v1"){return Ok(false);}
+            let stats=provider.strata_stats()?;
+            if stats.resident()!=Some(target.id)||stats.ctx!=tokens||stats.slots!=1{return Ok(false);}
+            provider.ensure_strata_idle(&stats)?;
+            if !allowed()||app.task.borrow().closed(){return Ok(false);}
+            if !provider.strata_unload()?{return Ok(false);}
+            let actual=provider.strata_stats()?;
+            if actual.loading||actual.busy!=0||actual.resident().is_some(){
+                return Err("RustingStrata did not confirm an unloaded runner".into());
+            }
+            provider.ensure_strata_idle(&actual)?;
+        }
+        if !allowed()||app.task.borrow().closed(){return Ok(false);}
+        self.prepare(app,provider,model,tokens)?;
+        Ok(true)
     }
 
     // The operation holds the same exclusive reservation as model loads and

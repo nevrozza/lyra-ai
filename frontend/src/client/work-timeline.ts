@@ -1,7 +1,8 @@
 import type {Delegation,Message,ReadRequestTrace,TerminalPreview,WorkImageAsset,WorkImageScope} from '../api/types';
 export type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{kind?:'tool';status:string;result?:string;result_truncated?:boolean;terminal?:TerminalPreview;image_assets?:WorkImageAsset[];image_assets_omitted?:boolean;image_model_omitted?:number};
 export type InferenceDiagnostic={id:string;kind:'inference';phase:'returned';round:number;diagnostic:unknown};
-export type TimelineRow=InferenceDiagnostic|ToolPreview|{id:string;kind:'thinking'|'text';body?:string;body_truncated?:boolean;phase:string};
+export type RecoveryRow={id:string;kind:'recovery';phase:'returned';round:number;status:'recovering'|'reloaded'|'failed'|'skipped'};
+export type TimelineRow=RecoveryRow|InferenceDiagnostic|ToolPreview|{id:string;kind:'thinking'|'text';body?:string;body_truncated?:boolean;phase:string};
 export function workTimeline(rows:TimelineRow[],model:string,requestId:string,live:boolean,usage?:Message['usage'],imageScope?:WorkImageScope){
  const entries:Message[]=[];
  const liveTools:Record<string,ToolPreview>=Object.create(null);
@@ -12,6 +13,12 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
  for(const row of rows){
   if(row.kind==='inference')continue;
   const id=requestId+':'+row.id;
+  if(row.kind==='recovery'){
+   readGroup=undefined;
+   const body=row.status==='reloaded'?'Скорость модели снизилась. Модель перезагружена; проверяем скорость на последующих запросах.':row.status==='failed'?'Не удалось автоматически перезагрузить модель.':row.status==='skipped'?'Автоматическая перезагрузка модели пропущена.':live?'Обнаружено замедление · перезагружаем модель…':'Перезагрузка модели не подтверждена.';
+   entries.push({role:'system',request_id:id,text:'Lyra Compute · '+body});
+   continue;
+  }
   if('name' in row){
    const args=row.preview===undefined?(row.preview_truncated?'… (вывод сокращён)':undefined):row.preview+(row.preview_truncated?'\n… (вывод сокращён)':'');
    const result=row.result??(row.result_truncated?'Результат сокращён для хранения.':undefined);

@@ -363,7 +363,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
       {!project?<p className="secondary">Проекты доступны независимо от подключения нод.</p>:query.isError&&!data?<p className="settings-feedback" data-error="true">{query.error.message}</p>:query.isPending?<p className="secondary">Загружаем локальную историю…</p>:!chat||(!turns.length&&!generationRows.length&&!pipelineRows.length&&!showGenerationDraft)?<div className="compute-chat-empty"><span className="empty-state-icon" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 0 1-8 8H5l1-4a8 8 0 1 1 14-4Z"/></svg></span><p className="secondary">{chat?'В этом чате пока нет сообщений.':'Создай или выбери чат проекта.'}</p></div>:turns.map((t,turnIndex)=>{
        const live=t.status==='running'||t.status==='stopping'||!!t.summary_pending;
        const traces=(live?t.progress?.ui_tools??t.ui_tools??[]:t.ui_tools??[]).filter(row=>row.kind!=='inference');
-       const ordered=traces.some(row=>row.kind!==undefined);
+       const ordered=traces.some(row=>row.kind!==undefined&&row.kind!=='recovery');
        const finishIndex=traces.findIndex(row=>'name' in row&&row.name==='finish_task'&&row.status==='ok');
        const reportInTimeline=finishIndex>=0&&traces.slice(finishIndex+1).some(row=>row.kind==='text'&&!!row.body?.trim());
        const reportText=t.ui_summary?.text?.trim()||t.text||'';
@@ -371,7 +371,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
        const n=status?.execution_nodes?.find(n=>n.id===t.node_id);
        const labelsForModel=n?.inference_model_labels;
        const usage=t.usage?{input_tokens:t.usage.prompt_tokens,output_tokens:t.usage.completion_tokens}:undefined;
-       const rows=ordered?traces:traces.filter(row=>'name' in row&&(!live||row.phase==='returned'));
+       const rows=ordered?traces:traces.filter(row=>row.kind==='recovery'||('name' in row&&(!live||row.phase==='returned')));
        const timeline=workTimeline(rows,t.model,t.request_id,live,undefined,t.task_id?{project_id:id,task_id:t.task_id}:undefined);
        const blocks=groupHistory(timeline.entries,true);
        const fallbackLiveTools=traces.filter((row):row is ToolPreview=>'name' in row&&row.phase!=='returned');

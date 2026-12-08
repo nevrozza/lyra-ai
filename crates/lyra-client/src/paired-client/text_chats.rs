@@ -34,6 +34,7 @@ struct Turn{
     #[serde(default,skip_serializing_if="Option::is_none")] image_quality:Option<ChatImageQuality>,
     #[serde(default,skip_serializing_if="Option::is_none")] phase:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] watchdog:Option<super::api_stream::WatchdogTiming>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] ui_tools:Vec<Value>,
     text:String,reasoning:String,usage:Option<Value>,finish_reason:Option<String>,error:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] duration_ms:Option<u64>,
 }
@@ -41,6 +42,7 @@ impl Turn{
     fn matches(&self,input:&ChatSend)->bool{self.node_id==input.node_id&&self.model==input.model&&self.prompt==input.prompt&&self.thinking_mode==input.thinking}
     fn update(&mut self,out:&Output){
         self.text=out.text.clone();self.reasoning=out.reasoning.clone();
+        self.ui_tools=out.ui_tools.iter().filter(|row|row["kind"]=="recovery").cloned().collect();
         self.usage=out.usage.clone();self.finish_reason=out.finish_reason.clone();self.phase=out.phase.map(str::to_owned);self.watchdog=out.watchdog;
     }
 }
@@ -278,7 +280,7 @@ impl Chats{
         let previous_completed=context.as_ref().is_some_and(|c|c.previous_completed);
         let messages=if let Some(context)=context{context.text_messages(&input.prompt)?}else{history(c,&input.prompt)?};
         let mut next=s.data.clone();
-        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,image_attachments:assets.clone(),image_quality:quality,phase:None,watchdog:None,text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None,duration_ms:None});
+        chat_mut(&mut next,&input.project_id,&input.chat_id)?.turns.push(Turn{request_id:input.request_id.clone(),node_id:input.node_id,model:input.model.clone(),thinking_mode:input.thinking.clone(),prompt:input.prompt,status:Phase::Running,sequence,image_attachments:assets.clone(),image_quality:quality,phase:None,watchdog:None,ui_tools:vec![],text:String::new(),reasoning:String::new(),usage:None,finish_reason:None,error:None,duration_ms:None});
         if serde_json::to_vec(&next)?.len().saturating_add((s.active.len()+1)*TURN_RESERVE)>MAX_DISK{return Err(invalid("Text chat storage is full"))}
         // Store the originals before the durable receipt; no request is
         // admitted on partial storage failure. Pixels never enter chat JSON.
