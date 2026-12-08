@@ -54,5 +54,6 @@ test('pages follow running or ready stages and preserve a manual history selecti
  assert.equal(pipelinePage([...running,{id:'d',state:'pending'}],'a'),0);
  assert.equal(pipelinePage(pending.map(s=>({...s,state:'succeeded',ready:false}))),2);
  assert.equal(pipelinePage([{id:'a',state:'failed'},{id:'b',state:'pending'}]),0);
+ assert.equal(pipelinePage([{id:'a'},{id:'b'}]),0);
  assert.equal(pipelinePage([]),-1);
 });
