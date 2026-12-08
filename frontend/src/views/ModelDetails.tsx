@@ -110,6 +110,7 @@ const strataNumberFields = [
   {key:'vram_margin', label:'Резерв VRAM, МиБ', min:0, max:1048576, hint:'Свободная память видеокарты'},
   {key:'mtp', label:'MTP · токенов за шаг', min:0, max:8, hint:'0 — отключить'},
   {key:'chunk', label:'Чанк prefill, токенов', min:0, max:1048576, hint:'Размер блока обработки промпта'},
+  {key:'threads', label:'Потоки CPU', min:1, max:1024, hint:'Число потоков для экспертов этой модели · RS 1.6+'},
   {key:'parallel', label:'Параллельные слоты RS', min:1, max:255, hint:'Не изменяет очередь Lyra'},
   {key:'auto_unload', label:'Автовыгрузка, секунд', min:0, max:31536000, hint:'0 — никогда; несовместимо с удержанием'}
 ] as const;
@@ -120,7 +121,8 @@ function StrataModelOptions({value,disabled,onChange}:{value:StrataLoadOptions;d
     if(next===undefined||next==='')delete changed[key];else changed[key]=next;
     onChange(changed);
   }
-  const conflict=Number(value.parallel??1)>1&&Number(value.mtp??0)>0;
+  const conflict=Number(value.parallel??1)>1&&(Number(value.mtp??0)>0||Boolean(value.draft_model));
+  const partialHost=typeof value.kv_host==='string'&&/^\d+$/.test(value.kv_host);
   return <details className="rs-model-options strata-disclosure">
     <summary><span>Дополнительно</span><span className="secondary strata-disclosure-value">{count?count+' переопределено':'По умолчанию RS'}</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
     <div className="rs-model-options-body">
@@ -131,6 +133,16 @@ function StrataModelOptions({value,disabled,onChange}:{value:StrataLoadOptions;d
           <option value="">По умолчанию</option>{['f16','q8','q4','q2','turbo4','turbo4-3','turbo4-2','turbo3','turbo2','turbo3-2'].map(kv=><option key={kv} value={kv}>{kv}</option>)}
         </select>
       </div>
+      <div className="rs-option-row">
+        <label htmlFor="rs-opt-kv-host">Размещение KV-кэша<small>Активный KV, не кэш диалогов · CUDA/HIP · RS 1.7+</small></label>
+        <select id="rs-opt-kv-host" disabled={disabled} value={partialHost?'partial':value.kv_host??''} onChange={e=>set('kv_host',e.target.value==='partial'?'0':e.target.value)}>
+          <option value="">По умолчанию RS</option><option value="off">В видеопамяти (VRAM)</option><option value="all">В оперативной памяти (RAM)</option><option value="partial">Частично в RAM</option>
+        </select>
+      </div>
+      {partialHost&&<div className="rs-option-row">
+        <label htmlFor="rs-opt-kv-host-block">KV в RAM с блока<small>0 — все слои, номера блоков с нуля</small></label>
+        <input id="rs-opt-kv-host-block" type="number" min={0} max={4294967295} step={1} disabled={disabled} value={value.kv_host} onChange={e=>set('kv_host',e.target.value||'0')}/>
+      </div>}
       {strataNumberFields.map(({key,label,min,max,hint})=><div key={key} className="rs-option-row">
         <label htmlFor={'rs-opt-'+key}>{label}<small>{hint}</small></label>
         <input id={'rs-opt-'+key} type="number" disabled={disabled} min={min} max={max} step={1} placeholder="По умолчанию" value={value[key]??''} onChange={e=>set(key,e.target.value===''?undefined:Number(e.target.value))}/>
@@ -139,7 +151,12 @@ function StrataModelOptions({value,disabled,onChange}:{value:StrataLoadOptions;d
         <label htmlFor="rs-opt-device">GPU<small>Индексы через запятую, например 0,1</small></label>
         <input id="rs-opt-device" type="text" disabled={disabled} value={value.device??''} placeholder="По умолчанию" maxLength={128} pattern="[0-9]+( *, *[0-9]+)*" onChange={e=>set('device',e.target.value)}/>
       </div>
-      {conflict&&<p className="settings-feedback" data-error="true" role="alert">MTP нельзя использовать с несколькими слотами RS.</p>}
+      <div className="rs-option-row">
+        <label htmlFor="rs-opt-draft">Внешняя draft-модель<small>DFlash / DFlash2 / совместимая модель · локальный файл или папка</small></label>
+        <input id="rs-opt-draft" type="text" disabled={disabled} value={value.draft_model??''} placeholder="По умолчанию · встроенный MTP" onChange={e=>set('draft_model',e.target.value)}/>
+      </div>
+      <p className="secondary">Перенос KV в RAM и внешняя draft-модель меняют параметры запуска RS. Lyra перезапустит движок при следующей загрузке, только если это необходимо. Для DFlash нужен совместимый checkpoint; MTP задаёт глубину спекуляции.</p>
+      {conflict&&<p className="settings-feedback" data-error="true" role="alert">MTP и внешнюю draft-модель нельзя использовать с несколькими слотами RS.</p>}
       <div className="rs-option-footer"><small className="secondary">Thinking управляется из Lyra Client для каждого запроса.</small><button type="button" className="unload" disabled={disabled||!count} onClick={()=>onChange({})}>Сбросить</button></div>
     </div>
   </details>;

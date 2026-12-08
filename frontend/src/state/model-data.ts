@@ -8,7 +8,7 @@ import { useState } from 'react';
 export const recordKey = (name: string) => ['global', 'model-record', name] as const;
 export const estimateKey = (name: string) => ['global', 'context-estimate', name] as const;
 export const settingsKey = (name: string) => ['global', 'settings', name] as const;
-export type StrataLoadOptions = Partial<Record<'kv'|'cache_ram'|'vram_margin'|'mtp'|'chunk'|'parallel'|'device'|'auto_unload',string|number>>;
+export type StrataLoadOptions = Partial<Record<'kv'|'cache_ram'|'vram_margin'|'mtp'|'chunk'|'parallel'|'device'|'auto_unload'|'threads'|'kv_host'|'draft_model',string|number>>;
 export interface BenchmarkRecord {
   strata_load_options?: StrataLoadOptions;
   description?: string;

@@ -291,7 +291,7 @@ impl Models {
             }
             state.configure_load_options(&settings, &self.data, provider, &options, || app.task.borrow().closed())?;
         }
-        let reused = provider.prepare_model(model, tokens, &options)?;
+        let reused = provider.prepare_model(model, tokens, &engine::api_load_options(&options))?;
         Ok(reused)
     }
 
