@@ -425,13 +425,13 @@
 .client-chat-surface .client-current-chat strong{font-weight:600;color:var(--text);}
 .client-chat-surface .client-chats-header>.compute-workspace-button{flex:none;}
 .client-chat-surface .client-chat-stale{display:inline-flex;align-items:center;color:var(--danger,#b0807c);flex:none;}
-.client-chat-surface .client-project-conversation .compute-composer-box[data-controls="true"]{display:flex;flex-wrap:wrap;align-items:flex-end;column-gap:8px;row-gap:4px;padding-block:6px;}
-.client-chat-surface .compute-composer-box[data-controls="true"]>textarea{flex:1 1 190px;width:0;min-width:0;}
-.client-chat-surface .client-composer-model{flex:0 1 auto;min-width:0;max-width:100%;margin-left:auto;align-self:flex-end;}
+.client-chat-surface .client-project-conversation .compute-composer-box[data-controls="true"]{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;column-gap:8px;row-gap:5px;padding-block:8px;min-width:0;}
+.client-chat-surface .compute-composer-box[data-controls="true"]>textarea{grid-column:1/-1;width:100%;min-width:0;box-sizing:border-box;}
+.client-chat-surface .client-composer-model{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;max-width:100%;align-self:end;}
 .client-chat-surface .client-composer-model .compute-model-picker{max-width:100%;}
-.client-chat-surface .client-composer-model .compute-model-picker-name{max-width:min(200px,28vw);}
+.client-chat-surface .client-composer-model .compute-model-picker-name{max-width:min(240px,100%);}
 .client-chat-surface .client-composer-model .compute-model-picker>button{min-height:32px;font-size:.78rem;}
-.client-chat-surface .compute-composer-box[data-controls="true"]>.compute-send{align-self:flex-end;}
+.client-chat-surface .compute-composer-box[data-controls="true"]>.compute-send{grid-column:2;grid-row:2;justify-self:end;align-self:end;}
 .client-chat-surface .client-project-conversation>.react-composer{margin-bottom:8px;}
 .client-chat-surface .client-project-conversation .react-messages{padding-block:16px;scroll-behavior:auto;}
 .client-chat-surface .react-messages[data-following="true"]{overflow-anchor:none;}
@@ -445,7 +445,7 @@
 .client-execution-bar .compute-live-status{margin:0;font-size:.76rem;}
 .client-execution-bar .lyra-phase-details{font-size:.72rem;}
 .client-execution-bar>button{flex:none;min-height:28px;padding:4px 8px;font-size:.76rem;}
-@media(max-width:720px){.client-execution-bar{width:calc(100% - 24px);}.client-chat-surface .client-composer-model .compute-model-picker-name{max-width:min(46vw,180px);}.client-chat-surface .compute-composer-box[data-controls="true"]>textarea{flex-basis:100%;width:100%;}}
+@media(max-width:720px){.client-execution-bar{width:calc(100% - 24px);}}
 .client-chat-surface .terminal-options .chat-model-section .chat-model-section{padding-left:6px;}
 
 /* Same archive switch and destructive menu treatment as Compute. */
@@ -481,14 +481,29 @@
 .work-image-dialog img { display:block; max-width:100%; max-height:72vh; width:auto; height:auto; margin:auto; object-fit:contain; }
 
 /* Owner image drafts stay local until the message is submitted. */
-.work-attachment-draft { display:grid; gap:6px; justify-items:start; }
-.work-attachment-draft-grid { display:flex; flex-wrap:wrap; gap:6px; }
-.work-attachment-draft-item { display:grid; grid-template-columns:48px minmax(0,100px) auto; align-items:center; gap:6px; padding:4px; border:1px solid var(--border); border-radius:8px; }
-.work-attachment-draft-item img { width:48px; height:48px; object-fit:contain; border-radius:4px; }
+.work-attachment-draft { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; min-width:0; }
+.work-attachment-actions { display:flex; align-items:center; justify-content:flex-start; flex-wrap:wrap; gap:6px; min-width:0; }
+.work-attachment-actions>button.unload { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:32px; min-width:0; max-width:100%; padding:5px 9px; font-size:.78rem; white-space:normal; overflow-wrap:anywhere; text-align:left; }
+.work-attachment-actions>button svg { flex:none; }
+.work-attachment-actions>button span { min-width:0; }
+.work-attachment-actions:empty { display:none; }
+.work-attachment-draft-grid { display:flex; flex-wrap:wrap; gap:6px; min-width:0; }
+.work-attachment-draft-item { display:grid; grid-template-columns:40px minmax(0,100px) auto; align-items:center; gap:6px; padding:4px; border:1px solid var(--line); border-radius:8px; min-width:0; max-width:100%; box-sizing:border-box; }
+.work-attachment-draft-item>button.unload{min-width:28px;min-height:28px;padding:3px 7px;}
+.work-attachment-placeholder{width:40px;height:40px;border-radius:4px;background:var(--surface-inset);}
+.work-attachment-draft-item img { width:40px; height:40px; object-fit:contain; border-radius:4px; }
 .work-attachment-draft-item span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
 .work-user-images { align-self:flex-end; width:min(100%,520px); margin-left:auto; }
 
-.work-attachment-quality { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; }
+.work-attachment-quality { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; min-width:0; }
+.work-attachment-quality select{min-width:0;max-width:100%;}
+.client-chat-surface .client-project-conversation>.react-composer{min-width:0;grid-template-columns:minmax(0,1fr);}
+.client-chat-surface .client-composer-model .compute-compact-popover{max-width:100%;min-width:0;flex:0 1 auto;}
+.client-chat-surface .client-composer-model .compute-compact-popover>button{min-width:0;max-width:100%;overflow-wrap:anywhere;}
+.client-chat-surface .client-composer-model>button{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;}
+.client-chat-surface .client-chats-header{flex-wrap:wrap;gap:6px;}
+.client-chat-surface .client-current-chat{flex:1 1 110px;}
+.client-api-options>summary{overflow-wrap:anywhere;}
 
 /* Agent vision catalog: expandable nodes and aligned model switches. */
 .client-vision-node{border:1px solid var(--line-subtle);border-radius:10px;padding:10px 12px;}
