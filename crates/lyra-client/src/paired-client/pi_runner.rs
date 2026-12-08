@@ -226,6 +226,18 @@ fn record_recovery_phase(out:&mut Output,round:usize,phase:&str){
     };
     put_row(&mut out.ui_tools,json!({"id":format!("recovery-round-{round}"),"kind":"recovery","phase":"returned","round":round,"status":status}));
 }
+#[test]
+fn recovery_phase_updates_one_system_row(){
+    let mut out=Output::default();
+    record_recovery_phase(&mut out,2,"model_recovering");
+    record_recovery_phase(&mut out,2,"model_reloaded");
+    record_recovery_phase(&mut out,2,"generating");
+    assert_eq!(out.ui_tools.len(),1);
+    assert_eq!(out.ui_tools[0]["kind"],"recovery");
+    assert_eq!(out.ui_tools[0]["status"],"reloaded");
+    assert!(out.text.is_empty());
+    assert!(out.calls.is_empty());
+}
 fn record_inference_diagnostic(out:&mut Output,round:usize,gap:Option<u64>,mut diagnostic:Value){
     diagnostic["tool_reply_gap_ms"]=json!(gap);
     put_row(&mut out.ui_tools,json!({"id":format!("diagnostic-round-{round}"),"kind":"inference","phase":"returned","round":round,"diagnostic":diagnostic}));

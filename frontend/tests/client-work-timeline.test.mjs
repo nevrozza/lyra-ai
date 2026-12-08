@@ -108,3 +108,22 @@ test('MCP names survive both live and saved Work actions without raw payloads',(
  assert.equal(saved.entries[0].tool.target,row.target);
  assert.equal(saved.entries[0].tool.arguments,undefined);
 });
+
+
+test('performance recovery is a system message between actual actions, not a tool or assistant response',()=>{
+ const recovery={kind:'recovery',id:'recovery-round-2',round:2,phase:'returned',status:'recovering'};
+ const rows=[{kind:'tool',id:'a',phase:'returned',name:'read',target:'a.rs',status:'ok',argument_bytes:0},recovery,{kind:'text',id:'b',phase:'returned',body:'Done'}];
+ const live=workTimeline(rows,'model','msg',true);
+ assert.equal(live.entries.length,3);
+ assert.equal(live.entries[1].role,'system');
+ assert.equal(live.entries[1].request_id,'msg:recovery-round-2');
+ assert.match(live.entries[1].text,/перезагружаем/);
+ assert.equal(live.entries[1].tool,undefined);
+ assert.equal(live.entries[2].text,'Done');
+ assert.deepEqual(groupHistory(live.entries,true).map(b=>b.kind),['activity','message','message']);
+ const saved=workTimeline([rows[0],{...recovery,status:'reloaded'},rows[2]],'model','msg',false);
+ assert.equal(saved.entries[1].request_id,live.entries[1].request_id);
+ assert.match(saved.entries[1].text,/перезагружена/);
+ assert.equal(saved.entries[2].text,'Done');
+ assert.match(workTimeline([recovery],'model','msg',false).entries[0].text,/не подтверждена/);
+});

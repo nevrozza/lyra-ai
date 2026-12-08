@@ -127,6 +127,11 @@ mod tests{
             assert_eq!(project_id,"a".repeat(32));assert_eq!(model,"rustingstrata::example");
             assert_eq!(context_tokens,8192);assert!(!work);assert_eq!(thinking.as_deref(),Some("low"));assert_eq!(body["messages"][0]["content"],"Question");
             reply.send(Outcome::Ok(json!({"started":true,"poll_wait_ms":250}))).unwrap();
+            for status in ["recovering","reloaded"]{
+                let (request,reply)=host.recv().await.unwrap().into_parts();
+                assert!(matches!(request,Request::TextPoll{stream_id:ref id} if id==&stream_id));
+                reply.send(Outcome::Ok(json!({"pending":true,"performance_recovery":status}))).unwrap();
+            }
             let parts=[
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part \"}}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -151,11 +156,13 @@ mod tests{
         let handle=client.handle();
         let out=tokio::time::timeout(Duration::from_secs(8),tokio::task::spawn_blocking(move||{
             let mut saw_partial=false;
+            let notices=std::cell::RefCell::new(Vec::new());
             let stop=AtomicBool::new(false);
-            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,Some("low".into()),json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,&|_|{},|reader|{
+            let out=inference_stream(handle,&"a".repeat(32),"rustingstrata::example",8192,false,Some("low".into()),json!({"messages":[{"role":"user","content":"Question"}]}),&||Ok(()),&stop,&|status|notices.borrow_mut().push(status.to_owned()),|reader|{
                 api_stream::parse_with_tools(reader,Protocol::Compatible,false,&stop,|out|{if out.text=="Part "{saw_partial=true;}})
             }).unwrap();
-            assert!(saw_partial);out
+            assert!(saw_partial);
+            assert_eq!(notices.into_inner(),vec!["recovering".to_owned(),"reloaded".to_owned()]);out
         })).await.unwrap().unwrap();
         assert_eq!(out.text,"Part two");assert_eq!(out.finish_reason.as_deref(),Some("stop"));
         drop(client);worker.await.unwrap();

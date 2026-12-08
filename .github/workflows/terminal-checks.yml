@@ -40,6 +40,8 @@ jobs:
         working-directory: frontend
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace terminal_environment::tests
+      - run: cargo +stable test --locked -p lyra-client hub_compute_text_streams_over_exact_link_and_waits_for_cleanup
+      - run: cargo +stable test --locked -p lyra-client recovery_phase_updates_one_system_row
       - run: cargo +stable test --locked -p lyra-client host_boundary_tests
       - run: cargo +stable test --locked -p lyra-client orchestrator::tests
       - run: cargo +stable test --locked -p lyra-client skill_preview_keeps_exact_name_without_arguments_or_content
@@ -104,6 +106,8 @@ jobs:
       - run: npm run build
         working-directory: frontend
       - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked -p lyra-agent rustingstrata::watchdog::tests
+      - run: cargo +stable test --locked -p lyra-agent recovery_notices_stay_out_of_provider_bytes_and_keep_order
       - run: cargo +stable test --locked -p lyra-agent managed_media_bundle_is_private_ephemeral_and_disabled_in_restricted_mode
       - run: cargo +stable test --locked -p lyra-agent generation_reuse_
       - run: cargo +stable test --locked -p lyra-agent generation_inventory_survives_restart_until_explicit_clear
