@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { validDevice } from '../api/scope';
 import {readTreePreferences, toggleTreeItem, type TreePreferences} from './disclosure-preferences';
+import {pipelineViewPreference,type PipelineView} from '../client/pipelineBlueprint';
 import { dashboardLocation, isView, initialDevice, type View } from './navigation';
 
 type Selection = { project: number; chat: number };
@@ -30,7 +31,11 @@ function initial() {
   }
   return { view: isView(view) ? view : 'projects' as const, device };
 }
+const pipelineViewKey='lyra.layout.pipeline-view';
+function storedPipelineView():PipelineView{try{return pipelineViewPreference(JSON.parse(localStorage.getItem(pipelineViewKey)??'null'));}catch{return 'cards';}}
 interface UiState {
+  pipelineView:PipelineView;
+  setPipelineView(view:PipelineView):void;
   view: View;
   layoutRevision:number;
   panelStates:Record<string,boolean>;
@@ -54,11 +59,13 @@ interface UiState {
 export const useUi = create<UiState>((set, get) => ({
   ...initial(),
   layoutRevision:0,
+  pipelineView:storedPipelineView(),
+  setPipelineView(view){storePreference(pipelineViewKey,view);set({pipelineView:view});},
   panelStates:storedPanels(),
   setPanelState(name,collapsed){if(get().panelStates[name]===collapsed)return;storePreference('lyra.panel.'+name,collapsed);set(state=>({panelStates:{...state.panelStates,[name]:collapsed}}));},
   resetLayout(){
     try{for(const key of Object.keys(localStorage))if(key.startsWith('lyra.panel.')||key.startsWith('lyra.layout.')||key==='lyra.compute.benchmark.width'||key==='lyra.compute.benchmark.collapsed')localStorage.removeItem(key);}catch{}
-    set(state=>({layoutRevision:state.layoutRevision+1,panelStates:{},collapsedProjects:{},collapsedGroups:{}}));
+    set(state=>({layoutRevision:state.layoutRevision+1,pipelineView:'cards',panelStates:{},collapsedProjects:{},collapsedGroups:{}}));
   },
   selections: {}, archived: {}, collapsedProjects:storedTree<number>(projectsKey,'number'), collapsedGroups:storedTree<string>(groupsKey,'string'), inspectedModels: {},
   navigate(view) {
