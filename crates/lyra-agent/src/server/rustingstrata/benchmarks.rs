@@ -133,19 +133,34 @@ struct ContextSetting {
     load_options: Option<std::collections::BTreeMap<String, Value>>,
 }
 
-// RS 1.5.2 accepts these exact /api/load options. Keep arbitrary JSON,
-// thinking and process-level settings out of the model preference contract.
+// RS 1.7.0 model options. Process-only overrides are handled by engine.rs;
+// keep arbitrary JSON, environment variables and thinking out of this contract.
 fn validate_load_options(options: &mut std::collections::BTreeMap<String, Value>) -> Result<(), String> {
     options.retain(|_, value| !value.is_null());
     for (key, value) in options.iter_mut() {
         let range = match key.as_str() {
             "cache_ram" | "vram_margin" | "chunk" => Some((0, 1 << 20)),
             "mtp" => Some((0, 8)),
+            "threads" => Some((1, 1024)),
             "parallel" => Some((1, 255)),
             "auto_unload" => Some((0, 31_536_000)),
             "kv" => {
                 if !value.as_str().is_some_and(|s| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo4-3" | "turbo4-2" | "turbo3" | "turbo2" | "turbo3-2")) {
                     return Err("Неизвестный формат KV-кэша.".into());
+                }
+                None
+            }
+            "kv_host" => {
+                let mode = value.as_str().ok_or("Укажи off, all или индекс блока KV-кэша.")?;
+                if !matches!(mode, "off" | "all") && mode.parse::<u32>().is_err() {
+                    return Err("Укажи off, all или индекс блока KV-кэша.".into());
+                }
+                None
+            }
+            "draft_model" => {
+                let path = std::path::Path::new(value.as_str().ok_or("Укажи локальный путь к draft-модели.")?);
+                if !path.is_absolute() || !(path.is_file() || path.is_dir()) {
+                    return Err("Укажи абсолютный путь к существующему файлу или папке draft-модели.".into());
                 }
                 None
             }
@@ -168,8 +183,8 @@ fn validate_load_options(options: &mut std::collections::BTreeMap<String, Value>
         }
     }
     if options.get("parallel").and_then(Value::as_u64).unwrap_or(1) > 1
-        && options.get("mtp").and_then(Value::as_u64).unwrap_or(0) > 0 {
-        return Err("MTP несовместим с несколькими слотами RS.".into());
+        && (options.get("mtp").and_then(Value::as_u64).unwrap_or(0) > 0 || options.contains_key("draft_model")) {
+        return Err("MTP и внешняя draft-модель несовместимы с несколькими слотами RS.".into());
     }
     Ok(())
 }
@@ -576,7 +591,7 @@ mod auto_profile_tests {
 mod load_settings_tests {
     use super::*;
     #[test]
-    fn validates_rs_152_options() {
+    fn validates_rs_170_options() {
         let mut options = std::collections::BTreeMap::from([
             ("kv".into(), json!("q8")), ("parallel".into(), json!(2)),
             ("device".into(), json!("0, 1")), ("auto_unload".into(), json!(0)),
@@ -588,6 +603,18 @@ mod load_settings_tests {
         options.insert("mtp".into(), json!(2));
         assert!(validate_load_options(&mut options).is_err());
         options.remove("mtp");
+        options.insert("threads".into(), json!(8));
+        options.insert("kv_host".into(), json!("all"));
+        validate_load_options(&mut options).unwrap();
+        options.insert("threads".into(), json!(1025));
+        assert!(validate_load_options(&mut options).is_err());
+        options.insert("threads".into(), json!(8));
+        options.insert("kv_host".into(), json!("invalid"));
+        assert!(validate_load_options(&mut options).is_err());
+        options.insert("kv_host".into(), json!("off"));
+        options.insert("draft_model".into(), json!("relative.gguf"));
+        assert!(validate_load_options(&mut options).is_err());
+        options.remove("draft_model");
         options.insert("thinking".into(), json!(false));
         assert!(validate_load_options(&mut options).is_err());
     }

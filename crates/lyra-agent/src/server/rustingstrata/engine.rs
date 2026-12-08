@@ -124,6 +124,50 @@ impl Settings {
     }
 }
 
+// These options belong to Lyra's model preferences but are not accepted
+// by RustingStrata's /api/load. Apply them only to the managed child.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ModelProcessOptions {
+    kv_host: Option<String>,
+    draft_model: Option<PathBuf>,
+}
+
+pub(super) fn api_load_options(options: &std::collections::BTreeMap<String, serde_json::Value>) -> std::collections::BTreeMap<String, serde_json::Value> {
+    options.iter().filter(|(key, _)| !matches!(key.as_str(), "kv_host" | "draft_model"))
+        .map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+impl ModelProcessOptions {
+    fn from_options(options: &std::collections::BTreeMap<String, serde_json::Value>) -> Result<Self, String> {
+        let kv_host = options.get("kv_host").map(|value| {
+            let mode = value.as_str().ok_or("KV host must be a string")?;
+            if !matches!(mode, "off" | "all") && mode.parse::<u32>().is_err() {
+                return Err("KV host must be off, all or a block index");
+            }
+            Ok(mode.to_owned())
+        }).transpose()?;
+        let draft_model = options.get("draft_model").map(|value| {
+            let path = PathBuf::from(value.as_str().ok_or("Draft model must be a local path")?);
+            if !path.is_absolute() || !(path.is_file() || path.is_dir()) {
+                return Err("Draft model must be an existing absolute file or directory path");
+            }
+            Ok(path)
+        }).transpose()?;
+        Ok(Self { kv_host, draft_model })
+    }
+
+    fn apply(&self, command: &mut Command) {
+        match self.kv_host.as_deref() {
+            Some("off") => { command.env_remove("STRATA_KV_HOST"); }
+            Some(mode) => { command.env("STRATA_KV_HOST", mode); }
+            None => {}
+        }
+        if let Some(path) = &self.draft_model {
+            command.arg("--draft-model").arg(path);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     running: Option<Running>,
@@ -138,6 +182,7 @@ struct Running {
     ready: bool,
     baseline_options: Option<serde_json::Value>,
     applied_options: std::collections::BTreeMap<String, serde_json::Value>,
+    process_options: ModelProcessOptions,
 }
 
 impl State {
@@ -174,10 +219,10 @@ impl State {
     }
 
     pub(super) fn start(&mut self, settings: &Settings, data: &Path) -> Result<(), HttpError> {
-        self.start_on(settings, data, None)
+        self.start_on(settings, data, None, ModelProcessOptions::default())
     }
 
-    fn start_on(&mut self, settings: &Settings, data: &Path, address: Option<SocketAddr>) -> Result<(), HttpError> {
+    fn start_on(&mut self, settings: &Settings, data: &Path, address: Option<SocketAddr>, process_options: ModelProcessOptions) -> Result<(), HttpError> {
         if self.running.is_some() {
             return Ok(());
         }
@@ -218,6 +263,7 @@ impl State {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
+        process_options.apply(&mut command);
         drop(socket);
         let child = ManagedChild::spawn(&mut command).map_err(|error| {
             (
@@ -232,14 +278,15 @@ impl State {
             ready: false,
             baseline_options: None,
             applied_options: Default::default(),
+            process_options,
         });
         self.error = None;
         Ok(())
     }
 
     // A missing load option means "keep the server's current value" in RS
-    // 1.5.2, not "reset". Restart only when a previous override must be
-    // discarded. Keep the endpoint stable for the already reserved caller.
+    // 1.5.2+, not "reset". Restart only when a previous override must be
+    // discarded or a process-level option changes. Keep the reserved endpoint.
     pub(super) fn configure_load_options(
         &mut self, settings: &Settings, data: &Path, provider: &super::PiProvider,
         options: &std::collections::BTreeMap<String, serde_json::Value>,
@@ -250,13 +297,17 @@ impl State {
             return Err("RustingStrata endpoint changed before load".into());
         }
         let run = self.running.as_ref().ok_or("RustingStrata is not running")?;
-        let reset = run.applied_options.keys().any(|key| !options.contains_key(key));
+        let process_options = ModelProcessOptions::from_options(options)?;
+        if settings.backend.as_deref() == Some("vulkan") && process_options.kv_host.as_deref().is_some_and(|mode| mode != "off") {
+            return Err("RustingStrata host KV cache is not supported on Vulkan".into());
+        }
+        let reset = run.process_options != process_options || run.applied_options.keys().any(|key| !options.contains_key(key));
         if reset {
             if self.pinned.is_some() { return Err("Unpin the model before changing load options".into()); }
             let address = run.address;
             let stats = provider.strata_stats()?;
             provider.ensure_strata_idle(&stats)?;
-            self.restart_empty_on(settings, data, Some(address), &closed)?;
+            self.restart_empty_on(settings, data, Some(address), process_options, &closed)?;
         }
         if closed() { return Err("Lyra is shutting down".into()); }
         let run = self.running.as_mut().ok_or("RustingStrata is not running")?;
@@ -289,15 +340,15 @@ impl State {
 
     // Invoked only by an explicitly reserved dashboard unload action.
     pub(super) fn restart_empty(&mut self, settings: &Settings, data: &Path, closed: impl Fn() -> bool) -> Result<(), String> {
-        self.restart_empty_on(settings, data, None, closed)
+        self.restart_empty_on(settings, data, None, ModelProcessOptions::default(), closed)
     }
 
-    fn restart_empty_on(&mut self, settings: &Settings, data: &Path, address: Option<SocketAddr>, closed: impl Fn() -> bool) -> Result<(), String> {
+    fn restart_empty_on(&mut self, settings: &Settings, data: &Path, address: Option<SocketAddr>, process_options: ModelProcessOptions, closed: impl Fn() -> bool) -> Result<(), String> {
         let run = self.running.as_mut().ok_or("RustingStrata is not running")?;
         run.child.terminate_and_wait().map_err(|error| error.to_string())?;
         self.stop();
         if closed() { return Err("Lyra is shutting down".into()); }
-        if let Err((_, error)) = self.start_on(settings, data, address) {
+        if let Err((_, error)) = self.start_on(settings, data, address, process_options) {
             self.error = Some(error.clone());
             return Err(error);
         }
@@ -510,5 +561,40 @@ mod configuration_tests {
             let settings = Settings { extra_args: value.into(), ..Settings::default() };
             assert!(settings.tuning_args().is_err(), "{value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod model_process_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn process_options_are_not_sent_to_load_api() {
+        let options = std::collections::BTreeMap::from([
+            ("kv_host".into(), json!("all")),
+            ("draft_model".into(), json!("draft.gguf")),
+            ("threads".into(), json!(8)),
+            ("kv".into(), json!("q4")),
+        ]);
+        let api = api_load_options(&options);
+        assert_eq!(api.len(), 2);
+        assert_eq!(api["threads"], 8);
+        assert_eq!(api["kv"], "q4");
+        assert!(ModelProcessOptions::from_options(&options).is_err());
+    }
+
+    #[test]
+    fn host_cache_is_child_scoped_and_resettable() {
+        let options = std::collections::BTreeMap::from([("kv_host".into(), json!("all"))]);
+        let active = ModelProcessOptions::from_options(&options).unwrap();
+        assert_ne!(active, ModelProcessOptions::default());
+        let mut command = Command::new("rustingstrata");
+        active.apply(&mut command);
+        assert!(command.as_std().get_envs().any(|(key, value)|
+            key == "STRATA_KV_HOST" && value == Some(std::ffi::OsStr::new("all"))));
+        let off = ModelProcessOptions::from_options(&std::collections::BTreeMap::from([("kv_host".into(), json!("off"))])).unwrap();
+        off.apply(&mut command);
+        assert!(command.as_std().get_envs().any(|(key, value)| key == "STRATA_KV_HOST" && value.is_none()));
     }
 }
