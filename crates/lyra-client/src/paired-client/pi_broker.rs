@@ -71,7 +71,7 @@ fn compatible_body(profile:&Profile,model:&str,mut body:Value)->io::Result<Value
     // Keep tool calls sequential even when an SDK or provider offers
     // parallel execution. All mutations require independent reservations.
     if body.get("tools").is_some(){body["parallel_tool_calls"]=json!(false);}
-    Ok(body)
+    profile.apply_request_settings(model,body)
 }
 
 // Responses is a different wire protocol, not Chat Completions with a
