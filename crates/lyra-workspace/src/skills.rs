@@ -646,7 +646,10 @@ impl Store {
     }
 
     fn list_unlocked(&self) -> io::Result<Vec<Skill>> {
-        let state = self.state()?;
+        self.list_with_state(&self.state()?)
+    }
+
+    fn list_with_state(&self,state:&SkillState)->io::Result<Vec<Skill>>{
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -673,7 +676,7 @@ impl Store {
                 )));
             }
             skill.enabled = !state.disabled.contains(name);
-            skill.profile_status=Some(profile_status(&state,&skill).into());
+            skill.profile_status=Some(profile_status(state,&skill).into());
             skill.role_template = is_role_skill(name);
             skill.builtin = is_builtin(name);
             skills.push(skill);
@@ -686,7 +689,7 @@ impl Store {
     pub fn pending_profiles(&self,limit:usize)->io::Result<Vec<PendingProfile>>{
         let _guard=self.lock.lock().expect("skill store lock");
         let state=self.state()?;
-        Ok(self.list_unlocked()?.into_iter().filter_map(|s|{
+        Ok(self.list_with_state(&state)?.into_iter().filter_map(|s|{
             let status=profile_status(&state,&s);
             (status!="current").then(||PendingProfile{name:s.name,revision:s.revision,description:s.description,enabled:s.enabled,status:status.into()})
         }).take(limit.min(20)).collect())
@@ -715,13 +718,29 @@ impl Store {
     pub fn search(&self,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->io::Result<Vec<SkillMatch>>{
         let _guard=self.lock.lock().expect("skill store lock");
         let state=self.state()?;
-        let skills=self.list_unlocked()?;
-        let key=RouterIndex::key(&skills,&state)?;
+        let skills=self.list_with_state(&state)?;
+        self.search_snapshot(&skills,&state,query,allowed,limit)
+    }
+
+    fn search_snapshot(&self,skills:&[Skill],state:&SkillState,query:&str,allowed:Option<&BTreeSet<String>>,limit:usize)->io::Result<Vec<SkillMatch>>{
+        let key=RouterIndex::key(skills,state)?;
         let mut router=self.router.lock().expect("skill router lock");
         if router.as_ref().is_none_or(|index|index.key!=key){
-            *router=Some(RouterIndex::build(key,&skills,&state));
+            *router=Some(RouterIndex::build(key,skills,state));
         }
         Ok(router.as_ref().expect("skill router index").search(query,allowed,limit.min(10)))
+    }
+
+    /// Derive the admitted names and initial recommendations from one
+    /// filesystem/state snapshot, under the same lock. Later queries still
+    /// recheck the currently enabled state and intersect the admitted names.
+    pub fn dispatch_catalog(&self,query:&str,limit:usize)->io::Result<(BTreeSet<String>,Vec<SkillMatch>)>{
+        let _guard=self.lock.lock().expect("skill store lock");
+        let state=self.state()?;
+        let skills=self.list_with_state(&state)?;
+        let names=skills.iter().filter(|s|s.enabled).map(|s|s.name.clone()).collect::<BTreeSet<_>>();
+        let matches=self.search_snapshot(&skills,&state,query,Some(&names),limit)?;
+        Ok((names,matches))
     }
 
     /// One dispatch-time catalog, independent of the inference provider.
@@ -1141,6 +1160,21 @@ mod tests {
         store.install_defaults().unwrap();
         assert!(!store.list().unwrap().iter().any(|skill| skill.name == "custom"));
         assert!(store.upload(upload()).unwrap().enabled);
+    }
+
+    #[test]
+    fn dispatch_recommendations_and_admitted_names_share_enabled_snapshot(){
+        let d=tempfile::tempdir().unwrap();
+        let store=Store::new(d.path().join("skills"));
+        store.install_defaults().unwrap();
+        let (names,recommendations)=store.dispatch_catalog("ast-index structural symbols",5).unwrap();
+        assert!(names.contains("ast-index"));
+        assert!(recommendations.iter().any(|m|m.name=="ast-index"));
+        assert!(recommendations.iter().all(|m|names.contains(&m.name)));
+        store.set_enabled("ast-index",false).unwrap();
+        let (names,recommendations)=store.dispatch_catalog("ast-index structural symbols",5).unwrap();
+        assert!(!names.contains("ast-index"));
+        assert!(recommendations.iter().all(|m|m.name!="ast-index"));
     }
 
     #[test]

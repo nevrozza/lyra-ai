@@ -319,7 +319,7 @@ impl<'a> Workspace<'a> {
                 }
                 let context=self.agent_context.as_ref().expect("agent context");
                 let text=Self::project_instructions(&self.root_guard)?;
-                Ok(json!({"text":text,"global":context.global,"role":"","skills":context.catalog,"mcp_available":self.mcp_available()}))
+                Ok(json!({"text":text,"global":context.global,"role":"","skills":context.catalog,"skill_recommendations":context.recommendations,"mcp_available":self.mcp_available()}))
             }
             Some("search_skills")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before searching skills"))?.search(request),
             Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
