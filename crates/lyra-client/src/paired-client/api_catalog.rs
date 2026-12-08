@@ -541,7 +541,7 @@ mod tests{
                 assert!(authorized&&size>0&&size<10000);
                 let mut bytes=vec![0;size];reader.read_exact(&mut bytes).unwrap();drop(reader);
                 let body:Value=serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(body["model"],"model-a");assert_eq!(body["stream"],true);assert!(body.get("tools").is_none());
+                assert!(body.get("model").is_none());assert_eq!(body["deployment"],"remote-model-a");assert_eq!(body["temperature"],0.2);assert_eq!(body["stream"],true);assert!(body.get("tools").is_none());
                 assert_eq!(body["messages"].as_array().unwrap().len(),if i==0{1}else{3});
                 if i==1{assert_eq!(body["messages"][1]["content"],"answer");}
                 let wire="data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -553,6 +553,7 @@ mod tests{
         c.add(Add{name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible}).unwrap();
         let id=c.view()[0]["id"].as_str().unwrap().to_owned();
         c.set_manual_models(&id,vec!["model-a".into()]).unwrap();
+        c.set_model_settings(&id,"model-a",serde_json::from_value(json!({"selector":{"field":"deployment","value":"remote-model-a"},"parameters":{"temperature":0.2}})).unwrap()).unwrap();
         for i in 0..2{
             let request_id=format!("request-{i}");
             c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
