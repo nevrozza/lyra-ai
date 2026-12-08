@@ -83,6 +83,14 @@ impl Settings {
         Ok(args)
     }
 
+    pub(super) fn check_calibration_args(&self) -> Result<(), String> {
+        let args = self.tuning_args().map_err(|(_, error)| error)?;
+        if args.iter().any(|arg| matches!(arg.as_str(), "--mtp" | "--chunk" | "--short")) {
+            return Err("Remove --mtp, --chunk and --short from the server launch arguments before calibration.".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn tuning_identity(&self) -> serde_json::Value {
         serde_json::json!([self.backend, self.threads, self.extra_args.split_whitespace().collect::<Vec<_>>()])
     }
@@ -318,6 +326,15 @@ impl State {
         // may leave server-side options changed.
         run.applied_options = options.clone();
         Ok(())
+    }
+
+    pub(super) fn mark_calibration_options(&mut self) {
+        if let Some(run) = &mut self.running {
+            // A subsequent model load must not inherit the calibrated runner's
+            // implicit options. The native cache remains on disk across restart.
+            run.applied_options.insert("chunk".into(), serde_json::Value::Null);
+            run.applied_options.insert("mtp".into(), serde_json::Value::Null);
+        }
     }
 
     pub(super) fn baseline_options(&self) -> Option<serde_json::Value> {

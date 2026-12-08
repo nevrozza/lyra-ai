@@ -246,7 +246,17 @@ impl PiProvider {
     // back to the previously loaded model as chat/completions can do.
     pub(super) fn prepare_model(&self, model: &str, tokens: u32,
         options: &std::collections::BTreeMap<String, Value>) -> Result<bool, String> {
-        if self.id != "rustingstrata" { return Ok(false); }
+        self.prepare_strata_model(model, tokens, options, false)
+    }
+
+    pub(super) fn calibrate_model(&self, model: &str, tokens: u32,
+        options: &std::collections::BTreeMap<String, Value>) -> Result<(), String> {
+        self.prepare_strata_model(model, tokens, options, true).map(|_| ())
+    }
+
+    fn prepare_strata_model(&self, model: &str, tokens: u32,
+        options: &std::collections::BTreeMap<String, Value>, calibrate: bool) -> Result<bool, String> {
+        if self.id != "rustingstrata" { return Err("Wrong provider for RustingStrata load".into()); }
         let model = ModelRef::parse(model)?;
         if model.provider != Provider::RustingStrata {
             return Err("Wrong provider for RustingStrata load".into());
@@ -270,12 +280,14 @@ impl PiProvider {
                 && strata_inventory_entry(value, model.id).is_ok_and(|entry|
                     entry["id"].as_str() == Some(admin_id) && entry["loaded"].as_bool() == Some(true))
         };
-        let reused = matches(&before) && stats.resident() == Some(model.id) && stats.ctx == tokens;
+        let reused = !calibrate && matches(&before) && stats.resident() == Some(model.id) && stats.ctx == tokens;
         if !reused {
             let mut requested = options.clone();
             requested.insert("ctx".into(), json!(tokens));
-            self.request("POST", &format!("{root}/api/load"), Duration::from_secs(600))
-                .send_json(json!({"model": admin_id, "options": requested}))
+            let mut body = json!({"model": admin_id, "options": requested});
+            if calibrate { body["calibrate"] = json!(true); }
+            self.request("POST", &format!("{root}/api/load"), Duration::from_secs(if calibrate { 1800 } else { 600 }))
+                .send_json(body)
                 .map_err(|error| format!("Could not load RustingStrata model/context: {error}"))?;
         }
         // A warm runner already passed the live inventory check above and
@@ -289,12 +301,27 @@ impl PiProvider {
             || props["default_generation_settings"]["n_ctx"].as_u64() != Some(u64::from(tokens)) {
             return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens with the requested load settings", model.id));
         }
+        if calibrate && after["options"]["calibrated"].as_bool() != Some(true) {
+            return Err("RustingStrata did not confirm calibration".into());
+        }
         let stats = self.strata_stats()?;
         if stats.resident() != Some(model.id) || stats.ctx != tokens || stats.busy != 0 {
             return Err("RustingStrata did not confirm an idle resident runner".into());
         }
         lyra_protocol::client_connection::connection_log(&format!("compute: strata prepare reused={reused} ctx={tokens} elapsed_ms={}",started.elapsed().as_millis()));
+        if calibrate && !matches!(stats.backend.as_str(), "cuda" | "vulkan" | "hip") {
+            return Err("RustingStrata did not confirm a GPU backend for calibration".into());
+        }
         Ok(reused)
+    }
+
+    // Best-effort live status: never infer a calibration from an old record.
+    pub(super) fn strata_calibration_options(&self, model: &str) -> Option<Value> {
+        let root = self.base_url.strip_suffix("/v1")?;
+        let inventory: Value = self.request("GET", &format!("{root}/api/models"), Duration::from_secs(2))
+            .call().ok()?.into_json().ok()?;
+        if strata_inventory_entry(&inventory, model).ok()?["loaded"].as_bool() != Some(true) { return None; }
+        Some(inventory["options"].clone())
     }
 
     pub(super) fn strata_inventory(&self) -> Result<Value, String> {

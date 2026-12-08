@@ -21,6 +21,7 @@ function modelState(name: string, data: Metrics, run?: ModelActivity, pending?: 
   const action = pending ?? (run?.operation_model === name ? run.model_action : null);
   if (run?.benchmark_running && run.operation_model === name) return ['running', 'Бенчмарк'];
   if (run?.benchmark_batch?.active && run.benchmark_batch.entries.some(entry => entry.model === name && entry.state === 'pending')) return ['idle', 'В очереди'];
+  if (action === 'calibrate') return ['running', 'Калибровка'];
   if (action === 'unload') return ['loading', 'Выгружается'];
   if ((action === 'load' || action === 'pin') && !loaded ||
       (rs && resident?.loading && resident.model === name) ||

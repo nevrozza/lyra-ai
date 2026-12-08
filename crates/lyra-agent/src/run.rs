@@ -274,7 +274,7 @@ impl Snapshot {
         self.metrics_revision += 1;
         match result {
             Ok(true) => {
-                if self.operation_model == self.model && !matches!(action, ModelAction::Load) {
+                if self.operation_model == self.model && !matches!(action, ModelAction::Load | ModelAction::Calibrate) {
                     self.pinned = Some(matches!(action, ModelAction::Pin));
                 }
                 if let Some(model) = self.operation_model.clone() {

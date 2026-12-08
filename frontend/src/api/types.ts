@@ -136,7 +136,7 @@ export interface Metrics {
   inference_model_labels?: Record<string, string>;
   model_aliases?: Record<string, string>;
   rustingstrata_catalog_online: boolean;
-  rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean; busy: number; supports_unload: boolean; context_tokens?: number } | null;
+  rustingstrata_residency?: { model: string | null; loading: boolean; pinned: boolean; busy: number; supports_unload: boolean; context_tokens?: number; backend?: string | null; calibrated?: boolean | null; calibration_chunk?: number | null; calibration_mtp?: number | null } | null;
   ollama_managed?: boolean;
   ollama_confirmed_stopped?: boolean;
   rustingstrata_confirmed_stopped?: boolean;

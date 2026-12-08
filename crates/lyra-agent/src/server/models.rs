@@ -511,6 +511,10 @@ async fn start_model_action_inner(
         return Err((StatusCode::CONFLICT, "Lyra занята или остановлена.".into()));
     }
     let engine = ModelRef::parse(&model).map_err(|error| (StatusCode::BAD_REQUEST, error))?.provider;
+    if matches!(action, ollama::ModelAction::Calibrate)
+        && (engine != Provider::RustingStrata || ai_action.is_some() || headers.is_some()) {
+        return Err((StatusCode::FORBIDDEN, "Calibration is only available in local RustingStrata controls.".into()));
+    }
     let store = app.clone();
     let target = model.clone();
     tokio::task::spawn_blocking(move || engine.require_installed(&store, &target))
@@ -548,6 +552,11 @@ fn execute_model_action(
             } else {
                 None
             };
+            if matches!(action, ollama::ModelAction::Calibrate) {
+                // Use the same isolation as benchmarks; do not silently evict
+                // unrelated or pinned runners, or compete with image generation.
+                super::benchmark_runner::isolate_benchmark(&app, vec![model.clone()]).await?;
+            }
             let store = app.clone();
             tokio::task::spawn_blocking(move || match engine {
                 Provider::Ollama => ollama::change_model(&model, action, tokens),
@@ -557,6 +566,7 @@ fn execute_model_action(
         app.metrics.lock().await.invalidate();
         app.task.send_modify(|snapshot| {
             snapshot.finish_model_action(action, &result, ai_action);
+            if matches!(action, ollama::ModelAction::Calibrate) { snapshot.model_record_changed(); }
         });
         result
     })

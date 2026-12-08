@@ -74,6 +74,8 @@ pub struct Record {
     pub context_tokens: Option<u32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) strata_load_options: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    strata_calibration_revision: u64,
     pub(crate) think: Option<ollama::Think>,
     pub code_mode: bool,
     pub code_mode_benchmark: Option<CodeModeBenchmark>,
@@ -91,6 +93,19 @@ pub struct Record {
     last_cold_load: Option<ColdLoad>,
     average_run: Option<TimingAverage>,
     average_launch: Option<TimingAverage>,
+}
+
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+
+impl Record {
+    // The revision is used only in profile identity, never sent to RS.
+    pub(crate) fn strata_profile_options(&self) -> BTreeMap<String, Value> {
+        let mut options = self.strata_load_options.clone();
+        if self.strata_calibration_revision != 0 {
+            options.insert("__lyra_calibration_revision".into(), json!(self.strata_calibration_revision));
+        }
+        options
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -919,6 +934,14 @@ impl Store {
                 record.code_mode = code_mode;
             }
             changed
+        })
+    }
+
+    pub(crate) fn note_strata_calibration_attempt(&self, model: String) -> io::Result<()> {
+        self.update(|records| {
+            let record = records.entry(model).or_default();
+            record.strata_calibration_revision = record.strata_calibration_revision.saturating_add(1);
+            true
         })
     }
 
@@ -1995,5 +2018,19 @@ mod provider_profile_tests {
         let mut legacy = point(16384, Some(300), 50.0);
         legacy.speed_probe = None;
         assert!(legacy.comparable_generation_rate().is_none());
+    }
+}
+
+#[cfg(test)]
+mod strata_calibration_revision_tests {
+    use super::*;
+    #[test]
+    fn calibration_revision_changes_only_profile_identity_options() {
+        let mut record = Record::default();
+        record.strata_load_options.insert("kv".into(), json!("q4"));
+        assert_eq!(record.strata_profile_options(), record.strata_load_options);
+        record.strata_calibration_revision = 1;
+        assert_eq!(record.strata_profile_options()["__lyra_calibration_revision"], 1);
+        assert!(!record.strata_load_options.contains_key("__lyra_calibration_revision"));
     }
 }

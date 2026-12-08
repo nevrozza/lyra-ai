@@ -39,6 +39,10 @@ pub(super) struct Residency {
     slots: usize,
     device_vram: Option<(u64, u64)>,
     supports_unload: bool,
+    backend: Option<String>,
+    calibrated: Option<bool>,
+    calibration_chunk: Option<u64>,
+    calibration_mtp: Option<u64>,
 }
 
 impl Residency {
@@ -295,6 +299,42 @@ impl Models {
         Ok(reused)
     }
 
+    // The operation holds the same exclusive reservation as model loads and
+    // benchmark isolation. Manual MTP/chunk values are dropped only on success.
+    fn calibrate(&self, app: &App, provider: &PiProvider, model: &str, tokens: u32) -> Result<bool, String> {
+        let record = app.strata_benchmarks.get(model).map_err(|e| e.to_string())?;
+        let settings = engine::Settings::load(&self.data).map_err(|e| e.to_string())?;
+        settings.check_calibration_args()?;
+        let mut options = record.strata_load_options;
+        if options.contains_key("draft_model") || options.get("parallel").and_then(serde_json::Value::as_u64).unwrap_or(1) > 1 {
+            return Err("Calibration requires a single slot and the built-in draft head; remove the external draft model first.".into());
+        }
+        options.remove("chunk");
+        options.remove("mtp");
+        {
+            let mut state = self.state.lock().map_err(|e| e.to_string())?;
+            if state.pinned.is_some() { return Err("Unpin RustingStrata before calibration".into()); }
+            state.configure_load_options(&settings, &self.data, provider, &options, || app.task.borrow().closed())?;
+            // Native calibration may mutate chunk/MTP even on an error. Force
+            // the next preparation to rebuild the baseline rather than leak it.
+            state.mark_calibration_options();
+        }
+        // Invalidate prior Auto profile identity before invoking a mutating
+        // upstream operation. Keep historical benchmark measurements intact.
+        app.strata_benchmarks.note_strata_calibration_attempt(model.to_owned()).map_err(|e| e.to_string())?;
+        if let Err(error) = provider.calibrate_model(model, tokens, &engine::api_load_options(&options)) {
+            // HTTP cancellation/timeout is not cancellation of RS calibration.
+            // Terminate only our managed process, under the reservation.
+            let mut state = self.state.lock().map_err(|e| format!("{error}; cleanup: {e}"))?;
+            return match state.stop_managed() {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; calibration cleanup failed: {cleanup}")),
+            };
+        }
+        app.strata_benchmarks.set_strata_settings(model.to_owned(), record.context_tokens, options).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     // Only the managed RS process is used by Lyra. A starting or
     // unresponsive process is not proof of an empty GPU.
     pub(super) fn confirmed_stopped(&self) -> Result<bool, String> {
@@ -327,11 +367,19 @@ impl Models {
         let model = stats.resident().map(|id| format!("rustingstrata::{id}"));
         let pinned = model.as_ref().is_some_and(|name| state.pinned.as_ref()
             .is_some_and(|(target, tokens)| target == name && *tokens == stats.ctx));
+        drop(state);
+        let calibration = if !stats.loading && stats.busy == 0 {
+            stats.resident().and_then(|id| provider.strata_calibration_options(id))
+        } else { None };
         Ok(Residency {
             context_tokens: model.as_ref().map(|_| stats.ctx),
             model, pinned, loading: stats.loading, busy: stats.busy,
             slots: stats.slots, device_vram: stats.vram,
             supports_unload: true,
+            backend: stats.resident().filter(|_| !stats.backend.is_empty()).map(|_| stats.backend.clone()),
+            calibrated: calibration.as_ref().and_then(|v| v["calibrated"].as_bool()),
+            calibration_chunk: calibration.as_ref().and_then(|v| v["chunk"].as_u64()),
+            calibration_mtp: calibration.as_ref().and_then(|v| v["mtp"].as_u64()),
         })
     }
 
@@ -341,6 +389,9 @@ impl Models {
         let provider = Provider::RustingStrata.pi(Some(app))?;
         let stats = provider.strata_stats()?;
         provider.ensure_strata_idle(&stats)?;
+        if matches!(action, ModelAction::Calibrate) {
+            return self.calibrate(app, &provider, model, tokens.ok_or("Choose a context for calibration")?);
+        }
         if matches!(action, ModelAction::Unload) {
             if stats.resident() != Some(target.id) {
                 return Err("The selected RustingStrata model is no longer resident".into());
@@ -459,7 +510,7 @@ impl Models {
         let executable = file_fingerprint(&settings.executable_path().ok_or("Engine executable unavailable")?)?;
         let baseline = self.state.lock().map_err(|error| error.to_string())?.baseline_options()
             .unwrap_or_else(|| inventory["options"].clone());
-        let options = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.strata_load_options;
+        let options = app.strata_benchmarks.get(model).map_err(|error| error.to_string())?.strata_profile_options();
         profile_identity_for(model, gpus, &directory, &models, &inventory, &executable, &baseline, &settings.tuning_identity(), &options)
     }
 
@@ -474,7 +525,7 @@ impl Models {
                 .unwrap_or_else(|| inventory["options"].clone());
             let tuning = settings.tuning_identity();
             Ok(names.iter().filter_map(|name| {
-                let options = app.strata_benchmarks.get(name).ok()?.strata_load_options;
+                let options = app.strata_benchmarks.get(name).ok()?.strata_profile_options();
                 profile_identity_for(name, gpus, &directory, &models, &inventory, &executable, &baseline, &tuning, &options)
                     .ok().map(|(identity, _)| (name.clone(), identity))
             }).collect())
