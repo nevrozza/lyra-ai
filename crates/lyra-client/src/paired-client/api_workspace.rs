@@ -200,6 +200,15 @@ fn fields(args:&Value,required:&[&str],optional:&[&str])->bool{
     args.as_object().is_some_and(|obj|required.iter().all(|k|obj.contains_key(*k))&&obj.keys().all(|k|required.contains(&k.as_str())||optional.contains(&k.as_str())))
 }
 fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
+    if matches!(name,"grep"|"glob"){
+        let required=if name=="grep"{&["path","query"][..]}else{&["path","pattern"][..]};
+        let optional=if name=="grep"{&["limit","case_sensitive"][..]}else{&["limit"][..]};
+        let valid=fields(args,required,optional)&&args["path"].as_str().is_some_and(|p|validate_path(p,true))&&
+            args.get("limit").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=100).contains(&n)))&&
+            if name=="grep"{args["query"].as_str().is_some_and(lyra_workspace::source_search::valid_literal)&&args.get("case_sensitive").is_none_or(Value::is_boolean)}
+            else{args["pattern"].as_str().is_some_and(lyra_workspace::source_search::valid_pattern)};
+        return if valid{Ok(())}else{Err(invalid("Invalid scoped source search arguments"))}
+    }
     if name=="read_many"{
         let valid=fields(args,&["files"],&[])&&args["files"].as_array().is_some_and(|files|
             !files.is_empty()&&files.len()<=lyra_workspace::write_scope::BATCH_READ_MAX_FILES&&files.iter().all(|file|
@@ -485,6 +494,14 @@ impl ProjectTools<'_,'_>{
             self.check()?;
             return match result{Ok(value)=>{if serde_json::to_vec(&value)?.len()>47*1024{return Err(invalid("Skill result exceeds tool budget"))}Ok(json!({"ok":true,"result":value}))},Err(_)=>Ok(json!({"ok":false,"error":"Skill unavailable or resource rejected"}))}
         }
+        if matches!(name,"grep"|"glob"){
+            use lyra_workspace::source_search::Query;
+            let query=if name=="grep"{Query::Literal{needle:args["query"].as_str().unwrap(),case_sensitive:args["case_sensitive"].as_bool().unwrap_or(true)}}else{Query::Glob(args["pattern"].as_str().unwrap())};
+            let limit=args["limit"].as_u64().unwrap_or(30) as usize;
+            let result=self.workspace.search_sources(args["path"].as_str().unwrap(),query,limit);
+            self.check()?;
+            return match result{Ok(mut value)=>{value["ok"]=json!(true);Ok(value)},Err(_)=>Ok(json!({"ok":false,"error":"SEARCH_REJECTED","message":"Use an existing approved directory and a bounded query; narrow the scope or use read/ls."}))}
+        }
         if name=="read_many"{
             // Fixed per-page caps guarantee that all accepted versions are
             // represented in the final bounded result; never drop a page.
@@ -555,6 +572,18 @@ mod tests{
         assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes"}),false).is_ok());
         assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes"}),true).is_err());
         assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes","group_id":"other"}),false).is_err());
+    }
+    #[test]fn source_search_validates_scope_and_query(){
+        for review in [true,false]{
+            assert!(validate_args("grep",&json!({"path":".","query":"fn test","limit":10}),review).is_ok());
+            assert!(validate_args("glob",&json!({"path":"primary/.","pattern":"**/*.rs"}),review).is_ok());
+        }
+        for args in [json!({"path":"../outside","query":"x"}),json!({"path":".","query":""}),json!({"path":".","query":"x","limit":101}),json!({"path":".","query":"x","command":"ls"})]{
+            assert!(validate_args("grep",&args,false).is_err());
+        }
+        for pattern in ["/etc/*","../*","a/.git/*","a\\b","[ab]"]{
+            assert!(validate_args("glob",&json!({"path":".","pattern":pattern}),true).is_err());
+        }
     }
     #[test]fn batch_reads_are_bounded_text_only_and_review_safe(){
         let valid=json!({"files":[{"path":"src/a.rs","offset":20,"limit":100},{"path":"src/b.rs"}]});
