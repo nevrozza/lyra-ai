@@ -1,7 +1,7 @@
 import { useModelDraft } from '../state/model-drafts';
 import {confirmAction} from '../components/confirm';
 import { actionRequest, isRs, modelPrefix, sameModel } from '../api/model-paths';
-import { canControlModels } from '../api/global';
+import { canControlModels, ownerControls } from '../api/global';
 import type { Metrics } from '../api/types';
 import type { ModelActivity } from '../state/model-activity';
 import { useEstimate, useModelMutation, useModelRecord, type StrataLoadOptions } from '../state/model-data';
@@ -60,8 +60,15 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
     const body = { context_tokens: tokens, ...(rs ? { model: name, ...(optionsDirty ? {load_options:options} : {}) } : {}) };
     if ((await action.perform(modelPrefix(name) + '/context', body, name)).ok) patch({context:undefined,strataOptions:undefined});
   }
+  async function calibrate() {
+    if (!await confirmAction('Запустить нативную калибровку RustingStrata? MTP и чанк этой модели будут сброшены на калиброванные значения после успешного завершения. Прежние замеры Auto потребуют повторного бенчмарка.')) return;
+    await action.perform('/model/rustingstrata/action',{model:name,action:'calibrate'},name);
+  }
   const running=run?.operation_model===name&&run.model_action;
-  const state=running==='load'||running==='pin'||(rs&&residency?.model===name&&residency.loading)?'loading':loaded?'resident':installed?'idle':'unknown';
+  const calibrating=running==='calibrate';
+  const calibrationBlocked=blocked||engineBlocked||Boolean(residency?.pinned)||Boolean(residency?.model&&residency.model!==name)||optionsDirty||tokens!==(saved?.context_tokens??null)||Boolean(savedOptions.draft_model)||Number(savedOptions.parallel??1)>1||!saved;
+  const observedCalibration=residency?.model===name?residency:undefined;
+  const state=calibrating||running==='load'||running==='pin'||(rs&&residency?.model===name&&residency.loading)?'loading':loaded?'resident':installed?'idle':'unknown';
   const display=data.inference_model_labels?.[name]||name.replace(/^rustingstrata::/,'');
   const dirty=editingName||context!==undefined||optionsDirty;
   async function saveName(value:string){
@@ -94,7 +101,15 @@ export function ModelDetails({ name, data, run }: { name: string; data: Metrics;
         <span className="secondary">Code Mode настраивается глобально в Lyra Client → Агенты. Модель сама решает, использовать ли инструмент.</span>
       </div></>}
     </QueryState>
-    <section className="model-memory"><div className="model-memory-heading"><h3>Память модели</h3><span className="model-memory-status secondary"><span className="model-dot" data-state={state} aria-hidden="true"/>{state==='loading'?'Загружается':loaded?'В памяти':installed?'Не загружена':'Нет связи'}</span></div>
+    {rs&&ownerControls()&&<section className="model-memory">
+      <div className="model-memory-heading"><h3>Калибровка RustingStrata</h3><span className="secondary" role="status">{calibrating?'Калибровка выполняется…':observedCalibration?.calibrated===true?'Калибровка найдена':observedCalibration?.calibrated===false?'Не откалибрована':'Статус после загрузки'}</span></div>
+      {observedCalibration?.backend&&<dl className="facts"><div><dt>Фактический GPU-бэкенд</dt><dd>{observedCalibration.backend.toUpperCase()}</dd></div>{observedCalibration.calibrated===true&&<><div><dt>Активный чанк</dt><dd>{observedCalibration.calibration_chunk??'—'}</dd></div><div><dt>Активный MTP</dt><dd>{observedCalibration.calibration_mtp??'—'}</dd></div></>}</dl>}
+      <p className="secondary">Движок подбирает параметры под сохранённый контекст и KV. Пока выполняется калибровка, другие задачи Compute недоступны. После калибровки повтори бенчмарк для Auto.</p>
+      {(savedOptions.mtp!==undefined||savedOptions.chunk!==undefined)&&<p className="memory-warning">Ручные MTP и чанк будут сброшены после успешной калибровки.</p>}
+      {Boolean(savedOptions.draft_model)||Number(savedOptions.parallel??1)>1?<p className="memory-warning">Для калибровки отключи внешнюю draft-модель и оставь один слот.</p>:null}
+      <div className="model-memory-actions"><button type="button" className="unload" disabled={calibrationBlocked} onClick={()=>void calibrate()}>{calibrating?'Калибровка…':observedCalibration?.calibrated===true?'Калибровать повторно':'Калибровать модель'}</button></div>
+    </section>}
+    <section className="model-memory"><div className="model-memory-heading"><h3>Память модели</h3><span className="model-memory-status secondary"><span className="model-dot" data-state={state} aria-hidden="true"/>{calibrating?'Калибруется':state==='loading'?'Загружается':loaded?'В памяти':installed?'Не загружена':'Нет связи'}</span></div>
       <Switch label="Держать в памяти" checked={Boolean(loaded?.pinned)} disabled={blocked||engineBlocked||Boolean(otherPinned)} onChange={value=>void control(value?'pin':'unpin')}/>
       <div className="model-memory-actions">{(['load','unload'] as const).map(kind=><button key={kind} className={'unload memory-'+kind+((kind==='load'&&!loaded)||(kind==='unload'&&loaded)?' memory-primary':'')} type="button" disabled={blocked||engineBlocked||(kind==='load'?Boolean(otherPinned)||Boolean(loaded):!loaded||(rs&&!residency?.supports_unload))} onClick={()=>void control(kind)}>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="13" width="16" height="7" rx="2"/><path d={kind==='load'?'M12 3v10m-4-4 4 4 4-4M7 17h1':'M12 13V3m-4 4 4-4 4 4M7 17h1'}/></svg><span>{kind==='load'?'Загрузить':'Выгрузить'}</span></button>)}</div>

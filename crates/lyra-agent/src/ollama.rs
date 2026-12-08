@@ -173,11 +173,12 @@ pub enum ModelAction {
     Pin,
     Unpin,
     Unload,
+    Calibrate,
 }
 
 impl ModelAction {
     pub(crate) fn uses_context(self) -> bool {
-        matches!(self, Self::Load | Self::Pin)
+        matches!(self, Self::Load | Self::Pin | Self::Calibrate)
     }
 }
 
@@ -188,6 +189,7 @@ pub fn change_model(
     action: ModelAction,
     context_tokens: Option<u32>,
 ) -> Result<bool, String> {
+    if matches!(action, ModelAction::Calibrate) { return Err("Ollama does not support RustingStrata calibration".into()); }
     if action.uses_context() {
         let running = running_models();
         if matches!(action, ModelAction::Load) && running.is_none() {
