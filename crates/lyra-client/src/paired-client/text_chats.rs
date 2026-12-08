@@ -367,7 +367,7 @@ impl Chats{
             let result=if let Some(quality)=run.image_quality{
                 let (runtime,target,tokens)=match &adapter{
                     Adapter::Compute(handle,runtime)=>(runtime,super::pi_broker::Target::Compute(handle.clone()),None),
-                    Adapter::Api(reservation,runtime)=>(runtime,super::pi_broker::Target::Api(reservation.profile.clone()),Some(reservation.profile.pi_context_tokens)),
+                    Adapter::Api(reservation,runtime)=>(runtime,super::pi_broker::Target::Api(reservation.profile.clone()),Some(reservation.profile.context_for(&run.model))),
                     Adapter::Webui(reservation,runtime)=>(runtime,super::pi_broker::Target::Webui(reservation.clone()),Some(reservation.pi_context_tokens(&run.model))),
                 };
                 let guard=admission.clone();let check=Arc::new(move||guard.check());

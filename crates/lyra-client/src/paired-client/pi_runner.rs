@@ -1262,7 +1262,7 @@ pub(super) async fn run_visual_chat(runtime:&Runtime,target:Target,context_token
 /// context. Do not copy native reasoning history across different nodes.
 pub(super) async fn run_api_chat(runtime:&Runtime,profile:super::api_catalog::Profile,project:&str,model:&str,messages:&[Value],
     check:Check,stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
-    let context_tokens=profile.pi_context_tokens;
+    let context_tokens=profile.context_for(model);
     run_external_chat(runtime,Target::Api(profile),context_tokens,project,model,messages,check,stop,publish).await
 }
 pub(super) async fn run_external_chat(runtime:&Runtime,target:Target,context_tokens:u32,project:&str,model:&str,messages:&[Value],

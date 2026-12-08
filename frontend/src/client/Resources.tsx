@@ -55,7 +55,7 @@ export function ClientVisionModels({status}:{status?:Status}){
    const snapshot=fresh.data;
    const jobs:{name:string;run:()=>Promise<unknown>}[]=[];
    for(const api of snapshot?.api_connections??[]){
-    if(api.needs_key||api.probing||api.assignment_active||api.chat_active)continue;
+    if(api.needs_key||api.probing||api.assignment_active||api.chat_active||api.manual_models?.length)continue;
     jobs.push({name:api.name,run:()=>clientRequest('/local/api-connections/probe',{id:api.id})});
    }
    const webui=snapshot?.webui_session;

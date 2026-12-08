@@ -329,6 +329,7 @@ pub(super) fn payload_with_tools(protocol:Protocol,model:&str,messages:&[Value],
 }
 pub(super) fn generate_round(p:&Profile,model:&str,messages:&[Value],options:Options,tools:&[Tool],stop:&AtomicBool,publish:impl FnMut(&Output))->io::Result<Output>{
     let (path,body)=payload_with_tools(p.protocol,model,messages,options,tools);
+    let body=p.apply_request_settings(model,body)?;
     let reader=open_sse_retry(&format!("{}/{path}",p.base_url),&p.api_key,body,stop,&||Ok(())).map_err(|error|{observe_rate_limit(&p.node_id(),&error);error})?;
     parse_with_tools(reader,p.protocol,!tools.is_empty(),stop,publish)
 }
