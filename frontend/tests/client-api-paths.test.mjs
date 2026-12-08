@@ -80,3 +80,9 @@ test('orchestrator attachment endpoints are exact owner POST paths',()=>{
 });
 
 
+
+test('manual API model catalog is an exact owner write route',()=>{
+ assert.equal(clientPathAllowed('/local/api-connections/manual-models',true),true);
+ assert.equal(clientPathAllowed('/local/api-connections/manual-models',false),false);
+ assert.equal(clientPathAllowed('/local/api-connections/manual-models?models=x',true),false);
+});
