@@ -459,7 +459,7 @@ fn call_id(s:&str)->bool{
 }
 fn allowed_tool(name:&str,cap:Capabilities)->bool{
     cap.work&&match name{
-        "read"|"ls"|"load_skill"|"search_skills"|"finish_task"=>true,
+        "read"|"read_many"|"ls"|"load_skill"|"search_skills"|"finish_task"=>true,
         "read_image_quality"|"list_work_images"=>true,
         "lyra_codemode"=>!cap.review&&cap.code_mode,
         "read_group_context"=>cap.group_context,

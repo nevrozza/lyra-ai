@@ -200,6 +200,12 @@ fn fields(args:&Value,required:&[&str],optional:&[&str])->bool{
     args.as_object().is_some_and(|obj|required.iter().all(|k|obj.contains_key(*k))&&obj.keys().all(|k|required.contains(&k.as_str())||optional.contains(&k.as_str())))
 }
 fn validate_args(name:&str,args:&Value,review:bool)->io::Result<()>{
+    if name=="read_many"{
+        let valid=fields(args,&["files"],&[])&&args["files"].as_array().is_some_and(|files|
+            !files.is_empty()&&files.len()<=lyra_workspace::write_scope::BATCH_READ_MAX_FILES&&files.iter().all(|file|
+                file.get("for_delete").is_none()&&validate_args("read",file,review).is_ok()));
+        return if valid{Ok(())}else{Err(invalid("Invalid batch read arguments; use 1 to 6 scoped text reads"))}
+    }
     if name=="read_group_context"{return if fields(args,&[],&[]){Ok(())}else{Err(invalid("Invalid group context arguments"))}}
     if name=="update_group_context"{return if !review&&fields(args,&["revision","text"],&[])&&args["revision"].as_u64().is_some()&&args["text"].is_string(){Ok(())}else{Err(invalid("Group context update is invalid or read-only"))}}
     if matches!(name,"list_mcp_tools"|"call_mcp_tool"){
@@ -479,6 +485,26 @@ impl ProjectTools<'_,'_>{
             self.check()?;
             return match result{Ok(value)=>{if serde_json::to_vec(&value)?.len()>47*1024{return Err(invalid("Skill result exceeds tool budget"))}Ok(json!({"ok":true,"result":value}))},Err(_)=>Ok(json!({"ok":false,"error":"Skill unavailable or resource rejected"}))}
         }
+        if name=="read_many"{
+            // Fixed per-page caps guarantee that all accepted versions are
+            // represented in the final bounded result; never drop a page.
+            let mut pages=Vec::new();
+            for request in args["files"].as_array().expect("validated batch read"){
+                self.check()?;
+                let mut page=match self.workspace.read_batch_page(request){
+                    Ok(value)=>json!({"ok":true,"text":value["text"]}),
+                    Err(error) if lyra_workspace::write_scope::scoped_read_result_too_large(&error)=>json!({"ok":false,"error":"GUARDED_RESULT_TOO_LARGE","message":"Retry this file with a smaller line limit."}),
+                    Err(_)=>json!({"ok":false,"error":"READ_REJECTED","message":"Inspect the relative path, text type and scope; use direct read for images."}),
+                };
+                page["path"]=request["path"].clone();
+                if let Some(offset)=request.get("offset"){page["offset"]=offset.clone();}
+                pages.push(page);
+            }
+            self.check()?;
+            let result=json!({"ok":true,"files":pages});
+            if serde_json::to_vec(&result)?.len()>GUARDED_RESULT_LIMIT{return Err(invalid("Batch result exceeded its fixed delivery budget; stop without further mutations"))}
+            return Ok(result)
+        }
         let path=args["path"].as_str().unwrap().to_owned();
         if matches!(name,"write"|"edit"|"delete"|"prepare_write"){self.prepared.remove(&path);}
         let intent=args["intent"].as_str().map(str::to_owned);
@@ -529,6 +555,17 @@ mod tests{
         assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes"}),false).is_ok());
         assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes"}),true).is_err());
         assert!(validate_args("update_group_context",&json!({"revision":0,"text":"notes","group_id":"other"}),false).is_err());
+    }
+    #[test]fn batch_reads_are_bounded_text_only_and_review_safe(){
+        let valid=json!({"files":[{"path":"src/a.rs","offset":20,"limit":100},{"path":"src/b.rs"}]});
+        assert!(validate_args("read_many",&valid,false).is_ok());
+        assert!(validate_args("read_many",&valid,true).is_ok());
+        for args in [json!({"files":[]}),json!({"files":vec![json!({"path":"a"});7]}),
+            json!({"files":[{"path":"../secret"}]}),json!({"files":[{"path":"a","for_delete":false}]}),
+            json!({"files":[{"path":"a","offset":0}]}),json!({"files":[{"path":"a","limit":2001}]}),
+            json!({"files":[{"path":"a","content":"bad"}]}),json!({"files":[{"path":"a"}],"command":"bad"})]{
+            assert!(validate_args("read_many",&args,false).is_err(),"{args}");
+        }
     }
     #[test]fn deletion_is_work_only_and_relative(){
         let args=json!({"path":"src/old.rs","kind":"file"});

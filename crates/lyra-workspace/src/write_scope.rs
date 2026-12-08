@@ -144,6 +144,11 @@ const READ_LIMIT: usize = 48 * 1024;
 // smaller text and JSON budget for scoped worker reads.
 const SCOPED_READ_LIMIT: usize = 128 * 1024;
 pub const SCOPED_READ_RESULT_LIMIT: usize = 256 * 1024;
+// Every page must fit before its version is recorded. Six such pages fit
+// within the existing aggregate guarded result limit, including metadata.
+pub const BATCH_READ_MAX_FILES: usize = 6;
+pub const BATCH_READ_PAGE_RESULT_LIMIT: usize = 32 * 1024;
+const BATCH_READ_PAGE_TEXT_LIMIT: usize = 12 * 1024;
 
 #[derive(Debug)]
 struct ScopedReadResultTooLarge;
@@ -239,6 +244,16 @@ impl FileVersions {
             return Ok(serde_json::json!({"text":format!("File inspected for deletion ({size} bytes). This does not authorize edits or replacement.")}))
         }
         self.render_read(input, &target, bytes, SCOPED_READ_LIMIT, Some(SCOPED_READ_RESULT_LIMIT))
+    }
+
+    /// Text-only page for the typed batch tool. Use the same version
+    /// receipt as a direct read, but only after its bounded page can be returned.
+    pub fn read_scoped_batch_page(&mut self, root: &crate::remote_fs::Root, request: &str) -> io::Result<serde_json::Value> {
+        let input: ReadRequest = serde_json::from_str(request)?;
+        if input.for_delete { return Err(invalid("Batch reads do not inspect files for deletion")); }
+        let (target, bytes) = root.read(&input.path, FILE_LIMIT as u64)?;
+        if image_mime(&bytes).is_some() { return Err(invalid("Use direct read for images")); }
+        self.render_read(input, &target, bytes, BATCH_READ_PAGE_TEXT_LIMIT, Some(BATCH_READ_PAGE_RESULT_LIMIT))
     }
 
     pub fn read(&mut self, root: &Path, request: &str) -> io::Result<serde_json::Value> {
@@ -670,6 +685,29 @@ mod tests {
         let result = v.read_scoped(&root, r#"{"path":"a"}"#).unwrap();
         assert!(result["text"].as_str().unwrap().contains("[More text available: read with offset="));
         assert!(v.preflight_scoped(&root, a, "replace").is_err());
+    }
+
+    #[test]
+    fn batch_pages_preserve_version_and_delivery_guards() {
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().canonicalize().unwrap();
+        let root=crate::remote_fs::Root::capture(&path).unwrap();
+        fs::write(path.join("small"),"one\ntwo\n").unwrap();
+        fs::write(path.join("large"),"abcdef\n".repeat(3000)).unwrap();
+        fs::write(path.join("escaped"),"\u{0001}\n".repeat(7000)).unwrap();
+        fs::write(path.join("image"),b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut v=FileVersions::default();
+        assert_eq!(v.read_scoped_batch_page(&root,r#"{"path":"small"}"#).unwrap()["text"],"one\ntwo\n");
+        v.preflight_scoped(&root,Path::new("small"),"replace").unwrap();
+        let page=v.read_scoped_batch_page(&root,r#"{"path":"large"}"#).unwrap();
+        assert!(page["text"].as_str().unwrap().contains("[More text available:"));
+        v.preflight_scoped(&root,Path::new("large"),"edit").unwrap();
+        assert!(v.preflight_scoped(&root,Path::new("large"),"replace").is_err());
+        assert!(scoped_read_result_too_large(&v.read_scoped_batch_page(&root,r#"{"path":"escaped"}"#).unwrap_err()));
+        assert!(v.preflight_scoped(&root,Path::new("escaped"),"edit").is_err());
+        assert!(v.read_scoped_batch_page(&root,r#"{"path":"image"}"#).is_err());
+        assert!(v.read_scoped_batch_page(&root,r#"{"path":"small","for_delete":true}"#).is_err());
+        assert!(v.read_scoped_batch_page(&root,r#"{"path":"../outside"}"#).is_err());
     }
 
     #[test]
