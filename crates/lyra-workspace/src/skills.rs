@@ -11,9 +11,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 const MANIFEST: &str = "SKILL.md";
-pub const IMPLEMENT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-implement/SKILL.md"));
-pub const FIX: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-fix/SKILL.md"));
-pub const REVIEW: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/lyra-review/SKILL.md"));
 const BUILT_IN_SKILLS: &[(&str, &str)] = &[
     (
         "ast-index",
@@ -23,16 +20,15 @@ const BUILT_IN_SKILLS: &[(&str, &str)] = &[
         "post-code-review",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../defaults/skills/post-code-review/SKILL.md")),
     ),
-    ("lyra-implement", IMPLEMENT),
-    ("lyra-fix", FIX),
-    ("lyra-review", REVIEW),
 ];
 
 fn is_builtin(name: &str) -> bool {
     BUILT_IN_SKILLS.iter().any(|(builtin, _)| *builtin == name)
 }
 
-pub fn is_role_skill(name: &str) -> bool {
+// Legacy built-in names remain reserved. Old on-disk files are left
+// untouched for rollback but never installed, indexed, exported or loaded.
+fn is_role_skill(name: &str) -> bool {
     matches!(name, "lyra-implement" | "lyra-fix" | "lyra-review")
 }
 pub const UPLOAD_LIMIT: usize = 32 * 1024 * 1024;
@@ -288,7 +284,7 @@ impl Store {
         let mut names = BTreeSet::new();
         let mut total = 0usize;
         for package in packages {
-            if !valid_name(&package.name) || is_builtin(&package.name) || !names.insert(package.name.clone()) {
+            if !valid_name(&package.name) || is_builtin(&package.name) || is_role_skill(&package.name) || !names.insert(package.name.clone()) {
                 return Err(source_error(invalid("Invalid or duplicate custom skill name")));
             }
             for file in &package.files {
@@ -333,8 +329,13 @@ impl Store {
         // Restore built-ins removed by an earlier version, but respect the user's
         // intent not to use them by restoring them in the disabled state.
         let removed = std::mem::take(&mut state.removed);
-        let migrated = !removed.is_empty();
+        let mut migrated = !removed.is_empty();
         state.disabled.extend(removed.into_iter().filter(|name| is_builtin(name)));
+        for name in ["lyra-implement","lyra-fix","lyra-review"]{
+            migrated|=state.disabled.remove(name);
+            migrated|=state.profiles.remove(name).is_some();
+            for members in state.groups.values_mut(){migrated|=members.remove(name);}
+        }
         for &(name, manifest) in BUILT_IN_SKILLS {
             let directory = self.directory.join(name);
             match fs::create_dir(&directory) {
@@ -467,6 +468,7 @@ impl Store {
     }
 
     fn install_target(root: &Path, skill: &Skill) -> Result<PathBuf, HttpError> {
+        if is_role_skill(&skill.name){return Err((StatusCode::BAD_REQUEST,"Retired role skill name is reserved".into()))}
         let target = root.join(&skill.name);
         match fs::symlink_metadata(&target) {
             Ok(_) => Err(duplicate(skill)),
@@ -584,6 +586,7 @@ impl Store {
         if !valid_name(name) {
             return Err((StatusCode::BAD_REQUEST, "Некорректное имя скилла.".into()));
         }
+        if is_role_skill(name){return Err((StatusCode::NOT_FOUND,"Role skills have been retired".into()))}
         let target = self.directory.join(name);
         let metadata = fs::symlink_metadata(&target).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -653,7 +656,7 @@ impl Store {
         for entry in entries {
             let entry = entry?;
             let folder = entry.file_name();
-            let Some(name) = folder.to_str().filter(|name| valid_name(name)) else {
+            let Some(name) = folder.to_str().filter(|name| valid_name(name)&&!is_role_skill(name)) else {
                 continue;
             };
             let metadata = fs::symlink_metadata(entry.path())?;
@@ -723,21 +726,10 @@ impl Store {
 
     /// One dispatch-time catalog, independent of the inference provider.
     /// No local paths, environment or credentials are returned.
-    pub fn run_catalog(&self, role: &str) -> io::Result<(Vec<(String,String)>,String)> {
+    pub fn enabled_catalog(&self) -> io::Result<Vec<(String,String)>> {
         let _guard = self.lock.lock().expect("skill store lock");
-        let installed = self.list_unlocked()?;
-        let (role_name, role_manifest) = match role {
-            "implement" => ("lyra-implement",IMPLEMENT),
-            "fix" => ("lyra-fix",FIX),
-            "review" => ("lyra-review",REVIEW),
-            _ => return Err(invalid("Invalid skill role")),
-        };
-        let role_text = if installed.iter().any(|s|s.name==role_name&&s.enabled) {
-            split_frontmatter(role_manifest)?.1.to_owned()
-        } else { String::new() };
-        let catalog=installed.into_iter().filter(|s|s.enabled&&!s.role_template)
-            .map(|s|(s.name,s.description)).collect();
-        Ok((catalog,role_text))
+        Ok(self.list_unlocked()?.into_iter().filter(|s|s.enabled)
+            .map(|s|(s.name,s.description)).collect())
     }
 
     /// Read-only, bounded text page from an enabled package. Offset is a
@@ -788,10 +780,7 @@ impl Store {
         Ok(installed
             .into_iter()
             .filter(|skill| {
-                skill.enabled && selected.map_or_else(
-                    || !is_role_skill(&skill.name),
-                    |names| names.contains(&skill.name),
-                )
+                skill.enabled && selected.is_none_or(|names| names.contains(&skill.name))
             })
             .map(|skill| directory.join(skill.name).join(MANIFEST))
             .collect())
@@ -1048,8 +1037,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_bundled_role_skill_bodies_with_windows_line_endings() {
-        for manifest in [IMPLEMENT, FIX, REVIEW] {
+    fn reads_bundled_skill_bodies_with_windows_line_endings() {
+        for &(_,manifest) in BUILT_IN_SKILLS {
             let normalized = manifest.replace("\r\n", "\n");
             let (_, body) = split_frontmatter(&normalized).unwrap();
             let windows = format!("\u{feff}{}", normalized.replace('\n', "\r\n"));
@@ -1212,7 +1201,7 @@ mod tests {
         store.change_group(GroupAction::SetEnabled{name:"Dev".into(),enabled:false}).unwrap();
         assert!(!store.enabled(first).unwrap());assert!(!store.enabled(second).unwrap());
         assert!(store.read_text(first,MANIFEST,0).is_err());
-        assert!(store.run_catalog("implement").unwrap().0.iter().all(|(name,_)|name!=first&&name!=second));
+        assert!(store.enabled_catalog().unwrap().iter().all(|(name,_)|name!=first&&name!=second));
         let reopened=Store::new(directory);
         reopened.change_group(GroupAction::SetEnabled{name:"Dev".into(),enabled:true}).unwrap();
         assert!(reopened.enabled(first).unwrap());assert!(reopened.enabled(second).unwrap());
@@ -1345,17 +1334,32 @@ mod selected_skill_tests {
 #[cfg(test)]
 mod client_context_tests {
     use super::*;
-    #[test]fn roles_and_resource_reads_are_enabled_and_bounded(){
+    #[test]fn retired_role_skills_are_ignored_and_ordinary_resources_remain_enabled(){
         let dir=tempfile::tempdir().unwrap();
         let store=Store::new(dir.path().join("skills"));
         store.install_defaults().unwrap();
-        let (catalog,role)=store.run_catalog("review").unwrap();
-        assert!(!role.is_empty());assert!(catalog.iter().all(|(name,_)|!is_role_skill(name)));
+        assert!(!store.directory.join("lyra-review").exists());
+        let legacy=store.directory.join("lyra-review");
+        fs::create_dir(&legacy).unwrap();
+        let old="---\nname: lyra-review\ndescription: Old role\n---\nLegacy instructions";
+        fs::write(legacy.join(MANIFEST),old).unwrap();
+        let mut state=SkillState::default();
+        state.disabled.insert("lyra-review".into());
+        state.groups.insert("legacy".into(),BTreeSet::from(["lyra-review".into(),"ast-index".into()]));
+        store.save_state(&state).unwrap();
+        store.install_defaults().unwrap();
+        assert_eq!(fs::read_to_string(legacy.join(MANIFEST)).unwrap(),old);
+        assert!(store.list().unwrap().iter().all(|s|!is_role_skill(&s.name)));
+        assert!(store.enabled_catalog().unwrap().iter().all(|(name,_)|!is_role_skill(name)));
+        assert!(store.pending_profiles(20).unwrap().iter().all(|p|!is_role_skill(&p.name)));
+        assert_eq!(store.groups().unwrap()["legacy"],BTreeSet::from(["ast-index".to_owned()]));
+        assert!(!store.state().unwrap().disabled.contains("lyra-review"));
         assert!(!store.read_text("ast-index","SKILL.md",0).unwrap().0.is_empty());
         assert!(store.read_text("ast-index","../lyra-review/SKILL.md",0).is_err());
         assert!(store.read_text("lyra-review","SKILL.md",0).is_err());
-        store.set_enabled("lyra-review",false).unwrap();
-        assert!(store.run_catalog("review").unwrap().1.is_empty());
+        assert!(store.set_enabled("lyra-review",true).is_err());
+        assert!(store.upload(vec![UploadedFile{path:MANIFEST.into(),data:STANDARD.encode("---\nname: lyra-fix\ndescription: Retired\n---\n")}]).is_err());
+        assert!(store.export_portable().unwrap().is_empty());
         store.set_enabled("ast-index",false).unwrap();
         assert!(store.read_text("ast-index","SKILL.md",0).is_err());
     }

@@ -156,7 +156,7 @@ impl Access{
             // The assignment role is enforced by the host. A full bundled role
             // skill is unnecessary on every request; retain its essential intent.
             let role_rule=match self.role{
-                "review"=>"Review independently, read-only. Verify acceptance criteria, relevant diff, callers and tests. Report evidenced findings with locations, fixes and checks; distinguish unverified criteria from defects. Do not edit or launch fix workers.",
+                "review"=>"Review independently, read-only. Verify acceptance criteria, relevant diff, callers and tests. Report evidenced findings with locations, fixes and checks; distinguish unverified criteria from defects. Honor the supplied automatic-review JSON schema, if any; only pass verified acceptance criteria. Do not edit or launch fix workers.",
                 "fix"=>"Confirm the reported finding against current code; make the smallest sufficient fix, preserve unrelated behavior, and run a focused regression check. If already resolved, verify and report instead.",
                 _=>"Implement the bounded assignment. Inspect relevant source and callers, preserve unrelated behavior, and verify its acceptance criteria with focused checks.",
             };

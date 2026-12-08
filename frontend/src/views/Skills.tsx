@@ -7,7 +7,7 @@ import { Switch } from '../components/Switch';
 import { Dialog } from '../components/Dialog';
 import { Markdown } from '../components/Markdown';
 import { AgentToolRequests } from '../components/AgentToolRequests';
-interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template:boolean;package_files?:number;package_bytes?:number;profile_status?:'missing'|'stale'|'current'}
+interface Skill{name:string;description:string;enabled:boolean;builtin:boolean;role_template?:boolean;package_files?:number;package_bytes?:number;profile_status?:'missing'|'stale'|'current'}
 type SkillGroups=Record<string,string[]>;
 interface Entry{path:string;file:File}
 function fileData(file:File):Promise<string>{
@@ -20,15 +20,15 @@ export function Skills(){
   const [importing,setImporting]=useState(false);
   const [groupEditor,setGroupEditor]=useState<{name?:string}>();
   const disabled=!toolWritable()||action.pending||query.isError||groupQuery.isError;
-  const skills=query.data?.data??[];
+  const skills=(query.data?.data??[]).filter(s=>!s.role_template);
   const customGroups=Object.entries(groupQuery.data?.data??{});
   const ready=skills.filter(s=>s.profile_status==='current').length;
   const stale=skills.filter(s=>s.profile_status==='stale').length;
   const missing=skills.length-ready-stale;
-  const searchable=skills.filter(s=>s.enabled&&!s.role_template).length;
+  const searchable=skills.filter(s=>s.enabled).length;
   const memberships=new Map(customGroups.flatMap(([name,members])=>members.map(skill=>[skill,name] as const)));
   const ungrouped=skills.filter(skill=>!memberships.has(skill.name));
-  const groups=[{id:'custom',name:'Без группы',items:ungrouped.filter(s=>!s.builtin&&!s.role_template)},{id:'builtin',name:'Встроенные скиллы',items:ungrouped.filter(s=>s.builtin&&!s.role_template)},{id:'role',name:'Ролевые скиллы',items:ungrouped.filter(s=>s.role_template)}];
+  const groups=[{id:'custom',name:'Без группы',items:ungrouped.filter(s=>!s.builtin)},{id:'builtin',name:'Встроенные скиллы',items:ungrouped.filter(s=>s.builtin)}];
   function rows(items:Skill[],name:string){
     return <ul className="settings-list" aria-label={name}>{items.map(skill=><li className="settings-row" data-enabled={skill.enabled} key={skill.name}>
       <div className="settings-info"><div className="skill-profile-title"><strong>{skill.name}</strong><span className="skill-profile-state" data-profile={skill.profile_status??'missing'}>{skill.profile_status==='current'?'RU / EN':skill.profile_status==='stale'?'Профиль устарел':'Без профиля'}</span></div>{skill.description&&<p>{skill.description}</p>}{!!skill.package_files&&<small className="secondary">{skill.package_files} файлов</small>}</div>
@@ -44,21 +44,20 @@ export function Skills(){
         <section className="skill-router-overview">
           <div className="skill-router-heading"><div><strong>Маршрутизатор скиллов</strong><p className="secondary">BM25 · русский и английский</p></div><span className="skill-router-indicator"><i/> {searchable} в поиске</span></div>
           <div className="skill-router-metrics"><div><span>Актуальны</span><strong>{ready}</strong></div><div><span>Устарели</span><strong>{stale}</strong></div><div><span>Без профиля</span><strong>{missing}</strong></div></div>
-          <p className="secondary">{stale+missing>0?'Попроси оркестратора обновить поисковые профили скиллов. Он обработает только '+(stale+missing)+' требующих обновления, включая отключённые.':'Все двуязычные профили актуальны.'} В Work поиск учитывает только включённые неролевые скиллы. До обновления профиля доступен поиск по исходному тексту.</p>
+          <p className="secondary">{stale+missing>0?'Попроси оркестратора обновить поисковые профили скиллов. Он обработает только '+(stale+missing)+' требующих обновления, включая отключённые.':'Все двуязычные профили актуальны.'} В Work поиск учитывает только включённые скиллы. До обновления профиля доступен поиск по исходному тексту.</p>
         </section>
         {customGroups.map(([name,members])=>{
           const items=skills.filter(s=>members.includes(s.name));
           const enabledCount=items.filter(s=>s.enabled).length;
           return <ManagedSkillGroup key={'managed:'+name} name={name} total={items.length} enabledCount={enabledCount} disabled={disabled} onToggle={enabled=>void action.perform('/skills/groups',{action:'set_enabled',name,enabled})} onRename={()=>setGroupEditor({name})} onDelete={()=>{if(window.confirm('Удалить группу «'+name+'»? Скиллы останутся установленными, их состояние не изменится.'))void action.perform('/skills/groups',{action:'delete',name});}}>
             {rows(items,name)}{!items.length&&<p className="secondary">Пока пусто. Добавь скиллы через редактирование группы.</p>}
-            {items.some(s=>s.role_template)&&<p className="secondary skill-role-note">При отключении ролевых скиллов базовая роль сохраняется.</p>}
           </ManagedSkillGroup>;
         })}
         {groups.filter(group=>group.id==='custom'||group.items.length).map(group=>{
           const heading=<><h3>{group.name}</h3><span className="secondary">{group.items.filter(s=>s.enabled).length}/{group.items.length}</span></>;
           return group.id==='custom'?<section className="skill-group" key={group.id}><div className="skill-group-heading">{heading}</div>{rows(group.items,group.name)}
             {!group.items.length&&<p className="secondary">Нет пользовательских скиллов без группы.</p>}</section>:
-            <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}{group.id==='role'&&<p className="secondary skill-role-note">При отключении расширенные инструкции не загружаются. Базовая роль сохраняется.</p>}</SkillGroup>;
+            <SkillGroup key={group.id} name={group.id} heading={heading} initialOpen={group.id==='builtin'}>{rows(group.items,group.name)}</SkillGroup>;
         })}
       </QueryState>
     </QueryState>
