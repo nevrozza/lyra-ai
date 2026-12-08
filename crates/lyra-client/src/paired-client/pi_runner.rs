@@ -217,6 +217,11 @@ fn text_row(round:usize,index:usize,kind:&str,text:&str,phase:&str)->Value{
 fn put_row(rows:&mut Vec<Value>,row:Value){
     if let Some(i)=rows.iter().position(|v|v["id"]==row["id"]){rows[i]=row;}else{rows.push(row);}
 }
+// Private UI history metadata, not a tool, assistant message or model input.
+fn record_inference_diagnostic(out:&mut Output,round:usize,gap:Option<u64>,mut diagnostic:Value){
+    diagnostic["tool_reply_gap_ms"]=json!(gap);
+    put_row(&mut out.ui_tools,json!({"id":format!("diagnostic-round-{round}"),"kind":"inference","phase":"returned","round":round,"diagnostic":diagnostic}));
+}
 fn update_draft_preview(out:&mut Output,update:&Value,round:usize){
     let Some(index)=update["contentIndex"].as_u64().and_then(|i|usize::try_from(i).ok()).filter(|i|*i<128) else{return};
     let Some(block)=update["partial"]["content"].as_array().and_then(|a|a.get(index)) else{return};
@@ -728,6 +733,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
     let mut argument_started:BTreeMap<usize,std::time::Instant>=BTreeMap::new();
     let mut prepared_at:Option<std::time::Instant>=None;
     let mut tool_replied_at:Option<std::time::Instant>=None;
+    let mut reply_gap_ms:Option<u64>=None;
     let mut text_warning=false;
     let result:io::Result<()> = async{
         let legacy=tokio::select!{
@@ -770,8 +776,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                         if let Some(prepared)=prepared_at.take(){
                             lyra_protocol::client_connection::connection_log(&format!("client: prepare_write to next inference round={} gap_ms={}",guard.rounds,prepared.elapsed().as_millis()));
                         }
-                        if let Some(replied)=tool_replied_at.take(){
-                            lyra_protocol::client_connection::connection_log(&format!("client: tool reply to next inference round={} gap_ms={}",guard.rounds,replied.elapsed().as_millis()));
+                        reply_gap_ms=tool_replied_at.take().map(|replied|replied.elapsed().as_millis() as u64);
+                        if let Some(ms)=reply_gap_ms{
+                            lyra_protocol::client_connection::connection_log(&format!("client: tool reply to next inference round={} gap_ms={ms}",guard.rounds));
                         }
                         awaiting_provider=false;
                     }
@@ -779,6 +786,9 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                         result=broker.handle_with_progress(&event,|phase,timing,wire|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
+                    if let Some(diagnostic)=broker.take_diagnostic(){
+                        record_inference_diagnostic(&mut out,guard.rounds,reply_gap_ms.take(),diagnostic);publish(&out);
+                    }
                     if !broker.has_active_inference()&&out.watchdog.take().is_some(){publish(&out);}
                     let failed=response["ok"]!=true;
                     let error=response["error"].as_str().unwrap_or("Client Pi inference rejected").to_owned();
@@ -906,6 +916,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     if let Some(i)=preview_index{
                         let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true&&!(name=="call_mcp_tool"&&result["result"]["is_error"]==true){"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
+                        row["drain_ms"]=json!(drain_ms as u64);
                         // Only compact references enter the durable timeline.
                         if !captured.assets.is_empty(){row["image_assets"]=json!(captured.assets);}
                         if captured.omitted{row["image_assets_omitted"]=json!(true);}
@@ -1062,7 +1073,11 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
         }else{error};
         // A typed API transport error from drain is returned only after the
         // blocking reader joined. Do not mask an unrelated cleanup failure.
-        if let Err(cleanup)=broker.drain().await{
+        let cleanup_result=broker.drain().await;
+        if let Some(diagnostic)=broker.take_diagnostic(){
+            record_inference_diagnostic(&mut out,guard.rounds,reply_gap_ms.take(),diagnostic);publish(&out);
+        }
+        if let Err(cleanup)=cleanup_result{
             if !(api_target&&(idle||api_failure||stop_requested(&error))&&super::api_stream::api_failure(&cleanup)){
                 return Err(cleanup)
             }

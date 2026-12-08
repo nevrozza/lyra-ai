@@ -221,10 +221,27 @@ fn model_progress(v:&Value)->bool{
         d["tool_calls"].as_array().is_some_and(|calls|calls.iter().any(|call|nonempty(&call["function"]["arguments"])))
     }))
 }
+// Diagnostic data is restricted to provider-reported numeric fields. Never
+// retain raw frames, messages, credentials, arguments or provider error text.
+fn observed_usage(value:&Value,usage:&mut serde_json::Map<String,Value>){
+    let u=if value["response"]["usage"].is_object(){&value["response"]["usage"]}else{&value["usage"]};
+    for (name,alias) in [("prompt_tokens","input_tokens"),("completion_tokens","output_tokens"),("total_tokens","total_tokens")]{
+        if let Some(n)=u[name].as_u64().or_else(||u[alias].as_u64()){usage.insert(name.into(),json!(n));}
+    }
+    if let Some(n)=u["prompt_tokens_details"]["cached_tokens"].as_u64()
+        .or_else(||u["input_tokens_details"]["cached_tokens"].as_u64()).or_else(||u["prompt_cache_hit_tokens"].as_u64()){
+        usage.insert("cached_tokens".into(),json!(n));
+    }
+    if let Some(n)=u["prompt_cache_miss_tokens"].as_u64(){usage.insert("cache_miss_tokens".into(),json!(n));}
+    if let Some(n)=u["completion_tokens_details"]["reasoning_tokens"].as_u64()
+        .or_else(||u["output_tokens_details"]["reasoning_tokens"].as_u64()).or_else(||u["reasoning_tokens"].as_u64()){
+        usage.insert("reasoning_tokens".into(),json!(n));
+    }
+}
 #[derive(Default)]
 struct SseProgress{line:Vec<u8>,event:Vec<u8>,discard:bool,capture_files:bool,file_rows:Vec<Value>,
     started:Option<tokio::time::Instant>,first_model_ms:Option<u64>,last_model_ms:Option<u64>,model_events:u64,wire_revision:u64,
-    wire_bytes:u64,detect_loops:bool,reasoning_loop:Text,text_loop:Text,loop_stopped:bool,
+    wire_bytes:u64,usage:serde_json::Map<String,Value>,detect_loops:bool,reasoning_loop:Text,text_loop:Text,loop_stopped:bool,
 }
 impl SseProgress{
     fn elapsed_ms(&self)->u64{self.started.map(|s|s.elapsed().as_millis() as u64).unwrap_or_default()}
@@ -339,6 +356,7 @@ impl SseProgress{
                             self.model_events=self.model_events.saturating_add(1);
                             progress=true;
                         }
+                        observed_usage(&value,&mut self.usage);
                         self.capture(&value);
                         self.observe_text_loops(&value);
                     }
@@ -399,14 +417,14 @@ impl Watchdog{
     }
 }
 struct Active{
-    id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,watchdog:Watchdog,
+    id:u64,stop:Arc<AtomicBool>,chunks:mpsc::Receiver<Value>,worker:JoinHandle<io::Result<()>>,watchdog:Watchdog,request_summary:Value,
 }
 pub(super) struct Broker{
-    target:Target,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,check:Check,last_id:u64,active:Option<Active>,failed:bool,
+    target:Target,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,check:Check,last_id:u64,active:Option<Active>,failed:bool,last_diagnostic:Option<Value>,
 }
 impl Broker{
     pub(super) fn new(target:Target,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,check:Check)->Self{
-        Self{target,project,model,context_tokens,work,thinking,check,last_id:0,active:None,failed:false}
+        Self{target,project,model,context_tokens,work,thinking,check,last_id:0,active:None,failed:false,last_diagnostic:None}
     }
 
     /// Same private stdio record format as the existing Pi preload. The
@@ -452,6 +470,16 @@ impl Broker{
             }
             if let Some(fields)=body.as_object_mut(){fields.remove("tools");fields.remove("tool_choice");fields.remove("parallel_tool_calls");}
         }
+        // RustingStrata supports usage trailers; do not force this option
+        // on arbitrary compatible API providers that may reject it.
+        if self.work&&self.target.provider(&self.model)=="rustingstrata"{
+            body["stream_options"]=json!({"include_usage":true});
+        }
+        let request_summary=json!({
+            "message_count":body["messages"].as_array().or_else(||body["input"].as_array()).map(Vec::len),
+            "advertised_tools":body["tools"].as_array().map(Vec::len),
+            "context_limit":self.context_tokens,
+        });
         let target=self.target.clone();let project=self.project.clone();let model=self.model.clone();
         let check=self.check.clone();let context_tokens=self.context_tokens;let work=self.work;let thinking=self.thinking.clone();
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
@@ -499,7 +527,7 @@ impl Broker{
         watchdog.sse.capture_files=self.work;
         watchdog.sse.detect_loops=self.work;
         phase(Some("awaiting_first_token"),watchdog.timing(),&[]);
-        self.active=Some(Active{id,stop,chunks,worker,watchdog});
+        self.active=Some(Active{id,stop,chunks,worker,watchdog,request_summary});
         if self.active.as_mut().expect("active inference").watchdog.wait(ready,phase).await?.is_err(){
             self.join_active(false).await?;
             return Err(invalid("Selected inference transport did not accept Pi completion"));
@@ -533,6 +561,7 @@ impl Broker{
     }
 
     pub(super) fn has_active_inference(&self)->bool{self.active.is_some()}
+    pub(super) fn take_diagnostic(&mut self)->Option<Value>{self.last_diagnostic.take()}
     pub(super) async fn drain(&mut self)->io::Result<()>{
         self.join_active(true).await
     }
@@ -546,6 +575,15 @@ impl Broker{
             let result=(&mut active.worker).await;
             if self.work{
                 let s=&active.watchdog.sse;
+                self.last_diagnostic=Some(json!({
+                    "provider":self.target.provider(&self.model),
+                    "request":active.request_summary,
+                    "transport_ms":s.elapsed_ms(),
+                    "first_model_ms":s.first_model_ms,"last_model_ms":s.last_model_ms,
+                    "model_events":s.model_events,"wire_bytes":s.wire_bytes,
+                    "usage":s.usage,"stopped":stop,
+                    "transport_ok":matches!(&result,Ok(Ok(()))),
+                }));
                 let file_stats=s.file_rows.iter().filter_map(|row|row.get("wire_stream").cloned()).collect::<Vec<_>>();
                 lyra_protocol::client_connection::connection_log(&format!("client: work stream request={} stop={} wire_bytes={} model_events={} first_model_ms={:?} last_model_ms={:?} file_streams={}",
                     active.id,stop,s.wire_bytes,s.model_events,s.first_model_ms,s.last_model_ms,json!(file_stats)));
@@ -571,6 +609,17 @@ impl Drop for Broker{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn diagnostic_usage_is_numeric_and_preserves_cache_zero(){
+        let mut usage=serde_json::Map::new();
+        observed_usage(&json!({"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":2},"secret":"never export"}}),&mut usage);
+        assert_eq!(json!(usage),json!({"prompt_tokens":12,"completion_tokens":3,"cached_tokens":0,"reasoning_tokens":2}));
+        observed_usage(&json!({"choices":[]}),&mut usage);
+        assert_eq!(usage["cached_tokens"],0);
+        let mut other=serde_json::Map::new();
+        observed_usage(&json!({"response":{"usage":{"input_tokens":20,"output_tokens":5,"input_tokens_details":{"cached_tokens":10}}}}),&mut other);
+        assert_eq!(json!(other),json!({"prompt_tokens":20,"completion_tokens":5,"cached_tokens":10}));
+    }
     #[test]
     fn semantic_progress_ignores_heartbeats_empty_deltas_and_terminal_trailers(){
         let mut s=SseProgress::default();
