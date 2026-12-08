@@ -226,6 +226,20 @@ impl<'a> Workspace<'a> {
             .join().map_err(|_|io::Error::other("Native command supervisor failed"))?)
     }
 
+    // Internal only: the batch caller validates every entry before starting.
+    pub(super) fn read_batch_page(&mut self, request:&Value)->io::Result<Value>{
+        self.check()?;
+        if !self.permits("read"){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
+        let path=request["path"].as_str().ok_or_else(||invalid("Expected project path"))?;
+        let (id,relative)=split_project_path(path,self.multi_root())?;
+        let (_,guard)=approved_root(self.root,&self.root_guard,self.additional_roots,id)?;
+        let mut scoped=request.clone();
+        scoped["path"]=json!(relative);
+        relative_path(&scoped)?;
+        let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
+        self.versions.read_scoped_batch_page(&guard,&scoped.to_string())
+    }
+
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.check()?;
         if !self.permits(request["tool"].as_str().unwrap_or_default()){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
