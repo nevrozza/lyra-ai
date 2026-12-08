@@ -10,6 +10,42 @@ const MAX_RESPONSE:usize=lyra_workspace::mcp_settings::MAX_RESULT_KIB*1024+1024*
 const MAX_TOOLS:usize=512;
 const MAX_CATALOG:usize=1024*1024;
 fn error(s:&str)->io::Error{io::Error::other(s)}
+// Only protocol-level rejections that precede method execution are settled.
+// Internal/server-defined errors can follow a side effect. Never trust raw
+// server messages (which can include credentials) in persistent diagnostics.
+#[derive(Debug)]
+struct RequestRejected(i64);
+impl std::fmt::Display for RequestRejected{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"MCP request rejected before execution (JSON-RPC {})",self.0)
+    }
+}
+impl std::error::Error for RequestRejected{}
+pub(super) fn request_rejected(err:&io::Error)->bool{
+    err.get_ref().is_some_and(|e|e.is::<RequestRejected>())
+}
+fn after_dispatch(result:io::Result<Value>,dispatched:&mut bool)->io::Result<Value>{
+    match result{
+        Err(err) if request_rejected(&err)=>{*dispatched=false;Err(err)},
+        Err(err)=>Err(error(&format!("MCP_CALL_UNCERTAIN: tool may have executed; do not retry automatically; cause: {err}"))),
+        Ok(value)=>Ok(value),
+    }
+}
+fn http_failure(err:ureq::Error)->io::Error{
+    match err{
+        ureq::Error::Status(status,_)=>error(&format!("MCP HTTP status {status}")),
+        ureq::Error::Transport(transport)=>{
+            let mut cause=std::error::Error::source(&transport);
+            while let Some(err)=cause{
+                if let Some(io)=err.downcast_ref::<io::Error>(){
+                    return error(&format!("MCP HTTP transport failure ({:?}; {:?})",transport.kind(),io.kind()))
+                }
+                cause=err.source();
+            }
+            error(&format!("MCP HTTP transport failure ({:?})",transport.kind()))
+        }
+    }
+}
 fn remaining(deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Duration>{
     let left=deadline.saturating_duration_since(Instant::now());
     if cancelled(){return Err(error("MCP operation cancelled"))}
@@ -33,7 +69,12 @@ fn expanded(values:&BTreeMap<String,String>)->io::Result<BTreeMap<String,String>
 }
 fn response(message:Value,id:u64)->io::Result<Option<Value>>{
     if message["jsonrpc"]!="2.0"||message.get("method").is_some()||message["id"].as_u64()!=Some(id){return Ok(None)}
-    if message.get("error").is_some(){return Err(error("MCP server rejected the request"))}
+    if let Some(rpc_error)=message.get("error"){
+        if message.get("result").is_some()||!rpc_error["message"].is_string(){return Err(error("Invalid MCP JSON-RPC error response"))}
+        let code=rpc_error["code"].as_i64().ok_or_else(||error("Invalid MCP JSON-RPC error code"))?;
+        if matches!(code,-32700|-32600|-32601|-32602){return Err(io::Error::other(RequestRejected(code)))}
+        return Err(error(&format!("MCP server returned JSON-RPC error {code}")))
+    }
     let result=message.get("result").filter(|v|v.is_object()).cloned().ok_or_else(||error("Invalid MCP result"))?;
     Ok(Some(result))
 }
@@ -129,7 +170,7 @@ impl Http{
                 return Err(error("Unsafe configured MCP HTTP header"))
             }
         }
-        let timeout=Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,lyra_workspace::mcp_settings::MAX_TIMEOUT_SECS)));
+        let timeout=Duration::from_secs(u64::from(server.timeout_secs()));
         let agent=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
             .timeout_connect(timeout.min(Duration::from_secs(8))).timeout_read(timeout).timeout_write(timeout).build();
         Ok(Self{agent,url:server.url.clone().ok_or_else(||error("Missing MCP URL"))?,headers,session:None,version:VERSION.into()})
@@ -142,8 +183,8 @@ impl Http{
         req
     }
     fn exchange(&mut self,body:Value,id:Option<u64>,deadline:Instant,cancelled:&dyn Fn()->bool)->io::Result<Value>{
-        let res=self.request("POST",remaining(deadline,cancelled)?).send_json(body.clone()).map_err(|_|error("MCP HTTP request failed (status, connection or timeout)"))?;
-        if !(200..300).contains(&res.status()){return Err(error("MCP HTTP response status rejected"))}
+        let res=self.request("POST",remaining(deadline,cancelled)?).send_json(body.clone()).map_err(http_failure)?;
+        if !(200..300).contains(&res.status()){return Err(error(&format!("MCP HTTP status {}",res.status())))}
         if body["method"]=="initialize"{
             if let Some(session)=res.header("Mcp-Session-Id"){
                 if session.is_empty()||session.len()>512||!session.bytes().all(|b|(33..=126).contains(&b)){return Err(error("Invalid MCP session identifier"))}
@@ -268,7 +309,7 @@ impl Connection{
 }
 pub(super) fn deadline(server:&Server)->Instant{
     // Each request, including discovery, has a bounded configured deadline.
-    Instant::now()+Duration::from_secs(u64::from(server.timeout.unwrap_or(30).clamp(1,lyra_workspace::mcp_settings::MAX_TIMEOUT_SECS)))
+    Instant::now()+Duration::from_secs(u64::from(server.timeout_secs()))
 }
 pub(super) fn discover(server:&Server,cancelled:&dyn Fn()->bool)->io::Result<Vec<Value>>{
     let end=deadline(server);let mut connection=Connection::open(server,end,cancelled)?;
@@ -299,11 +340,10 @@ pub(super) fn invoke_connected_tracked(connection:&mut Connection,expected:&Valu
         };
         if !valid{return Err(error("Invalid MCP resource arguments"))}
         *dispatched=true;
-        connection.rpc(name,args,end,cancelled)?
+        after_dispatch(connection.rpc(name,args,end,cancelled),dispatched)?
     }else{
         *dispatched=true;
-        connection.rpc("tools/call",json!({"name":name,"arguments":args}),end,cancelled)
-            .map_err(|_|error("MCP_CALL_UNCERTAIN: tool may have executed; do not retry automatically"))?
+        after_dispatch(connection.rpc("tools/call",json!({"name":name,"arguments":args}),end,cancelled),dispatched)?
     };
     normalize_result(name,&result,connection.result_limit)
 }
@@ -341,6 +381,34 @@ fn normalize_result(name:&str,result:&Value,limit:usize)->io::Result<Value>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn rpc_rejection_is_distinct_from_unknown_effects(){
+        for code in [-32700,-32600,-32601,-32602]{
+            let reply=json!({"jsonrpc":"2.0","id":9,"error":{"code":code,"message":"secret"}});
+            let mut dispatched=true;
+            let err=after_dispatch(response(reply,9).map(|v|v.unwrap()),&mut dispatched).unwrap_err();
+            assert!(request_rejected(&err));assert!(!dispatched);
+            assert!(err.to_string().contains(&code.to_string()));assert!(!err.to_string().contains("secret"));
+        }
+        for code in [-32603,-32000]{
+            let reply=json!({"jsonrpc":"2.0","id":9,"error":{"code":code,"message":"secret"}});
+            let mut dispatched=true;
+            let err=after_dispatch(response(reply,9).map(|v|v.unwrap()),&mut dispatched).unwrap_err();
+            assert!(dispatched);assert!(err.to_string().contains("MCP_CALL_UNCERTAIN"));
+            assert!(err.to_string().contains(&code.to_string()));assert!(!err.to_string().contains("secret"));
+        }
+        let mut dispatched=true;
+        let err=after_dispatch(Err(error("MCP operation timed out")),&mut dispatched).unwrap_err();
+        assert!(dispatched);assert!(err.to_string().contains("timed out"));
+        let invalid=json!({"jsonrpc":"2.0","id":9,"result":{},"error":{"code":-32602,"message":"bad"}});
+        assert!(!request_rejected(&response(invalid,9).unwrap_err()));
+        assert!(response(json!({"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"bad"}}),9).unwrap().is_none());
+    }
+    #[test]fn timeout_default_respects_explicit_config(){
+        let default:Server=serde_json::from_value(json!({"command":"test"})).unwrap();
+        let explicit:Server=serde_json::from_value(json!({"command":"test","timeout":30})).unwrap();
+        assert_eq!(default.timeout_secs(),120);
+        assert_eq!(explicit.timeout_secs(),30);
+    }
     #[test]fn sse_and_json_require_correlated_result(){
         let end=Instant::now()+Duration::from_secs(2);
         let sse=b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";

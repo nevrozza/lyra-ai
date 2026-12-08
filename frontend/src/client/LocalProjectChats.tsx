@@ -285,7 +285,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
  async function resolveWork(t:Turn){
   if(!status||query.isError||!t.task_id||lock.current||!['queued','running','unknown','attention'].includes(t.status))return;
   const cancel=t.status==='queued'||t.status==='running';
-  if(!cancel&&!await confirmAction('Проверил файлы проекта? Неопределённое исполнение будет закрыто без отката изменений.'))return;
+  if(!cancel&&!await confirmAction('Проверил файлы проекта, внешние эффекты инструментов и остановку запущенных процессов? Неопределённое исполнение будет закрыто без отката изменений. Затем можно продолжить этот чат новым сообщением, не повторяя неизвестную операцию.'))return;
   if(lock.current)return;
   lock.current=true;setPending(true);
   if(cancel)setStoppingRequest(t.request_id);
@@ -436,7 +436,7 @@ export function LocalProjectChats({status,visible,compact,onInlineApprovals}:{st
        stopLabel={execution.status==='queued'?'Отменить сообщение в очереди':'Остановить выполнение (применённые изменения не откатываются)'}>
        {execution.summary_pending?<p className="secondary" role="status"><span className="project-spinner" aria-hidden="true"/> Формируем итог · {modelLabel(execution.model,executionNode?.inference_model_labels)}{executionThinking&&' · '+executionThinking}</p>:execution.status==='running'||execution.status==='stopping'?<LiveChatView part="status" activeId={execution.request_id} active={{model:execution.model,thinkingModeLabel:executionThinking,live_tools:executingTools.length?executingTools:execution.progress?.tools?.filter(tool=>tool.phase==='executing').map((tool,index)=>({id:execution.request_id+':status:'+index,name:tool.name,target:'',phase:tool.phase,argument_bytes:0})),watchdog:execution.status==='running'?(execution.progress?.watchdog??execution.watchdog):undefined,phase:execution.status==='stopping'?'stopping':execution.progress?.phase??execution.phase??(execution.progress?.text||execution.progress?.reasoning||execution.text||execution.reasoning?'generating':'')}} location="Lyra Client" labels={executionNode?.inference_model_labels} providerLabel={executionNode?.kind==='api'||executionNode?.kind==='webui'?executionNode.name:undefined} onUpdate={()=>{}}/>:<p className="secondary" role="status"><TreeStatus chats={[{id:execution.request_id,name:'',turn_count:0,status:execution.status}]}/>{labels[execution.status]??execution.status} · {modelLabel(execution.model,executionNode?.inference_model_labels)}{executionThinking&&' · '+executionThinking}</p>}
       {execution.error&&<p className="settings-feedback" data-error="true">{execution.error}</p>}
-       {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Закрыть после проверки файлов</button>}
+       {execution.task_id&&(execution.status==='unknown'||execution.status==='attention')&&<button type="button" className="unload" disabled={!status||query.isError||pending} onClick={()=>void resolveWork(execution)}>Продолжить чат после проверки</button>}
      </ActiveChatInput>:<>
      {stoppingComposer&&<p className="secondary" role="status">Останавливаем выполнение… {executionThinking&&executionThinking+' · '}Отправка станет доступна после завершения остановки.</p>}
      {!targets.length&&<p className="secondary">{mode==='chat'?'Нет разрешённых нод с поддержкой Chat.':'Нет доступных исполнителей для проекта.'} История остаётся на Client.</p>}

@@ -81,10 +81,12 @@ pub enum AccessMode {
     AskOrchestrator,
     Allowed,
 }
+pub const DEFAULT_TIMEOUT_SECS: u32 = 120;
 pub const MAX_TIMEOUT_SECS: u32 = 600;
 pub const MAX_ARGS_KIB: usize = 16;
 pub const MAX_RESULT_KIB: usize = 48*1024;
 impl Server {
+    pub fn timeout_secs(&self) -> u32 { self.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, MAX_TIMEOUT_SECS) }
     pub fn args_limit(&self) -> usize { self.max_args_kib.unwrap_or(8).clamp(1, MAX_ARGS_KIB) * 1024 }
     pub fn result_limit(&self) -> usize { self.max_result_kib.unwrap_or(8192).clamp(1, MAX_RESULT_KIB) * 1024 }
     pub fn calls_limit(&self) -> usize { self.max_calls.unwrap_or(64).clamp(1, 512) }
