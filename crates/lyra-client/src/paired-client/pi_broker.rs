@@ -18,7 +18,7 @@ type Check=Arc<dyn Fn()->io::Result<()>+Send+Sync>;
 /// model and streaming mode are accepted. Provider settings are not
 /// forwarded: the authenticated Compute resolves them itself.
 pub(super) fn completion_body(body:Value,model:&str)->io::Result<Value>{
-    let mut fields=body.as_object().cloned().ok_or_else(||invalid("Invalid Pi completion body"))?;
+    let Value::Object(mut fields)=body else{return Err(invalid("Invalid Pi completion body"))};
     if fields.remove("model").as_ref().and_then(Value::as_str)!=Some(model)
         ||fields.remove("stream")!=Some(Value::Bool(true)){
         return Err(invalid("Pi completion model or streaming mode changed"));

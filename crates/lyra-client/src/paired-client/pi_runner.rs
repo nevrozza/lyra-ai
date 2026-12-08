@@ -466,13 +466,13 @@ fn allowed_tool(name:&str,cap:Capabilities)->bool{
         "update_group_context"=>cap.group_context&&!cap.review,
         "write"|"edit"|"mkdir"|"prepare_write"|"delete"=>!cap.review&&!cap.deny_mutation,
         "list_mcp_tools"|"call_mcp_tool"=>!cap.review&&cap.mcp,
-        "run_sandboxed_check"|"terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stop"|"terminal_forget"=>cap.native_checks,
+        "ast_index"|"run_sandboxed_check"|"terminal_exec"|"terminal_poll"|"terminal_read"|"terminal_list"|"terminal_stop"|"terminal_forget"=>cap.native_checks,
         "terminal_stdin"=>cap.native_checks&&!cap.review,
         _=>false,
     }
 }
 fn effectful_tool(name:&str)->bool{
-    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
+    matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context"|"call_mcp_tool"|"ast_index"|"run_sandboxed_check"|"terminal_exec"|"terminal_stdin"|"terminal_stop"|"terminal_forget")
 }
 fn file_mutation(name:&str)->bool{matches!(name,"write"|"edit"|"mkdir"|"delete"|"update_group_context")}
 fn effect_fingerprint(name:&str,args:&Value)->io::Result<[u8;32]>{
@@ -595,7 +595,7 @@ impl TurnGuard{
         let has=|names:&[&str]|batch.values().any(|(name,_)|names.contains(&name.as_str()));
         // Valid but incorrectly grouped calls receive individual no-execution
         // results. Do not execute *any* member of an invalid batch.
-        self.batch_rejection=if batch.len()!=1&&has(&["finish_task","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
+        self.batch_rejection=if batch.len()!=1&&has(&["finish_task","ast_index","run_sandboxed_check","lyra_codemode","terminal_exec","terminal_stdin","terminal_stop","terminal_poll","terminal_read","terminal_list","terminal_forget"]){
             Some("Completion, native checks and Code Mode require separate tool rounds; retry only the necessary calls separately")
         }else if has(&["prepare_write"])&&has(&["write","edit"]){
             Some("prepare_write must precede mutation generation in a separate round; wait for its result before generating write/edit")

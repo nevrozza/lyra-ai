@@ -159,7 +159,7 @@ export default async function (pi) {
     if (remote && !textOnly) {
         const path = Type.String({ description: multiRoot ? "Root ID / relative path, e.g. primary/src/main.rs. Use . to list all roots or primary/. to list one root. No parent traversal." : "Relative path within the remote workspace; no absolute paths or parent traversal" });
         const definitions = [
-            ["read", "Read a remote file, recording its version. For a whole-file read, pass only path: omit offset and limit. The reader returns up to 128 KiB of text and explicitly indicates any continuation. If GUARDED_RESULT_TOO_LARGE is returned, retry with a smaller line range; the rejected read does not record a new file version. Only specify a range for targeted inspection or continue at the returned offset when needed. Do not reread already returned ranges without a reason. Set for_delete=true to inspect a file including binary data without returning contents; only authorizes deletion, not editing.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based starting line; omit for a whole-file read unless continuing a truncated result." })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Only for an intentionally bounded range. Omit for a whole-file read." })), for_delete:Type.Optional(Type.Boolean()) })],
+            ["read", "Read a remote file, recording its version. Prefer targeted offset/limit for large files or known symbols. Omit both for a complete read (required before whole-file replacement). Returns up to 128 KiB with continuation; retry a smaller range if GUARDED_RESULT_TOO_LARGE. Do not reread unchanged ranges without a reason. Set for_delete=true to inspect a file including binary data without returning contents; only authorizes deletion, not editing.", Type.Object({ path, offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based starting line; omit for a whole-file read unless continuing a truncated result." })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Only for an intentionally bounded range. Omit for a whole-file read." })), for_delete:Type.Optional(Type.Boolean()) })],
             ["ls", "List a remote directory. Use . for the workspace root.", Type.Object({ path })],
             ...(clientImageQuality ? [["list_work_images","List up to 32 recent saved image IDs and original sizes from the current Work chat, including earlier messages. Use this to identify a previously captured frame without replaying MCP.",Type.Object({})],["read_image_quality","Reopen a saved original from this Work chat using its exact image_id. Use list_work_images to discover recent saved images from earlier messages. preview is economical; high requests more detail; original requests byte-identical pixels with no Lyra compression if they fit the provider transport. Use when fine details, pixel accuracy or user requests require it. For large static PNG files use original with region {x,y,width,height} to obtain a lossless unscaled pixel crop. Convert preview coordinates to original coordinates first. If too large, request smaller regions. Never replay a capture tool to obtain higher quality. Inspect the returned metadata and report omitted pixels honestly.",Type.Object({image_id:Type.String({minLength:64,maxLength:64}),quality:Type.Union([Type.Literal("preview"),Type.Literal("high"),Type.Literal("original")]),region:Type.Optional(Type.Object({x:Type.Integer({minimum:0,maximum:16383}),y:Type.Integer({minimum:0,maximum:16383}),width:Type.Integer({minimum:1,maximum:2048}),height:Type.Integer({minimum:1,maximum:2048})},{additionalProperties:false,description:"Only with original quality, static PNG. Coordinates in original pixels, top left origin, width*height <= 1048576."}))})]] : []),
             ...(groupContext ? [["read_group_context","Read current shared CONTEXT.md and its revision for this chat group only.",Type.Object({})], ...(!review ? [["update_group_context","Replace shared Markdown using the current revision. On conflict reread and merge; preserve other workers notes. Keep only verified relevant facts, no secrets. Maximum 8192 UTF-8 bytes.",Type.Object({revision:Type.Integer({minimum:0}),text:Type.String({maxLength:8192})})]] : [])] : []),
@@ -181,7 +181,8 @@ export default async function (pi) {
             guardedDescriptions.set(name, description);
             pi.registerTool({
                 name, label: name, description, parameters, executionMode: "sequential",
-                promptGuidelines: ["Read current contents BEFORE generating edit/write payloads. Complete read required for whole-file replacement. Prefer targeted edits.", ...(prepareWrite && !review ? ["Call prepare_write separately after reading or listing and wait for success before generating mutation arguments."] : []), "FILE_LOCKED: do independent work or report the dependency. FILE_CHANGED: reread and reconcile a minimal patch. READ_REQUIRED: read first. Never spin or bypass."],
+                // Shared Work rules are already supplied once in the system prompt.
+                // Do not duplicate mutation guidance on every read-only tool.
                 async execute(id, args, signal, _onUpdate, ctx) {
                     const value = await ctx.ui.input("lyra:remote-file", JSON.stringify({ ...args, tool: name, tool_call_id: id }), { signal });
                     if (value === undefined) throw new Error("Remote Node did not return a result");
@@ -264,6 +265,26 @@ export default async function (pi) {
                 if (!result.ok || result.status !== "exited" || result.exit_code !== 0) throw new Error(value);
                 return { content: [{ type: "text", text: value }], details: result };
             },
+        });
+    }
+    if (nativeChecks && !textOnly) {
+        const name = "ast_index";
+        const description = "Query the existing ast-index of the primary project root. Find symbols, usages, callers, implementations, files or a file outline; stats checks index availability. Read-only offline sandbox, normal owner terminal approval. No rebuild or shell arguments. Results may be stale or truncated: verify source with read before editing. If unavailable, use ls/read or the ast-index skill for authorized setup.";
+        guardedDescriptions.set(name, description);
+        pi.registerTool({
+            name, label: "AST index", description, executionMode: "sequential",
+            parameters: Type.Object({
+                operation: Type.Union(["stats","symbol","search","usages","callers","implementations","file","outline"].map(value=>Type.Literal(value))),
+                query: Type.Optional(Type.String({minLength:1,maxLength:512,description:"Symbol, search text, file pattern or primary-root relative path for outline. Omit for stats."})),
+                limit: Type.Optional(Type.Integer({minimum:1,maximum:20,description:"Result rows, default 10. Omit for stats and outline."}))
+            }, {additionalProperties:false}),
+            async execute(id,args,signal,_onUpdate,ctx) {
+                const value=await ctx.ui.input("lyra:remote-file",JSON.stringify({...args,tool:name,tool_call_id:id}),{signal});
+                if(value===undefined)throw new Error("Client did not return AST index result");
+                const result=JSON.parse(value);
+                if(!result.ok)throw new Error(result.message || result.stderr || "AST index unavailable; use guarded reads.");
+                return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
+            }
         });
     }
     const terminalTools = nativeChecks && !textOnly ? [
@@ -392,7 +413,7 @@ export default async function (pi) {
         }
     }
     const tools = ["read", "grep", "find", "ls", "run_command", "load_skill", "finish_task"];
-    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientImageQuality ? ["read_image_quality","list_work_images"] : []), ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill","search_skills"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check",...terminalTools.map(([name])=>name)] : []), ...(fileMutation ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
+    const expected = textOnly ? [] : remote ? ["read", "ls", "finish_task", ...(clientImageQuality ? ["read_image_quality","list_work_images"] : []), ...(groupContext ? ["read_group_context", ...(!review ? ["update_group_context"] : [])] : []), ...(clientSkills ? ["load_skill","search_skills"] : []), ...(clientMcp ? ["list_mcp_tools","call_mcp_tool"] : []), ...(nativeChecks ? ["run_sandboxed_check","ast_index",...terminalTools.map(([name])=>name)] : []), ...(fileMutation ? ["write", "edit", "mkdir", "delete"] : []), ...(prepareWrite ? ["prepare_write"] : []), ...(clientCodeMode ? ["lyra_codemode"] : [])] : review ? [...tools, ...reviewTools] : [...tools, "write", "edit", ...(guardedWrite ? ["mkdir", "copy_skill_resource"] : []), ...(codeMode ? ["codemode"] : [])];
     async function verifyTools() {
         await pi.setActiveTools([...expected, ...pi.getActiveTools().filter(isMcpTool)]);
         const active = pi.getActiveTools();
@@ -515,45 +536,6 @@ function interruptedToolContext(messages, promptTimestamp) {
         i = end - 1;
     }
     return repaired ?? messages;
-}
-
-function conversationContext(messages, promptTimestamp, textOnly, allowCurrentImages=false) {
-    const conversation = textOnly ? messages.flatMap(message => {
-        if (["system", "compactionSummary", "branchSummary"].includes(message.role)) return [message];
-        // Only the current explicitly attached user prompt may contain
-        // image blocks. Previous Chat history stays text-only.
-        if(allowCurrentImages&&message.role==="user"&&message.timestamp===promptTimestamp&&Array.isArray(message.content)){
-            const content=message.content.filter(block=>block.type==="text"||block.type==="image");
-            return [{...message,content}];
-        }
-        const text = textMessage(message);
-        return text ? [text] : [];
-    }) : messages;
-    const promptIndex = conversation.findLastIndex(message => message.role === "user" &&
-        message.timestamp === promptTimestamp);
-    const hasHistory = conversation.slice(0, Math.max(promptIndex, 0)).some(message =>
-        ["user", "assistant", "compactionSummary", "branchSummary"].includes(message.role));
-    if (!hasHistory) return conversation;
-
-    const prompt = conversation[promptIndex];
-    // Keep every preceding turn in its original role, including native compaction summaries.
-    const continuation = {
-        type: "text",
-        text: "This is the next message in the same Lyra chat. Use the preceding messages and any saved summary when answering, including when asked to recall earlier turns.\n\nLatest user message\n",
-    };
-    const content = typeof prompt.content === "string"
-        ? [{ type: "text", text: prompt.content }] : prompt.content;
-    return [...conversation.slice(0, promptIndex), { ...prompt, content: [continuation, ...content] },
-        ...conversation.slice(promptIndex + 1)];
-}
-
-function textMessage(message) {
-    if (message.role !== "user" && message.role !== "assistant") return;
-    const text = typeof message.content === "string" ? message.content
-        : message.content?.filter(block => block.type === "text").map(block => block.text).join("\n");
-    if (!text?.trim()) return;
-    const content = [{ type: "text", text }];
-    return message.role === "assistant" ? { ...message, content, stopReason: "stop" } : { ...message, content };
 }
 
 function savedMessages(sessionManager) {
