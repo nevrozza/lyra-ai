@@ -3,12 +3,15 @@
 use std::{sync::Arc,time::{Duration,Instant}};
 use lyra_protocol::client_link::{Outcome,valid_inference_request};
 use serde_json::{Value,json};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
 use tokio::sync::{mpsc,watch};
-use super::{App,compute_inference::{Broker,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},inference_admission};
+use super::{App,compute_inference::{Broker,CHUNK,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},inference_admission};
 use crate::run::RunPhase;
 
+enum Packet{Chunk(Vec<u8>),Terminal(Option<String>)}
+
 pub(super) struct Stream{
-    id:String,rx:mpsc::Receiver<Value>,stop:watch::Sender<bool>,
+    id:String,rx:mpsc::Receiver<Packet>,stop:watch::Sender<bool>,pending:Option<Packet>,
 }
 impl Stream{
     pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,mut body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
@@ -21,19 +24,16 @@ impl Stream{
         Self::start_body(app,id,model,body,context_tokens,work,thinking,workers)
     }
     fn start_body(app:Arc<App>,id:String,model:String,body:Value,expected:u32,work:bool,thinking:Option<String>,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
-        let (tx,rx)=mpsc::channel(4);
+        let (tx,rx)=mpsc::channel(8);
         let (stop,mut cancelled)=watch::channel(false);
         workers.spawn(async move{
             let result=run(app,model,body,expected,work,thinking,&tx,&mut cancelled).await;
             // Terminal is published only after releasing the real engine
             // worker and its resource reservation.
-            let terminal=match result{
-                Ok(())=>json!({"done":true}),
-                Err(error)=>json!({"done":true,"error":error}),
-            };
+            let terminal=Packet::Terminal(result.err());
             let _=tokio::time::timeout(Duration::from_secs(30),tx.send(terminal)).await;
         });
-        Ok(Self{id,rx,stop})
+        Ok(Self{id,rx,stop,pending:None})
     }
     pub(super) fn validate_id(&self,id:&str)->Result<(),String>{
         if self.id!=id{return Err("Text stream identity mismatch".into())}
@@ -42,10 +42,32 @@ impl Stream{
     // A single outstanding poll waits for data rather than sampling an empty
     // queue. recv is cancellation-safe when the epoch select handles other RPCs.
     pub(super) async fn poll_until(&mut self,deadline:tokio::time::Instant)->(Value,bool){
-        match tokio::time::timeout_at(deadline,self.rx.recv()).await{
-            Ok(Some(value))=>{let terminal=value["done"]==true;(value,terminal)}
-            Err(_)=>(json!({"pending":true}),false),
-            Ok(None)=>(json!({"done":true,"error":"Text worker closed without terminal receipt"}),true),
+        let packet=match self.pending.take(){
+            Some(packet)=>packet,
+            None=>match tokio::time::timeout_at(deadline,self.rx.recv()).await{
+                Ok(Some(packet))=>packet,
+                Err(_)=>return (json!({"pending":true}),false),
+                Ok(None)=>return (json!({"done":true,"error":"Text worker closed without terminal receipt"}),true),
+            }
+        };
+        match packet{
+            Packet::Terminal(error)=>match error{
+                Some(error)=>(json!({"done":true,"error":error}),true),
+                None=>(json!({"done":true}),true),
+            },
+            Packet::Chunk(mut bytes)=>{
+                // Never wait to fill a batch. Drain only already-queued bytes
+                // within the existing client chunk limit. Preserve a terminal
+                // or oversized next chunk for the next poll, in exact order.
+                while bytes.len()<CHUNK{
+                    match self.rx.try_recv(){
+                        Ok(Packet::Chunk(next)) if bytes.len()+next.len()<=CHUNK=>bytes.extend_from_slice(&next),
+                        Ok(packet)=>{self.pending=Some(packet);break},
+                        Err(_)=>break,
+                    }
+                }
+                (json!({"chunk":STANDARD.encode(&bytes)}),false)
+            }
         }
     }
     pub(super) fn stop(&self,id:&str)->Result<(),String>{
@@ -100,7 +122,7 @@ async fn settings(app:&Arc<App>,requested:&str,work:bool,thinking:Option<String>
         Ok((engine,tokens,think))
     }).await.map_err(|_|"Model selection failed".to_owned())?
 }
-async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool,thinking:Option<String>,tx:&mpsc::Sender<Value>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
+async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool,thinking:Option<String>,tx:&mpsc::Sender<Packet>,stop:&mut watch::Receiver<bool>)->Result<(),String>{
     let started=Instant::now();
     let lock=tokio::select!{
         result=inference_admission::acquire(&app)=>result?,
@@ -164,26 +186,26 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     let mut first_chunk_ms=None;
     let result=async{
         let header=tokio::select!{result=broker.start(1,body)=>result?,_=stopped(stop)=>return Ok(false)};
-        if header["status"]!=200||!header["content_type"].as_str().is_some_and(|s|s.split(';').next().is_some_and(|v|v.trim().eq_ignore_ascii_case("text/event-stream"))){
+        if header.status!=200||!header.content_type.split(';').next().is_some_and(|v|v.trim().eq_ignore_ascii_case("text/event-stream")){
             return Err("Local engine did not return a successful text stream".to_owned())
         }
         app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::AwaitingFirstToken);});
         let mut encoded_bytes=0usize;
         loop{
             if app.task.borrow().closed(){return Ok(false)}
-            let value=tokio::select!{result=broker.pull(Some(1))=>result?,_=stopped(stop)=>return Ok(false)};
-            if value["done"]==true{return Ok(true)}
-            let chunk=value["chunk"].as_str().ok_or("Invalid local inference chunk")?;
+            let chunk=tokio::select!{result=broker.pull(Some(1))=>result?,_=stopped(stop)=>return Ok(false)};
+            let Some(chunk)=chunk else{return Ok(true)};
             if first_chunk_ms.is_none(){
                 first_chunk_ms=Some(submitted.elapsed().as_millis());
                 app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::Generating);});
             }
-            encoded_bytes=encoded_bytes.saturating_add(chunk.len());
+            // Preserve the original per-upstream-chunk encoded size budget.
+            encoded_bytes=encoded_bytes.saturating_add(chunk.len().div_ceil(3)*4);
             if encoded_bytes>12*1024*1024{return Err("Local inference stream size limit reached".into())}
             // Bound backpressure: a disconnected or stalled reader cannot
             // leave a full buffer and a model reservation indefinitely.
             tokio::select!{
-                result=tokio::time::timeout(Duration::from_secs(30),tx.send(value))=>{
+                result=tokio::time::timeout(Duration::from_secs(30),tx.send(Packet::Chunk(chunk)))=>{
                     if !matches!(result,Ok(Ok(()))){return Err("Text stream reader stopped consuming".into())}
                 }
                 _=stopped(stop)=>return Ok(false),
@@ -206,35 +228,57 @@ mod tests{
     use super::*;
     #[tokio::test]
     async fn long_poll_preserves_order_identity_and_terminal(){
-        let (tx,rx)=mpsc::channel(4);
+        let (tx,rx)=mpsc::channel(8);
         let (stop,mut cancelled)=watch::channel(false);
-        let mut stream=Stream{id:"stream".into(),rx,stop};
+        let mut stream=Stream{id:"stream".into(),rx,stop,pending:None};
         assert!(stream.validate_id("other").is_err());
         let deadline=tokio::time::Instant::now()+Duration::from_secs(2);
-        // Poll the receiver, then cancel its wait before any data exists.
-        // The next poll must still deliver all subsequent chunks in order.
+        // Cancelling an empty wait must not consume later stream bytes.
         assert!(tokio::time::timeout(Duration::from_millis(5),stream.poll_until(deadline)).await.is_err());
-        let sender=tokio::spawn(async move{
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            tx.send(json!({"chunk":"first"})).await.unwrap();
-            tx.send(json!({"chunk":"second"})).await.unwrap();
-            tx.send(json!({"done":true})).await.unwrap();
-        });
-        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":"first"}),false));
-        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":"second"}),false));
+        tx.send(Packet::Chunk(b"first".to_vec())).await.unwrap();
+        tx.send(Packet::Chunk(b"second".to_vec())).await.unwrap();
+        tx.send(Packet::Terminal(None)).await.unwrap();
+        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":STANDARD.encode(b"firstsecond")}),false));
         assert!(stream.stop("other").is_err());
         stream.stop("stream").unwrap();
         cancelled.changed().await.unwrap();
         assert!(*cancelled.borrow());
         assert_eq!(stream.poll_until(deadline).await,(json!({"done":true}),true));
-        sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn coalescing_respects_wire_limit_and_preserves_binary_tail_and_errors(){
+        let (tx,rx)=mpsc::channel(8);
+        let (stop,_)=watch::channel(false);
+        let mut stream=Stream{id:"stream".into(),rx,stop,pending:None};
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(2);
+        let full=vec![b'a';CHUNK-1];
+        // A UTF-8 code point may span HTTP chunks. Preserve exact bytes.
+        let first=vec![0xf0,0x9f];let second=vec![0x92,0xa1];
+        tx.send(Packet::Chunk(full.clone())).await.unwrap();
+        tx.send(Packet::Chunk(first.clone())).await.unwrap();
+        tx.send(Packet::Chunk(second.clone())).await.unwrap();
+        tx.send(Packet::Terminal(Some("provider error".into()))).await.unwrap();
+        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":STANDARD.encode(full)}),false));
+        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":STANDARD.encode([first,second].concat())}),false));
+        assert_eq!(stream.poll_until(deadline).await,(json!({"done":true,"error":"provider error"}),true));
+    }
+
+    #[tokio::test]
+    async fn isolated_chunk_does_not_wait_for_a_batch(){
+        let (tx,rx)=mpsc::channel(8);
+        let (stop,_)=watch::channel(false);
+        let mut stream=Stream{id:"stream".into(),rx,stop,pending:None};
+        tx.send(Packet::Chunk(vec![1,2,3])).await.unwrap();
+        let reply=tokio::time::timeout(Duration::from_millis(50),stream.poll_until(tokio::time::Instant::now()+Duration::from_secs(1))).await.unwrap();
+        assert_eq!(reply,(json!({"chunk":STANDARD.encode([1,2,3])}),false));
     }
 
     #[tokio::test]
     async fn empty_poll_times_out_and_disconnect_is_terminal(){
         let (tx,rx)=mpsc::channel(4);
         let (stop,_)=watch::channel(false);
-        let mut stream=Stream{id:"stream".into(),rx,stop};
+        let mut stream=Stream{id:"stream".into(),rx,stop,pending:None};
         assert_eq!(stream.poll_until(tokio::time::Instant::now()).await,(json!({"pending":true}),false));
         drop(tx);
         let (value,terminal)=stream.poll_until(tokio::time::Instant::now()+Duration::from_secs(1)).await;
