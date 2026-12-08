@@ -2,14 +2,13 @@
 //! and credentials remain on Compute; no Pi process is launched here.
 use std::{io::Read, net::SocketAddrV4, sync::LazyLock, time::Duration};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 
 use super::providers::PiProvider;
 
 const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
-const CHUNK: usize = 16 * 1024;
+pub(super) const CHUNK: usize = 16 * 1024;
 // Reuse local HTTP connections without changing timeouts or the trust boundary.
 static INFERENCE_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::AgentBuilder::new()
     .try_proxy_from_env(false).redirects(0)
@@ -21,11 +20,25 @@ static INFERENCE_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::AgentBuild
 // another provider request until that blocking connection actually exits.
 static UPSTREAM_SLOT: Semaphore = Semaphore::const_new(1);
 
+pub(super) struct ResponseHeader {
+    pub status:u16,
+    pub content_type:String,
+}
+
+// Bytes stay binary inside Compute. Only the authenticated link's final
+// reply needs JSON/base64; do not allocate encoded strings for every hop.
+enum UpstreamFrame {
+    Header(ResponseHeader),
+    Chunk(Vec<u8>),
+    Done,
+    Error(String),
+}
+
 pub(super) struct Broker {
     provider: PiProvider,
     endpoint: String,
     model: String,
-    active: Option<(u64, mpsc::Receiver<Value>)>,
+    active: Option<(u64, mpsc::Receiver<UpstreamFrame>)>,
     upstream: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -49,7 +62,7 @@ impl Broker {
         })
     }
 
-    pub(super) async fn start(&mut self, id: u64, body: Value) -> Result<Value, String> {
+    pub(super) async fn start(&mut self, id: u64, body: Value) -> Result<ResponseHeader, String> {
         if self.active.is_some() {
             return Err("An inference request is already active; finish or cancel it first".into());
         }
@@ -66,7 +79,7 @@ impl Broker {
         let started = std::time::Instant::now();
         let provider = self.provider.clone();
         let endpoint = self.endpoint.clone();
-        let (sender, mut receiver) = mpsc::channel(4);
+        let (sender, mut receiver) = mpsc::channel(8);
         self.upstream=Some(tokio::task::spawn_blocking(move || {
             let _permit = permit;
             // Keep the real key in the trusted server. Bound idle I/O, not
@@ -81,18 +94,18 @@ impl Broker {
                 Err(ureq::Error::Status(_, response)) => response,
                 Err(_) => {
                     log("host: local inference provider unreachable or header deadline expired");
-                    let _ = sender.blocking_send(json!({"error":"Local inference provider unreachable"}));
+                    let _ = sender.blocking_send(UpstreamFrame::Error("Local inference provider unreachable".into()));
                     return;
                 }
             };
             let status = response.status();
             log(&format!("host: engine response HTTP {status} after {}ms", started.elapsed().as_millis()));
             if !(200..=599).contains(&status) || (300..400).contains(&status) {
-                let _ = sender.blocking_send(json!({"error":"Provider redirect or unsupported status rejected"}));
+                let _ = sender.blocking_send(UpstreamFrame::Error("Provider redirect or unsupported status rejected".into()));
                 return;
             }
             let content_type = response.header("Content-Type").unwrap_or("application/json").to_owned();
-            if sender.blocking_send(json!({"status":status,"content_type":content_type})).is_err() { return; }
+            if sender.blocking_send(UpstreamFrame::Header(ResponseHeader{status,content_type})).is_err() { return; }
             let mut reader = response.into_reader();
             let mut bytes = vec![0u8; CHUNK];
             let mut chunks=0u64;let mut total=0u64;let mut first_ms=None;
@@ -101,7 +114,7 @@ impl Broker {
                 match reader.read(&mut bytes) {
                     Ok(0) => {
                         completed=true;
-                        let _ = sender.blocking_send(json!({"done":true}));
+                        let _ = sender.blocking_send(UpstreamFrame::Done);
                         break;
                     }
                     Ok(count) => {
@@ -110,10 +123,10 @@ impl Broker {
                             first_ms=Some(started.elapsed().as_millis());
                             log(&format!("host: first engine body bytes after {}ms ({} bytes)",first_ms.unwrap_or_default(),count));
                         }
-                        if sender.blocking_send(json!({"chunk":STANDARD.encode(&bytes[..count])})).is_err() { break; }
+                        if sender.blocking_send(UpstreamFrame::Chunk(bytes[..count].to_vec())).is_err() { break; }
                     }
                     Err(_) => {
-                        let _ = sender.blocking_send(json!({"error":"Local inference stream interrupted"}));
+                        let _ = sender.blocking_send(UpstreamFrame::Error("Local inference stream interrupted".into()));
                         break;
                     }
                 }
@@ -121,26 +134,23 @@ impl Broker {
             // HTTP read chunks are not token or SSE-event counts.
             log(&format!("host: engine body completed={completed} chunks={chunks} bytes={total} first_body_ms={first_ms:?} elapsed_ms={}",started.elapsed().as_millis()));
         }));
-        let header = receiver.recv().await.ok_or("Inference provider closed before headers")?;
-        if let Some(error) = header["error"].as_str() { return Err(error.into()); }
+        let header=match receiver.recv().await{
+            Some(UpstreamFrame::Header(header))=>header,
+            Some(UpstreamFrame::Error(error))=>return Err(error),
+            _=>return Err("Inference provider closed before headers".into()),
+        };
         self.active = Some((id, receiver));
         Ok(header)
     }
 
-    pub(super) async fn pull(&mut self, request: Option<u64>) -> Result<Value, String> {
+    pub(super) async fn pull(&mut self, request: Option<u64>) -> Result<Option<Vec<u8>>, String> {
         let (id, receiver) = self.active.as_mut().ok_or("No active inference stream")?;
         if request != Some(*id) { return Err("Inference stream id mismatch".into()); }
-        let value = receiver.recv().await;
-        match value {
-            Some(value) => {
-                if value["done"] == true || value["error"].is_string() { self.active.take(); }
-                if let Some(error) = value["error"].as_str() { return Err(error.into()); }
-                Ok(value)
-            }
-            None => {
-                self.active.take();
-                Err("Inference provider closed without completion".into())
-            }
+        match receiver.recv().await{
+            Some(UpstreamFrame::Chunk(bytes))=>Ok(Some(bytes)),
+            Some(UpstreamFrame::Done)=>{self.active.take();Ok(None)},
+            Some(UpstreamFrame::Error(error))=>{self.active.take();Err(error)},
+            _=>{self.active.take();Err("Inference provider closed without completion".into())},
         }
     }
     // Retain the physical execution reservation until
