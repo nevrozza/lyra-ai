@@ -19,7 +19,7 @@ pub(super) const OPENAI_BASE:&str="https://api.openai.com/v1";
 pub(super) enum Protocol{#[default] Compatible,Openai}
 #[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] needs_key:bool,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32}
+pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] needs_key:bool,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32,#[serde(default,skip_serializing_if="Vec::is_empty")] manual_models:Vec<String>}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>,#[serde(default)] max_slots:BTreeMap<String,usize>}
@@ -40,10 +40,23 @@ fn base(raw:&str)->io::Result<String>{
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
+fn normalize_manual_models(models:Vec<String>)->io::Result<Vec<String>>{
+    if models.len()>1000{return Err(invalid("Too many manual API models"))}
+    let mut ids=BTreeSet::new();
+    for model in models{
+        let id=model.trim();
+        if id.is_empty()||id.len()>512||model.chars().any(char::is_control){return Err(invalid("Invalid manual model ID"))}
+        ids.insert(id.to_owned());
+    }
+    Ok(ids.into_iter().collect())
+}
 fn validate(p:&Profile)->io::Result<()>{
     if !valid_id(&p.id)||p.name.trim().is_empty()||p.name.len()>120||p.name.chars().any(char::is_control)
         ||p.api_key.len()>2048||p.api_key.bytes().any(|b|!(0x21..=0x7e).contains(&b))||base(&p.base_url)?!=p.base_url{
         return Err(invalid("Invalid API connection"));
+    }
+    if normalize_manual_models(p.manual_models.clone())?!=p.manual_models||p.protocol==Protocol::Openai&&!p.manual_models.is_empty(){
+        return Err(invalid("Invalid manual API model catalog"))
     }
     if !valid_pi_context(p.pi_context_tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
     if (p.needs_key&&!p.api_key.is_empty())||p.protocol==Protocol::Openai&&(p.base_url!=OPENAI_BASE||p.api_key.is_empty()&&!p.needs_key){return Err(invalid("OpenAI requires its official HTTPS endpoint and an API key"))}
@@ -52,6 +65,11 @@ fn validate(p:&Profile)->io::Result<()>{
 #[derive(Default)]
 struct Runtime{data:Data,models:BTreeMap<String,Vec<String>>,probing:BTreeSet<String>,chats:BTreeMap<String,Arc<Chat>>,assignments:BTreeMap<String,usize>}
 impl Runtime{
+    fn effective_models(&self,id:&str)->Option<&Vec<String>>{
+        let profile=self.data.profiles.iter().find(|p|p.id==id)?;
+        if profile.needs_key{return None}
+        if !profile.manual_models.is_empty(){Some(&profile.manual_models)}else{self.models.get(id)}
+    }
     fn assignments(&self,id:&str)->usize{self.assignments.get(id).copied().unwrap_or(0)}
     fn active(&self,id:&str)->usize{self.assignments(id)+usize::from(self.chats.get(id).is_some_and(|c|c.active()))}
 }
@@ -70,11 +88,12 @@ pub(super) struct PortableApi{
     pub(super) source_id:String,
     name:String,base_url:String,protocol:Protocol,pi_context_tokens:u32,max_slots:usize,
     requires_key:bool,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] manual_models:Vec<String>,
 }
 impl PortableApi{
     fn profile(&self,id:String)->io::Result<Profile>{
         if parse_id(&self.source_id).is_err()||!(1..=8).contains(&self.max_slots){return Err(invalid("Invalid portable API profile"))}
-        let p=Profile{id,name:self.name.clone(),base_url:self.base_url.clone(),api_key:String::new(),needs_key:self.requires_key||self.protocol==Protocol::Openai,protocol:self.protocol,pi_context_tokens:self.pi_context_tokens};
+        let p=Profile{id,name:self.name.clone(),base_url:self.base_url.clone(),api_key:String::new(),needs_key:self.requires_key||self.protocol==Protocol::Openai,protocol:self.protocol,pi_context_tokens:self.pi_context_tokens,manual_models:self.manual_models.clone()};
         validate(&p)?;Ok(p)
     }
 }
@@ -83,7 +102,7 @@ impl Catalog{
     pub(super) fn export_portable(&self)->Vec<PortableApi>{self.export_portable_snapshot(false).0}
     pub(super) fn export_portable_snapshot(&self,include_keys:bool)->(Vec<PortableApi>,BTreeMap<String,String>){
         let s=self.state.lock().expect("API catalog");
-        let profiles=s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty()}).collect();
+        let profiles=s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty(),manual_models:p.manual_models.clone()}).collect();
         let keys=if include_keys{s.data.profiles.iter().filter(|p|!p.api_key.is_empty()).map(|p|(p.node_id(),p.api_key.clone())).collect()}else{BTreeMap::new()};
         (profiles,keys)
     }
@@ -133,13 +152,13 @@ impl Catalog{
         let max_slots=s.data.slots(&id);
         if s.data.profiles.iter().any(|p|p.id==id&&p.needs_key)||s.active(&id)>=max_slots||s.probing.contains(&id)||super::api_stream::cooldown_seconds(&format!("api:{id}"))>0{return None}
         let profile=s.data.profiles.iter().find(|p|p.id==id)?.clone();
-        let models=s.models.get(&id)?.clone();
+        let models=s.effective_models(&id)?.clone();
         if models.is_empty(){return None}
         *s.assignments.entry(id.clone()).or_default()+=1;
         Some(Reservation{catalog:self.clone(),id,profile,models,max_slots})
     }
     pub(super) fn accepts_model(&self,id:&str,model:&str)->bool{
-        parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").models.get(id).is_some_and(|m|m.iter().any(|m|m==model)))
+        parse_id(id).is_ok_and(|id|self.state.lock().expect("API catalog").effective_models(id).is_some_and(|m|m.iter().any(|m|m==model)))
     }
     pub(super) fn open(path:&Path)->io::Result<Self>{
         let store=ExternalApiStore::open(path)?;
@@ -152,7 +171,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"needs_key":p.needs_key,"models":s.models.get(&p.id),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"needs_key":p.needs_key,"models":s.effective_models(&p.id),"manual_models":p.manual_models,"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -163,11 +182,22 @@ impl Catalog{
             }
             Protocol::Compatible=>base(input.base_url.trim())?,
         };
-        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,needs_key:false,protocol:input.protocol,pi_context_tokens:default_pi_context()};
+        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,needs_key:false,protocol:input.protocol,pi_context_tokens:default_pi_context(),manual_models:Vec::new()};
         validate(&p)?;
         let mut s=self.state.lock().expect("API catalog");
         if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
         let mut next=s.data.clone();next.profiles.push(p);self.store.write(&next)?;s.data=next;Ok(())
+    }
+    pub(super) fn set_manual_models(&self,id:&str,models:Vec<String>)->io::Result<()>{
+        let models=normalize_manual_models(models)?;
+        let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        if s.active(id)>0||s.probing.contains(id){return Err(invalid("Stop active API requests first"))}
+        let mut next=s.data.clone();
+        let p=next.profiles.iter_mut().find(|p|p.id==id).ok_or_else(||invalid("Unknown API connection"))?;
+        if p.protocol!=Protocol::Compatible{return Err(invalid("Manual models are only supported for compatible API connections"))}
+        if p.manual_models==models{return Ok(())}
+        p.manual_models=models;validate(p)?;
+        self.store.write(&next)?;s.data=next;s.models.remove(id);Ok(())
     }
     pub(super) fn set_max_slots(&self,id:&str,max_slots:usize)->io::Result<()>{
         if !(1..=8).contains(&max_slots){return Err(invalid("Concurrency must be between 1 and 8"))}
@@ -202,7 +232,7 @@ impl Catalog{
     pub(super) fn chat_start(&self,id:&str,model:String,prompt:String,request_id:String,options:super::api_stream::Options)->io::Result<Value>{
         let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
         let profile=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
-        if !s.models.get(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover and select a model from this API connection first"))}
+        if !s.effective_models(id).is_some_and(|models|models.contains(&model)){return Err(invalid("Discover or configure and select a model from this API connection first"))}
         if s.assignments(id)>=s.data.slots(id)||s.probing.contains(id)||super::api_stream::cooldown_seconds(&profile.node_id())>0{return Err(invalid("API connection has no free slots or is rate limited"))}
         s.chats.entry(id.to_owned()).or_default().start(profile,model,prompt,request_id,options)
     }
@@ -221,6 +251,7 @@ impl Catalog{
             let mut s=self.state.lock().expect("API catalog");
             let p=s.data.profiles.iter().find(|p|p.id==id).cloned().ok_or_else(||invalid("Unknown API connection"))?;
             if p.needs_key{return Err(invalid("Enter the imported API connection key first"))}
+            if !p.manual_models.is_empty(){return Ok(())}
             if s.active(&id)>0{return Err(invalid("API connection has active requests"))}
             if !s.probing.insert(id.clone()){return Err(invalid("API discovery already running"))}
             p
@@ -298,6 +329,33 @@ mod tests{
         assert!(dest.import_portable(serde_json::from_str(&wire).unwrap()).unwrap().is_empty());
         drop(dest);assert_eq!(Catalog::open(b.path()).unwrap().view()[0]["has_key"],true);
     }
+    #[tokio::test]
+    async fn manual_catalog_needs_no_discovery_and_survives_restart_and_transfer(){
+        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
+        let c=Arc::new(Catalog::open(a.path()).unwrap());
+        c.add(Add{name:"Router".into(),base_url:"https://example.com/v1".into(),api_key:"test-key".into(),protocol:Protocol::Compatible}).unwrap();
+        let id=c.view()[0]["id"].as_str().unwrap().to_owned();
+        assert!(!c.accepts_model(&id,"vendor/model"));
+        c.set_manual_models(&id,vec![" vendor/model ".into(),"vendor/model".into(),"other".into()]).unwrap();
+        assert_eq!(c.view()[0]["models"],json!(["other","vendor/model"]));
+        assert!(c.accepts_model(&id,"vendor/model"));assert!(!c.accepts_model(&id,"invented"));
+        c.clone().probe(id.clone()).await.unwrap(); // no network in manual mode
+        let reserved=c.reserve(&id).unwrap();
+        assert!(reserved.models.contains(&"vendor/model".into()));
+        assert!(c.set_manual_models(&id,vec![]).is_err());drop(reserved);
+        assert!(c.set_manual_models(&id,vec!["bad\nmodel".into()]).is_err());
+        let d=Catalog::open(b.path()).unwrap();
+        let mapping=d.import_portable(c.export_portable()).unwrap();
+        let imported=&mapping[&id];
+        assert!(!d.accepts_model(imported,"vendor/model"));
+        assert_eq!(d.view()[0]["manual_models"],json!(["other","vendor/model"]));
+        d.set_key(imported,"new-key".into()).unwrap();
+        assert!(d.accepts_model(imported,"vendor/model"));
+        drop(c);
+        let c=Catalog::open(a.path()).unwrap();assert!(c.accepts_model(&id,"vendor/model"));
+        c.set_manual_models(&id,vec![]).unwrap();assert!(!c.accepts_model(&id,"vendor/model"));
+        assert!(c.view()[0]["models"].is_null());
+    }
     #[test]fn hub_api_url_and_model_validation(){
         assert_eq!(base("https://example.com/v1/").unwrap(),"https://example.com/v1");
         assert!(base("http://127.0.0.1:8080/v1").is_ok());
@@ -330,7 +388,7 @@ mod tests{
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 }
             });
-            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),needs_key:false,protocol:Protocol::Compatible,pi_context_tokens:8192};
+            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),needs_key:false,protocol:Protocol::Compatible,pi_context_tokens:8192,manual_models:Vec::new()};
             let result=discover(&p);
             server.join().unwrap();
             if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
@@ -371,7 +429,7 @@ mod tests{
         let c=Catalog::open(&dir.path().canonicalize().unwrap()).unwrap();
         c.add(Add{name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),protocol:Protocol::Compatible}).unwrap();
         let id=c.view()[0]["id"].as_str().unwrap().to_owned();
-        c.state.lock().unwrap().models.insert(parse_id(&id).unwrap().to_owned(),vec!["model-a".into()]);
+        c.set_manual_models(&id,vec!["model-a".into()]).unwrap();
         for i in 0..2{
             let request_id=format!("request-{i}");
             c.chat_start(&id,"model-a".into(),"question".into(),request_id.clone(),Default::default()).unwrap();
