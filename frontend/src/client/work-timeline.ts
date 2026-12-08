@@ -1,6 +1,7 @@
 import type {Delegation,Message,ReadRequestTrace,TerminalPreview,WorkImageAsset,WorkImageScope} from '../api/types';
 export type ToolPreview=NonNullable<Delegation['live_tools']>[number]&{kind?:'tool';status:string;result?:string;result_truncated?:boolean;terminal?:TerminalPreview;image_assets?:WorkImageAsset[];image_assets_omitted?:boolean;image_model_omitted?:number};
-export type TimelineRow=ToolPreview|{id:string;kind:'thinking'|'text';body?:string;body_truncated?:boolean;phase:string};
+export type InferenceDiagnostic={id:string;kind:'inference';phase:'returned';round:number;diagnostic:unknown};
+export type TimelineRow=InferenceDiagnostic|ToolPreview|{id:string;kind:'thinking'|'text';body?:string;body_truncated?:boolean;phase:string};
 export function workTimeline(rows:TimelineRow[],model:string,requestId:string,live:boolean,usage?:Message['usage'],imageScope?:WorkImageScope){
  const entries:Message[]=[];
  const liveTools:Record<string,ToolPreview>=Object.create(null);
@@ -9,6 +10,7 @@ export function workTimeline(rows:TimelineRow[],model:string,requestId:string,li
  // messages start a new action. The original trace is never modified.
  let readGroup:{target:string;message:Message;requests:ReadRequestTrace[]}|undefined;
  for(const row of rows){
+  if(row.kind==='inference')continue;
   const id=requestId+':'+row.id;
   if('name' in row){
    const args=row.preview===undefined?(row.preview_truncated?'… (вывод сокращён)':undefined):row.preview+(row.preview_truncated?'\n… (вывод сокращён)':'');
