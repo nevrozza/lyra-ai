@@ -82,3 +82,11 @@
 .terminal-archive{display:grid;gap:8px;min-width:0;border-top:1px solid var(--border,rgba(127,127,127,.25));padding-top:10px;}
 .terminal-archive-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px;}
 .terminal-archive-controls strong{margin-right:auto;}
+
+/* Shared composer sizing: the chat pane may be narrower than the window. */
+:is(.compute-dashboard,.client-chat-surface) .react-composer{min-width:0;grid-template-columns:minmax(0,1fr);box-sizing:border-box;}
+.compute-composer-box{min-width:0;box-sizing:border-box;}
+:is(.compute-dashboard,.client-chat-surface) .compute-composer-box>textarea{min-width:0;max-width:100%;box-sizing:border-box;}
+:is(.compute-dashboard,.client-chat-surface) .compute-compact-popover>button>span{min-width:0;}
+:is(.compute-dashboard,.client-chat-surface) .compute-compact-popover>button>svg{flex:none;}
+.active-chat-status>button{max-width:100%;white-space:normal;overflow-wrap:anywhere;}

@@ -1,15 +1,17 @@
 .generation-widget{border:1px solid var(--line);border-radius:14px;background:var(--surface-raised);min-width:0;overflow:hidden;text-align:left;align-self:stretch}
 .generation-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:13px 15px;border-bottom:1px solid var(--line-subtle)}
-.generation-header>div{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
+.generation-header>div:not(.generation-actions){display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
+.generation-header>.generation-actions{display:flex;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%}
 .generation-header strong{font-size:.91rem}
 .generation-header small{font-size:.75rem}
 .generation-header button,.generation-status{flex:none}
 .generation-status{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:.78rem}
-.generation-body,.generation-fields{display:grid;gap:12px;min-width:0}
+.generation-body,.generation-fields{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
 .generation-body{padding:14px 15px}
 .generation-body p{margin:0;overflow-wrap:anywhere}
 .generation-field{display:grid;gap:5px;min-width:0;font-size:.84rem}
-.generation-field input,.generation-field textarea,.generation-field select{width:100%;min-width:0;box-sizing:border-box}
+.generation-field input:not([type=checkbox]):not([type=radio]),.generation-field textarea,.generation-field select{width:100%;min-width:0;max-width:100%;box-sizing:border-box}
+.generation-field input:is([type=checkbox],[type=radio]){width:auto;justify-self:start}
 .generation-field textarea{resize:vertical;max-height:300px}
 .generation-switch,.generation-source-status,.generation-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .generation-source-status{justify-content:space-between}
@@ -28,7 +30,7 @@
 .generation-progress span{display:block;width:35%;height:100%;background:var(--muted);border-radius:4px;animation:generation-moving 1.5s ease-in-out infinite alternate}
 @keyframes generation-moving{from{transform:translateX(-20%)}to{transform:translateX(205%)}}
 @media(prefers-reduced-motion:reduce){.generation-progress span{animation:none;width:100%;opacity:.6}}
-.generation-widget .work-image-grid{margin:0}
+.generation-widget .work-image-grid{margin:0;padding:0;min-width:0}
 @media(max-width:600px){.generation-header,.generation-body{padding:10px}.generation-header{flex-wrap:wrap}.generation-params>div{grid-template-columns:1fr;gap:2px}}
 
 /* Blueprint is an ordered view of the existing modules, not a graph editor. */
@@ -48,7 +50,7 @@
 .generation-blueprint-node>summary:focus-visible{outline:2px solid var(--muted);outline-offset:2px;border-radius:10px}
 
 /* A focused stage page reuses the ordinary stage renderer and never changes execution. */
-.generation-pages{display:grid;gap:12px;min-width:0}
+.generation-pages{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
 .generation-page-nav{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;min-width:0}
 .generation-page-nav select{width:100%;min-width:0}
 .generation-page-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
@@ -57,12 +59,42 @@
 .generation-page-meter span{flex:1;min-width:0;height:4px;border-radius:4px;background:var(--line)}
 .generation-page-meter span[data-done=true]{background:var(--muted)}
 .generation-page-meter span[data-current=true]{background:var(--text);height:5px}
-.generation-page-content{display:grid;gap:10px;min-width:0}
-.generation-page-content>.generation-details{display:grid;gap:10px;padding:12px}
+.generation-page-content{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0}
+.generation-page-content>.generation-details{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:12px}
 .generation-artifact-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
-.generation-artifact-actions input[type=file]{max-width:100%;font-size:.75rem}
+.generation-artifact-actions .generation-field{flex:1 1 100%;max-width:100%;}
+.generation-artifact-actions input[type=file]{width:100%;min-width:0;max-width:100%;box-sizing:border-box;font-size:.75rem}
 @media(max-width:480px){.generation-page-nav{grid-template-columns:1fr 1fr}.generation-page-nav select{grid-row:1;grid-column:1/-1}.generation-page-nav button:last-child{justify-self:end}}
 
 .generation-candidate-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:10px;min-width:0}
 .generation-candidate-grid>div{display:grid;gap:6px;min-width:0;align-content:start}
 .generation-candidate-grid .work-image-grid{grid-template-columns:minmax(0,1fr)}
+
+/* React chat panes can shrink independently of the viewport. */
+.generation-widget{container: generation / inline-size;width:100%;max-width:100%;box-sizing:border-box;}
+.generation-header{flex-wrap:wrap;align-items:center;}
+.generation-header>strong,.generation-header>div,.generation-header>.generation-status{min-width:0;max-width:100%;overflow-wrap:anywhere;}
+.generation-status{flex:0 1 auto;}
+.generation-body :where(button,select,input:not([type=checkbox]):not([type=radio]),textarea),.generation-header button{min-width:0;max-width:100%;box-sizing:border-box;}
+.generation-body :where(button),.generation-header button{white-space:normal;overflow-wrap:anywhere;}
+.generation-body :where(label,small,strong,summary,dd,code){min-width:0;overflow-wrap:anywhere;}
+.generation-details,.generation-fields,.generation-body,.generation-params,.generation-blueprint-content,.generation-artifact-actions{max-width:100%;box-sizing:border-box;}
+.generation-source-status>label{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%;overflow-wrap:anywhere;}
+.generation-source-status>label>input{flex:none;}
+.generation-page-nav button{min-width:0;}
+.generation-switch>button{flex:0 1 auto;}
+.generation-widget .work-image-item{overflow-wrap:anywhere;}
+.generation-widget .work-image-item .generation-artifact-actions{align-items:flex-start;}
+.generation-widget .work-image-item .generation-artifact-actions>button{max-width:100%;}
+.generation-widget .work-image-button img{height:clamp(130px,32cqw,240px);}
+.generation-candidate-grid>div>label{display:flex;align-items:center;gap:6px;min-width:0;}
+@container generation (max-width:480px){
+ .generation-header,.generation-body{padding:10px;}
+ .generation-header>.generation-actions{justify-content:flex-start;}
+ .generation-page-nav{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}
+ .generation-page-nav select{grid-row:1;grid-column:1/-1;}
+ .generation-page-nav button:last-child{justify-self:end;}
+ .generation-params>div{grid-template-columns:minmax(0,1fr);gap:2px;}
+ .generation-page-content>.generation-details{padding:8px;}
+ .generation-blueprint{padding:8px 4px;}
+}
