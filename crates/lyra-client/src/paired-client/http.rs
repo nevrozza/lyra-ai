@@ -278,7 +278,7 @@ pub(super) fn execution_nodes(state: &StateData) -> Value {
             "id":id,"kind":"api","name":api["name"],"protocol":api["protocol"],
             "status":if ready{"ready"}else{"unverified"},"execution_enabled":enabled,
             "inspection_available":true,"providers":[api["protocol"]],"workspace_mode":"guarded_api",
-            "models":api["models"],"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],
+            "models":api["models"],"model_catalog_source":if api["manual_models"].as_array().is_some_and(|m|!m.is_empty()){"manual"}else{"discovered"},"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":api["max_slots"]},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
