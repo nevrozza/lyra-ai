@@ -998,3 +998,20 @@ The chat has one Generation creation entry, with quick generation by default and
 Successful paired generation keeps the last dedicated ComfyUI process warm only after confirming an empty provider queue. A subsequent job can reuse it within the same authenticated connection epoch, project, chat, launch policy and input-directory mode. The prior output slot is archived on the configured output volume, a fresh pinned slot is created and private input files are replaced before dispatch. Supported ComfyUI versions force output-node reruns while retaining upstream cache; older versions with --cache-none reuse the process without execution caching. Unknown flag support, changed scope/policy and failed or cancelled jobs use verified termination rather than unsafe reuse. ComfyUI controls individual model caching; Lyra does not impose a one-checkpoint limit on arbitrary multi-model graphs.
 
 Actual text execution, explicit model loading/pinning and benchmarks release retained generation residency under physical admission. Automatic text-context negotiation may release the generator before the first inference request to measure real available memory; manual context planning does not. Opt-in startup warmup cannot displace a generator already used in this Compute session. No idle timeout or additional user setting. Pins and external/manual processes are not automatically evicted. Catalog inspection reads persisted last-observed inventory; real generation revalidates the live graph. Missing inventory can be discovered on CPU while text weights are resident; GPU-specific custom nodes may require a later explicit live refresh. Private staged inventory is not exposed or persisted. Failed lifecycle transitions never replay submitted work. Full GPU and native Windows process-reuse tests are still required.
+
+### Focused card pages
+
+The default Client pipeline presentation is Cards: a single stage at a time,
+with previous/next navigation, a stage selector, and an execution progress
+strip. It follows running/ready stages until the owner explicitly visits
+another stage; "К текущему этапу" resumes following. The selected display mode
+(Cards, List, Blueprint) is a local UI preference and reset-layout returns it
+to Cards. Draft templates also expose a single-stage editor. Navigation never
+changes the plan, starts a generation, alters permissions, or changes the
+stored run. Non-decision input galleries and parameter summaries are folded;
+Select/Review candidates remain visible. Successful Generate artifacts have
+direct original download / replacement controls on their stage (replacement
+still requires the paused idle run, active version, original format and
+existing confirmation). Existing version history and restore use the same
+verified receipts and journal transitions. This is presentation only, not
+universal artifact intervention or a full-run checkpoint system.
