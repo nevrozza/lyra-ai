@@ -305,23 +305,21 @@ impl<'a> Workspace<'a> {
             })),
             Some("instructions") => {
                 let review=self.mode==Some(true);
-                let role=match (review,request["role"].as_str()){
-                    (true,None|Some("review"))=>"review",
-                    (false,None|Some("implement"))=>"implement",
-                    (false,Some("fix"))=>"fix",
+                match (review,request["role"].as_str()){
+                    (true,None|Some("review"))|(false,None|Some("implement"|"fix"))=>(),
                     _=>return Err(invalid("Role is incompatible with workspace session mode")),
                 };
                 if self.agent_context.is_none(){
                     let settings=super::agent_settings::current()?;
                     let query=request["query"].as_str().unwrap_or_default();
-                    self.agent_context=Some(settings.context(role,query)?);
+                    self.agent_context=Some(settings.context(query)?);
                     // Invalid or unavailable MCP configuration must not grant a
                     // capability, nor prevent unrelated guarded file work.
                     if !review{self.mcp_run=settings.mcp_runtime.snapshot(settings.mcp_store()).ok();}
                 }
                 let context=self.agent_context.as_ref().expect("agent context");
                 let text=Self::project_instructions(&self.root_guard)?;
-                Ok(json!({"text":text,"global":context.global,"role":context.role,"skills":context.catalog,"mcp_available":self.mcp_available()}))
+                Ok(json!({"text":text,"global":context.global,"role":"","skills":context.catalog,"mcp_available":self.mcp_available()}))
             }
             Some("search_skills")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before searching skills"))?.search(request),
             Some("load_skill")=>self.agent_context.as_ref().ok_or_else(||invalid("Initialize agent instructions before using skills"))?.load(request),
