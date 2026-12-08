@@ -9,11 +9,11 @@ import {ConcurrencySettings} from './ConcurrencySettings';
 function ModelSettingsForm({connection:p,model,disabled}:{connection:ApiConnection;model:string;disabled:boolean}){
  const action=useClientAction('api-node-'+p.id);
  const stored:ApiModelSettings=Object.prototype.hasOwnProperty.call(p.model_settings??{},model)?p.model_settings![model]:{};
- const initial=()=>({context:stored.context_tokens==null?'':String(stored.context_tokens),mode:stored.selector?(stored.selector.field?'custom':'omit'):'default',field:stored.selector?.field||'model',value:JSON.stringify(stored.selector?.field?stored.selector.value:model),parameters:JSON.stringify(stored.parameters??{},null,2)});
+ const initial=()=>({context:stored.context_tokens==null?'':String(stored.context_tokens),mode:stored.selector?(stored.selector.field?'custom':'omit'):'default',field:stored.selector?.field||'model',value:JSON.stringify(stored.selector?.field?stored.selector.value:model)??'',parameters:JSON.stringify(stored.parameters??{},null,2)??'{}'});
  const [draft,setDraft]=useState<ReturnType<typeof initial>>();
  const [validation,setValidation]=useState('');
  const fields=draft??initial();
- const patch=(key:keyof typeof fields,value:string)=>{setValidation('');setDraft(old=>({...old??initial(),[key]:value}));};
+ const patch=(key:keyof typeof fields,value:string)=>{setValidation('');setDraft(old=>({...(old??initial()),[key]:value}));};
  const compatible=p.protocol!=='openai';
  const busy=disabled||action.pending;
  async function save(){
@@ -92,7 +92,7 @@ export function ApiNode({connection:p,status}:{connection:ApiConnection;status:S
      <p className="secondary">Ручной список заменяет автоматический. Запрос /models не нужен; доступность и поддержку инструментов проверь в чате. Очисти список и сохрани, чтобы вернуться к автоматическому получению моделей.</p>
      <button disabled={modelsBusy||!validManual||JSON.stringify(manualIds)===JSON.stringify(p.manual_models??[])}>Сохранить список</button>
     </form></details>}
-    {<div className="react-editor-body"><label>Контекст Pi (токены)<input type="number" min={1024} max={1048576} step={1024} value={context} onChange={e=>setContext(e.target.value)} disabled={disabled||p.assignment_active||p.chat_active||p.probing}/></label>
+    {<div className="react-editor-body"><label>Контекст Pi по умолчанию (токены)<input type="number" min={1024} max={1048576} step={1024} value={context} onChange={e=>setContext(e.target.value)} disabled={disabled||p.assignment_active||p.chat_active||p.probing}/></label>
     <p className="secondary">Локальная настройка окна контекста. Укажи поддерживаемое моделью значение; API не сообщает его автоматически.</p>
     <button className="unload" disabled={disabled||p.assignment_active||p.chat_active||p.probing||!contextValid||tokens===(p.pi_context_tokens??8192)} onClick={()=>void action.perform('/local/api-connections/pi-context',{id:p.id,tokens})}>Сохранить контекст</button></div>}
     <ConcurrencySettings max={p.max_slots??1} active={p.active_slots??Number(!!p.assignment_active||!!p.chat_active)} free={p.free_slots} cooldown={p.cooldown_seconds} disabled={disabled||p.probing||!!p.assignment_active||!!p.chat_active} onSave={max_slots=>action.perform('/local/api-connections/concurrency',{id:p.id,max_slots})}/>
