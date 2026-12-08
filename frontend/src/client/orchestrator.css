@@ -78,3 +78,11 @@
 @media(prefers-reduced-motion:reduce){.orc-tool-dot,.orc-pulse{animation:none}}
 
 .orc-sidebar>select{width:100%;font-size:.82rem}.orc-sidebar .orc-new-chat{width:100%;text-align:left;background:var(--surface-selected);color:var(--text);border:1px solid var(--line);box-shadow:none;padding:9px 10px;font-size:.81rem}.orc-history-heading{font-size:.7rem;letter-spacing:.055em;text-transform:uppercase;color:var(--muted);padding:3px 8px}.orc-history-row .orc-pulse{margin-left:auto}.orc-history-row span{flex:1;min-width:0}.orc-sidebar nav{min-height:0}@media(max-width:700px){.orc-sidebar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px}.orc-sidebar .orc-new-chat{width:auto}.orc-sidebar nav{grid-column:1/-1}.orc-history-heading{display:none}}
+
+/* Keep the orchestrator controls visible even with its history sidebar open. */
+.orc-shell .orc-bottom .compute-composer-box[data-controls="true"]{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;row-gap:4px;}
+.orc-shell .orc-bottom .compute-composer-box[data-controls="true"]>textarea{grid-column:1/-1;width:100%;min-width:0;box-sizing:border-box;}
+.orc-shell .orc-bottom .compute-composer-box[data-controls="true"]>.compute-send{grid-column:2;grid-row:2;justify-self:end;}
+.orc-shell .orc-bottom .compute-model-picker,.orc-shell .orc-bottom .orc-locked-model{max-width:100%;min-width:0;}
+.orc-shell .orc-bottom .compute-model-picker-name{max-width:min(240px,100%);}
+.orc-bottom .orc-composer-meta>span{min-width:0;overflow-wrap:anywhere;}
