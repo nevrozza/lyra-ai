@@ -328,7 +328,11 @@ case "$line" in
   *'"method":"tools/list"'*) if [ "$enabled" = yes ]; then
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"enable","inputSchema":{"type":"object"}},{"name":"scene","inputSchema":{"type":"object"}}]}}\n' "$id"
     else printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"enable","inputSchema":{"type":"object"}}]}}\n' "$id"; fi ;;
-  *'"method":"tools/call"'*) case "$line" in *'"name":"enable"'*) enabled=yes; printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}';; esac
+  *'"method":"tools/call"'*) case "$line" in
+    *'"reject":true'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"invalid arguments"}}\n' "$id"; continue ;;
+    *'"drop":true'*) exit 0 ;;
+    *'"name":"enable"'*) enabled=yes; printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}';;
+    esac
     printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id" ;;
 esac
 done"#;
@@ -345,12 +349,21 @@ done"#;
             }
             assert_eq!(run.total_calls,0);
             assert!(run.page.is_none());
+            let rejected=json!({"server":"local","name":"enable","arguments":{"reject":true}});
+            let err=run.call(&broker,&store,dir.path(),&scope,&rejected,&||Ok(())).unwrap_err();
+            assert!(not_executed(&err));assert!(err.to_string().contains("-32602"));assert!(run.available());
+            let err=run.call(&broker,&store,dir.path(),&scope,&rejected,&||Ok(())).unwrap_err();
+            assert!(not_executed(&err));assert!(err.to_string().contains("Repeated"));assert!(run.available());
             run.call(&broker,&store,dir.path(),&scope,&request("enable"),&||Ok(())).unwrap();
             assert!(run.page.is_none());
             let result=run.call(&broker,&store,dir.path(),&scope,&request("scene"),&||Ok(())).unwrap();
             assert_eq!(result["result"]["text"],json!(["done"]));
-            assert_eq!(run.total_calls,2);
+            assert_eq!(run.total_calls,3);
             assert!(run.page.is_none());
+            let lost=json!({"server":"local","name":"scene","arguments":{"drop":true}});
+            let err=run.call(&broker,&store,dir.path(),&scope,&lost,&||Ok(())).unwrap_err();
+            assert!(!not_executed(&err));assert!(err.to_string().contains("MCP_CALL_UNCERTAIN"));
+            assert!(err.to_string().contains("MCP response closed"));assert!(!run.available());
         }).await.unwrap();
     }
     #[test]fn disabled_policy_overrides_exposure(){
