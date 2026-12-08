@@ -38,5 +38,5 @@ export function pipelinePage<T extends {id:string;state?:string;ready?:boolean}>
   const next=steps.findIndex(matches);
   if(next>=0)return next;
  }
- return steps.length-1;
+ return steps.every(s=>s.state===undefined)?0:steps.length-1;
 }
