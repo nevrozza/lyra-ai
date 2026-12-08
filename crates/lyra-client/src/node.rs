@@ -240,6 +240,17 @@ impl<'a> Workspace<'a> {
         self.versions.read_scoped_batch_page(&guard,&scoped.to_string())
     }
 
+    pub(super) fn search_sources(&self, path:&str, query:lyra_workspace::source_search::Query<'_>, limit:usize)->io::Result<Value>{
+        self.check()?;
+        if !self.permits("read")||!self.permits("ls"){return Err(invalid("PROJECT_PERMISSION_DENIED: source search disabled"))}
+        let multi=self.multi_root();
+        let (id,relative)=split_project_path(path,multi)?;
+        let (_,guard)=approved_root(self.root,&self.root_guard,self.additional_roots,id)?;
+        let prefix=if multi{format!("{id}/")}else{String::new()};
+        let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
+        lyra_workspace::source_search::search(&guard,relative,&prefix,query,limit,||self.check())
+    }
+
     pub(super) fn execute(&mut self, request: &Value) -> io::Result<Value> {
         self.check()?;
         if !self.permits(request["tool"].as_str().unwrap_or_default()){return Err(invalid("PROJECT_PERMISSION_DENIED: operation disabled by owner"))}
@@ -344,31 +355,9 @@ impl<'a> Workspace<'a> {
         match request["tool"].as_str(){
             Some("ls") => {
                 let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;
-                #[cfg(unix)]
-                {
-                    let relative = if request["path"].as_str() == Some(".") { None }
-                        else { Some(relative_path(request)?) };
-                    guard.list(relative)
-                }
-                #[cfg(not(unix))]
-                {
-                let target = if request["path"].as_str() == Some(".") {
-                    root.to_path_buf()
-                } else {
-                    guard.resolve(relative_path(request)?, true)?
-                };
-                let mut entries = Vec::new();
-                let mut truncated = false;
-                for entry in fs::read_dir(target)? {
-                    let entry = entry?;
-                    if entries.len() == 1000 { truncated = true; break; }
-                    let kind = entry.file_type()?;
-                    entries.push(json!({"name": entry.file_name().to_string_lossy(),
-                        "type": if kind.is_symlink() { "symlink" } else if kind.is_dir() { "directory" } else if kind.is_file() { "file" } else { "other" }}));
-                }
-                guard.check()?;
-                Ok(json!({"entries": entries, "truncated": truncated}))
-                }
+                let relative = if request["path"].as_str() == Some(".") { None }
+                    else { Some(relative_path(request)?) };
+                guard.list(relative)
             }
             Some("read") => {
                 let _native=self.lease.as_ref().expect("checked open workspace").native.try_read().map_err(|_|invalid("WORKSPACE_BUSY: native process active; collect or stop it first"))?;

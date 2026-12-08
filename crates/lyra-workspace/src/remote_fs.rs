@@ -306,11 +306,56 @@ impl Root {
         self.check()?;check_access()
     }
 
+    // Hold each directory against rename/delete/reparse modification while
+    // opening a file or enumerating names. The checked handles are live
+    // until the operation completes; never enumerate an unchecked path.
+    #[cfg(windows)]
+    fn pin_read_directories(&self, directory:&Path)->io::Result<Vec<fs::File>>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+        let relative=directory.strip_prefix(&self.path).map_err(|_|denied("Remote directory escaped root"))?;
+        let pin=|path:&Path|->io::Result<fs::File>{
+            let handle=fs::OpenOptions::new().read(true).share_mode(1)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+            check_handle(&handle,&self.handle)?;
+            if !handle.metadata()?.is_dir(){return Err(denied("Remote parent is not a directory"))}
+            Ok(handle)
+        };
+        let mut path=self.path.clone();
+        let first=pin(&path)?;
+        if !same_identity(&first,&self.handle)?{return Err(denied("Remote root changed"))}
+        let mut pins=vec![first];
+        for part in relative.components(){path.push(part);pins.push(pin(&path)?);}
+        self.check()?;
+        Ok(pins)
+    }
+
+    #[cfg(windows)]
+    pub fn list(&self, relative:Option<&Path>)->io::Result<serde_json::Value>{
+        let target=match relative{Some(path)=>self.resolve(path,true)?,None=>self.path.clone()};
+        let _pins=self.pin_read_directories(&target)?;
+        let mut entries=Vec::new();
+        let mut truncated=false;
+        for entry in fs::read_dir(&target)?{
+            let entry=entry?;
+            if entries.len()==1000{truncated=true;break}
+            let kind=entry.file_type()?;
+            entries.push(serde_json::json!({"name":entry.file_name().to_string_lossy(),
+                "type":if kind.is_symlink(){"symlink"}else if kind.is_dir(){"directory"}else if kind.is_file(){"file"}else{"other"}}));
+        }
+        self.check()?;
+        Ok(serde_json::json!({"entries":entries,"truncated":truncated}))
+    }
+    #[cfg(not(any(unix,windows)))]
+    pub fn list(&self,_:Option<&Path>)->io::Result<serde_json::Value>{Err(denied("Guarded listing unavailable on this OS"))}
+
     /// Open a regular file through the same pinned-root checks as read().
     pub fn open_read(&self, relative: &Path) -> io::Result<(PathBuf, fs::File)> {
         let target = self.resolve(relative, false)?;
         #[cfg(unix)]
         let file = self.open_relative(&target, false)?;
+        #[cfg(windows)]
+        let _pins=self.pin_read_directories(target.parent().ok_or_else(||denied("Missing remote parent"))?)?;
         #[cfg(not(unix))]
         let file = open_file(&target)?;
         check_handle(&file, &self.handle)?;

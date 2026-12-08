@@ -10,6 +10,7 @@ pub mod process_tree;
 pub mod pi_runtime;
 pub mod pi_process;
 pub mod remote_fs;
+pub mod source_search;
 pub mod sandbox;
 mod terminal_environment;
 #[cfg(windows)]
