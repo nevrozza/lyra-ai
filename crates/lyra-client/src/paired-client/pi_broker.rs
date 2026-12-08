@@ -735,6 +735,9 @@ mod tests{
         let result=compatible_body(&profile,"vendor/model",body.clone()).unwrap();
         assert_eq!(result["model"],"vendor/model");assert_eq!(result["stream"],true);assert_eq!(result["parallel_tool_calls"],false);
         assert!(result.get("api_key").is_none());assert!(result.get("base_url").is_none());
+        let configured:Profile=serde_json::from_value(json!({"id":"a".repeat(32),"name":"test","base_url":"https://example.com/v1","api_key":"secret","protocol":"compatible","model_settings":{"vendor/model":{"selector":{"field":"deployment","value":42},"parameters":{"thinking":false,"temperature":0.3}}}})).unwrap();
+        let custom=compatible_body(&configured,"vendor/model",body.clone()).unwrap();
+        assert!(custom.get("model").is_none());assert_eq!(custom["deployment"],42);assert_eq!(custom["thinking"],false);assert_eq!(custom["temperature"],0.3);assert_eq!(custom["parallel_tool_calls"],false);assert_eq!(custom["tools"],body["tools"]);assert_eq!(custom["messages"],body["messages"]);
         profile.protocol=Protocol::Openai;
         assert!(compatible_body(&profile,"vendor/model",body).is_err());
     }
