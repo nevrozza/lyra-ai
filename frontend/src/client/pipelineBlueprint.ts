@@ -17,3 +17,26 @@ export function chooseUnique<T>(choices:T[],selected:string,key:(item:T)=>string
 export function soleLocalSource(nodes:{id:string}[]):string{
  return nodes.length===1&&!nodes[0].id.startsWith('api:')?nodes[0].id:'';
 }
+
+export type PipelineView='cards'|'list'|'blueprint';
+
+/** Missing or obsolete UI preferences use the new focused default. */
+export function pipelineViewPreference(value:unknown):PipelineView{
+ return value==='list'||value==='blueprint'?value:'cards';
+}
+
+/** Follow execution unless the owner explicitly pins a retained step ID. */
+export function pipelinePage<T extends {id:string;state?:string;ready?:boolean}>(steps:T[],pinned?:string|null):number{
+ const index=pinned?steps.findIndex(s=>s.id===pinned):-1;
+ if(index>=0)return index;
+ if(!steps.length)return -1;
+ for(const matches of [
+  (s:T)=>s.state==='running',
+  (s:T)=>s.ready===true,
+  (s:T)=>s.state!==undefined&&s.state!=='succeeded',
+ ]){
+  const next=steps.findIndex(matches);
+  if(next>=0)return next;
+ }
+ return steps.every(s=>s.state===undefined)?0:steps.length-1;
+}

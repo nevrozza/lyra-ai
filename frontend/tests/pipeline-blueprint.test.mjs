@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {pipelineModules,chooseUnique,soleLocalSource} from '../src/client/pipelineBlueprint.ts';
+import {pipelineModules,chooseUnique,soleLocalSource,pipelinePage,pipelineViewPreference} from '../src/client/pipelineBlueprint.ts';
 
 const steps=[{id:'a',label:'Image'},{id:'b',label:'Select'},{id:'c',label:'Mesh'}];
 const modules=[{label:'2D',steps:['a','b']},{label:'3D',steps:['c']}];
@@ -37,4 +37,23 @@ test('automatic source assignment never selects an external API or guesses betwe
  assert.equal(soleLocalSource([{id:'api:a'}]),'');
  assert.equal(soleLocalSource([{id:'pc:a'},{id:'pc:b'}]),'');
  assert.equal(soleLocalSource([{id:'pc:a'},{id:'api:b'}]),'');
+});
+
+test('cards are the default and explicit alternative preferences are retained',()=>{
+ for(const value of [undefined,null,'cards','old',{}])assert.equal(pipelineViewPreference(value),'cards');
+ assert.equal(pipelineViewPreference('list'),'list');
+ assert.equal(pipelineViewPreference('blueprint'),'blueprint');
+});
+test('pages follow running or ready stages and preserve a manual history selection',()=>{
+ const pending=[{id:'a',state:'succeeded'},{id:'b',state:'pending',ready:true},{id:'c',state:'pending'}];
+ assert.equal(pipelinePage(pending),1);
+ const running=pending.map(s=>s.id==='c'?{...s,state:'running'}:s);
+ assert.equal(pipelinePage(running),2);
+ assert.equal(pipelinePage(running,'a'),0);
+ assert.equal(pipelinePage(running,'removed'),2);
+ assert.equal(pipelinePage([...running,{id:'d',state:'pending'}],'a'),0);
+ assert.equal(pipelinePage(pending.map(s=>({...s,state:'succeeded',ready:false}))),2);
+ assert.equal(pipelinePage([{id:'a',state:'failed'},{id:'b',state:'pending'}]),0);
+ assert.equal(pipelinePage([{id:'a'},{id:'b'}]),0);
+ assert.equal(pipelinePage([]),-1);
 });
