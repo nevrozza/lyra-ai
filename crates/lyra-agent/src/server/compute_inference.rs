@@ -1,6 +1,6 @@
 //! Bounded upstream SSE relay for paired inference. Real engine endpoints
 //! and credentials remain on Compute; no Pi process is launched here.
-use std::{io::Read, net::SocketAddrV4, time::Duration};
+use std::{io::Read, net::SocketAddrV4, sync::LazyLock, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -10,6 +10,13 @@ use super::providers::PiProvider;
 
 const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
+// Reuse local HTTP connections without changing timeouts or the trust boundary.
+static INFERENCE_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::AgentBuilder::new()
+    .try_proxy_from_env(false).redirects(0)
+    .timeout_connect(Duration::from_secs(10))
+    .timeout_write(Duration::from_secs(30))
+    .timeout_read(Duration::from_secs(300))
+    .build());
 // A cancelled worker may leave an upstream read in progress. Do not start
 // another provider request until that blocking connection actually exits.
 static UPSTREAM_SLOT: Semaphore = Semaphore::const_new(1);
@@ -65,12 +72,7 @@ impl Broker {
             // Keep the real key in the trusted server. Bound idle I/O, not
             // total generation length; never inherit a proxy or follow a redirect.
             let key = std::env::var(provider.api_key).unwrap_or_else(|_| provider.api_key.into());
-            let response = ureq::AgentBuilder::new()
-                .try_proxy_from_env(false).redirects(0)
-                .timeout_connect(Duration::from_secs(10))
-                .timeout_write(Duration::from_secs(30))
-                .timeout_read(Duration::from_secs(300))
-                .build().post(&endpoint)
+            let response = INFERENCE_HTTP.post(&endpoint)
                 .set("Authorization", &format!("Bearer {key}"))
                 .set("Accept", "text/event-stream, application/json")
                 .send_json(body);

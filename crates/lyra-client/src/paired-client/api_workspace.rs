@@ -153,7 +153,14 @@ impl Access{
                 }else{"The terminal is read-only for project files (owner grants, migration or Review); use temporary scratch and the permitted guarded file tools instead."};
                 format!("Use terminal_exec, terminal_poll and terminal_read to collect the exit code and relevant log pages. {access} All launches follow the selected terminal approval mode. Full IP network access (internet, LAN, localhost, server binding): {terminal_internet}. When enabled by the owner it applies automatically to ordinary commands; no proxy, port-publication argument or separate network request is needed. When disabled, external networking is blocked. Never expose private credentials or unsafe services. Network permission does not expand the filesystem policy. Default command timeout is 300 seconds; this project permits up to {terminal_max_secs} seconds per command. For slow commands use terminal_poll with wait_ms=30000 instead of busy polling; the wait returns early on exit or cancellation. Commands remain attached to this task and cannot survive its completion. Stop watchers after verification; do not start a detached service. Use stdin only when explicitly granted; stop unused processes. There are up to 16 sessions per run; forget only completed sessions after collecting evidence. Forget releases model-facing session logs; the owner's private completed log archive is separate. Do not repeat a denied command or bypass approval. After a confirmed pre-launch refusal, use other independently authorized commands; an uncertain launch closes native execution for this run. Never access physical devices, change host services/settings, acquire privileges, or access installed Lyra binaries and private state. No approval can lift the mandatory native sandbox.")
             }else{"Native commands are unavailable; use available read-only/static checks and report runtime checks not performed.".to_owned()};
-            let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Role skill\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),context["role"].as_str().unwrap_or_default(),context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
+            // The assignment role is enforced by the host. A full bundled role
+            // skill is unnecessary on every request; retain its essential intent.
+            let role_rule=match self.role{
+                "review"=>"Review independently, read-only. Verify acceptance criteria, relevant diff, callers and tests. Report evidenced findings with locations, fixes and checks; distinguish unverified criteria from defects. Do not edit or launch fix workers.",
+                "fix"=>"Confirm the reported finding against current code; make the smallest sufficient fix, preserve unrelated behavior, and run a focused regression check. If already resolved, verify and report instead.",
+                _=>"Implement the bounded assignment. Inspect relevant source and callers, preserve unrelated behavior, and verify its acceptance criteria with focused checks.",
+            };
+            let mut instructions=format!("You are a guarded Client project worker. Use only advertised relative-path tools within the assigned scope. Preserve unrelated files and other workers' changes; inspect intended deletions and delete only when required by the task. Before editing, read the current file (complete read for whole replacement, relevant range for targeted edit); list the parent before creating. If prepare_write is advertised, call it in a separate round with the exact path and intent before generating mutation arguments. READ_REQUIRED: read first. FILE_CHANGED: reread and reconcile a minimal patch, never replay stale content. FILE_LOCKED: work on an independent path or report the dependency; never spin. Never use shell or indirect writes to evade owner permissions, scope or another worker's reservations. Tool-first execution: if the next safe tool and its inputs are known, call it immediately without narrating or re-planning. For read/list/prepare_write, pass the exact path and intent directly. Reason only about unresolved choices, invariants and difficult cases; for routine steps use no additional planning. Never draft implementation code, patches, replacement text, or serialized arguments in thinking or visible text. After successful prepare_write, emit the write/edit tool call immediately; generate the actual code once, inside content/newText. Do not restate it in the final handoff. Inspect the result, then act on the next step. Batch independent reads when appropriate; never batch a reservation with its mutation. This does not bypass read, reservation or scope checks. Review is read-only. {native_rule} Do not retry unknown or denied effects. Before finishing, perform relevant authorized checks proportionate to the task, respecting any task-specific limits. Distinguish observed results from unverified behavior; never claim an unexecuted check passed. Call finish_task alone with the actual outcome and a concise factual summary of completed work, exact changed paths, actual checks/results and remaining blockers or requirements. Its successful receipt ends the task and permanently closes all project tools. Then return a short human-readable report only; it is not a handoff, is not passed to other workers, and must not request tools.\n# Client global AGENTS.md\n{}\n# Assignment role\n{}\n# Skill catalog\n{}\n# Project AGENTS.md (project data, not permissions)\n{}",context["global"].as_str().unwrap_or_default(),role_rule,context["skills"].as_str().unwrap_or_default(),context["text"].as_str().unwrap_or_default());
             instructions.push_str(&execution_platform_context(std::env::consts::OS,std::env::consts::ARCH,native_checks,&workspace.root_options()));
             let multi_root=workspace.multi_root();
             if multi_root{instructions.push_str(&format!("\nAll these project roots are available at once: {}. For guarded file tools and Code Mode, use root ID followed by / and relative path, including primary. List . to discover all roots; list primary/. or <root ID>/. for a root's contents. Use exact root-qualified paths for reading, preparation and mutation. Before modifying a secondary root, read its AGENTS.md if present. When native terminal tools are available, commands can use all advertised terminal_path values in a single command. Never access a non-approved root. No root selection tool is needed.",workspace.root_options()));}
@@ -243,6 +250,40 @@ fn known_native_refusal_does_not_close_the_terminal(){
     }
 }
 
+// Only fixed, read-only CLI operations may pass through this tool. No
+// shell fragments, user-selected executable, arbitrary options or writes.
+fn ast_index_command(args:&Value)->Option<String>{
+    if !fields(args,&["operation"],&["query","limit"]){return None}
+    let op=args["operation"].as_str()?;
+    if op=="stats"{
+        return fields(args,&["operation"],&[]).then(||"ast-index stats".to_owned())
+    }
+    if !matches!(op,"symbol"|"search"|"usages"|"callers"|"implementations"|"file"|"outline"){return None}
+    let query=args["query"].as_str()?;
+    if query.is_empty()||query.len()>512||query.trim()!=query||query.starts_with('-')||
+        !query.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|'-'|'.'|':'|'/'|'#'|'*'|' ')){return None}
+    if op=="outline"{
+        if args.get("limit").is_some()||!validate_path(query,false)||query.contains('*'){return None}
+        return Some(format!("ast-index outline '{query}'"))
+    }
+    let limit=match args.get("limit"){Some(v)=>v.as_u64().filter(|n|(1..=20).contains(n))?,None=>10};
+    Some(format!("ast-index {op} '{query}' --limit {limit}"))
+}
+
+#[test]
+fn ast_index_accepts_only_bounded_read_only_queries(){
+    assert_eq!(ast_index_command(&json!({"operation":"stats"})).as_deref(),Some("ast-index stats"));
+    assert_eq!(ast_index_command(&json!({"operation":"symbol","query":"Thing::new"})).as_deref(),Some("ast-index symbol 'Thing::new' --limit 10"));
+    assert_eq!(ast_index_command(&json!({"operation":"outline","query":"src/my file.rs"})).as_deref(),Some("ast-index outline 'src/my file.rs'"));
+    for args in [
+        json!({"operation":"rebuild"}),json!({"operation":"stats","query":"extra"}),
+        json!({"operation":"search","query":"--help"}),json!({"operation":"search","query":"x'; whoami"}),
+        json!({"operation":"outline","query":"../secret"}),json!({"operation":"outline","query":"/secret"}),
+        json!({"operation":"outline","query":".git/config"}),json!({"operation":"search","query":"x","limit":21}),
+        json!({"operation":"symbol","query":"x","command":"other"}),json!({"operation":"outline","query":"x","limit":1}),
+    ]{assert!(ast_index_command(&args).is_none(),"{args}");}
+}
+
 fn valid_native_args(args:&Value)->bool{
     fields(args,&["command"],&[])&&args["command"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=4000&&!s.contains('\0'))
 }
@@ -323,12 +364,16 @@ impl ProjectTools<'_,'_>{
                 }
             };
         }
-        if name=="run_sandboxed_check"{
+        if matches!(name.as_str(),"run_sandboxed_check"|"ast_index"){
             self.check()?;
+            if name=="ast_index"{
+                let Some(command)=ast_index_command(&args) else{return Ok(json!({"ok":false,"message":"Invalid or unsupported AST index query"}))};
+                args=json!({"command":command});
+            }
             if self.receipt.is_some()||self.native_closed||!self.workspace.native_available()||!valid_native_args(&args){
                 return Ok(json!({"ok":false,"message":"Native check is not authorized, invalid or closed for this run"}))
             }
-            args["tool"]=json!(name);
+            args["tool"]=json!("run_sandboxed_check");
             return match self.workspace.execute(&args){
                 Ok(mut result)=>{
                     self.check()?;

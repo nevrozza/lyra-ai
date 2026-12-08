@@ -11,13 +11,12 @@ pub(super) struct Stream{
     id:String,rx:mpsc::Receiver<Value>,stop:watch::Sender<bool>,
 }
 impl Stream{
-    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
+    pub(super) fn start_inference(app:Arc<App>,id:String,project:String,model:String,context_tokens:u32,work:bool,thinking:Option<String>,mut body:Value,workers:&mut tokio::task::JoinSet<()>)->Result<Self,String>{
         if !valid_inference_request(&id,&project,&model,&body){return Err("Invalid client inference request".into())}
         // Validate function schemas, roles and media before reserving an engine.
-        let mut checked=body.clone();
-        checked["model"]=json!(model);
-        checked["stream"]=json!(true);
-        validate_body(&checked,&model)?;
+        body["model"]=json!(model);
+        body["stream"]=json!(true);
+        validate_body(&body,&model)?;
         if !work && (body.get("tools").is_some_and(|tools|!tools.as_array().is_some_and(Vec::is_empty))||body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|matches!(m["role"].as_str(),Some("tool"|"function"))||m.get("tool_calls").is_some_and(|calls|!calls.is_null()&&!calls.as_array().is_some_and(Vec::is_empty))))){return Err("Text-only inference cannot use tools".into())}
         Self::start_body(app,id,model,body,context_tokens,work,thinking,workers)
     }
