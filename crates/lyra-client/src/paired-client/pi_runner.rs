@@ -904,7 +904,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                     }
                     if serde_json::to_vec(&result)?.len()>result_limit{return Err(invalid("Pi tool result exceeds transport budget; do not replay"))}
                     if let Some(i)=preview_index{
-                        let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true{"ok"}else{"error"});
+                        let row=&mut out.ui_tools[i];row["phase"]=json!("returned");row["status"]=json!(if result["ok"]==true&&!(name=="call_mcp_tool"&&result["result"]["is_error"]==true){"ok"}else{"error"});
                         if !replay_rejected{row["execution_ms"]=json!(execution_ms as u64);}
                         // Only compact references enter the durable timeline.
                         if !captured.assets.is_empty(){row["image_assets"]=json!(captured.assets);}
@@ -916,6 +916,8 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                             let (output,clipped)=preview_text(&names,4096);row["result"]=json!(if clipped{format!("{output}\n…")}else{output.to_owned()});
                         }else if name=="list_mcp_tools"&&result["ok"]!=true{
                             row["result"]=json!("MCP catalog unavailable; check the server status in Client settings");
+                        }else if name=="call_mcp_tool"&&result["result"]["is_error"]==true{
+                            row["result"]=json!("MCP server returned a tool error; the agent received the result. Do not replay blindly.");
                         }else if file_preview(&name)||(result["ok"]!=true&&(name=="terminal_exec"||name=="call_mcp_tool"||guard.batch_rejection.is_some())){
                             let output=result["text"].as_str().or_else(||result["message"].as_str()).or_else(||result["error"].as_str()).unwrap_or_default();
                             let (output,clipped)=preview_text(output,4096);
