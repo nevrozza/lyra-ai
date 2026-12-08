@@ -504,7 +504,7 @@ impl Permit{
         let (path,mut body)=api_stream::payload_with_tools(protocol,model,history,Options::default(),&[]);
         body["tools"]=json!(schemas(list,protocol));body["tool_choice"]=json!("auto");body["parallel_tool_calls"]=json!(false);
         match self{
-            Self::Api(r)=>api_stream::send_stream(&format!("{}/{path}",r.profile.base_url),&r.profile.api_key,protocol,body,true,stop,publish).map_err(|e|{api_stream::observe_rate_limit(&r.profile.node_id(),&e);e}),
+            Self::Api(r)=>api_stream::send_stream(&format!("{}/{path}",r.profile.base_url),&r.profile.api_key,protocol,r.profile.apply_request_settings(model,body)?,true,stop,publish).map_err(|e|{api_stream::observe_rate_limit(&r.profile.node_id(),&e);e}),
             Self::Webui(r)=>{
                 let mut out=None;
                 r.relay_pi(model,body,true,&||Ok(()),stop,|reader|{
@@ -652,7 +652,7 @@ async fn isolated_inference(state:&Shared,scope:&Scope,node:&str,model:&str,tick
         let protocol=target.protocol();
         let (path,mut body)=api_stream::payload_with_tools(protocol,&model,&messages,Options::default(),&[]);
         match target{
-            GateTarget::External(Permit::Api(r))=>api_stream::send_stream(&format!("{}/{path}",r.profile.base_url),&r.profile.api_key,protocol,body,false,&stop,|_|{})
+            GateTarget::External(Permit::Api(r))=>api_stream::send_stream(&format!("{}/{path}",r.profile.base_url),&r.profile.api_key,protocol,r.profile.apply_request_settings(&model,body)?,false,&stop,|_|{})
                 .map_err(|e|{api_stream::observe_rate_limit(&r.profile.node_id(),&e);e}),
             GateTarget::External(Permit::Webui(r))=>{
                 let mut out=None;
