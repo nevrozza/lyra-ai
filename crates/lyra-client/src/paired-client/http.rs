@@ -123,6 +123,7 @@ pub(super) fn routes(state: Shared) -> Router {
         .route("/local/connection-hints",post(connection_hint_action))
         .route("/local/api-connections/pi-context",post(set_api_pi_context))
         .route("/local/api-connections/manual-models",post(set_api_manual_models))
+        .route("/local/api-connections/model-settings",post(set_api_model_settings))
         .route("/local/api-connections/concurrency",post(set_api_concurrency))
         .route("/local/api-connections/probe",post(probe_api_connection))
         .route("/local/api-connections/remove",post(remove_api_connection))
@@ -278,7 +279,7 @@ pub(super) fn execution_nodes(state: &StateData) -> Value {
             "id":id,"kind":"api","name":api["name"],"protocol":api["protocol"],
             "status":if ready{"ready"}else{"unverified"},"execution_enabled":enabled,
             "inspection_available":true,"providers":[api["protocol"]],"workspace_mode":"guarded_api",
-            "models":api["models"],"model_catalog_source":if api["manual_models"].as_array().is_some_and(|m|!m.is_empty()){"manual"}else{"discovered"},"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],
+            "models":api["models"],"model_catalog_source":if api["manual_models"].as_array().is_some_and(|m|!m.is_empty()){"manual"}else{"discovered"},"project_ids":project_ids,"schedule":schedule,"client_pi":uses_pi,"runtime_ready":!uses_pi||pi_ready,"pi_context_tokens":api["pi_context_tokens"],"model_context_tokens":api["model_context_tokens"],
             "parallel":{"ollama_max_tasks":0,"ollama_max_models":0,"rustingstrata_max_tasks":0,"requires_resource_admission":false,"api_max_tasks":api["max_slots"]},
             "native_checks":false,"follow_up_supported":false,"context_override_supported":false
         }));
@@ -505,6 +506,13 @@ async fn webui_session_action(State(state):State<Shared>,Json(input):Json<WebuiA
 struct ApiConcurrency{id:String,max_slots:usize}
 async fn set_api_concurrency(State(state):State<Shared>,Json(input):Json<ApiConcurrency>)->Result<StatusCode,ApiError>{
     state.api_catalog.set_max_slots(&input.id,input.max_slots).map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiModelSettings{id:String,model:String,settings:super::api_catalog::ModelSettings}
+async fn set_api_model_settings(State(state):State<Shared>,Json(input):Json<ApiModelSettings>)->Result<StatusCode,ApiError>{
+    state.api_catalog.set_model_settings(&input.id,&input.model,input.settings).map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
