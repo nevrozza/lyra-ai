@@ -19,12 +19,74 @@ pub(super) const OPENAI_BASE:&str="https://api.openai.com/v1";
 pub(super) enum Protocol{#[default] Compatible,Openai}
 #[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] needs_key:bool,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32,#[serde(default,skip_serializing_if="Vec::is_empty")] manual_models:Vec<String>}
+pub(super) struct Profile{id:String,name:String,pub(super) base_url:String,pub(super) api_key:String,#[serde(default)] needs_key:bool,#[serde(default)] pub(super) protocol:Protocol,#[serde(default="default_pi_context")] pub(super) pi_context_tokens:u32,#[serde(default,skip_serializing_if="Vec::is_empty")] manual_models:Vec<String>,#[serde(default,skip_serializing_if="BTreeMap::is_empty")] model_settings:BTreeMap<String,ModelSettings>}
 #[derive(Clone,Default,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Data{profiles:Vec<Profile>,#[serde(default)] max_slots:BTreeMap<String,usize>}
 impl Data{fn slots(&self,id:&str)->usize{self.max_slots.get(id).copied().unwrap_or(1)}}
-impl Profile{pub(super) fn node_id(&self)->String{format!("api:{}",self.id)}}
+// Request customization is owner data, not a way for Pi or a remote model
+// to modify the broker's admitted messages, credentials, tools or transport.
+#[derive(Clone,Debug,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ModelSelector{field:String,value:Value}
+#[derive(Clone,Debug,Default,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ModelSettings{
+    #[serde(default,skip_serializing_if="Option::is_none")] context_tokens:Option<u32>,
+    #[serde(default,skip_serializing_if="Option::is_none")] selector:Option<ModelSelector>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] parameters:BTreeMap<String,Value>,
+}
+fn custom_field(field:&str)->bool{
+    !field.is_empty()&&field.len()<=128&&field.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
+        &&!matches!(field.to_ascii_lowercase().as_str(),
+            "model"|"messages"|"input"|"stream"|"stream_options"|"tools"|"tool_choice"|"parallel_tool_calls"|
+            "functions"|"function_call"|"n"|"store"|"background"|"previous_response_id"|"conversation"|
+            "instructions"|"system"|"developer"|"include"|"modalities"|"audio"|"api_key"|"apikey"|
+            "authorization"|"headers"|"url"|"base_url"|"endpoint"|"token"|"password"|"extra_body"|
+            "extra_headers"|"__proto__"|"constructor"|"prototype")
+}
+impl ModelSettings{
+    fn validate(&self,protocol:Protocol)->io::Result<()>{
+        if self.context_tokens.is_some_and(|n|!valid_pi_context(n)){return Err(invalid("Model context must be between 1024 and 1048576 tokens"))}
+        if protocol==Protocol::Openai&&(self.selector.is_some()||!self.parameters.is_empty()){
+            return Err(invalid("Custom request fields require a compatible API connection"))
+        }
+        if self.parameters.len()>64||self.parameters.keys().any(|key|!custom_field(key)){
+            return Err(invalid("Invalid or protected custom request field"))
+        }
+        if let Some(selector)=&self.selector{
+            if !(selector.field.is_empty()&&selector.value.is_null()||selector.field=="model"||custom_field(&selector.field))
+                ||self.parameters.contains_key(&selector.field)
+                ||!(selector.value.is_string()||selector.value.is_number()||selector.value.is_boolean()||selector.value.is_null()){
+                return Err(invalid("Invalid model selector; choose a separate field and scalar JSON value"))
+            }
+        }
+        if serde_json::to_vec(self)?.len()>16*1024{return Err(invalid("Model settings exceed 16 KiB"))}
+        Ok(())
+    }
+}
+impl Profile{
+    pub(super) fn node_id(&self)->String{format!("api:{}",self.id)}
+    pub(super) fn context_for(&self,model:&str)->u32{
+        self.model_settings.get(model).and_then(|s|s.context_tokens).unwrap_or(self.pi_context_tokens)
+    }
+    pub(super) fn apply_request_settings(&self,model:&str,mut body:Value)->io::Result<Value>{
+        let Some(settings)=self.model_settings.get(model) else{return Ok(body)};
+        settings.validate(self.protocol)?;
+        if self.protocol!=Protocol::Compatible{return Ok(body)}
+        let fields=body.as_object_mut().ok_or_else(||invalid("Invalid API request body"))?;
+        if fields.get("model").and_then(Value::as_str)!=Some(model){return Err(invalid("Custom API request model does not match admission"))}
+        if let Some(selector)=&settings.selector{
+            fields.remove("model");
+            if !selector.field.is_empty(){fields.insert(selector.field.clone(),selector.value.clone());}
+        }
+        // User-selected generation options override the SDK defaults, but
+        // validation excludes the broker's protected protocol fields.
+        for (key,value) in &settings.parameters{fields.insert(key.clone(),value.clone());}
+        if serde_json::to_vec(&body)?.len()>8*1024*1024{return Err(invalid("Custom API request exceeds 8 MiB"))}
+        Ok(body)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Add{ name:String,#[serde(default)] base_url:String,#[serde(default)] api_key:String,#[serde(default)] protocol:Protocol }
@@ -58,6 +120,13 @@ fn validate(p:&Profile)->io::Result<()>{
     if normalize_manual_models(p.manual_models.clone())?!=p.manual_models||p.protocol==Protocol::Openai&&!p.manual_models.is_empty(){
         return Err(invalid("Invalid manual API model catalog"))
     }
+    if p.model_settings.len()>1000||serde_json::to_vec(&p.model_settings)?.len()>256*1024{
+        return Err(invalid("API model settings exceed profile limit"))
+    }
+    for (model,settings) in &p.model_settings{
+        if model.trim().is_empty()||model.len()>512||model.chars().any(char::is_control){return Err(invalid("Invalid configured model ID"))}
+        settings.validate(p.protocol)?;
+    }
     if !valid_pi_context(p.pi_context_tokens){return Err(invalid("Pi context must be between 1024 and 1048576 tokens"))}
     if (p.needs_key&&!p.api_key.is_empty())||p.protocol==Protocol::Openai&&(p.base_url!=OPENAI_BASE||p.api_key.is_empty()&&!p.needs_key){return Err(invalid("OpenAI requires its official HTTPS endpoint and an API key"))}
     Ok(())
@@ -89,11 +158,12 @@ pub(super) struct PortableApi{
     name:String,base_url:String,protocol:Protocol,pi_context_tokens:u32,max_slots:usize,
     requires_key:bool,
     #[serde(default,skip_serializing_if="Vec::is_empty")] manual_models:Vec<String>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] model_settings:BTreeMap<String,ModelSettings>,
 }
 impl PortableApi{
     fn profile(&self,id:String)->io::Result<Profile>{
         if parse_id(&self.source_id).is_err()||!(1..=8).contains(&self.max_slots){return Err(invalid("Invalid portable API profile"))}
-        let p=Profile{id,name:self.name.clone(),base_url:self.base_url.clone(),api_key:String::new(),needs_key:self.requires_key||self.protocol==Protocol::Openai,protocol:self.protocol,pi_context_tokens:self.pi_context_tokens,manual_models:self.manual_models.clone()};
+        let p=Profile{id,name:self.name.clone(),base_url:self.base_url.clone(),api_key:String::new(),needs_key:self.requires_key||self.protocol==Protocol::Openai,protocol:self.protocol,pi_context_tokens:self.pi_context_tokens,manual_models:self.manual_models.clone(),model_settings:self.model_settings.clone()};
         validate(&p)?;Ok(p)
     }
 }
@@ -102,7 +172,7 @@ impl Catalog{
     pub(super) fn export_portable(&self)->Vec<PortableApi>{self.export_portable_snapshot(false).0}
     pub(super) fn export_portable_snapshot(&self,include_keys:bool)->(Vec<PortableApi>,BTreeMap<String,String>){
         let s=self.state.lock().expect("API catalog");
-        let profiles=s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty(),manual_models:p.manual_models.clone()}).collect();
+        let profiles=s.data.profiles.iter().map(|p|PortableApi{source_id:p.node_id(),name:p.name.clone(),base_url:p.base_url.clone(),protocol:p.protocol,pi_context_tokens:p.pi_context_tokens,max_slots:s.data.slots(&p.id),requires_key:p.needs_key||!p.api_key.is_empty(),manual_models:p.manual_models.clone(),model_settings:p.model_settings.clone()}).collect();
         let keys=if include_keys{s.data.profiles.iter().filter(|p|!p.api_key.is_empty()).map(|p|(p.node_id(),p.api_key.clone())).collect()}else{BTreeMap::new()};
         (profiles,keys)
     }
@@ -171,7 +241,7 @@ impl Catalog{
     }
     pub(super) fn view(&self)->Value{
         let s=self.state.lock().expect("API catalog");
-        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"needs_key":p.needs_key,"models":s.effective_models(&p.id),"manual_models":p.manual_models,"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
+        json!(s.data.profiles.iter().map(|p|json!({"id":format!("api:{}",p.id),"name":p.name,"base_url":p.base_url,"protocol":p.protocol,"pi_context_tokens":p.pi_context_tokens,"has_key":!p.api_key.is_empty(),"needs_key":p.needs_key,"models":s.effective_models(&p.id),"manual_models":p.manual_models,"model_settings":p.model_settings,"model_context_tokens":s.effective_models(&p.id).into_iter().flatten().map(|model|(model,p.context_for(model))).collect::<BTreeMap<_,_>>(),"probing":s.probing.contains(&p.id),"execution_enabled":false,"assignment_active":s.assignments(&p.id)>0,"max_slots":s.data.slots(&p.id),"active_slots":s.active(&p.id),"cooldown_seconds":super::api_stream::cooldown_seconds(&p.node_id()),"free_slots":if s.probing.contains(&p.id)||super::api_stream::cooldown_seconds(&p.node_id())>0{0}else{s.data.slots(&p.id).saturating_sub(s.active(&p.id))},"chat_active":s.chats.get(&p.id).is_some_and(|c|c.active())})).collect::<Vec<_>>())
     }
     pub(super) fn add(&self,input:Add)->io::Result<()>{
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|invalid("Cannot generate API connection ID"))?;
@@ -182,7 +252,7 @@ impl Catalog{
             }
             Protocol::Compatible=>base(input.base_url.trim())?,
         };
-        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,needs_key:false,protocol:input.protocol,pi_context_tokens:default_pi_context(),manual_models:Vec::new()};
+        let p=Profile{id:random.iter().map(|b|format!("{b:02x}")).collect(),name:input.name.trim().to_owned(),base_url,api_key:input.api_key,needs_key:false,protocol:input.protocol,pi_context_tokens:default_pi_context(),manual_models:Vec::new(),model_settings:BTreeMap::new()};
         validate(&p)?;
         let mut s=self.state.lock().expect("API catalog");
         if s.data.profiles.len()>=MAX_PROFILES{return Err(invalid("API connection limit reached"))}
@@ -198,6 +268,19 @@ impl Catalog{
         if p.manual_models==models{return Ok(())}
         p.manual_models=models;validate(p)?;
         self.store.write(&next)?;s.data=next;s.models.remove(id);Ok(())
+    }
+    pub(super) fn set_model_settings(&self,id:&str,model:&str,settings:ModelSettings)->io::Result<()>{
+        let id=parse_id(id)?;let mut s=self.state.lock().expect("API catalog");
+        if s.active(id)>0||s.probing.contains(id){return Err(invalid("Stop active API requests first"))}
+        if !s.effective_models(id).is_some_and(|models|models.iter().any(|m|m==model)){
+            return Err(invalid("Select an exact configured API model"))
+        }
+        let mut next=s.data.clone();
+        let p=next.profiles.iter_mut().find(|p|p.id==id).ok_or_else(||invalid("Unknown API connection"))?;
+        settings.validate(p.protocol)?;
+        if settings==ModelSettings::default(){p.model_settings.remove(model);}else{p.model_settings.insert(model.to_owned(),settings);}
+        validate(p)?;
+        self.store.write(&next)?;s.data=next;Ok(())
     }
     pub(super) fn set_max_slots(&self,id:&str,max_slots:usize)->io::Result<()>{
         if !(1..=8).contains(&max_slots){return Err(invalid("Concurrency must be between 1 and 8"))}
@@ -356,6 +439,46 @@ mod tests{
         c.set_manual_models(&id,vec![]).unwrap();assert!(!c.accepts_model(&id,"vendor/model"));
         assert!(c.view()[0]["models"].is_null());
     }
+    #[test]fn request_settings_use_exact_model_and_protect_broker_fields(){
+        let mut p:Profile=serde_json::from_value(json!({"id":"a".repeat(32),"name":"Router","base_url":"https://example.com/v1","api_key":"secret"})).unwrap();
+        let settings:ModelSettings=serde_json::from_value(json!({"context_tokens":32768,"selector":{"field":"deployment","value":"fast"},"parameters":{"temperature":0.2,"thinking":false,"nested":{"mode":"low"}}})).unwrap();
+        settings.validate(Protocol::Compatible).unwrap();
+        p.model_settings.insert("local-fast".into(),settings);
+        let body=json!({"model":"local-fast","stream":true,"messages":[{"role":"user","content":"question"}],"tools":[{"type":"function"}],"temperature":0.7});
+        let out=p.apply_request_settings("local-fast",body.clone()).unwrap();
+        assert!(out.get("model").is_none());assert_eq!(out["deployment"],"fast");
+        assert_eq!(out["temperature"],0.2);assert_eq!(out["thinking"],false);assert_eq!(out["nested"]["mode"],"low");
+        for key in ["stream","messages","tools"]{assert_eq!(out[key],body[key]);}
+        assert_eq!(p.context_for("local-fast"),32768);assert_eq!(p.context_for("other"),8192);
+        let other=json!({"model":"other","stream":true});assert_eq!(p.apply_request_settings("other",other.clone()).unwrap(),other);
+        assert!(p.apply_request_settings("local-fast",other).is_err());
+        for key in ["model","messages","input","stream","tools","tool_choice","store","n","api_key","headers","extra_body"]{
+            let mut s=ModelSettings::default();s.parameters.insert(key.into(),json!(false));assert!(s.validate(Protocol::Compatible).is_err());
+        }
+        let omit:ModelSettings=serde_json::from_value(json!({"selector":{"field":"","value":null}})).unwrap();
+        p.model_settings.insert("local-fast".into(),omit);
+        assert!(p.apply_request_settings("local-fast",body).unwrap().get("model").is_none());
+    }
+    #[test]fn model_settings_persist_and_transfer_with_owner_config(){
+        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
+        let c=Catalog::open(a.path()).unwrap();
+        c.add(Add{name:"Router".into(),base_url:"https://example.com/v1".into(),api_key:"test-key".into(),protocol:Protocol::Compatible}).unwrap();
+        let id=c.view()[0]["id"].as_str().unwrap().to_owned();
+        c.set_manual_models(&id,vec!["alias".into()]).unwrap();
+        let settings:ModelSettings=serde_json::from_value(json!({"context_tokens":65536,"selector":{"field":"model","value":"real-id"},"parameters":{"temperature":0.3}})).unwrap();
+        assert!(c.set_model_settings(&id,"unknown",settings.clone()).is_err());
+        c.set_model_settings(&id,"alias",settings.clone()).unwrap();
+        drop(c);
+        let c=Catalog::open(a.path()).unwrap();
+        assert_eq!(c.view()[0]["model_context_tokens"]["alias"],65536);
+        let d=Catalog::open(b.path()).unwrap();
+        let mapping=d.import_portable(c.export_portable()).unwrap();
+        let imported=&mapping[&id];
+        assert!(!d.accepts_model(imported,"alias"));d.set_key(imported,"new-key".into()).unwrap();
+        assert_eq!(d.view()[0]["model_settings"]["alias"],serde_json::to_value(settings).unwrap());
+        d.set_model_settings(imported,"alias",ModelSettings::default()).unwrap();
+        assert_eq!(d.view()[0]["model_context_tokens"]["alias"],8192);
+    }
     #[test]fn hub_api_url_and_model_validation(){
         assert_eq!(base("https://example.com/v1/").unwrap(),"https://example.com/v1");
         assert!(base("http://127.0.0.1:8080/v1").is_ok());
@@ -388,7 +511,7 @@ mod tests{
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 }
             });
-            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),needs_key:false,protocol:Protocol::Compatible,pi_context_tokens:8192,manual_models:Vec::new()};
+            let p=Profile{id:"a".repeat(32),name:"Test".into(),base_url:format!("http://{endpoint}/api"),api_key:"test-secret".into(),needs_key:false,protocol:Protocol::Compatible,pi_context_tokens:8192,manual_models:Vec::new(),model_settings:BTreeMap::new()};
             let result=discover(&p);
             server.join().unwrap();
             if redirect{assert!(result.is_err());assert!(destination.accept().is_err());}
