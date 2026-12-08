@@ -213,9 +213,11 @@ impl Run{
         *self.calls.entry(name.to_owned()).or_default()+=1;self.total_calls+=1;
         let result=self.invoke(broker,store,root,scope,name,tool,&expected,args,check_access,dispatched);
         if read_only&&result.as_ref().is_ok_and(|v|v["result"]["is_error"]==false&&v["result"]["result_omitted"]!=true){self.repeatable.insert(key);}
-        // Refused or interrupted approved invocations still close the MCP
-        // capability; a missing tool before approval does not.
-        if result.is_err(){self.closed=true;self.connections.clear();}
+        // A correlated protocol rejection did not run the method. Keep the
+        // live session for corrected calls, but the exact rejected key remains
+        // in seen. Permission denials, transport failures and uncertain effects
+        // still close the capability; never reconnect or replay automatically.
+        if result.as_ref().is_err_and(|err|!mcp_transport::request_rejected(err)){self.closed=true;self.connections.clear();}
         result
     }
     fn invoke(&mut self,broker:&Broker,store:&Store,root:&Path,scope:&TerminalScope,name:&str,tool:&str,expected:&Value,args:Value,check_access:&dyn Fn()->io::Result<()>,dispatched:&mut bool)->io::Result<Value>{
@@ -232,7 +234,7 @@ impl Run{
             if !broker.current(epoch){return Err(invalid("MCP configuration changed"))}
             Ok(())
         };
-        let pending=node_approval::begin_mcp(root,&summary,server.access,u64::from(server.timeout.unwrap_or(30).clamp(1,mcp_settings::MAX_TIMEOUT_SECS)),scope,&authorize)?;
+        let pending=node_approval::begin_mcp(root,&summary,server.access,u64::from(server.timeout_secs()),scope,&authorize)?;
         let check=||{
             authorize()?;
             if pending.stopped(){return Err(invalid("MCP call stopped"))}
