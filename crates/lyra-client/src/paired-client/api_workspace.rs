@@ -125,7 +125,7 @@ impl Access{
         let reactor=tokio::runtime::Handle::current();
         let context_tokens=match &target{
             Target::Compute(handle)=>reactor.block_on(pi_runner::negotiate(handle,project,model,true,thinking.as_deref(),&check,stop))?,
-            Target::Api(profile)=>profile.pi_context_tokens,
+            Target::Api(profile)=>profile.context_for(model),
             Target::Webui(reservation)=>reservation.pi_context_tokens(model),
         };
         // The inference link is optional; it is not the authority for local tools.
