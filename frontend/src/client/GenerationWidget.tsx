@@ -1,4 +1,4 @@
-import {useRef,useState} from 'react';
+import {useRef,useState,type ReactNode} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {clientRequest,downloadGenerationFile,artifactExtension,type GenerationFileAsset} from './api';
 import {clientQueries} from './state';
@@ -182,7 +182,7 @@ export function GenerationDraft({project,chat,status,disabled,onClose,initial,on
   </div>
  </section>;
 }
-export function GenerationCard({receipt,status,readOnly,embedded=false}:{receipt:GenerationReceipt;status?:Status;readOnly:boolean;embedded?:boolean}){
+export function GenerationCard({receipt,status,readOnly,embedded=false,artifactActions}:{receipt:GenerationReceipt;status?:Status;readOnly:boolean;embedded?:boolean;artifactActions?:(asset:GenerationFileAsset,kind:'image'|'file')=>ReactNode}){
  const [pending,setPending]=useState(false),[error,setError]=useState(''),[editing,setEditing]=useState<number>();
  const cloud=receipt.node_id.startsWith('api:');
  const source=status?.execution_nodes?.find(n=>n.id===receipt.node_id)?.name??status?.api_connections?.find(n=>n.id===receipt.node_id)?.name??receipt.node_id;
@@ -214,8 +214,8 @@ export function GenerationCard({receipt,status,readOnly,embedded=false}:{receipt
     {receipt.submission.stdout_tail&&<><small className="secondary">stdout · последние строки</small><pre className="react-message-text">{receipt.submission.stdout_tail}</pre></>}
     {receipt.submission.stderr_tail&&<><small className="secondary">stderr · последние строки</small><pre className="react-message-text">{receipt.submission.stderr_tail}</pre></>}
    </details>}
-   {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets}/>}
-   {receipt.file_assets?.map(asset=><div key={asset.id} className="generation-fields"><strong>Файл · {artifactExtension(asset).toUpperCase()}</strong><small className="secondary">{(asset.byte_size/1048576).toFixed(2)} МиБ · {asset.mime_type}</small><button type="button" className="unload" disabled={pending} onClick={async()=>{setPending(true);setError('');try{await downloadGenerationFile(receipt.scope,asset);}catch(e){setError(errorText(e));}finally{setPending(false);}}}>Скачать оригинал</button></div>)}
+   {!!receipt.image_assets.length&&<WorkImages scope={receipt.scope} assets={receipt.image_assets} renderActions={artifactActions?asset=>artifactActions(asset,'image'):undefined}/>}
+   {receipt.file_assets?.map(asset=><div key={asset.id} className="generation-fields"><strong>Файл · {artifactExtension(asset).toUpperCase()}</strong><small className="secondary">{(asset.byte_size/1048576).toFixed(2)} МиБ · {asset.mime_type}</small><button type="button" className="unload" disabled={pending} onClick={async()=>{setPending(true);setError('');try{await downloadGenerationFile(receipt.scope,asset);}catch(e){setError(errorText(e));}finally{setPending(false);}}}>Скачать оригинал</button>{artifactActions?.(asset,'file')}</div>)}
    {(receipt.error||error)&&<p className="settings-feedback" data-error="true" role="alert">{error||receipt.error}</p>}
    {receipt.state==='unknown'&&<p className="secondary">{cloud?'Проверь расход средств и историю провайдера перед повтором.':receipt.submission.kind==='terminal'?'Проверь результат выполнения на Client перед повтором.':'Проверь Compute перед новой генерацией.'} Задание автоматически не повторяется.</p>}
    {draft&&!readOnly&&<>
