@@ -85,4 +85,7 @@ test('manual API model catalog is an exact owner write route',()=>{
  assert.equal(clientPathAllowed('/local/api-connections/manual-models',true),true);
  assert.equal(clientPathAllowed('/local/api-connections/manual-models',false),false);
  assert.equal(clientPathAllowed('/local/api-connections/manual-models?models=x',true),false);
+ assert.equal(clientPathAllowed('/local/api-connections/model-settings',true),true);
+ assert.equal(clientPathAllowed('/local/api-connections/model-settings',false),false);
+ assert.equal(clientPathAllowed('/local/api-connections/model-settings?model=x',true),false);
 });
