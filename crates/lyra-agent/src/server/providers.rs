@@ -212,6 +212,10 @@ impl PiProvider {
     }
 
     pub(super) fn ensure_strata_idle(&self, stats: &StrataStats) -> Result<(), String> {
+        self.confirm_strata_idle(stats).map(|_| ())
+    }
+
+    fn confirm_strata_idle(&self, stats: &StrataStats) -> Result<StrataStats, String> {
         if stats.loading || stats.busy != 0 { return Err("RustingStrata is loading or generating".into()); }
         if stats.resident().is_some() || stats.unloaded {
             let root = self.base_url.strip_suffix("/v1").ok_or("Invalid provider URL")?;
@@ -230,7 +234,7 @@ impl PiProvider {
                     return Err("RustingStrata runner changed while checking idle state".into());
                 }
                 if waiting == 0 && !current.loading && current.busy == 0 {
-                    break;
+                    return Ok(current);
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(format!("RustingStrata is not idle after waiting: {waiting} pending, {} busy, loading={}", current.busy, current.loading));
@@ -238,7 +242,7 @@ impl PiProvider {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        Ok(())
+        Ok(stats.clone())
     }
 
     // Must be invoked only with an exclusive Lyra delegation, model action or benchmark
@@ -270,7 +274,7 @@ impl PiProvider {
         };
         let started = std::time::Instant::now();
         let stats = self.strata_stats()?;
-        self.ensure_strata_idle(&stats)?;
+        if stats.loading || stats.busy != 0 { return Err("RustingStrata is loading or generating".into()); }
         let before = catalog()?;
         let entry = strata_inventory_entry(&before, model.id)?;
         let admin_id = entry["id"].as_str().ok_or("Invalid RustingStrata admin model ID")?;
@@ -282,6 +286,8 @@ impl PiProvider {
         };
         let reused = !calibrate && matches(&before) && stats.resident() == Some(model.id) && stats.ctx == tokens;
         if !reused {
+            // Cold loads must prove the old runner is idle before changing it.
+            self.ensure_strata_idle(&stats)?;
             let mut requested = options.clone();
             requested.insert("ctx".into(), json!(tokens));
             let mut body = json!({"model": admin_id, "options": requested});
@@ -293,18 +299,26 @@ impl PiProvider {
         // A warm runner already passed the live inventory check above and
         // no load/mutation occurred. Only cold loads need a new inventory.
         // Both paths still confirm the active alias, context and residency.
-        let after = if reused { before.clone() } else { catalog()? };
+        let after_load = if reused { None } else { Some(catalog()?) };
+        let after = after_load.as_ref().unwrap_or(&before);
         let props: Value = self.request("GET", &format!("{root}/props"), Duration::from_secs(10))
             .call().map_err(|error| format!("RustingStrata properties unavailable: {error}"))?
             .into_json().map_err(|error| format!("Invalid RustingStrata properties: {error}"))?;
-        if !matches(&after) || props["model_alias"].as_str() != Some(model.id)
+        if !matches(after) || props["model_alias"].as_str() != Some(model.id)
             || props["default_generation_settings"]["n_ctx"].as_u64() != Some(u64::from(tokens)) {
             return Err(format!("RustingStrata did not confirm model {} at {tokens} tokens with the requested load settings", model.id));
         }
         if calibrate && after["options"]["calibrated"].as_bool() != Some(true) {
             return Err("RustingStrata did not confirm calibration".into());
         }
-        let stats = self.strata_stats()?;
+        // A warm runner has not been mutated. Do the live health + identity
+        // check last, so its fresh stats also serve as the final residency
+        // proof. Cold loads still verify the newly loaded runner separately.
+        let stats = if reused {
+            self.confirm_strata_idle(&stats)?
+        } else {
+            self.strata_stats()?
+        };
         if stats.resident() != Some(model.id) || stats.ctx != tokens || stats.busy != 0 {
             return Err("RustingStrata did not confirm an idle resident runner".into());
         }
@@ -658,6 +672,57 @@ mod tests {
             let result = provider.strata_unload();
             server.join().unwrap();
             assert_eq!(result.ok(), expected, "{status} {body}");
+        }
+    }
+
+
+    #[test]
+    fn warm_strata_preparation_checks_live_identity_options_and_queue_without_loading() {
+        use std::{io::{BufRead, BufReader, Write}, net::TcpListener};
+        for (final_model, expected) in [("qwen", true), ("other", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let initial = json!({"model":"qwen","loading":false,"unloaded":false,"ctx":8192,"busy":0,"backend":"cuda","slots":1});
+            let mut final_stats = initial.clone();
+            final_stats["model"] = json!(final_model);
+            let steps = [
+                ("/api/stats", initial),
+                ("/api/models", json!({"models":[{"id":"qwen.gguf","loaded":true}],"options":{"ctx":8192,"kv":"q4"}})),
+                ("/props", json!({"model_alias":"qwen","default_generation_settings":{"n_ctx":8192}})),
+                ("/health", json!({"waiting":0})),
+                ("/api/stats", final_stats),
+            ];
+            let server = std::thread::spawn(move || {
+                for (path, body) in steps {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                            Err(e) => panic!("missing metadata request {path}: {e}"),
+                        }
+                    };
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" { break; }
+                    }
+                    drop(reader);
+                    let body = body.to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let provider = PiProvider { id:"rustingstrata", base_url:format!("http://{addr}/v1"), api_key:"test-key", token_limit:"", compatibility:None };
+            let options = std::collections::BTreeMap::from([("kv".to_owned(), json!("q4"))]);
+            let result = provider.prepare_model("rustingstrata::qwen", 8192, &options);
+            server.join().unwrap();
+            assert_eq!(result.ok(), expected.then_some(true));
         }
     }
 
