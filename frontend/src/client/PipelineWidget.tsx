@@ -82,7 +82,8 @@ function DocumentationDraft({plan,disabled,onChange,images=false}:{plan:Template
 }
 function DraftBlueprint({plan,disabled,onChange,view='blueprint'}:{plan:TemplatePlan;disabled:boolean;onChange:(plan:TemplatePlan)=>void;view?:PipelineView}){
  const [pinned,setPinned]=useState<string|null>(null);
- const page=pipelinePage(plan.steps,pinned);
+ const draftPages=plan.steps.map((step,i)=>({id:String(i),label:step.label}));
+ const page=pipelinePage(draftPages,pinned);
  function updateStep(index:number,change:Partial<TemplatePlan['steps'][number]>){
   onChange({...plan,steps:plan.steps.map((step,i)=>i===index?{...step,...change}:step)});
  }
@@ -103,7 +104,7 @@ function DraftBlueprint({plan,disabled,onChange,view='blueprint'}:{plan:Template
     return typeof value==='string'?<label key={field} className="generation-field">{field}<textarea rows={2} value={value} disabled={disabled} onChange={e=>change(e.target.value)}/></label>:typeof value==='boolean'?<label key={field}><input type="checkbox" checked={value} disabled={disabled} onChange={e=>change(e.target.checked)}/> {field}</label>:typeof value==='number'?<label key={field} className="generation-field">{field}<input type="number" step="any" value={value} disabled={disabled} onChange={e=>{if(e.target.value!==''&&Number.isFinite(e.target.valueAsNumber))change(e.target.valueAsNumber);}}/></label>:null;
    })}
   </div>;
- if(view==='cards')return <div className="generation-pages"><PageNavigation steps={plan.steps} index={page} onSelect={setPinned}/><div className="generation-page-content">{page>=0&&renderStep(plan.steps[page],page)}</div></div>;
+ if(view==='cards')return <div className="generation-pages"><PageNavigation steps={draftPages} index={page} onSelect={setPinned}/><div className="generation-page-content">{page>=0&&renderStep(plan.steps[page],page)}</div></div>;
  return <BlueprintChain>{pipelineModules(plan.label,plan.steps,plan.modules).map((module,i)=><BlueprintNode key={module.steps[0]?.step.id??i} title={module.label} subtitle={module.steps.length+' этапов'}>{module.steps.map(({step,index})=>renderStep(step,index))}</BlueprintNode>)}</BlueprintChain>;
 }
 function templateSources(plan:TemplatePlan|undefined){
@@ -579,7 +580,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    })}
    {step.fixed_graph&&edit?.step!==step.id&&<FixedGraphDetails run={run} step={step}/>}
    {step.kind==='generate'&&step.needs_inputs&&<p className="secondary">Заполни обязательные входы этапа перед запуском. Автопродвижение дождётся параметров.</p>}
-   {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&<div className="generation-fields">{([false,true] as const).map(advanced=>{
+   {step.kind==='generate'&&edit?.step!==step.id&&!!step.input_fields?.length&&(()=>{const parameters=<div className="generation-fields">{([false,true] as const).map(advanced=>{
     const fields=step.input_fields!.filter(f=>!!f.advanced===advanced);
     if(!fields.length)return null;
     const content=fields.map(f=>{
@@ -587,7 +588,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
     return <div key={f.id}><small className="secondary">{f.label}</small>{b?.kind==='project_files'?<div>{(b.files??[]).length} файлов{step.asset_min_counts?.[f.id]===undefined?` / ${f.control.max_count}`:` (до ${f.control.max_count})`}</div>:b?.kind==='previous_result'?<div>Из своей версии {(b.version??0)+1} · {b.assets?.length??0} файлов</div>:b?.kind==='artifacts'||b?.kind==='summary'?<div>Из этапа: {run.steps.find(s=>s.id===b.from)?.label??b.from}</div>:<div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{typeof value==='boolean'?(value?'Да':'Нет'):value===undefined||value===null||value===''?'Не заполнено':String(value)}</div>}</div>;
    });
    return advanced?<details key="advanced-summary" className="generation-details"><summary>Дополнительно ({fields.length})</summary>{content}</details>:<div key="basic-summary" className="generation-fields">{content}</div>;
-   })}</div>}
+   })}</div>;return view==='cards'&&!step.needs_inputs?<details className="generation-details"><summary>Параметры и входы</summary>{parameters}</details>:parameters;})()}
    {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='agent'||step.kind==='terminal')&&step.state!=='running'&&edit?.step!==step.id&&<button type="button" className="unload" disabled={pending} onClick={()=>void beginEdit(step)}>{step.needs_inputs?'Заполнить параметры':'Изменить параметры'}</button>}
    {!readOnly&&!run.running&&(step.kind==='generate'||step.kind==='terminal')&&['succeeded','failed','cancelled'].includes(step.state)&&edit?.step!==step.id&&<div className="generation-actions">
     {!!step.generation_versions?.length&&step.input_fields?.some(f=>f.control.kind==='assets')&&<button type="button" className="unload" onClick={()=>setEdit({step:step.id,revision:run.revision,action:editableAction(step)})}>Доработать результат</button>}
@@ -629,10 +630,10 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    {step.ready&&!run.paused&&!readOnly&&(step.kind==='generate'||step.kind==='terminal')&&!run.running&&edit?.step!==step.id&&(!run.auto||step.source_node?.startsWith('api:'))&&<div className="generation-actions"><button type="button" className="unload" disabled={pending} onClick={()=>{const cloud=step.source_node?.startsWith('api:');if(!cloud||window.confirm('Отправить промпт этого этапа во внешний API? Провайдер может списать средства.'))void act({action:cloud?'cloud_advance':'advance',step:step.id});}}>{step.source_node?.startsWith('api:')?'Запустить через API':compact?'Сгенерировать':'Запустить этап'}</button></div>}
    {((step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&step.kind!=='terminal'||settledGate)&&(()=>{const candidates=<div className="generation-fields">
     {settledGate&&<small className="secondary">{step.kind==='select'?'Выбранный результат':'Одобренный результат'}</small>}
-    {step.candidates.filter(c=>!settledGate||step.images.includes(c.asset.id)).map(c=><div key={c.asset.id}>
+    <div className={view==='cards'?'generation-candidate-grid':'generation-fields'}>{step.candidates.filter(c=>!settledGate||step.images.includes(c.asset.id)).map(c=><div key={c.asset.id}>
      {c.asset.mime_type!=='image/png'?<div className="generation-fields"><strong>{artifactExtension(c.asset).toUpperCase()} · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать оригинал</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>} 
      {step.kind==='select'&&!settledGate&&!readOnly&&manual&&<label><input type="checkbox" checked={selected.includes(c.asset.id)} disabled={pending||(!selected.includes(c.asset.id)&&selected.length>=step.max)} onChange={e=>setSelection(old=>({...old,[step.id]:e.target.checked?[...selected,c.asset.id]:selected.filter(id=>id!==c.asset.id)}))}/> Выбрать</label>}
-    </div>)}
+    </div>)}</div>
     {!settledGate&&!readOnly&&manual&&step.kind==='select'&&<button type="button" disabled={pending||selected.length<step.min||selected.length>step.max} onClick={()=>void act({action:'decide',decision:{kind:'select',step:step.id,images:selected}})}>Подтвердить выбор ({selected.length})</button>}
     {!settledGate&&!readOnly&&manual&&step.kind==='review'&&<><textarea rows={2} placeholder="Что нужно исправить" value={feedback[step.id]??''} onChange={e=>setFeedback(old=>({...old,[step.id]:e.target.value}))}/><div className="generation-actions"><button type="button" className="unload" disabled={pending||!feedback[step.id]?.trim()} onClick={()=>void act({action:'decide',decision:{kind:'reject',step:step.id,feedback:feedback[step.id]}})}>На доработку</button><button type="button" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'approve',step:step.id}})}>Одобрить</button></div></>}
    </div>;return view==='cards'&&step.kind!=='select'&&step.kind!=='review'?<StageInputs key={step.id} count={step.candidates.length}>{candidates}</StageInputs>:candidates;})()}
