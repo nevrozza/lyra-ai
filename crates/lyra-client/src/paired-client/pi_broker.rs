@@ -509,8 +509,9 @@ impl Broker{
                     }
                 }
             };
+            let recovery=|status:&str|{let _=tx.blocking_send(json!({"performance_recovery":status}));};
             let result=match target{
-                Target::Compute(handle)=>compute_text::inference_stream(handle,&project,&model,context_tokens,work,thinking,body,&*check,&cancelled,consume),
+                Target::Compute(handle)=>compute_text::inference_stream(handle,&project,&model,context_tokens,work,thinking,body,&*check,&cancelled,&recovery,consume),
                 Target::Api(profile)=>relay_api(profile,&model,body,&*check,&cancelled,consume),
                 Target::Webui(reservation)=>reservation.relay_pi(&model,body,work,&*check,&cancelled,consume),
             };
@@ -538,17 +539,30 @@ impl Broker{
     async fn pull(&mut self,id:Option<u64>,phase:&mut impl FnMut(Option<&'static str>,super::api_stream::WatchdogTiming,&[Value]))->io::Result<Value>{
         let active=self.active.as_mut().filter(|a|Some(a.id)==id)
             .ok_or_else(||invalid("Pi completion identity mismatch"))?;
-        let value=active.watchdog.wait(active.chunks.recv(),phase).await?;
-        if let Some(value)=value{
-            active.watchdog.observe(&value,phase);
-            if active.watchdog.sse.loop_stopped{return Err(io::Error::other(RawLoopStopped))}
-            if value["done"]==true||value["error"].is_string(){
-                self.join_active(false).await?;
+        loop{
+            let value=active.watchdog.wait(active.chunks.recv(),phase).await?;
+            if let Some(value)=value{
+                // Trusted Compute control frames are UI-only. They never
+                // enter Pi's provider stream or reset its inactivity budget.
+                if let Some(status)=value["performance_recovery"].as_str(){
+                    let name=match status{
+                        "recovering"=>"model_recovering","reloaded"=>"model_reloaded",
+                        "failed"=>"model_recovery_failed","skipped"=>"model_recovery_skipped",
+                        _=>continue,
+                    };
+                    phase(Some(name),active.watchdog.timing(),&active.watchdog.sse.file_rows);
+                    continue;
+                }
+                active.watchdog.observe(&value,phase);
+                if active.watchdog.sse.loop_stopped{return Err(io::Error::other(RawLoopStopped))}
+                if value["done"]==true||value["error"].is_string(){
+                    self.join_active(false).await?;
+                }
+                return Ok(value);
             }
-            return Ok(value);
+            self.join_active(false).await?;
+            return Err(invalid("Pi inference ended without a terminal receipt"));
         }
-        self.join_active(false).await?;
-        Err(invalid("Pi inference ended without a terminal receipt"))
     }
 
     async fn cancel(&mut self,id:Option<u64>)->io::Result<Value>{

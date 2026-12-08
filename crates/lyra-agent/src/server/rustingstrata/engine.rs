@@ -31,6 +31,8 @@ pub(super) struct Settings {
     threads: Option<u32>,
     #[serde(default)]
     extra_args: String,
+    #[serde(default)]
+    performance_recovery: Option<bool>,
 }
 
 impl Settings {
@@ -41,6 +43,8 @@ impl Settings {
             Err(error) => Err(error),
         }
     }
+
+    pub(super) fn performance_recovery(&self) -> bool { self.performance_recovery.unwrap_or(true) }
 
     pub(super) fn context_tokens(&self) -> u32 {
         self.context_tokens.unwrap_or(super::CONTEXT_TOKENS)

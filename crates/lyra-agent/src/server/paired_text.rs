@@ -8,7 +8,7 @@ use tokio::sync::{mpsc,watch};
 use super::{App,compute_inference::{Broker,CHUNK,validate_body},context_policy::plan_context,providers::{ModelRef,Provider},inference_admission};
 use crate::run::RunPhase;
 
-enum Packet{Chunk(Vec<u8>),Terminal(Option<String>)}
+enum Packet{Chunk(Vec<u8>),Recovery(&'static str),Terminal(Option<String>)}
 
 pub(super) struct Stream{
     id:String,rx:mpsc::Receiver<Packet>,stop:watch::Sender<bool>,pending:Option<Packet>,
@@ -55,6 +55,9 @@ impl Stream{
                 Some(error)=>(json!({"done":true,"error":error}),true),
                 None=>(json!({"done":true}),true),
             },
+            // Optional control metadata is not provider SSE. Older Clients
+            // already understand pending=true and safely ignore the extra field.
+            Packet::Recovery(status)=>(json!({"pending":true,"performance_recovery":status}),false),
             Packet::Chunk(mut bytes)=>{
                 // Never wait to fill a batch. Drain only already-queued bytes
                 // within the existing client chunk limit. Preserve a terminal
@@ -84,6 +87,13 @@ impl Drop for Admission{
     }
 }
 async fn stopped(stop:&mut watch::Receiver<bool>){let _=stop.wait_for(|v|*v).await;}
+async fn recovery_notice(tx:&mpsc::Sender<Packet>,stop:&mut watch::Receiver<bool>,status:&'static str)->bool{
+    if *stop.borrow(){return false;}
+    tokio::select!{
+        result=tokio::time::timeout(Duration::from_secs(30),tx.send(Packet::Recovery(status)))=>matches!(result,Ok(Ok(()))),
+        _=stopped(stop)=>false,
+    }
+}
 // Plan against the same FIFO and admission lock used for actual generation.
 // A plan is advisory, never a resource lease. Every subsequent round must
 // independently pass admission with the exact same effective context.
@@ -159,13 +169,55 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     app.task.send_modify(|s|{s.set_delegation_phase(id,RunPhase::PreparingProvider);});
     let store=app.clone();let model=requested.clone();
     let phase=Instant::now();
-    let (provider,backend)=tokio::task::spawn_blocking(move||{
-        let provider=engine.prepare_worker(&store,&model,tokens)?;
+    let (mut provider,backend,performance)=tokio::task::spawn_blocking(move||{
+        let (provider,reused)=if engine==Provider::RustingStrata{
+            let provider=engine.pi(Some(&store))?;
+            let reused=store.strata_models.prepare(&store,&provider,&model,tokens)?;
+            (provider,reused)
+        }else{(engine.prepare_worker(&store,&model,tokens)?,false)};
         let backend=ModelRef::parse(&model)?.backend_id(Some(tokens))?;
-        Ok::<_,String>((provider,backend))
+        let performance=if engine==Provider::RustingStrata{
+            store.strata_models.performance_plan(&store,&provider,&model,tokens,reused)
+        }else{None};
+        Ok::<_,String>((provider,backend,performance))
     }).await.map_err(|_|"Model preparation failed".to_owned())??;
     let prepare_ms=phase.elapsed().as_millis();
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
+    if let Some((key,Some(incident)))=&performance{
+        let key=key.clone();let incident=*incident;
+        if !recovery_notice(tx,stop,"recovering").await{return Ok(())}
+        let store=app.clone();let model=requested.clone();let worker=provider.clone();
+        let cancelled=stop.clone();
+        let recovered=tokio::task::spawn_blocking(move||{
+            store.strata_models.recover_performance(&store,&worker,&model,tokens,||!*cancelled.borrow())
+        }).await;
+        app.metrics.lock().await.invalidate();
+        let status=match recovered{
+            Ok(Ok(true))=>{
+                app.strata_models.performance_reloaded(&key,incident);
+                "reloaded"
+            },
+            Ok(Ok(false))=>"skipped",
+            Ok(Err(error))=>{
+                eprintln!("Performance recovery failed: {error}");
+                "failed"
+            },
+            Err(_)=>"failed",
+        };
+        lyra_protocol::client_connection::connection_log(&format!("compute: performance recovery {status}, baseline={:.1} observed={:.1}",incident.baseline,incident.observed.prefill));
+        if !recovery_notice(tx,stop,status).await{return Ok(())}
+        if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
+        if status!="reloaded"{
+            // A failed or skipped unload is not proof of residency. Recheck
+            // the selected runner using the regular admission path. The
+            // actual completion has not been submitted, so no replay occurs.
+            let store=app.clone();let model=requested.clone();
+            provider=tokio::task::spawn_blocking(move||engine.prepare_worker(&store,&model,tokens))
+                .await.map_err(|_|"Model preparation failed after recovery".to_owned())??;
+        }
+    }
+    if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
+    let probe=if performance.is_some(){app.strata_models.performance_probe(&backend)}else{None};
     let mut broker=Broker::new(&provider,&backend)?;
     // The host alone resolves the backend ID and effective engine options.
     body["model"]=json!(backend);
@@ -219,6 +271,23 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
         "compute: inference round admission_ms={admission_ms} settings_ms={settings_ms} context_ms={context_ms} prepare_ms={prepare_ms} first_chunk_ms={first_chunk_ms:?} drain_ms={} total_ms={}",
         phase.elapsed().as_millis(),started.elapsed().as_millis()));
     reservation.success=matches!(&result,Ok(true))&&drained.is_ok();
+    // Pi may acknowledge [DONE] before HTTP EOF; a matching complete local
+    // log record, not the stop bit, establishes a usable measurement.
+    if drained.is_ok()&&result.is_ok(){
+        if let (Some((key,_)),Some(probe))=(performance,probe){
+            let store=app.clone();
+            if let Ok(Some(observation))=tokio::task::spawn_blocking(move||store.strata_models.performance_observe(&key,probe)).await{
+                use super::rustingstrata::watchdog::Observation;
+                let (status,incident)=match observation{
+                    Observation::Degraded(v)=>("degraded",v),Observation::Verified(v)=>("verified",v),Observation::StillSlow(v)=>("still_slow",v),
+                };
+                let hardware=if status!="verified"{
+                    tokio::time::timeout(Duration::from_secs(2),super::runtime::sample_metrics(&app,false)).await.ok().map(|m|m.hardware_summary())
+                }else{None};
+                lyra_protocol::client_connection::connection_log(&format!("compute: performance {status} baseline={:.1} prefill={:.1} decode={:.1} prompt={} cached={} hardware={}",incident.baseline,incident.observed.prefill,incident.observed.decode,incident.observed.prompt,incident.observed.cached,json!(hardware)));
+            }
+        }
+    }
     drained?;
     result.map(|_|())
 }
@@ -264,6 +333,20 @@ mod tests{
         assert_eq!(stream.poll_until(deadline).await,(json!({"done":true,"error":"provider error"}),true));
     }
 
+    #[tokio::test]
+    async fn recovery_notices_stay_out_of_provider_bytes_and_keep_order(){
+        let (tx,rx)=mpsc::channel(8);let (stop,_)=watch::channel(false);
+        let mut stream=Stream{id:"stream".into(),rx,stop,pending:None};
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(2);
+        tx.send(Packet::Recovery("recovering")).await.unwrap();
+        tx.send(Packet::Recovery("reloaded")).await.unwrap();
+        tx.send(Packet::Chunk(b"data".to_vec())).await.unwrap();
+        tx.send(Packet::Terminal(None)).await.unwrap();
+        assert_eq!(stream.poll_until(deadline).await,(json!({"pending":true,"performance_recovery":"recovering"}),false));
+        assert_eq!(stream.poll_until(deadline).await,(json!({"pending":true,"performance_recovery":"reloaded"}),false));
+        assert_eq!(stream.poll_until(deadline).await,(json!({"chunk":STANDARD.encode(b"data")}),false));
+        assert_eq!(stream.poll_until(deadline).await,(json!({"done":true}),true));
+    }
     #[tokio::test]
     async fn isolated_chunk_does_not_wait_for_a_batch(){
         let (tx,rx)=mpsc::channel(8);

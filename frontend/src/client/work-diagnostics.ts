@@ -37,6 +37,7 @@ export function workDiagnostics(turns:Input[]){
     ...numbers(t,['duration_ms']),history_unavailable:!!t.history_error,
     aggregate_usage:numbers(t.usage,usageKeys),
     rounds:rows.filter(r=>r.kind==='inference').map(inference),
+    performance_recovery:rows.filter(r=>r.kind==='recovery').map(r=>({...numbers(r,['round']),status:oneOf(r.status,['recovering','reloaded','failed','skipped'])})),
     tools:rows.filter(r=>typeof r.name==='string').map(tool)};
   })};
 }

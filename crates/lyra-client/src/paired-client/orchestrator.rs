@@ -664,7 +664,7 @@ async fn isolated_inference(state:&Shared,scope:&Scope,node:&str,model:&str,tick
             GateTarget::Compute(handle,context)=>{
                 body.as_object_mut().expect("completion payload").remove("model");
                 body.as_object_mut().expect("completion payload").remove("stream");
-                crate::compute_text::inference_stream(handle,&scope.project_id,&model,context,false,None,body,&check,&stop,|reader|
+                crate::compute_text::inference_stream(handle,&scope.project_id,&model,context,false,None,body,&check,&stop,&|_|{},|reader|
                     api_stream::parse_with_tools(reader,Protocol::Compatible,false,&stop,|_|{}))
             }
         }

@@ -218,6 +218,26 @@ fn put_row(rows:&mut Vec<Value>,row:Value){
     if let Some(i)=rows.iter().position(|v|v["id"]==row["id"]){rows[i]=row;}else{rows.push(row);}
 }
 // Private UI history metadata, not a tool, assistant message or model input.
+fn record_recovery_phase(out:&mut Output,round:usize,phase:&str){
+    let status=match phase{
+        "model_recovering"=>"recovering","model_reloaded"=>"reloaded",
+        "model_recovery_failed"=>"failed","model_recovery_skipped"=>"skipped",
+        _=>return,
+    };
+    put_row(&mut out.ui_tools,json!({"id":format!("recovery-round-{round}"),"kind":"recovery","phase":"returned","round":round,"status":status}));
+}
+#[test]
+fn recovery_phase_updates_one_system_row(){
+    let mut out=Output::default();
+    record_recovery_phase(&mut out,2,"model_recovering");
+    record_recovery_phase(&mut out,2,"model_reloaded");
+    record_recovery_phase(&mut out,2,"generating");
+    assert_eq!(out.ui_tools.len(),1);
+    assert_eq!(out.ui_tools[0]["kind"],"recovery");
+    assert_eq!(out.ui_tools[0]["status"],"reloaded");
+    assert!(out.text.is_empty());
+    assert!(out.calls.is_empty());
+}
 fn record_inference_diagnostic(out:&mut Output,round:usize,gap:Option<u64>,mut diagnostic:Value){
     diagnostic["tool_reply_gap_ms"]=json!(gap);
     put_row(&mut out.ui_tools,json!({"id":format!("diagnostic-round-{round}"),"kind":"inference","phase":"returned","round":round,"diagnostic":diagnostic}));
@@ -754,7 +774,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                 if awaiting_provider{
                     tokio::time::timeout_at(deadline,process.next_event(true)).await
                         .map_err(|_|invalid("Client Pi did not submit an inference request"))?.map_err(invalid)
-                }else{broker.wait_event(process.next_event(true),|phase,timing,wire|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);}).await?.map_err(invalid)}
+                }else{broker.wait_event(process.next_event(true),|phase,timing,wire|{if let Some(phase)=phase{record_recovery_phase(&mut out,guard.rounds,phase);out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);}).await?.map_err(invalid)}
             };
             let event=tokio::select!{
                 event=next=>event?,
@@ -783,7 +803,7 @@ async fn run_session(spec:TextRun<'_>,cap:Capabilities,mcp_diagnostics:Option<&s
                         awaiting_provider=false;
                     }
                     let response=tokio::select!{
-                        result=broker.handle_with_progress(&event,|phase,timing,wire|{if let Some(phase)=phase{out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);})=>result?,
+                        result=broker.handle_with_progress(&event,|phase,timing,wire|{if let Some(phase)=phase{record_recovery_phase(&mut out,guard.rounds,phase);out.phase=Some(if phase=="generating"&&(tool_loop.warned()||text_warning){"loop_warning"}else{phase});}out.watchdog=Some(timing);if cap.work{out.set_wire_previews(guard.rounds,wire);}publish(&out);})=>result?,
                         error=cancelled(&spec.check,spec.stop)=>return Err(error),
                     };
                     if let Some(diagnostic)=broker.take_diagnostic(){
