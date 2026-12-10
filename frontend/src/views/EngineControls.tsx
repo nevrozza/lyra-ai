@@ -74,8 +74,8 @@ function RustingStrata({run}:{run?:ModelActivity}) {
               <label htmlFor="compute-rs-command">Команда запуска</label>
               <pre id="compute-rs-command" className="rs-command-preview">{command}</pre>
               <label htmlFor="compute-rs-extra">Дополнительные аргументы</label>
-              <textarea className="rs-command-editor" id="compute-rs-extra" rows={3} spellCheck={false} maxLength={4096} placeholder="--kv q8 --vram-margin 512" value={current.extra_args??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,extra_args:event.target.value}))}/>
-              <p className="secondary">Порт, каталог моделей и служебные параметры контролирует Lyra. Аргументы передаются непосредственно движку без оболочки.</p>
+              <textarea className="rs-command-editor" id="compute-rs-extra" rows={3} spellCheck={false} maxLength={4096} placeholder="--kv q8 --vram-margin 512 --think false" value={current.extra_args??''} disabled={disabled||active} onChange={event=>setDraft(old=>({...old,extra_args:event.target.value}))}/>
+              <p className="secondary">Порт, каталог моделей и служебные параметры контролирует Lyra. Аргументы передаются непосредственно движку без оболочки. Для отключения Thinking по умолчанию укажи <code>--think false</code>; отдельные запросы могут переопределять этот параметр.</p>
               <button type="button" className="unload" disabled={disabled||active||!current.extra_args} onClick={()=>setDraft(old=>({...old,extra_args:''}))}>Очистить аргументы</button>
             </div>
           </details>
