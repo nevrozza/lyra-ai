@@ -71,6 +71,11 @@ impl Settings {
         while let Some(flag) = words.next() {
             if !seen.insert(flag) { return Err(invalid("Не дублируй аргументы запуска.")); }
             match flag {
+                "--think" => {
+                    let value = words.next().filter(|v| matches!(*v, "true" | "false"))
+                        .ok_or_else(|| invalid("Для --think укажи true или false."))?;
+                    args.extend([flag.to_owned(), value.to_owned()]);
+                }
                 "--kv" | "--k" | "--v" | "--cache-ram" | "--vram-margin" |
                 "--ram-margin" | "--max-ram" | "--mtp" | "--chunk" | "--short" |
                 "--device" | "--tail-skip" | "--status-interval" => {
@@ -573,6 +578,18 @@ async fn request(
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    #[test]
+    fn thinking_launch_argument_accepts_explicit_booleans() {
+        for value in ["true", "false"] {
+            let settings = Settings { extra_args: format!("--kv q8 --think {value} --arena"), ..Settings::default() };
+            assert_eq!(settings.tuning_args().unwrap(), ["--kv", "q8", "--think", value, "--arena"]);
+        }
+        for value in ["--think", "--think maybe", "--think 0", "--think --arena", "--think false --think true", "--think false --addr 0.0.0.0:8080"] {
+            let settings = Settings { extra_args: value.into(), ..Settings::default() };
+            assert!(settings.tuning_args().is_err(), "{value}");
+        }
+    }
+
     #[test]
     fn tuning_arguments_preserve_managed_flags() {
         let settings = Settings { backend: Some("cuda".into()), threads: Some(6),
