@@ -161,6 +161,7 @@ fn event(data:&str,out:&mut Output,tools:bool)->io::Result<bool>{
         append(&mut out.reasoning,text)?;
     }
     if let Some(reason)=choice["finish_reason"].as_str(){
+        if reason=="error"{return Err(invalid("Provider reported an inference error (finish_reason=error)"))}
         out.raw_finish_reason=Some(reason.to_owned());
         out.finish_reason=Some(match reason{"stop"=>"stop","length"=>"length","content_filter"=>"content_filter","tool_calls" if tools=>"tool_calls","tool_calls"|"function_call"=>return Err(invalid("Provider requested an unsupported tool call")),_=>"other"}.into());
     }
@@ -601,6 +602,12 @@ mod tests{
         let wire=format!("data: {created}\n\ndata: {incomplete}\n\n");
         let out=parse_with_tools(wire.as_bytes(),Protocol::Openai,true,&stop,|_|{}).unwrap();
         assert!(out.calls.is_empty());assert_ne!(out.finish_reason.as_deref(),Some("tool_calls"));
+    }
+    #[test]fn hub_api_stream_error_finish_is_not_a_successful_completion(){
+        let mut out=Output::default();
+        let data=json!({"choices":[{"index":0,"delta":{},"finish_reason":"error"}]});
+        assert!(event(&data.to_string(),&mut out,false).is_err());
+        assert_ne!(out.finish_reason.as_deref(),Some("stop"));
     }
     #[test]fn hub_api_stream_accepts_inert_post_terminal_usage_trailers(){
         let events=[
