@@ -61,6 +61,9 @@ impl Probe {
     pub(in crate::server) fn inference_error(self) -> Option<String> {
         parse_inference_error(&self.read_complete()?, &self.model)
     }
+    pub(in crate::server) fn warmup_error(self) -> Option<String> {
+        parse_warmup_error(&self.read_complete()?, &self.model)
+    }
 }
 fn request_identity(line: &str) -> Option<(&str,u32)> {
     let (_, rest) = line.split_once(" model=")?;
@@ -90,17 +93,50 @@ fn parse_inference_error(text: &str, model: &str) -> Option<String> {
             let (number, message) = rest.split_once(": ")?;
             let _: u64 = number.parse().ok()?;
             if !failed || diagnostic.is_some() { return None; }
-            let rest = message.strip_prefix("out of memory: ")?;
-            let (requested, rest) = rest.split_once(" MiB requested with ")?;
-            let (free, rest) = rest.split_once(" MiB of VRAM free would cut into the ")?;
-            let margin = rest.strip_suffix(" MiB --vram-margin")?;
-            let requested: u64 = requested.parse().ok()?;
-            let free: u64 = free.parse().ok()?;
-            let margin: u64 = margin.parse().ok()?;
-            diagnostic = Some(format!("RustingStrata: недостаточно видеопамяти (VRAM). Запрошено {requested} МиБ, свободно {free} МиБ, обязательный резерв {margin} МиБ. Попробуйте уменьшить чанк prefill или контекст, закрыть другие приложения либо увеличить резерв VRAM перед перезагрузкой модели."));
+            diagnostic = Some(vram_error(message, "Ошибка генерации")?);
         }
     }
     if failed { diagnostic } else { None }
+}
+fn vram_error(message: &str, phase: &str) -> Option<String> {
+    let rest = message.strip_prefix("out of memory: ")?;
+    let (requested, rest) = rest.split_once(" MiB requested with ")?;
+    let (free, rest) = rest.split_once(" MiB of VRAM free would cut into the ")?;
+    let margin = rest.strip_suffix(" MiB --vram-margin")?;
+    let requested: u64 = requested.parse().ok()?;
+    let free: u64 = free.parse().ok()?;
+    let margin: u64 = margin.parse().ok()?;
+    Some(format!("RustingStrata: {phase}: недостаточно видеопамяти (VRAM). Запрошено {requested} МиБ, свободно {free} МиБ, обязательный резерв {margin} МиБ. Попробуйте уменьшить чанк prefill или контекст, закрыть другие приложения либо увеличить резерв VRAM перед перезагрузкой модели."))
+}
+
+// A load may report success even after its warm-up failed. Match only a
+// single load of the requested model inside this operation's log interval.
+// The subsequent timing and loaded records do not erase the failure.
+fn parse_warmup_error(text: &str, model: &str) -> Option<String> {
+    let mut loading = false;
+    let mut loaded = false;
+    let mut diagnostic = None;
+    for raw in text.lines() {
+        let Some((_, line)) = raw.split_once("] ") else { continue };
+        if let Some(path) = line.strip_prefix("loading ") {
+            let filename = path.rsplit(['/', '\\']).next()?;
+            let stem = filename.strip_suffix(".gguf")?;
+            if loading || !super::strata_stem_matches(stem, model) { return None; }
+            loading = true;
+        } else if let Some(id) = line.strip_prefix("loaded ") {
+            if !loading || loaded || id != model { return None; }
+            loaded = true;
+        } else if let Some(message) = line.strip_prefix("warm-up: ") {
+            if !loading || loaded { return None; }
+            if message.starts_with("out of memory: ") {
+                if diagnostic.is_some() { return None; }
+                diagnostic = Some(vram_error(message, "Ошибка прогрева модели")?);
+            }
+        } else if line.starts_with("request: POST /v1/chat/completions ") || line.starts_with("unloaded ") {
+            return None;
+        }
+    }
+    if loading { diagnostic } else { None }
 }
 fn rate(line: &str, marker: &str) -> Option<f64> {
     let (_, rest) = line.split_once(marker)?;
@@ -253,6 +289,22 @@ mod tests {
     const REQUEST: &str = "[21:08:31] request: POST /v1/chat/completions key=open model=Qwen4 prompt=13246 tok stream=true tools=0";
     const DONE: &str = "[21:09:24] done: key=open model=Qwen4 prompt=13246 tok (13 cached) -> 512 tok in 7.48 s, decode 68.5 tok/s, prefill 289.5 tok/s, expert hit rate 85.3%, MTP drafts accepted 226/303 (74.6%), finish=length";
     fn sample(prefill:f64)->Sample { Sample {prompt:13246,cached:13,prefill,decode:68.5} }
+    #[test]
+    fn failed_warmup_survives_false_success_and_is_model_scoped() {
+        let load = "[21:24:22] loading D:/ai/Qwen4/Qwen4-00001-of-00002.gguf";
+        let failure = "[21:24:27] warm-up: out of memory: 5 MiB requested with 238 MiB of VRAM free would cut into the 256 MiB --vram-margin";
+        let done = "[21:24:27] warm-up: 512 tokens in 0.0 s\n[21:24:27] loaded Qwen4";
+        let log = format!("{load}\n{failure}\n{done}");
+        let got = parse_warmup_error(&log, "Qwen4").unwrap();
+        assert!(got.contains("Ошибка прогрева"));
+        assert!(got.contains("238 МиБ"));
+        assert!(got.contains("256 МиБ"));
+        assert!(parse_warmup_error(&log, "other").is_none());
+        assert!(parse_warmup_error(&format!("{load}\n{done}"), "Qwen4").is_none());
+        assert!(parse_warmup_error(&format!("{failure}\n{done}"), "Qwen4").is_none());
+        assert!(parse_warmup_error(&format!("{log}\n{load}"), "Qwen4").is_none());
+        assert!(parse_warmup_error(&format!("{log}\n{REQUEST}"), "Qwen4").is_none());
+    }
     #[test]
     fn exact_failed_request_reports_vram_margin() {
         let done = DONE.replace("finish=length", "finish=error");
