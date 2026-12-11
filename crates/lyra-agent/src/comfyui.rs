@@ -231,12 +231,16 @@ impl ComfyUi {
             &&queue["queue_pending"].as_array().ok_or("Invalid pending queue")?.is_empty())
     }
 
-    pub fn health(&self) -> Result<(), String> {
+    pub fn system_stats(&self) -> Result<Value, String> {
         let stats = self.get("/system_stats")?;
         if !stats["system"].is_object() || !stats["devices"].is_array() {
             return Err("Unexpected ComfyUI system response".into());
         }
-        Ok(())
+        Ok(stats)
+    }
+
+    pub fn health(&self) -> Result<(), String> {
+        self.system_stats().map(|_| ())
     }
 
     /// Raw node inventory for local workflow registration only. It is not
