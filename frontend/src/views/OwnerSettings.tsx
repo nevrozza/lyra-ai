@@ -148,7 +148,7 @@ export function LauncherSettings(){
 
 type ReferenceLimits={max_count:number;max_file_mib:number;max_total_mib:number};
 type ComfySettings={python:string|null;directory:string|null;generation_directory?:string|null;allow_paired_generation:boolean;allow_installed_node_graphs?:boolean;reference_limits:ReferenceLimits;output_limits:Omit<ReferenceLimits,'max_count'>};
-type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string};
+type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string;devices?:{name:string;kind:string}[];inventory_cpu?:boolean};
 export function ComfyUiSettings(){
   const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
   const action=useOwnerMutation('comfyui');
@@ -168,6 +168,10 @@ export function ComfyUiSettings(){
           <button type="button" className="unload" disabled={disabled||(!active&&(dirty||!view.settings.python||!view.settings.directory||!!view.settings_error))} onClick={()=>void send({action:active?'stop':'start'})}>{active?'Остановить':'Запустить'}</button>
           <button type="button" className="unload" disabled={query.isFetching} onClick={()=>void query.refetch()}>Обновить</button>
         </div>
+        {view.status==='running'&&<div className="react-editor-body">
+          <p className="secondary">Устройство ComfyUI: {view.devices?.length?view.devices.map(device=>device.name).join(', '):'Не определено'}</p>
+          {view.inventory_cpu?<p className="secondary">Временное обнаружение нод на CPU: видеокарта намеренно скрыта, чтобы не выгружать текстовую модель. Обычная генерация использует отдельный запуск.</p>:!!view.devices?.length&&view.devices.every(device=>device.kind.toLowerCase()==='cpu')&&<p className="settings-feedback" data-error="true">ComfyUI работает на CPU. Проверь выбранный Python, CUDA-версию PyTorch и доступность видеокарты. CUDA-ноды могут не загрузиться.</p>}
+        </div>}
         <details className="strata-disclosure"><summary><span>Конфигурация</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
           <form className="react-editor-body" onSubmit={async e=>{e.preventDefault();if(await send({action:'save',settings:current}))setDraft({});}}>
             <label htmlFor="comfyui-python">Python</label>
