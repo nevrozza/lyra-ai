@@ -218,6 +218,8 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     }
     if *stop.borrow()||app.task.borrow().closed(){return Ok(())}
     let probe=if performance.is_some(){app.strata_models.performance_probe(&backend)}else{None};
+    // Error diagnostics must also work when the performance watchdog is disabled.
+    let failure_probe=if engine==Provider::RustingStrata{app.strata_models.performance_probe(&backend)}else{None};
     let mut broker=Broker::new(&provider,&backend)?;
     // The host alone resolves the backend ID and effective engine options.
     body["model"]=json!(backend);
@@ -270,6 +272,15 @@ async fn run(app:Arc<App>,requested:String,mut body:Value,expected:u32,work:bool
     lyra_protocol::client_connection::connection_log(&format!(
         "compute: inference round admission_ms={admission_ms} settings_ms={settings_ms} context_ms={context_ms} prepare_ms={prepare_ms} first_chunk_ms={first_chunk_ms:?} drain_ms={} total_ms={}",
         phase.elapsed().as_millis(),started.elapsed().as_millis()));
+    // The engine may emit [DONE] before writing its detailed error to disk.
+    // Read only after the upstream worker has exited, while holding admission.
+    if drained.is_ok(){
+        if let Some(probe)=failure_probe{
+            if let Ok(Some(error))=tokio::task::spawn_blocking(move||probe.inference_error()).await{
+                return Err(error);
+            }
+        }
+    }
     reservation.success=matches!(&result,Ok(true))&&drained.is_ok();
     // Pi may acknowledge [DONE] before HTTP EOF; a matching complete local
     // log record, not the stop bit, establishes a usable measurement.
