@@ -298,8 +298,19 @@ impl Models {
             }
             state.configure_load_options(&settings, &self.data, provider, &options, || app.task.borrow().closed())?;
         }
-        let reused = provider.prepare_model(model, tokens, &engine::api_load_options(&options))?;
-        Ok(reused)
+        // Open the log after configure_load_options: it can restart the
+        // engine and truncate the previous process's log.
+        let backend = ModelRef::parse(model)?.backend_id(Some(tokens))?;
+        let probe = self.performance_probe(&backend);
+        let result = provider.prepare_model(model, tokens, &engine::api_load_options(&options));
+        let failure = probe.and_then(watchdog::Probe::warmup_error);
+        if failure.is_some() || result.is_ok() {
+            let mut state = self.state.lock().map_err(|error| error.to_string())?;
+            if let Some(error) = state.note_warmup_result(model, tokens, result.as_ref().is_ok_and(|reused| *reused), failure) {
+                return Err(error);
+            }
+        }
+        result
     }
 
     // Watchdog identity includes the exact model/context, server endpoint,
