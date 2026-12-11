@@ -218,6 +218,7 @@ fn rotate_input_slot(previous:&Path,next:&Path)->Result<(),String>{
     fs::rename(next,previous).map_err(|e|e.to_string())
 }
 struct Running {
+    inventory_cpu: bool,
     generation:Option<GenerationProcess>,
     child: ManagedChild,
     address: SocketAddr,
@@ -248,12 +249,28 @@ impl State {
 }
 
 #[derive(Serialize)]
+struct DeviceView {
+    name: String,
+    kind: String,
+}
+
+fn reported_devices(stats: &serde_json::Value) -> Vec<DeviceView> {
+    stats["devices"].as_array().into_iter().flatten().filter_map(|device| {
+        let kind = device["type"].as_str()?.to_owned();
+        let name = device["name"].as_str().unwrap_or(&kind).to_owned();
+        Some(DeviceView { name, kind })
+    }).collect()
+}
+
+#[derive(Serialize)]
 struct View {
     settings: Settings,
     settings_error: Option<String>,
     status: &'static str,
     error: Option<String>,
     log: PathBuf,
+    devices: Vec<DeviceView>,
+    inventory_cpu: bool,
 }
 
 pub(super) struct Service {
@@ -287,9 +304,12 @@ impl Service {
         };
         let mut status = "stopped";
         let mut error = state.error.clone();
+        let mut devices = Vec::new();
+        let mut inventory_cpu = false;
         if let Some(run) = &state.running {
-            let ready = ComfyUi::with_timeout(run.address, Duration::from_secs(2))?.health().is_ok();
-            if ready {
+            inventory_cpu = run.inventory_cpu;
+            if let Ok(stats) = ComfyUi::with_timeout(run.address, Duration::from_secs(2))?.system_stats() {
+                devices = reported_devices(&stats);
                 status = "running";
             } else if run.started.elapsed() < STARTUP_GRACE {
                 status = "starting";
@@ -302,10 +322,12 @@ impl Service {
             if state.running.is_none() {
                 status = "stopped";
                 error = state.error.clone();
+                devices.clear();
+                inventory_cpu = false;
             }
         }
         let log=settings.log_path(&self.log);
-        Ok(View { settings, settings_error, status, error, log })
+        Ok(View { settings, settings_error, status, error, log, devices, inventory_cpu })
     }
 
     fn save(&self, settings: Settings) -> Result<(), String> {
@@ -519,7 +541,7 @@ impl Service {
         // The socket has to be released before Python binds it.
         drop(socket);
         let child = ManagedChild::spawn(&mut command).map_err(|e| format!("Не удалось запустить ComfyUI: {e}"))?;
-        state.running = Some(Running { generation,child, address, started: Instant::now(), _input:input, _process_temp:process_temp, _managed_media:managed_media });
+        state.running = Some(Running { inventory_cpu,generation,child, address, started: Instant::now(), _input:input, _process_temp:process_temp, _managed_media:managed_media });
         state.error = None;
         Ok(())
     }
@@ -604,6 +626,17 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_actual_comfyui_devices_without_assuming_cuda() {
+        let cpu = reported_devices(&serde_json::json!({"devices":[{"type":"cpu","name":"cpu"}]}));
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].kind, "cpu");
+        let cuda = reported_devices(&serde_json::json!({"devices":[{"type":"cuda","name":"cuda:0 NVIDIA GeForce RTX 3060"}]}));
+        assert_eq!(cuda.len(), 1);
+        assert_eq!(cuda[0].kind, "cuda");
+        assert_eq!(cuda[0].name, "cuda:0 NVIDIA GeForce RTX 3060");
+        assert!(reported_devices(&serde_json::json!({"devices":[{}]})).is_empty());
+    }
     #[test]
     fn generation_reuse_rotates_private_files_without_losing_previous_outputs(){
         let base=tempfile::tempdir().unwrap();
