@@ -44,16 +44,22 @@ impl Probe {
         let offset = file.seek(SeekFrom::End(0)).ok()?;
         Some(Self { file, offset, model: model.to_owned() })
     }
-    pub(in crate::server) fn finish(self) -> Option<Sample> {
+    fn read_complete(&self) -> Option<String> {
         let len = self.file.metadata().ok()?.len();
         if len.checked_sub(self.offset)? > MAX_LOG { return None; }
         let mut bytes = Vec::new();
-        self.file.take(MAX_LOG + 1).read_to_end(&mut bytes).ok()?;
+        (&self.file).take(MAX_LOG + 1).read_to_end(&mut bytes).ok()?;
         if bytes.len() as u64 > MAX_LOG { return None; }
         let text = std::str::from_utf8(&bytes).ok()?;
         // Never accept a partially written final log record.
         let (complete, _) = text.rsplit_once('\n')?;
-        parse(complete, &self.model)
+        Some(complete.to_owned())
+    }
+    pub(in crate::server) fn finish(self) -> Option<Sample> {
+        parse(&self.read_complete()?, &self.model)
+    }
+    pub(in crate::server) fn inference_error(self) -> Option<String> {
+        parse_inference_error(&self.read_complete()?, &self.model)
     }
 }
 fn request_identity(line: &str) -> Option<(&str,u32)> {
@@ -61,6 +67,40 @@ fn request_identity(line: &str) -> Option<(&str,u32)> {
     let (model, rest) = rest.split_once(" prompt=")?;
     let (prompt, _) = rest.split_once(" tok")?;
     Some((model, prompt.parse().ok()?))
+}
+// Forward only a bounded, typed diagnostic from the exact failed request.
+// Never expose arbitrary engine logs, credentials, paths or model output.
+fn parse_inference_error(text: &str, model: &str) -> Option<String> {
+    let mut request = None;
+    let mut failed = false;
+    let mut diagnostic = None;
+    for raw in text.lines() {
+        let Some((_, line)) = raw.split_once("] ") else { continue };
+        if line.starts_with("request: POST ") {
+            if request.is_some() || !line.starts_with("request: POST /v1/chat/completions ") { return None; }
+            let (id, prompt) = request_identity(line)?;
+            if id != model { return None; }
+            request = Some(prompt);
+        } else if line.starts_with("done: ") {
+            if failed { return None; }
+            let (id, prompt) = request_identity(line)?;
+            if id != model || request != Some(prompt) || !line.ends_with("finish=error") { return None; }
+            failed = true;
+        } else if let Some(rest) = line.strip_prefix("request ") {
+            let (number, message) = rest.split_once(": ")?;
+            let _: u64 = number.parse().ok()?;
+            if !failed || diagnostic.is_some() { return None; }
+            let rest = message.strip_prefix("out of memory: ")?;
+            let (requested, rest) = rest.split_once(" MiB requested with ")?;
+            let (free, rest) = rest.split_once(" MiB of VRAM free would cut into the ")?;
+            let margin = rest.strip_suffix(" MiB --vram-margin")?;
+            let requested: u64 = requested.parse().ok()?;
+            let free: u64 = free.parse().ok()?;
+            let margin: u64 = margin.parse().ok()?;
+            diagnostic = Some(format!("RustingStrata: недостаточно видеопамяти (VRAM). Запрошено {requested} МиБ, свободно {free} МиБ, обязательный резерв {margin} МиБ. Попробуйте уменьшить чанк prefill или контекст, закрыть другие приложения либо увеличить резерв VRAM перед перезагрузкой модели."));
+        }
+    }
+    if failed { diagnostic } else { None }
 }
 fn rate(line: &str, marker: &str) -> Option<f64> {
     let (_, rest) = line.split_once(marker)?;
@@ -213,6 +253,20 @@ mod tests {
     const REQUEST: &str = "[21:08:31] request: POST /v1/chat/completions key=open model=Qwen4 prompt=13246 tok stream=true tools=0";
     const DONE: &str = "[21:09:24] done: key=open model=Qwen4 prompt=13246 tok (13 cached) -> 512 tok in 7.48 s, decode 68.5 tok/s, prefill 289.5 tok/s, expert hit rate 85.3%, MTP drafts accepted 226/303 (74.6%), finish=length";
     fn sample(prefill:f64)->Sample { Sample {prompt:13246,cached:13,prefill,decode:68.5} }
+    #[test]
+    fn exact_failed_request_reports_vram_margin() {
+        let done = DONE.replace("finish=length", "finish=error");
+        let error = "[21:09:24] request 42: out of memory: 1 MiB requested with 164 MiB of VRAM free would cut into the 256 MiB --vram-margin";
+        let log = format!("{REQUEST}\n{done}\n{error}");
+        let got = parse_inference_error(&log, "Qwen4").unwrap();
+        assert!(got.contains("164 МиБ"));
+        assert!(got.contains("256 МиБ"));
+        assert!(parse_inference_error(&log, "other").is_none());
+        assert!(parse_inference_error(&format!("{REQUEST}\n{DONE}\n{error}"), "Qwen4").is_none());
+        assert!(parse_inference_error(&format!("{log}\n{REQUEST}"), "Qwen4").is_none());
+        assert!(parse_inference_error(&format!("{REQUEST}\n{error}"), "Qwen4").is_none());
+        assert!(parse_inference_error(&format!("{REQUEST}\n{done}\n[21:09:24] request 42: private log text"), "Qwen4").is_none());
+    }
     #[test]
     fn exact_completed_log_only() {
         let text = format!("{REQUEST}\n{DONE}");
