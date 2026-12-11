@@ -200,9 +200,28 @@ struct Running {
     baseline_options: Option<serde_json::Value>,
     applied_options: std::collections::BTreeMap<String, serde_json::Value>,
     process_options: ModelProcessOptions,
+    // Failed warm-up is not an inference-ready runner, even if RS reports
+    // residency. Keep the error for this managed process until a fresh load.
+    warmup_failure: Option<(String, u32, String)>,
 }
 
 impl State {
+    pub(super) fn note_warmup_result(&mut self, model: &str, tokens: u32,
+        reused: bool, failure: Option<String>) -> Option<String> {
+        let run = self.running.as_mut()?;
+        if let Some(error) = failure {
+            run.warmup_failure = Some((model.to_owned(), tokens, error.clone()));
+            return Some(error);
+        }
+        if !reused {
+            run.warmup_failure = None;
+            return None;
+        }
+        run.warmup_failure.as_ref()
+            .filter(|(name, context, _)| name == model && *context == tokens)
+            .map(|(_, _, error)| error.clone())
+    }
+
     pub(super) fn confirmed_stopped(&mut self) -> Result<bool, String> {
         self.update().map_err(|error| error.to_string())?;
         Ok(self.running.is_none())
@@ -296,6 +315,7 @@ impl State {
             baseline_options: None,
             applied_options: Default::default(),
             process_options,
+            warmup_failure: None,
         });
         self.error = None;
         Ok(())
