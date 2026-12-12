@@ -429,6 +429,9 @@ pub(super) struct PipelineTemplate{
     plan:gp::Plan,
 }
 impl PipelineTemplate{
+    fn revision(&self)->io::Result<String>{
+        Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(self).map_err(invalid)?)))
+    }
     fn validate(&self)->io::Result<()>{
         if self.schema_version!=1{return Err(invalid("Unsupported pipeline template version"));}
         if !self.plan.shared.references.is_empty(){return Err(invalid("Reusable templates cannot contain shared project reference pins"));}
@@ -1785,6 +1788,48 @@ impl Store{
         let live=self.lock()?;
         let t=live.saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))?;
         serde_json::to_value(t).map_err(invalid)
+    }
+    /// MCP reads include a content revision without changing the portable export format.
+    pub(super) fn pipeline_library_read(&self,id:&str)->io::Result<Value>{
+        let live=self.lock()?;
+        let t=live.saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))?;
+        let mut value=serde_json::to_value(t).map_err(invalid)?;
+        value["revision"]=json!(t.revision()?);
+        Ok(value)
+    }
+    pub(super) fn pipeline_library_create(&self,id:String,plan:gp::Plan)->io::Result<Value>{
+        let mut live=self.lock()?;
+        let template=PipelineTemplate{schema_version:1,plan};
+        let revision=template.revision()?;
+        let mut row=self.insert_template(&mut live,id,template)?;
+        row["revision"]=json!(revision);
+        Ok(row)
+    }
+    // Both replacement and removal compare the exact read revision while holding the store lock.
+    // Only the library map changes; every instantiated pipeline retains its own plan and receipts.
+    pub(super) fn pipeline_library_update(&self,id:&str,expected:&str,plan:gp::Plan)->io::Result<Value>{
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let old=live.saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))?;
+        if old.revision()?!=expected{return Err(invalid("Pipeline template changed; read it again before editing"));}
+        let template=PipelineTemplate{schema_version:1,plan};
+        template.validate()?;
+        let row=json!({"id":id,"label":template.plan.label,"steps":template.plan.steps.len(),"revision":template.revision()?});
+        let mut next=live.saved.clone();
+        next.templates.insert(id.into(),template);
+        validate_templates(&next.templates)?;
+        self.update(&mut live,next)?;
+        Ok(row)
+    }
+    pub(super) fn pipeline_library_delete(&self,id:&str,expected:&str)->io::Result<Value>{
+        let mut live=self.lock()?;
+        if live.closing{return Err(invalid("Client is stopping"));}
+        let old=live.saved.templates.get(id).ok_or_else(||invalid("Unknown pipeline template"))?;
+        if old.revision()?!=expected{return Err(invalid("Pipeline template changed; read it again before deleting"));}
+        let mut next=live.saved.clone();
+        next.templates.remove(id);
+        self.update(&mut live,next)?;
+        Ok(json!({"ok":true,"id":id}))
     }
     /// Library discovery exposes definitions only, not project data or grants.
     pub(super) fn pipeline_library_catalog(&self)->io::Result<Value>{
@@ -3186,6 +3231,38 @@ mod pipeline_tests{
         assert_eq!(store.pipeline_graph(&scope,4,&new_step,Actor::Manual,"pc:new",None).unwrap().unwrap(),graph);
         assert_eq!(store.pipeline_library_catalog().unwrap().as_array().unwrap().len(),2);
         assert!(store.pipeline_template_read(&right_id).is_err());
+    }
+    #[test]
+    fn orchestrator_library_crud_checks_revisions_and_preserves_live_runs(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=Store::open(dir.path()).unwrap();
+        let scope=scope();
+        let (plan,sources)=plan();
+        let id="1".repeat(32);
+        let created=store.pipeline_library_create(id.clone(),plan.clone()).unwrap();
+        let revision=created["revision"].as_str().unwrap();
+        assert_eq!(store.pipeline_library_read(&id).unwrap()["revision"],revision);
+        assert!(store.pipeline_template_read(&id).unwrap().get("revision").is_none());
+        assert_eq!(store.pipeline_library_create(id.clone(),plan.clone()).unwrap(),created);
+        store.pipeline_create(scope.clone(),plan.clone(),sources,0,Actor::Orchestrator).unwrap();
+        let mut changed=plan.clone();
+        changed.label="Updated template".into();
+        assert!(store.pipeline_library_create(id.clone(),changed.clone()).is_err());
+        let mut invalid_plan=changed.clone();
+        invalid_plan.steps.clear();
+        assert!(store.pipeline_library_update(&id,revision,invalid_plan).is_err());
+        assert_eq!(store.pipeline_library_read(&id).unwrap()["revision"],revision);
+        let updated=store.pipeline_library_update(&id,revision,changed).unwrap();
+        let current=updated["revision"].as_str().unwrap();
+        assert_ne!(current,revision);
+        assert!(store.pipeline_library_update(&id,revision,plan.clone()).is_err());
+        assert!(store.pipeline_library_delete(&id,revision).is_err());
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_library_read(&id).unwrap()["plan"]["label"],"Updated template");
+        store.pipeline_library_delete(&id,current).unwrap();
+        assert!(store.pipeline_library_read(&id).is_err());
+        assert_eq!(store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap().as_array().unwrap().len(),1);
     }
     #[test]
     fn portable_library_snapshots_current_plan_without_execution_state(){

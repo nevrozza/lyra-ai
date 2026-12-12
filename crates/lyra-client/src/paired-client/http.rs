@@ -1949,7 +1949,7 @@ fn terminal_approval_call(state:&StateData,message:&Value)->Response{
     tool_reply(&message["id"],result)
 }
 
-const GENERATION_TOOLS:&[&str]=&["generation_export","generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_library_list","pipeline_library_read","pipeline_library_compose","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
+const GENERATION_TOOLS:&[&str]=&["generation_export","generation_reference_file","generation_capabilities","generation_validate","generation_start","generation_list","generation_status","generation_wait","generation_cancel","generation_draft_create","generation_draft_read","generation_draft_update","generation_draft_start","pipeline_library_list","pipeline_library_read","pipeline_library_compose","pipeline_library_create","pipeline_library_update","pipeline_library_delete","pipeline_create","pipeline_list","pipeline_advance","pipeline_decision_begin","pipeline_decision_submit","pipeline_decision_cancel","pipeline_agent_begin","pipeline_agent_submit"];
 fn generation_tool_name(name:&str)->bool{GENERATION_TOOLS.contains(&name)}
 fn generation_tools()->Vec<Value>{
     let id=json!({"type":"string","pattern":"^[a-f0-9]{32}$"});
@@ -2023,9 +2023,21 @@ fn generation_tools()->Vec<Value>{
     library_compose["properties"]["label"]=json!({"type":"string","maxLength":256});
     library_compose["properties"]["link"]=json!({"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"field":{"type":"string"}},"required":["from","to","field"],"additionalProperties":false});
     library_compose["required"]=json!(["client_project_id","chat_id","left","right","id","label","link"]);
+    let mut library_create=library_read.clone();
+    library_create["properties"]["plan"]=plan["properties"]["plan"].clone();
+    library_create["required"].as_array_mut().unwrap().push(json!("plan"));
+    let mut library_delete=library_read.clone();
+    library_delete["properties"]["expected_revision"]=json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Exact revision from pipeline_library_read"});
+    library_delete["required"].as_array_mut().unwrap().push(json!("expected_revision"));
+    let mut library_update=library_delete.clone();
+    library_update["properties"]["plan"]=library_create["properties"]["plan"].clone();
+    library_update["required"].as_array_mut().unwrap().push(json!("plan"));
     vec![
+        json!({"name":"pipeline_library_create","description":"Create a reusable pipeline definition in the shared Client library on explicit owner request. Use a new stable 32-hex template_id and a portable v1 plan. No run, source mapping, file access or execution grant is created.","inputSchema":library_create,"annotations":{"readOnlyHint":false,"destructiveHint":false}}),
+        json!({"name":"pipeline_library_update","description":"Replace the full portable plan of an existing shared library template on explicit owner request. Read it first, preserve its intended fields and gates, and pass the exact revision. Existing runs are not changed. On conflict read again; never overwrite unseen changes.","inputSchema":library_update,"annotations":{"readOnlyHint":false,"destructiveHint":true}}),
+        json!({"name":"pipeline_library_delete","description":"Remove only an explicitly owner-requested shared library template. Read it first and pass its exact revision. Existing runs, artifacts and receipts are not deleted.","inputSchema":library_delete,"annotations":{"readOnlyHint":false,"destructiveHint":true}}),
         json!({"name":"pipeline_library_list","description":"Before building a new pipeline, list reusable library templates, including typed input/output ports. All saved library definitions are available without additional sharing. No dispatch or access to project files or receipts.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
-        json!({"name":"pipeline_library_read","description":"Read the reusable definition of one library template; never includes receipts or grants. Assign actual sources and use pipeline_create to instantiate.","inputSchema":library_read,"annotations":{"readOnlyHint":true}}),
+        json!({"name":"pipeline_library_read","description":"Read the reusable definition of one library template and its content revision for edits/deletion; never includes receipts or grants. Assign actual sources and use pipeline_create to instantiate.","inputSchema":library_read,"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_library_compose","description":"Return a validated composed template definition from two library templates and an explicit typed link (from output step, to input step, field). No library mutation, no dispatch. Use pipeline_create with the resulting plan and real source mappings. Repeat via owner library for more modules; never bypass manual gates.","inputSchema":library_compose,"annotations":{"readOnlyHint":true}}),
         json!({"name":"pipeline_create","description":"Create a persistent named Generation card in an existing project chat without dispatch. Use this for all new generations, including one-stage jobs; include exact catalog Operation snapshots in plan.registered_operations for registered operations. For fixed validated custom graphs, graph_templates can use fixed_graph:true with empty fields/bindings and real output media types; concrete asset pins make a fixed graph instance-only. Prefer portable bound fields for reusable/editable workflows. For autonomous installed-node graphs, include portable graph_templates in the plan; no Compute operation registration is needed. Each Generate references the matching template operation ID/revision. Expose user-editable prompts, project-file references and variation controls as fields; never hide user input inside graph constants. Owner can configure/repeat directly in the card, with historical results preserved. The owner library can combine typed portable templates and append a module to an idle run from a completed output. For multi-stage generations use one plan.shared {prompt, references} for the owner’s original request and project-file reference pins. For each compatible, semantically designated Generate input use {kind:shared_prompt,suffix:\"\"} or {kind:shared_references,extra:[]}; keep stage-specific instructions in suffix and extra pins only when needed. Use normal Literal or ProjectFiles to override; never guess a field from its type alone or replace masks, mesh inputs, upstream Artifacts or Agent Summary bindings. A composed module inherits the outer shared context automatically; preserve a separate input for upstream results. Shared references require portable graph asset fields and remain subject to current project/Compute grants and field limits; do not attach file pins to reusable templates. For current project art rules or other Markdown context, set plan.documentation to a map of exact consuming step IDs to arrays of project-relative Markdown file or folder paths (primary project root). Designate once when creating a template; paths are preserved when composing modules and read fresh on every dispatch, with no extra model call. Only Worker Agent stages and Generate stages with exactly one shared_prompt binding are supported. Select only relevant approved Markdown, never secrets, and keep the total under 8 KiB per stage and the target prompt limit. Do not copy document contents into reusable prompt suffixes if a live document binding is appropriate. Changes to documents are used on the next execution or explicit repeat, not retroactively. For persistent style images use plan.reference_paths, mapping consuming Generate step IDs to arrays of project-relative image file/folder paths. Each designated step must have one explicit shared_references image field in a portable graph. Client reads current compatible images recursively at each dispatch, deduplicates by content with owner shared and local reference pins, enforces field cardinality and transfer limits, and records the exact attempt snapshot. Assign only relevant paths in the primary project root, never guess filenames or put these paths in masks or upstream artifact slots. Composition preserves bindings; templates retain paths, not file contents or project-specific pins. For a manually constructed composite plan, modules is an optional ordered partition [{label,steps:[step IDs]}]; connect modules using existing Artifacts or Summary bindings. Never invent library template IDs or imply this launches any job. At dispatch, Client resolves actual artifact origins and Compute validates the resolved graph. Supports Generate, Terminal, Select, Review, Export and Agent steps. Terminal runs only on Client in an offline native sandbox with no project root mapped; action {kind:terminal,command,from:[step IDs],outputs:[{name,media_type}],timeout_secs}. Inputs are verified artifacts at input/1/1.ext etc, with input/manifest.json, outputs at output/<name>. Use existing project terminal permissions; no Compute source alias. Prefer deterministic scripts for transforms and renders.  Export and Work require explicit owner launch. Use a stable run_id and exact source mapping.","inputSchema":plan}),
         json!({"name":"pipeline_list","description":"List native pipeline cards and their current step states/revisions in a project chat. Reconciles existing child receipts; never dispatches.","inputSchema":base.clone(),"annotations":{"readOnlyHint":true}}),
@@ -2058,6 +2070,15 @@ struct GenChat{client_project_id:String,chat_id:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenLibraryRead{client_project_id:String,chat_id:String,template_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenLibraryCreate{client_project_id:String,chat_id:String,template_id:String,plan:lyra_protocol::generation_pipeline::Plan}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenLibraryUpdate{client_project_id:String,chat_id:String,template_id:String,expected_revision:String,plan:lyra_protocol::generation_pipeline::Plan}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenLibraryDelete{client_project_id:String,chat_id:String,template_id:String,expected_revision:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenLibraryCompose{client_project_id:String,chat_id:String,left:String,right:String,id:String,label:String,link:lyra_protocol::generation_pipeline::CompositionLink}
@@ -2206,7 +2227,28 @@ async fn generation_tool_call(state:&Shared,name:&str,args:Value)->Result<Value,
         "pipeline_library_read"=>{
             let a:GenLibraryRead=gen_args(args)?;
             gen_chat(state,&a.client_project_id,&a.chat_id)?;
-            state.generation_jobs.pipeline_template_read(&a.template_id).map_err(|e|e.to_string())
+            state.generation_jobs.pipeline_library_read(&a.template_id).map_err(|e|e.to_string())
+        },
+        "pipeline_library_create"=>{
+            let a:GenLibraryCreate=gen_args(args)?;
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+            pipeline_chat(state,&a.client_project_id,&a.chat_id).map_err(|(_,e)|e)?;
+            state.projects.check_approved(&a.client_project_id).map_err(|e|e.to_string())?;
+            state.generation_jobs.pipeline_library_create(a.template_id,a.plan).map_err(|e|e.to_string())
+        },
+        "pipeline_library_update"=>{
+            let a:GenLibraryUpdate=gen_args(args)?;
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+            pipeline_chat(state,&a.client_project_id,&a.chat_id).map_err(|(_,e)|e)?;
+            state.projects.check_approved(&a.client_project_id).map_err(|e|e.to_string())?;
+            state.generation_jobs.pipeline_library_update(&a.template_id,&a.expected_revision,a.plan).map_err(|e|e.to_string())
+        },
+        "pipeline_library_delete"=>{
+            let a:GenLibraryDelete=gen_args(args)?;
+            let _guard=CONVERSATION_ADMISSION.lock().map_err(|_|"Conversation admission unavailable")?;
+            pipeline_chat(state,&a.client_project_id,&a.chat_id).map_err(|(_,e)|e)?;
+            state.projects.check_approved(&a.client_project_id).map_err(|e|e.to_string())?;
+            state.generation_jobs.pipeline_library_delete(&a.template_id,&a.expected_revision).map_err(|e|e.to_string())
         },
         "pipeline_library_compose"=>{
             let a:GenLibraryCompose=gen_args(args)?;
