@@ -197,6 +197,8 @@ impl Settings {
         let python = self.python.as_ref().ok_or("Укажи Python для ComfyUI.")?;
         let directory = self.directory.as_ref().ok_or("Укажи папку ComfyUI.")?;
         let mut command = Command::new(python);
+        // Match the UTF-8 log reader even when redirected Python streams inherit a Windows ANSI locale.
+        command.env("PYTHONIOENCODING", "utf-8");
         command.current_dir(directory).arg("-u").arg(directory.join("main.py"))
             .args(["--listen", "127.0.0.1", "--port"])
             .arg(port.to_string()).arg("--disable-auto-launch").stdin(Stdio::null());
@@ -909,6 +911,10 @@ mod tests {
         assert_eq!(args[1], dir.path().join("main.py").to_string_lossy());
         assert_eq!(&args[2..], ["--listen", "127.0.0.1", "--port", "12345", "--disable-auto-launch"]);
         assert_eq!(command.as_std().get_current_dir(), Some(dir.path()));
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("PYTHONIOENCODING")
+                && value == Some(std::ffi::OsStr::new("utf-8"))
+        }));
         let mut bad = settings.clone();
         bad.python = Some("python".into());
         assert!(bad.validate().is_err());
