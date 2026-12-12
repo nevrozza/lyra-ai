@@ -1291,6 +1291,8 @@ const MAX_PIPELINE_EVENTS:usize=512;
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum PipelineEvent{
+    AgentRoute{step:String,worker:Option<AgentWorker>,manual:bool},
+    ManualPrompt{step:String,summary:String},
     Begin{step:String,source:String,catalog:Catalog,job_id:String,#[serde(default,skip_serializing_if="Vec::is_empty")]dynamic:Vec<gp::ProjectFileReference>},
     TerminalBegin{step:String,job_id:String},
     Complete{step:String,attempt:u32,images:Vec<String>},
@@ -1381,6 +1383,13 @@ struct Replay{
     exports:BTreeMap<String,(u32,String,String,String,String)>,
 }
 impl PipelineRecord{
+    fn agent_route(&self,id:&str)->(Option<&AgentWorker>,bool){
+        self.events.iter().rev().find_map(|e|match e{
+            PipelineEvent::AgentRoute{step,worker,manual} if step==id=>Some((worker.as_ref(),*manual)),
+            _=>None,
+        }).unwrap_or_default()
+    }
+
     fn discarded(&self)->bool{matches!(self.events.last(),Some(PipelineEvent::DraftDiscarded))}
     fn unstarted_generation(run:&gp::Run,jobs:&BTreeMap<String,(String,u32)>)->bool{
         run.plan().steps.len()==1&&jobs.is_empty()&&matches!(&run.plan().steps[0].action,gp::Action::Generate{..})
@@ -1511,6 +1520,25 @@ impl PipelineRecord{
                 },
                 PipelineEvent::LyraApply{step,attempt,decision}=>run.decide(step,*attempt,gp::DecisionMode::Lyra,decision.kernel()).map_err(invalid)?,
                 PipelineEvent::LyraFailed{step,attempt}=>run.cancel_decision(step,*attempt,gp::DecisionMode::Lyra).map_err(invalid)?,
+                PipelineEvent::AgentRoute{step,worker,manual}=>{
+                    let valid=run.plan().steps.iter().any(|s|s.id==*step&&match &s.action{
+                        gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,output,..}=>
+                            !*manual||*output==gp::AgentOutput::Completion,
+                        gp::Action::Review{..}|gp::Action::Select{..}=>!*manual&&run.decision_mode(step)==Some(gp::DecisionMode::Lyra),
+                        _=>false,
+                    });
+                    if !valid||run.state(step)!=Some(&gp::State::Pending)||worker.as_ref().is_some_and(|w|
+                        *manual||w.node_id.trim().is_empty()||w.node_id.len()>256||w.model.trim().is_empty()||w.model.len()>512){
+                        return Err(invalid("Invalid inspection route"));
+                    }
+                }
+                PipelineEvent::ManualPrompt{step,summary}=>{
+                    let d=run.begin_agent(step).map_err(invalid)?;
+                    if d.target!=gp::AgentTarget::Worker||d.access!=gp::AgentAccess::Inspect||d.output!=gp::AgentOutput::Completion{
+                        return Err(invalid("Manual text requires a prompt stage"));
+                    }
+                    run.complete_agent(step,d.attempt,summary.clone(),vec![]).map_err(invalid)?;
+                }
                 PipelineEvent::AgentBegin{step,worker}=>{
                     if run.plan().steps.iter().any(|s|matches!(run.state(&s.id),Some(gp::State::Running{..}))||run.decision_ticket(&s.id).is_some()){
                         return Err(invalid("Another pipeline stage is active"));
@@ -1696,9 +1724,12 @@ impl PipelineRecord{
                 "export_target":if state=="running"||state=="succeeded"||state=="failed"{replay.exports.get(&s.id).map(|(_,root,path,_,image)|json!({"root_id":root,"path":path,"image_id":image}))}else{None},
                 "work_request":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(id,_,_)|id)}else{None},
                 "work_worker":if state=="running"||state=="succeeded"||state=="failed"{replay.work.get(&s.id).map(|(_,_,w)|w)}else{None},
+                "agent_pin":self.agent_route(&s.id).0,
+                "agent_manual":self.agent_route(&s.id).1,
                 "agent_summary":if state=="succeeded"{replay.run.versions(&s.id).last().and_then(|v|v.summary.as_ref())}else{None},
                 "agent_attempt":if kind=="agent"{match replay.run.state(&s.id){Some(gp::State::Running{attempt})=>Some(*attempt),_=>None}}else{None},
                 "agent_worker":if kind=="agent"&&(state=="running"||state=="succeeded"){self.events.iter().rev().find_map(|e|match e{
+                    PipelineEvent::ManualPrompt{step,..} if step==&s.id=>Some(&None),
                     PipelineEvent::AgentBegin{step,worker} if step==&s.id=>Some(worker),
                     _=>None,
                 }).and_then(|w|w.as_ref())}else{None},
@@ -1729,6 +1760,8 @@ impl PipelineRecord{
 #[derive(Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub(super) enum PipelineDecision{
+    AgentRoute{step:String,worker:Option<AgentWorker>,manual:bool},
+    ManualPrompt{step:String,summary:String},
     Select{step:String,images:Vec<String>},
     Approve{step:String},
     Reject{step:String,feedback:String},
@@ -2362,6 +2395,9 @@ impl Store{
         if current.run.plan().steps.iter().any(|s|matches!(current.run.state(&s.id),Some(gp::State::Running{..}))){return Err(invalid("Wait for the active stage"));}
         let event=if let Some((node,model))=worker{
             if !record.auto{return Err(invalid("Enable automatic progression first"));}
+            if record.agent_route(&step).0.is_some_and(|pin|pin.node_id!=node||pin.model!=model){
+                return Err(invalid("Vision model does not match owner selection"));
+            }
             PipelineEvent::LyraBegin{step:step.clone(),node,model}
         }else{PipelineEvent::DecisionBegin{step:step.clone()}};
         record.append(event)?;
@@ -2519,16 +2555,25 @@ impl Store{
                 let gp::Ready::Agent(step)=ready else{continue};
                 let Some(s)=r.run.plan().steps.iter().find(|s|s.id==step) else{continue};
                 if let gp::Action::Agent{target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,from,..}=&s.action{
+                    if p.agent_route(&step).1{continue;}
                     return Ok(Some((p.scope.clone(),p.events.len(),step,!from.is_empty())));
                 }
             }
         }
         Ok(None)
     }
+    pub(super) fn pipeline_agent_pin(&self,scope:&Scope,revision:usize,step:&str)->io::Result<Option<AgentWorker>>{
+        let live=self.lock()?;
+        Ok(Self::pipeline_record(&live,scope,revision)?.agent_route(step).0.cloned())
+    }
     pub(super) fn pipeline_agent_begin(&self,scope:&Scope,revision:usize,step:String,worker:Option<AgentWorker>)->io::Result<Value>{
         let mut live=self.lock()?;self.refresh_pipelines(&mut live,&scope.project_id,&scope.chat_id)?;
         if live.closing{return Err(invalid("Client is stopping"));}
         let mut p=Self::pipeline_record(&live,scope,revision)?.clone();
+        let (pin,manual)=p.agent_route(&step);
+        if manual||pin.is_some_and(|w|!worker.as_ref().is_some_and(|a|a.node_id==w.node_id&&a.model==w.model)){
+            return Err(invalid("Agent does not match owner selection"));
+        }
         if !p.auto{return Err(invalid("Owner must enable automatic progression for agent stages"));}
         if p.events.len()>=MAX_PIPELINE_EVENTS-2{return Err(invalid("Not enough journal capacity for agent attempt"));}
         let before=p.replay()?;
@@ -2937,6 +2982,21 @@ impl Store{
                 record.auto=enabled;record.auto_error=None;
                 if enabled{PipelineEvent::AutoChanged}else{PipelineEvent::AgentReset}
             },
+            PipelineDecision::AgentRoute{step,worker,manual}=>{
+                let r=record.replay()?;
+                if r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))||r.run.decision_ticket(&s.id).is_some()){
+                    return Err(invalid("Wait for the active stage"));
+                }
+                record.auto=false;record.auto_error=None;
+                PipelineEvent::AgentRoute{step,worker,manual}
+            }
+            PipelineDecision::ManualPrompt{step,summary}=>{
+                let r=record.replay()?;
+                if !record.agent_route(&step).1||r.run.paused()||r.run.plan().steps.iter().any(|s|matches!(r.run.state(&s.id),Some(gp::State::Running{..}))||r.run.decision_ticket(&s.id).is_some()){
+                    return Err(invalid("Manual prompt unavailable"));
+                }
+                PipelineEvent::ManualPrompt{step,summary}
+            }
             PipelineDecision::Mode{step,mode}=>{
                 PipelineEvent::DecisionMode{step,mode}
             },
@@ -3992,6 +4052,43 @@ mod pipeline_tests{
         let row=store.pipeline_list(&scope.project_id,&scope.chat_id).unwrap()[0].clone();
         assert_eq!(row["steps"][0]["agent_summary"],"Scene updated");
         assert_eq!(row["done"],true);
+    }
+    #[test]
+    fn vision_pin_is_scoped_to_lyra_gates(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (plan,sources)=plan();
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Manual).unwrap();
+        let route=||PipelineDecision::AgentRoute{step:"choose".into(),worker:Some(AgentWorker{node_id:"pc:test".into(),model:"vision".into()}),manual:false};
+        assert!(store.pipeline_decide(&scope,0,route()).is_err());
+        store.pipeline_decide(&scope,0,PipelineDecision::Mode{step:"choose".into(),mode:gp::DecisionMode::Lyra}).unwrap();
+        store.pipeline_decide(&scope,1,route()).unwrap();
+        drop(store);
+        let store=Store::open(dir.path()).unwrap();
+        assert_eq!(store.pipeline_agent_pin(&scope,2,"choose").unwrap().unwrap().model,"vision");
+    }
+    #[test]
+    fn owner_pins_and_manual_prompts_are_revision_bound(){
+        let dir=tempfile::tempdir().unwrap();let store=Store::open(dir.path()).unwrap();let scope=scope();
+        let (mut plan,sources)=plan();
+        plan.steps=vec![
+            gp::Step{id:"draft".into(),label:"Draft a prompt".into(),after:vec![],action:gp::Action::Agent{
+                target:gp::AgentTarget::Worker,access:gp::AgentAccess::Inspect,instruction:"Draft a prompt".into(),from:vec![],output:gp::AgentOutput::Completion}},
+            gp::Step{id:"check".into(),label:"Check prompt".into(),after:vec!["draft".into()],action:gp::Action::Agent{
+                target:gp::AgentTarget::Orchestrator,access:gp::AgentAccess::Inspect,instruction:"Review the draft".into(),from:vec![],output:gp::AgentOutput::Completion}}
+        ];
+        store.pipeline_create(scope.clone(),plan,sources,0,Actor::Manual).unwrap();
+        let worker=AgentWorker{node_id:"pc:test".into(),model:"text-model".into()};
+        let row=store.pipeline_decide(&scope,0,PipelineDecision::AgentRoute{step:"draft".into(),worker:Some(worker),manual:false}).unwrap();
+        assert_eq!(row["steps"][0]["agent_pin"]["model"],"text-model");
+        store.pipeline_decide(&scope,1,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert!(store.pipeline_agent_begin(&scope,2,"draft".into(),Some(AgentWorker{node_id:"pc:test".into(),model:"other".into()})).is_err());
+        store.pipeline_decide(&scope,2,PipelineDecision::AgentRoute{step:"draft".into(),worker:None,manual:true}).unwrap();
+        store.pipeline_decide(&scope,3,PipelineDecision::Auto{enabled:true}).unwrap();
+        assert!(store.pipeline_agent_next().unwrap().is_none());
+        let row=store.pipeline_decide(&scope,4,PipelineDecision::ManualPrompt{step:"draft".into(),summary:"owner prompt".into()}).unwrap();
+        assert_eq!(row["steps"][0]["agent_summary"],"owner prompt");
+        assert_eq!(row["steps"][1]["ready"],true);
+        assert!(store.pipeline_decide(&scope,5,PipelineDecision::AgentRoute{step:"check".into(),worker:None,manual:true}).is_err());
     }
     #[test]
     fn inspect_agents_pass_summaries_and_revoke_stale_attempts(){

@@ -554,9 +554,10 @@ fn agent_targets(rows:&Value,project:&str,vision:bool)->Vec<(bool,bool,String,St
     targets
 }
 
-fn gate_target(state:&StateData,project:&str)->Result<Option<(String,String)>,String>{
+fn gate_target(state:&StateData,project:&str,pin:Option<AgentWorker>)->Result<Option<(String,String)>,String>{
     let rows=execution_nodes(state);
-    let targets=gate_targets(&rows,project);
+    let mut targets=gate_targets(&rows,project);
+    if let Some(pin)=pin{targets.retain(|(_,_,node,model)|node==&pin.node_id&&model==&pin.model);}
     let first=targets.first().ok_or("No authorized Vision-enabled model available for this project")?;
     // Do not export images merely because the preferred local class is busy.
     if !first.1{return Ok(None);}
@@ -676,7 +677,8 @@ impl GateTarget{
     fn protocol(&self)->Protocol{match self{Self::External(p)=>p.protocol(),Self::Compute(..)=>Protocol::Compatible}}
 }
 pub(super) async fn run_lyra_gate(state:&Shared,scope:Scope,revision:usize,step:String)->Result<(),String>{
-    let target=match gate_target(state,&scope.project_id){
+    let pin=state.generation_jobs.pipeline_agent_pin(&scope,revision,&step).map_err(|e|e.to_string())?;
+    let target=match gate_target(state,&scope.project_id,pin){
         Ok(Some(t))=>t,
         Ok(None)=>return Ok(()),
         Err(e)=>{state.generation_jobs.pipeline_auto_error(&scope,revision).map_err(|e|e.to_string())?;return Err(e);}
@@ -731,7 +733,10 @@ pub(super) async fn run_lyra_gate(state:&Shared,scope:Scope,revision:usize,step:
 
 pub(super) async fn run_pipeline_agent(state:&Shared,scope:Scope,revision:usize,step:String,vision:bool)->Result<(),String>{
     let rows=execution_nodes(state);
-    let targets=agent_targets(&rows,&scope.project_id,vision);
+    let mut targets=agent_targets(&rows,&scope.project_id,vision);
+    if let Some(pin)=state.generation_jobs.pipeline_agent_pin(&scope,revision,&step).map_err(|e|e.to_string())?{
+        targets.retain(|(_,_,node,model)|node==&pin.node_id&&model==&pin.model);
+    }
     let Some((_,available,node,model))=targets.first().cloned() else{
         state.generation_jobs.pipeline_auto_error(&scope,revision).map_err(|e|e.to_string())?;
         return Err("No authorized model for read-only agent".into());
