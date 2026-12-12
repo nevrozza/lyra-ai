@@ -38,7 +38,6 @@ jobs:
         working-directory: frontend
       - run: node --experimental-strip-types --test tests/pi-image-regions.test.mjs
         working-directory: frontend
-      - run: cargo +stable test --locked -p lyra-agent comfyui_log_view
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace terminal_environment::tests
       - run: cargo +stable test --locked -p lyra-client hub_compute_text_streams_over_exact_link_and_waits_for_cleanup
@@ -84,6 +83,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client multi_root_paths_distinguish_replays_without_selection
       - run: cargo +stable test --locked -p lyra-client approval_wait_returns_without_settling_worker
       - run: cargo +stable test --locked -p lyra-client client_file_locks_hide_and_reject_mutating_tools
+      - run: cargo +stable test --locked -p lyra-agent comfyui_log_view
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - if: runner.os != 'Windows'
