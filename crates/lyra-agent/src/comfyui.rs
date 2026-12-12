@@ -55,7 +55,45 @@ fn path_component(value: &str) -> bool {
         && !value.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|'))
 }
 
+// Compare lexical native components only; never resolve a history path on disk.
+// Windows Python can emit a plain drive path for a verbatim pinned root.
+fn same_path_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(windows)]
+    if let (std::path::Component::Prefix(a), std::path::Component::Prefix(b)) = (a, b) {
+        use std::path::Prefix;
+        match (a.kind(), b.kind()) {
+            (Prefix::Disk(a) | Prefix::VerbatimDisk(a), Prefix::Disk(b) | Prefix::VerbatimDisk(b)) => {
+                return a.eq_ignore_ascii_case(&b);
+            }
+            _ => {}
+        }
+    }
+    a == b
+}
+
 impl ImageOutput {
+    fn parse_local_model_file(value: &str, root: &std::path::Path) -> Result<Self, String> {
+        use std::path::{Component, Path};
+        let invalid = || "Invalid ComfyUI model output path".to_owned();
+        let path = Path::new(value);
+        if !path.is_absolute() { return Err(invalid()); }
+        let mut relative = path.components();
+        for part in root.components() {
+            if !relative.next().is_some_and(|candidate| same_path_component(candidate, part)) {
+                return Err(invalid());
+            }
+        }
+        let mut parts = Vec::new();
+        for part in relative {
+            let Component::Normal(value) = part else { return Err(invalid()); };
+            let value = value.to_str().filter(|value| path_component(value)).ok_or_else(invalid)?;
+            parts.push(value);
+        }
+        let filename = parts.pop().ok_or_else(invalid)?;
+        let subfolder = parts.join("/");
+        Self::parse(&json!({"type": "output", "filename": filename, "subfolder": subfolder}))
+    }
+
     fn parse(value: &Value) -> Result<Self, String> {
         if value["type"] != "output" { return Err("Not a saved ComfyUI output".into()); }
         let filename = value["filename"].as_str().ok_or("Missing output filename")?;
@@ -304,7 +342,7 @@ impl ComfyUi {
         self.state(id)
     }
 
-    pub(crate) fn saved_outputs(&self,id:&PromptId,node:Option<&str>,key:&str,extension:&str)->Result<Vec<ImageOutput>,String>{
+    pub(crate) fn saved_outputs(&self,id:&PromptId,node:Option<&str>,key:&str,extension:&str,local_root:Option<&lyra_workspace::remote_fs::Root>)->Result<Vec<ImageOutput>,String>{
         let history = self.history(id)?;
         let entry = history.get(id.as_str()).ok_or("ComfyUI job has no history")?;
         if history_state(entry) != JobState::Succeeded {
@@ -315,18 +353,25 @@ impl ComfyUi {
         for (node_id,output) in outputs {
             if node.is_some_and(|id|id!=node_id.as_str()){continue;}
             // Auto-discovery is restricted to the declared output node and
-            // exact extension. Never interpret text, URLs or temp previews.
+            // exact extension. Interpret legacy GLB strings only at model_file
+            // on a declared node, and only for a managed, pinned job directory.
             let lists=if key=="*"{
                 if node.is_none(){return Err("Automatic output discovery requires an exact node".into())}
-                output.as_object().ok_or("Invalid output node history")?.values().filter_map(Value::as_array).collect::<Vec<_>>()
+                output.as_object().ok_or("Invalid output node history")?.iter()
+                    .filter_map(|(name,items)|items.as_array().map(|list|(name.as_str(),list))).collect::<Vec<_>>()
             }else if let Some(items)=output.get(key){
-                vec![items.as_array().ok_or("Invalid ComfyUI output list")?]
+                vec![(key,items.as_array().ok_or("Invalid ComfyUI output list")?)]
             }else{vec![]};
-            for list in lists{
+            for (name,list) in lists{
                 for item in list{
-                    if item["type"]!="output"{continue}
-                    if key=="*"&&item["filename"].as_str().and_then(lyra_protocol::generation::filename_extension)!=Some(extension){continue}
-                    let output=ImageOutput::parse(item)?;
+                    let output=if let Some(path)=item.as_str(){
+                        let Some(root)=local_root.filter(|_|node.is_some()&&name=="model_file"&&extension=="glb")else{continue;};
+                        ImageOutput::parse_local_model_file(path,root.path())?
+                    }else{
+                        if item["type"]!="output"{continue}
+                        if key=="*"&&item["filename"].as_str().and_then(lyra_protocol::generation::filename_extension)!=Some(extension){continue}
+                        ImageOutput::parse(item)?
+                    };
                     if lyra_protocol::generation::filename_extension(&output.filename)!=Some(extension){return Err("Unexpected output extension".into())}
                     if images.contains(&output){continue}
                     if images.len()>=64{return Err("Too many ComfyUI outputs".into())}
@@ -478,10 +523,78 @@ mod tests {
         }}}).to_string();
         let (client,worker)=mock(vec![("GET /history/",entry.clone()),("GET /history/",entry)]);
         let id=PromptId::parse(ID).unwrap();
-        let outputs=client.saved_outputs(&id,Some("7"),"custom","png").unwrap();
+        let outputs=client.saved_outputs(&id,Some("7"),"custom","png",None).unwrap();
         assert_eq!(outputs.len(),1);assert_eq!(outputs[0].filename(),"chosen.png");
-        assert!(client.saved_outputs(&id,Some("7"),"custom","glb").is_err());
+        assert!(client.saved_outputs(&id,Some("7"),"custom","glb",None).is_err());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn managed_model_file_receipt_accepts_only_the_declared_glb_inside_the_job_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let job = base.join("job");
+        let nested = job.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let root = lyra_workspace::remote_fs::Root::capture(&job).unwrap();
+        let path = nested.join("motion.glb");
+        let chunk = br#"{"asset":{"version":"2.0"}} "#;
+        let mut bytes = b"glTF".to_vec();
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(((20 + chunk.len()) as u32).to_le_bytes());
+        bytes.extend((chunk.len() as u32).to_le_bytes());
+        bytes.extend(b"JSON");
+        bytes.extend(chunk);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let entry = |path: &std::path::Path| json!({(ID):{
+            "status":{"status_str":"success","completed":true},
+            "outputs":{
+                "1":{"model_file":[base.join("outside.glb")]},
+                "7":{"model_file":[path,path],"unrelated_text":[base.join("outside.glb")]}
+            }
+        }}).to_string();
+        let valid = entry(&path);
+        let (client, worker) = mock(vec![
+            ("GET /history/", valid.clone()),
+            ("GET /history/", valid.clone()),
+            ("GET /history/", valid),
+            ("GET /history/", entry(&base.join("job-other/motion.glb"))),
+            ("GET /history/", entry(&job.join("../outside.glb"))),
+            ("GET /history/", entry(std::path::Path::new("nested/motion.glb"))),
+        ]);
+        let id = PromptId::parse(ID).unwrap();
+        let explicit = client.saved_outputs(&id, Some("7"), "model_file", "glb", Some(&root)).unwrap();
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].filename(), "motion.glb");
+        let discovered = client.saved_outputs(&id, Some("7"), "*", "glb", Some(&root)).unwrap();
+        assert_eq!(discovered, explicit);
+        let mut artifact = explicit[0].stage_local(&root, lyra_protocol::generation::GLB_MEDIA_TYPE, 1024, dir.path(), || false).unwrap();
+        let mut actual = Vec::new();
+        artifact.file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+        assert_eq!(
+            explicit[0].stage_local(&root, lyra_protocol::generation::GLB_MEDIA_TYPE, 4, dir.path(), || false).unwrap_err(),
+            Failure::OutputLimit.message()
+        );
+        assert!(client.saved_outputs(&id, Some("7"), "model_file", "glb", None).unwrap().is_empty());
+        for _ in 0..3 {
+            assert!(client.saved_outputs(&id, Some("7"), "*", "glb", Some(&root)).is_err());
+        }
+        worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_model_file_accepts_plain_and_verbatim_drive_paths_but_not_other_drives() {
+        use std::path::Path;
+        let root = Path::new(r"\\?\D:\Lyra\output\job");
+        for value in [r"D:\Lyra\output\job\motion.glb", r"\\?\D:\Lyra\output\job\motion.glb"] {
+            assert_eq!(ImageOutput::parse_local_model_file(value, root).unwrap().filename(), "motion.glb");
+        }
+        for value in [r"E:\Lyra\output\job\motion.glb", r"D:Lyra\output\job\motion.glb", r"D:\Lyra\output\job\sub\..\motion.glb"] {
+            assert!(ImageOutput::parse_local_model_file(value, root).is_err());
+        }
     }
 
     #[test]
