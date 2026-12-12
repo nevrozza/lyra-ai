@@ -2227,6 +2227,16 @@ impl Store{
         check()?;
         // Outside private Client data; the existing sandbox refuses overlap.
         // No real project roots, credentials, or network are mapped.
+        #[cfg(windows)]
+        let scratch={
+            // Keep the native sandbox workspace outside private Client/Compute
+            // data and executable roots, on the same portable build volume.
+            let parent=lyra_workspace::data_paths::windows_build_parent()?;
+            let base=crate::private_child(&parent,"pipeline-scratch")?;
+            super::node::validate_root(&base)?;
+            tempfile::Builder::new().prefix("lyra-pipeline-").tempdir_in(base)?
+        };
+        #[cfg(not(windows))]
         let scratch=tempfile::Builder::new().prefix("lyra-pipeline-").tempdir()?;
         let root=scratch.path().canonicalize()?;
         fs::create_dir(root.join("input"))?;fs::create_dir(root.join("output"))?;
