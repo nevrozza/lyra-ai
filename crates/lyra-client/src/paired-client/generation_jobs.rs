@@ -106,7 +106,7 @@ fn collect_live_images(root:&lyra_workspace::remote_fs::Root,path:&str,types:&[S
     if files.len()>GENERATION_UPLOAD_MAX_COUNT{return Err(invalid("Too many reference files; select a smaller folder"));}
     Ok(())
 }
-fn read_live_images(root:&lyra_workspace::remote_fs::Root,paths:&[String],types:&[String],check:impl Fn()->io::Result<()>)->io::Result<Vec<gp::ProjectFileReference>>{
+fn read_live_images(base:&Path,root:&lyra_workspace::remote_fs::Root,paths:&[String],types:&[String],check:impl Fn()->io::Result<()>)->io::Result<Vec<gp::ProjectFileReference>>{
     let mut files=BTreeSet::new();let mut visited=0usize;
     for path in paths{
         let mut selected=BTreeSet::new();
@@ -120,13 +120,13 @@ fn read_live_images(root:&lyra_workspace::remote_fs::Root,paths:&[String],types:
     for path in files{
         let format=image_format(&path,types).ok_or_else(||invalid("Invalid reference image format"))?;
         let source=lyra_protocol::client_link::ProjectGraphAsset{root_id:"primary".into(),path,format};
-        let reference=snapshot_project_file(root,&source,GENERATION_UPLOAD_MAX_FILE.min(GENERATION_UPLOAD_MAX_BYTES.saturating_sub(total)),&check)?;
+        let reference=snapshot_project_file(base,root,&source,GENERATION_UPLOAD_MAX_FILE.min(GENERATION_UPLOAD_MAX_BYTES.saturating_sub(total)),&check)?;
         total+=reference.byte_size;
         if seen.insert(reference.id.clone()){pins.push(gp::ProjectFileReference{asset_id:reference.id,source});}
     }
     root.check()?;check()?;Ok(pins)
 }
-fn project_live_images(plan:&gp::Plan,step:&str,project:&str,node:&str,projects:Option<&super::projects::Live>)->io::Result<Vec<gp::ProjectFileReference>>{
+fn project_live_images(base:&Path,plan:&gp::Plan,step:&str,project:&str,node:&str,projects:Option<&super::projects::Live>)->io::Result<Vec<gp::ProjectFileReference>>{
     let paths=plan.reference_paths(step);
     if paths.is_empty(){return Ok(vec![])}
     let projects=projects.ok_or_else(||invalid("Project reference access unavailable"))?;
@@ -135,11 +135,18 @@ fn project_live_images(plan:&gp::Plan,step:&str,project:&str,node:&str,projects:
     let Some(lyra_protocol::generation::Control::Assets{media_types,..})=plan.operation_schema(operation,revision).and_then(|op|op.fields.iter().find(|f|f.id==field)).map(|f|&f.control) else{return Err(invalid("Shared image field unavailable"));};
     let _lease=super::workspace_locks::project_lease(project,false)?;
     let (admission,_,root,_)=projects.compute_work_access(project,node)?;
-    read_live_images(&root,paths,media_types,||admission.check())
+    read_live_images(base,&root,paths,media_types,||admission.check())
 }
 struct InputReference{id:String,format:ReferenceFormat,byte_size:usize,file:fs::File}
 
-fn snapshot_project_file(root:&lyra_workspace::remote_fs::Root,source:&lyra_protocol::client_link::ProjectGraphAsset,limit:usize,check:impl Fn()->io::Result<()>)->io::Result<InputReference>{
+// Private artifact staging follows the persistent Client data root, not OS TEMP.
+pub(super) fn generation_tempfile(base:&Path)->io::Result<fs::File>{
+    let generation=crate::private_child(base,"generation")?;
+    let staging=crate::private_child(&generation,"staging")?;
+    tempfile::tempfile_in(staging)
+}
+
+fn snapshot_project_file(base:&Path,root:&lyra_workspace::remote_fs::Root,source:&lyra_protocol::client_link::ProjectGraphAsset,limit:usize,check:impl Fn()->io::Result<()>)->io::Result<InputReference>{
     use std::io::Write;
     if !lyra_protocol::client_link::valid_project_graph_file(source)||!super::api_workspace::validate_path(&source.path,false){
         return Err(invalid("Invalid project reference path or format"));
@@ -147,7 +154,7 @@ fn snapshot_project_file(root:&lyra_workspace::remote_fs::Root,source:&lyra_prot
     check()?;
     let (_,mut input)=root.open_read(Path::new(&source.path))?;
     let limit=limit.min(lyra_protocol::generation::artifact_file_limit(&source.format.media_type));
-    let mut snapshot=tempfile::tempfile()?;
+    let mut snapshot=generation_tempfile(base)?;
     let mut digest=Sha256::new();let mut size=0usize;
     let mut buffer=vec![0u8;GENERATION_CHUNK_BYTES];
     loop{
@@ -168,7 +175,7 @@ fn project_reference(projects:&super::projects::Live,project:&str,node:&str,sour
     let (admission,_,primary,_)=projects.compute_work_access(project,node)?;
     let extras=projects.additional_roots(project,&admission)?;
     let root=if source.root_id=="primary"{&primary}else{&extras.iter().find(|r|r.id==source.root_id).ok_or_else(||invalid("Unknown approved reference root"))?.guard};
-    snapshot_project_file(root,source,limit,||admission.check())
+    snapshot_project_file(&crate::data_directory(),root,source,limit,||admission.check())
 }
 pub(super) fn describe_project_reference(projects:&super::projects::Live,project:&str,node:&str,source:lyra_protocol::client_link::ProjectGraphAsset)->io::Result<Value>{
     let reference=project_reference(projects,project,node,&source,GENERATION_UPLOAD_MAX_FILE)?;
@@ -1092,27 +1099,27 @@ mod tests{
         let bytes=b"\x89PNG\r\n\x1a\nreference";
         fs::write(dir.path().join("ref.png"),bytes).unwrap();
         let mut source=lyra_protocol::client_link::ProjectGraphAsset{root_id:"primary".into(),path:"ref.png".into(),format:ReferenceFormat::png()};
-        let mut snapshot=snapshot_project_file(&root,&source,1024,||Ok(())).unwrap();
+        let mut snapshot=snapshot_project_file(dir.path(),&root,&source,1024,||Ok(())).unwrap();
         assert_eq!(snapshot.id,format!("{:x}",Sha256::digest(bytes)));
         assert_eq!(snapshot.byte_size,bytes.len());
         fs::write(dir.path().join("ref.png"),b"\x89PNG\r\n\x1a\nchanged").unwrap();
-        let changed=snapshot_project_file(&root,&source,1024,||Ok(())).unwrap();
+        let changed=snapshot_project_file(dir.path(),&root,&source,1024,||Ok(())).unwrap();
         assert_ne!(snapshot.id,changed.id);
         let mut original=Vec::new();snapshot.file.read_to_end(&mut original).unwrap();
         assert_eq!(original,bytes);
-        assert!(snapshot_project_file(&root,&source,4,||Ok(())).is_err());
-        assert!(snapshot_project_file(&root,&source,1024,||Err(invalid("revoked"))).is_err());
+        assert!(snapshot_project_file(dir.path(),&root,&source,4,||Ok(())).is_err());
+        assert!(snapshot_project_file(dir.path(),&root,&source,1024,||Err(invalid("revoked"))).is_err());
         fs::write(dir.path().join("bad.png"),b"not an image").unwrap();
         source.path="bad.png".into();
-        assert!(snapshot_project_file(&root,&source,1024,||Ok(())).is_err());
+        assert!(snapshot_project_file(dir.path(),&root,&source,1024,||Ok(())).is_err());
         source.path="../ref.png".into();
-        assert!(snapshot_project_file(&root,&source,1024,||Ok(())).is_err());
+        assert!(snapshot_project_file(dir.path(),&root,&source,1024,||Ok(())).is_err());
         #[cfg(unix)]{
             let outside=tempfile::tempdir().unwrap();
             fs::write(outside.path().join("secret.png"),bytes).unwrap();
             std::os::unix::fs::symlink(outside.path().join("secret.png"),dir.path().join("alias.png")).unwrap();
             source.path="alias.png".into();
-            assert!(snapshot_project_file(&root,&source,1024,||Ok(())).is_err());
+            assert!(snapshot_project_file(dir.path(),&root,&source,1024,||Ok(())).is_err());
         }
     }
     #[tokio::test]
@@ -2107,7 +2114,7 @@ impl Store{
         let replay=record.replay()?;
         let paths=replay.run.plan().documentation_paths(step);
         let docs=if paths.is_empty(){String::new()}else{project_documentation(projects.ok_or_else(||invalid("Project documentation access unavailable"))?,&scope.project_id,node,paths)?};
-        let dynamic=project_live_images(replay.run.plan(),step,&scope.project_id,node,projects)?;
+        let dynamic=project_live_images(&self.base,replay.run.plan(),step,&scope.project_id,node,projects)?;
         Ok(self.pipeline_template_graph(&record,step,&docs,&dynamic)?.map(|(_,graph)|graph))
     }
     pub(super) fn pipeline_documentation(&self,scope:&Scope,revision:usize,step:&str,node:&str,projects:&super::projects::Live)->io::Result<String>{
@@ -2220,6 +2227,16 @@ impl Store{
         check()?;
         // Outside private Client data; the existing sandbox refuses overlap.
         // No real project roots, credentials, or network are mapped.
+        #[cfg(windows)]
+        let scratch={
+            // Keep the native sandbox workspace outside private Client/Compute
+            // data and executable roots, on the same portable build volume.
+            let parent=lyra_workspace::data_paths::windows_build_parent()?;
+            let base=crate::private_child(&parent,"pipeline-scratch")?;
+            super::node::validate_root(&base)?;
+            tempfile::Builder::new().prefix("lyra-pipeline-").tempdir_in(base)?
+        };
+        #[cfg(not(windows))]
         let scratch=tempfile::Builder::new().prefix("lyra-pipeline-").tempdir()?;
         let root=scratch.path().canonicalize()?;
         fs::create_dir(root.join("input"))?;fs::create_dir(root.join("output"))?;
@@ -2262,7 +2279,7 @@ impl Store{
             check()?;
             let ext=output.extension().ok_or_else(||invalid("Invalid terminal output filename"))?;
             let source=lyra_protocol::client_link::ProjectGraphAsset{root_id:"primary".into(),path:format!("output/{}",output.name),format:ReferenceFormat{media_type:output.media_type.clone(),extension:ext.into()}};
-            let mut reference=snapshot_project_file(&guard,&source,MAX_BATCH.saturating_sub(total),check)?;
+            let mut reference=snapshot_project_file(&self.base,&guard,&source,MAX_BATCH.saturating_sub(total),check)?;
             total=total.checked_add(reference.byte_size).filter(|n|*n<=MAX_BATCH).ok_or_else(||invalid("Terminal output budget exceeded"))?;
             if !seen.insert(reference.id.clone()){return Err(invalid("Duplicate terminal output bytes"));}
             match media_store::save_staged_generation(&self.base,&scope.project_id,&reference.id,&reference.format.media_type,&reference.format.extension,reference.byte_size,&mut reference.file)?{
@@ -2295,7 +2312,7 @@ impl Store{
         let replay=record.replay()?;
         let paths=replay.run.plan().documentation_paths(step);
         let docs=if paths.is_empty(){String::new()}else{project_documentation(projects.ok_or_else(||invalid("Project documentation access unavailable"))?,&scope.project_id,node,paths)?};
-        let dynamic=project_live_images(replay.run.plan(),step,&scope.project_id,node,projects)?;
+        let dynamic=project_live_images(&self.base,replay.run.plan(),step,&scope.project_id,node,projects)?;
         let template=self.pipeline_template_graph(&record,step,&docs,&dynamic)?;
         let (catalog,client_submission)=match (template,validated){
             (Some((catalog,expected)),Some((graph,revision))) if matches!(&transport,Transport::Compute(_))&&expected==graph=>{
@@ -2668,7 +2685,7 @@ impl Store{
         let bytes=STANDARD.decode(data).map_err(invalid)?;
         if bytes.is_empty()||bytes.len()>MAX_IMAGE{return Err(invalid("Import a nonempty artifact (up to 32 MiB)"));}
         use std::io::Write;
-        let mut file=tempfile::tempfile()?;
+        let mut file=generation_tempfile(&self.base)?;
         file.write_all(&bytes)?;
         let id=format!("{:x}",Sha256::digest(&bytes));
         self.pipeline_external_edit_staged(scope,revision,step,version,image_id,file,bytes.len(),id,extension)
@@ -2958,22 +2975,22 @@ mod pipeline_tests{
         let root=lyra_workspace::remote_fs::Root::capture(&base).unwrap();
         let types=vec!["image/png".into()];
         let paths=vec!["style".into(),"style/a.png".into()];
-        let first=read_live_images(&root,&paths,&types,||Ok(())).unwrap();
+        let first=read_live_images(&base,&root,&paths,&types,||Ok(())).unwrap();
         assert_eq!(first.len(),1);
         assert_eq!(first[0].source.path,"style/a.png");
         fs::write(base.join("style/nested/b.png"),b"\x89PNG\r\n\x1a\nupdated").unwrap();
-        let next=read_live_images(&root,&paths,&types,||Ok(())).unwrap();
+        let next=read_live_images(&base,&root,&paths,&types,||Ok(())).unwrap();
         assert_eq!(next.len(),2);
         assert_eq!(next[0].asset_id,first[0].asset_id);
         assert_ne!(next[0].asset_id,next[1].asset_id);
-        assert!(read_live_images(&root,&paths,&types,||Err(invalid("Revoked"))).is_err());
-        assert!(read_live_images(&root,&["style/missing.png".into()],&types,||Ok(())).is_err());
-        assert!(read_live_images(&root,&["../secret.png".into()],&types,||Ok(())).is_err());
+        assert!(read_live_images(&base,&root,&paths,&types,||Err(invalid("Revoked"))).is_err());
+        assert!(read_live_images(&base,&root,&["style/missing.png".into()],&types,||Ok(())).is_err());
+        assert!(read_live_images(&base,&root,&["../secret.png".into()],&types,||Ok(())).is_err());
         #[cfg(unix)]{
             let outside=tempfile::tempdir().unwrap();
             fs::write(outside.path().join("outside.png"),bytes).unwrap();
             std::os::unix::fs::symlink(outside.path().join("outside.png"),base.join("style/link.png")).unwrap();
-            assert!(read_live_images(&root,&["style/link.png".into()],&types,||Ok(())).is_err());
+            assert!(read_live_images(&base,&root,&["style/link.png".into()],&types,||Ok(())).is_err());
         }
     }
 

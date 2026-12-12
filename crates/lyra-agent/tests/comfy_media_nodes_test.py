@@ -63,6 +63,18 @@ class CollectionTests(unittest.TestCase):
         with patch.dict(os.environ, {"LYRA_STAGED_INPUT_DIRECTORY": ""}), self.assertRaises(ValueError):
             self.nodes._paths(self.files(a), {"png"})
 
+    def test_output_directory_follows_current_job(self):
+        first = self.root / "job-a"
+        second = self.root / "job-b"
+        first.mkdir()
+        second.mkdir()
+        node = self.nodes.NODE_CLASS_MAPPINGS["LyraOutputDirectory"]()
+        with patch.object(self.nodes.folder_paths, "get_output_directory", return_value=str(first), create=True):
+            self.assertEqual(node.resolve(), (str(first.resolve()),))
+        with patch.object(self.nodes.folder_paths, "get_output_directory", return_value=str(second), create=True):
+            self.assertEqual(node.resolve(), (str(second.resolve()),))
+        self.assertNotEqual(node.IS_CHANGED(), node.IS_CHANGED())
+
     def test_video_registry_and_order(self):
         a, b = self.put("a", "mp4"), self.put("b", "mp4")
         node = self.nodes.NODE_CLASS_MAPPINGS["LyraLoadVideoList"]

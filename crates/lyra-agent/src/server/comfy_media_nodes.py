@@ -136,12 +136,37 @@ class LyraLoadAudioList(_Collection):
         return (result,)
 
 
+class LyraOutputDirectory:
+    """Resolve the current managed ComfyUI output directory at execution."""
+    CATEGORY = "Lyra/Media"
+    FUNCTION = "resolve"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("directory",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    @classmethod
+    def IS_CHANGED(cls):
+        # A warm ComfyUI process can be reused with a different job directory.
+        return float("nan")
+
+    def resolve(self):
+        root = Path(folder_paths.get_output_directory()).resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("Missing ComfyUI output directory")
+        return (str(root),)
+
+
 NODE_CLASS_MAPPINGS = {
+    "LyraOutputDirectory": LyraOutputDirectory,
     "LyraLoadImageList": LyraLoadImageList,
     "LyraLoadImageBatch": LyraLoadImageBatch,
     "LyraLoadAudioList": LyraLoadAudioList,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "LyraOutputDirectory": "Lyra Output Directory",
     "LyraLoadImageList": "Lyra Load Image List",
     "LyraLoadImageBatch": "Lyra Load Image Batch",
     "LyraLoadAudioList": "Lyra Load Audio List",

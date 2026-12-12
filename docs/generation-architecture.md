@@ -1015,3 +1015,7 @@ still requires the paused idle run, active version, original format and
 existing confirmation). Existing version history and restore use the same
 verified receipts and journal transitions. This is presentation only, not
 universal artifact intervention or a full-run checkpoint system.
+
+### Managed generation storage
+
+Portable graphs use relative save prefixes or the bundled `LyraOutputDirectory` STRING node for custom exporters that require an explicit output directory. It resolves the active ComfyUI output root at execution and deliberately invalidates its cached value. This follows the selected Compute's persistent generation storage configuration and isolated job directory rather than embedding a drive letter in the library. It is not a general path selector or a grant to write into projects. Client reference and external-edit snapshots use private `generation/staging` under the Client data root rather than system TEMP. Windows pipeline Terminal scratch lives in the portable build parent's `pipeline-scratch` directory, outside the private Client/Compute installation roots; other platforms retain their existing temporary workspace behavior. Existing sandbox boundaries are preserved.

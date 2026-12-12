@@ -1014,7 +1014,7 @@ async fn pipeline_external_edit_stream(State(state):State<Shared>,Query(input):Q
     }
     pipeline_chat(&state,&input.project_id,&input.chat_id)?;
     let permit=EDIT_STREAM_SLOTS.try_acquire().map_err(|_|(StatusCode::TOO_MANY_REQUESTS,"Too many artifact edits".into()))?;
-    let file=tokio::task::spawn_blocking(tempfile::tempfile).await.map_err(failed)?.map_err(failed)?;
+    let file=tokio::task::spawn_blocking(||super::generation_jobs::generation_tempfile(&crate::data_directory())).await.map_err(failed)?.map_err(failed)?;
     let mut file=tokio::fs::File::from_std(file);
     let (size,digest)=receive_edit_body(body,&mut file,input.byte_size).await?;
     let file=file.into_std().await;
