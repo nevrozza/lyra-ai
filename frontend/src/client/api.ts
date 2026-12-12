@@ -131,3 +131,15 @@ export async function downloadGenerationFile(scope:GenerationImageScope,asset:Ge
   const link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
  }
 }
+
+export async function readModel(scope:GenerationImageScope, asset:GenerationFileAsset, signal:AbortSignal){
+ if(artifactExtension(asset)!=='glb'||!Number.isSafeInteger(asset.byte_size)||asset.byte_size<20||asset.byte_size>256*1024*1024||!/^([a-f0-9]{64})$/.test(asset.id))throw Error('Некорректный GLB.');
+ const {project_id,chat_id,job_id}=scope;
+ const response=await ownerResponse('/local/generation-download',{body:{project_id,chat_id,job_id,image_id:asset.id,image:false},signal});
+ if(response.headers.get('content-type')!=='application/octet-stream'||Number(response.headers.get('content-length'))!==asset.byte_size){
+  await response.body?.cancel();throw Error('Не удалось проверить размер модели.');
+ }
+ const bytes=await response.arrayBuffer();
+ if(bytes.byteLength!==asset.byte_size)throw Error('Модель загружена не полностью.');
+ return bytes;
+}

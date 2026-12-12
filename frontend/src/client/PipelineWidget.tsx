@@ -1,3 +1,4 @@
+import {ModelPreview,type ModelSource} from './ModelPreview';
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {appendReferencePins,appendReferenceSources,moveReference,sameReference,type ReferenceSource,type ReferencePin} from './pipelineReferenceSelection';
 import {useQuery} from '@tanstack/react-query';
@@ -279,7 +280,7 @@ function editableAction(step:Step):Step['action']{
  }
  return action;
 }
-type Step={fixed_graph?:boolean;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
+type Step={agent_pin?:{node_id:string;model:string}|null;agent_manual?:boolean;fixed_graph?:boolean;initial_inputs?:Record<string,InputBinding>|null;asset_normalize_to?:Record<string,string>|null;asset_min_counts?:Record<string,number>|null;needs_inputs?:boolean;input_fields?:InputField[]|null;randomize_fields?:string[]|null;source_node?:string|null;export_target?:{root_id:string;path:string;image_id:string}|null;work_request?:string|null;work_worker?:{node_id:string;model:string}|null;agent_worker?:{node_id:string;model:string}|null;agent_summary?:string|null;agent_attempt?:number|null;decision_worker?:{node_id:string;model:string}|null;decision_mode?:'manual'|'orchestrator'|'lyra'|null;proposed_mode?:'manual'|'orchestrator'|'lyra'|null;decision_attempt?:number|null;decision_origin?:'manual'|'orchestrator'|'lyra'|null;action:{kind:string;command?:string;from?:string[];outputs?:{name:string;media_type:string}[];timeout_secs?:number;access?:'inspect'|'work';target?:'worker'|'orchestrator';instruction?:string;output?:string;source?:string;operation?:string;revision?:string;inputs?:Record<string,InputBinding>};previous_jobs?:string[];result_versions?:number;generation_versions?:GenerationVersion[];id:string;label:string;kind:'generate'|'terminal'|'select'|'review'|'agent'|'export';state:string;detail?:string;ready:boolean;job_id?:string;images:string[];candidates:Candidate[];min:number;max:number};
 type Run={reference_paths?:Record<string,string[]>;documentation?:Record<string,string[]>;shared?:SharedContext;discarded?:boolean;draft_control_available?:boolean;template_save_available?:boolean;modules?:PipelineModule[];composition_outputs?:CompositionPort[];scope:{project_id:string;chat_id:string;job_id:string};actor:'manual'|'orchestrator';label:string;revision:number;after_sequence:number;created_ms:number;paused:boolean;running:boolean;done:boolean;auto?:boolean;auto_error?:string|null;steps:Step[]};
 const key=(project:string,chat:string)=>['client-owner','native-pipeline',project,chat];
 const labels:Record<string,string>={pending:'Ожидает',running:'Выполняется',succeeded:'Готово',failed:'Ошибка',cancelled:'Отменён',changes_requested:'Нужны изменения',replay_required:'Требуется подтверждение'};
@@ -391,12 +392,21 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  const [edit,setEdit]=useState<{step:string;revision:number;action:Step['action'];graph?:string}|null>(null);
  const [refinement,setRefinement]=useState<Record<string,string>>({});
  const scope={project_id:run.scope.project_id,chat_id:run.scope.chat_id,run_id:run.scope.job_id};
+ const [manualText,setManualText]=useState<Record<string,string>>({});
+ const models:ModelSource[]=receipts.filter(r=>r.scope.project_id===scope.project_id&&r.scope.chat_id===scope.chat_id&&
+  (r.pipeline_run_id===scope.run_id||run.steps.some(s=>s.job_id===r.scope.job_id||s.previous_jobs?.includes(r.scope.job_id))))
+  .flatMap(r=>(r.file_assets??[]).map(asset=>({scope:r.scope,asset,label:run.steps.find(s=>s.id===r.pipeline_step_id||s.job_id===r.scope.job_id)?.label??'Версия'})));
  const compact=run.steps.length===1&&run.steps[0].kind==='generate';
  const [templateName,setTemplateName]=useState<string|null>(null),[savedTemplate,setSavedTemplate]=useState('');
  const [composeOpen,setComposeOpen]=useState(false);
  const view=useUi(s=>s.pipelineView),setView=useUi(s=>s.setPipelineView);
  const [pinnedPage,setPinnedPage]=useState<string|null>(null);
  const pageIndex=pipelinePage(run.steps,edit?.step??pinnedPage);
+ const rail=useRef<HTMLElement>(null);
+ useEffect(()=>{
+  const el=rail.current,active=el?.children[pageIndex] as HTMLElement|undefined;
+  if(el&&active)el.scrollLeft+=active.getBoundingClientRect().left-el.getBoundingClientRect().left-(el.clientWidth-active.offsetWidth)/2;
+ },[pageIndex,view]);
  async function saveTemplate(){
   if(pending||readOnly||!templateName?.trim())return;
   setPending(true);setError('');setSavedTemplate('');
@@ -410,7 +420,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
  const [exportForm,setExportForm]=useState<Record<string,{root:string;path:string}>>({});
  const roots=useQuery({queryKey:['pipeline-export-roots',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<ExportRoot[]>('/local/generation-pipeline',{action:'export_roots',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.kind==='export'),retry:false});
  const [workTarget,setWorkTarget]=useState<Record<string,string>>({});
- const targets=useQuery({queryKey:['pipeline-work-targets',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<WorkTarget[]>('/local/generation-pipeline',{action:'work_targets',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>s.ready&&s.action.access==='work'),refetchInterval:5000,retry:false});
+ const targets=useQuery({queryKey:['pipeline-work-targets',scope.project_id,scope.chat_id],queryFn:({signal})=>clientRequest<WorkTarget[]>('/local/generation-pipeline',{action:'work_targets',project_id:scope.project_id,chat_id:scope.chat_id},signal),enabled:!readOnly&&run.steps.some(s=>(s.ready&&s.action.access==='work')||(s.state==='pending'&&(s.decision_mode==='lyra'||s.action.access==='inspect'&&s.action.target==='worker'))),refetchInterval:5000,retry:false});
  async function beginEdit(step:Step){
   if(pending||readOnly)return;
   if(!step.fixed_graph){setEdit({step:step.id,revision:run.revision,action:editableAction(step)});return;}
@@ -457,8 +467,9 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    return true;
   }catch(e){setError(err(e));return false;}finally{setPending(false);void clientQueries.invalidateQueries({queryKey:key(scope.project_id,scope.chat_id)});void clientQueries.invalidateQueries({queryKey:['client-owner','generation',scope.project_id,scope.chat_id]});}
  }
- return <section className="generation-widget"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
+ return <section className="generation-widget studio-run"><header className="generation-header"><div><strong>{run.label}</strong><small className="secondary">{run.actor==='orchestrator'?'Оркестратор':'Вручную'}{!compact&&` · ${run.steps.filter(s=>s.state==='succeeded').length}/${run.steps.length} этапов`}</small></div><span className="generation-status">{run.done?'Готово':run.paused?'Пауза':run.running?'Выполняется':run.draft_control_available?'Черновик':compact?labels[run.steps[0].state]??run.steps[0].state:'Ожидает действия'}</span></header>
  <div className="generation-body">
+ {!compact&&<nav ref={rail} className="studio-rail" aria-label="Ход генерации">{run.steps.map((s,i)=><button type="button" key={s.id} data-state={s.state} aria-current={view==='cards'&&pageIndex===i?'step':undefined} title={s.label} aria-label={s.label+' · '+(labels[s.state]??s.state)} disabled={pending||!!edit} onClick={()=>{setView('cards');setPinnedPage(s.id)}}><span>{s.state==='succeeded'?'✓':i+1}</span>{s.label}</button>)}</nav>}
  {!compact&&<PipelineViewSwitch view={view} onChange={setView} disabled={pending||!!edit}/>}
   {!!Object.keys(run.documentation??{}).length&&<details className="generation-details"><summary>Документация проекта</summary><div className="generation-fields">{Object.entries(run.documentation??{}).map(([id,paths])=><div key={id}><strong>{run.steps.find(s=>s.id===id)?.label??id}</strong>{paths.map(path=><p className="secondary" key={path}>{path}</p>)}</div>)}<small className="secondary">Читается перед каждым новым выполнением назначенного этапа.</small></div></details>}
   {!!Object.keys(run.reference_paths??{}).length&&<details className="generation-details"><summary>Постоянные референсы проекта</summary><div className="generation-fields">{Object.entries(run.reference_paths??{}).map(([id,paths])=><div key={id}><strong>{run.steps.find(s=>s.id===id)?.label??id}</strong>{paths.map(path=><p className="secondary" key={path}>{path}</p>)}</div>)}<small className="secondary">Читается перед каждым новым выполнением назначенного этапа.</small></div></details>}
@@ -483,18 +494,37 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   const manual=mode==='manual';
   const priorAgents=run.steps.slice(0,i).filter(s=>s.kind==='agent');
   const work=step.kind==='agent'&&step.action.access==='work';
-  const choices=(targets.data??[]).flatMap(n=>(step.candidates.length?n.vision_models:n.models).map(model=>({id:JSON.stringify([n.id,model]),node:n.id,model,label:n.name+' · '+model})));
+  const choices=(targets.data??[]).flatMap(n=>((step.candidates.length||(!work&&step.action.from?.length)||mode==='lyra')?n.vision_models:n.models).map(model=>({id:JSON.stringify([n.id,model]),node:n.id,model,label:n.name+' · '+model})));
+  const route=step.agent_manual?'manual':step.agent_pin?JSON.stringify([step.agent_pin.node_id,step.agent_pin.model]):'';
+  const prompt=manualText[step.id]??run.shared?.prompt??'';
   const chosen=choices.find(c=>c.id===workTarget[step.id]);
   return <section className={compact?"generation-fields":"generation-details"} key={step.id}>{!compact&&<div className="generation-source-status"><strong>{i+1}. {step.label}</strong><small className="secondary">{labels[step.state]??step.state}</small></div>}
    {step.detail&&<p className="secondary">{step.detail}</p>}
    {step.decision_origin&&<small className="secondary">Решение: {step.decision_origin==='orchestrator'?'Оркестратор':step.decision_origin==='lyra'?'Lyra':'Вручную'}</small>}
-   {(step.kind==='select'||step.kind==='review')&&step.state==='pending'&&!readOnly&&<><div className="generation-switch" role="group" aria-label="Управление этапом"><button type="button" className="unload" aria-pressed={mode==='orchestrator'} disabled={pending||mode==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'orchestrator'}})}>Оркестратор</button><button type="button" className="unload" aria-pressed={mode==='lyra'} disabled={pending||mode==='lyra'} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'lyra'}})}>Lyra</button><button type="button" className="unload" aria-pressed={manual} disabled={pending||manual} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'manual'}})}>Вручную</button></div>{step.proposed_mode==='orchestrator'&&manual&&<small className="secondary">План предлагает оркестратора. Требуется твой выбор.</small>}{mode==='orchestrator'&&<p className="secondary">{step.decision_attempt?'Оркестратор получил этап на анализ.':step.ready?'Ожидает решения оркестратора.':'Оркестратор сможет решить после завершения зависимостей.'} Переключись на ручной режим, чтобы отозвать решение.</p>}{mode==='lyra'&&<p className="secondary">{step.decision_attempt?'Vision-модель анализирует изображения.':!run.auto?'Включи автоматическое продвижение для анализа.':'Ожидает готовности и свободной Vision-модели.'} Сначала локальный Compute; если доступных локальных моделей нет, разрешённый API может получить изображения. Ручной режим отзывает решение.</p>}</>}
+   {(step.kind==='select'||step.kind==='review')&&step.state==='pending'&&!readOnly&&<><div className="generation-switch" role="group" aria-label="Управление этапом"><button type="button" className="unload" aria-pressed={mode==='orchestrator'} disabled={pending||mode==='orchestrator'} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'orchestrator'}})}>Оркестратор</button><button type="button" className="unload" aria-pressed={mode==='lyra'} disabled={pending||mode==='lyra'} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'lyra'}})}>Lyra</button><button type="button" className="unload" aria-pressed={manual} disabled={pending||manual} onClick={()=>void act({action:'decide',decision:{kind:'mode',step:step.id,mode:'manual'}})}>Вручную</button></div>{step.proposed_mode==='orchestrator'&&manual&&<small className="secondary">План предлагает оркестратора. Требуется твой выбор.</small>}{mode==='orchestrator'&&<p className="secondary">{step.decision_attempt?'Оркестратор получил этап на анализ.':step.ready?'Ожидает решения оркестратора.':'Оркестратор сможет решить после завершения зависимостей.'} Переключись на ручной режим, чтобы отозвать решение.</p>}{mode==='lyra'&&<p className="secondary">{step.decision_attempt?'Vision-модель анализирует изображения.':!run.auto?'Включи автоматическое продвижение для анализа.':'Ожидает готовности и свободной Vision-модели.'} При автовыборе приоритет у локального Compute. Разрешённый API может получить изображения. Ручной режим отзывает решение.</p>}</>}
+    {!readOnly&&(mode==='lyra'||!work&&step.action.target==='worker')&&step.state==='pending'&&<div className="studio-route">
+     <label className="generation-field">{mode==='lyra'?'Vision-модель':'Исполнитель'}
+      <select value={route} disabled={pending||run.running||!!edit} onChange={e=>{
+       const choice=choices.find(c=>c.id===e.target.value);
+       void act({action:'decide',decision:{kind:'agent_route',step:step.id,manual:e.target.value==='manual',worker:choice?{node_id:choice.node,model:choice.model}:null}});
+      }}>
+       <option value="">Автовыбор Lyra</option>
+       {step.action.output==='completion'&&<option value="manual">Без ИИ · свой текст</option>}
+       {step.agent_pin&&!choices.some(c=>c.id===route)&&<option value={route} disabled>{step.agent_pin.model} · недоступна</option>}
+       {choices.map(c=><option key={c.id} value={c.id}>{c.label}</option>)}
+      </select>
+     </label>
+     <small className="secondary">Выбор действует в этом запуске. Смена исполнителя выключает автопродвижение. Внешний провайдер получит данные этапа.</small>
+     {targets.isError&&<p role="alert">{err(targets.error)}</p>}
+     {step.agent_manual&&step.ready&&<><label className="generation-field">Текст для следующего этапа<textarea rows={4} maxLength={4096} value={prompt} onChange={e=>setManualText({...manualText,[step.id]:e.target.value})}/></label>
+      <button type="button" disabled={!prompt.trim()||pending||run.paused||run.running} onClick={()=>void act({action:'decide',decision:{kind:'manual_prompt',step:step.id,summary:prompt}})}>Передать без ИИ</button></>}
+    </div>}
    {step.kind==='agent'&&<>
-    <p className="secondary">Agent · {step.action.target==='orchestrator'?'Оркестратор':'Lyra'} · {work?'Работа с проектом':'Только анализ'}</p>
+    <p className="secondary">{step.agent_manual?'Ручной ввод':'Agent'} · {step.action.target==='orchestrator'?'Оркестратор':'Lyra'} · {work?'Работа с проектом':'Только анализ'}</p>
     <details className="generation-details"><summary>Задача агента</summary><p>{step.action.instruction}</p></details>
     {step.agent_worker&&<small className="secondary">{step.agent_worker.model} · {step.agent_worker.node_id}</small>}
     {step.agent_summary&&<div className="generation-details"><strong>Результат</strong><p style={{whiteSpace:'pre-wrap'}}>{step.agent_summary}</p></div>}
-    {step.ready&&!work&&<p className="secondary">{!run.auto?'Включи автоматическое продвижение для этапов Agent.':step.action.target==='orchestrator'?'Ожидает MCP-вызова оркестратора.':'Ожидает доступной модели.'}</p>}
+    {step.ready&&!work&&!step.agent_manual&&<p className="secondary">{!run.auto?'Включи автоматическое продвижение для этапов Agent.':step.action.target==='orchestrator'?'Ожидает MCP-вызова оркестратора.':'Ожидает доступной модели.'}</p>}
     {!readOnly&&step.state==='running'&&!work&&<button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'agent_cancel',step:step.id}})}>Отозвать попытку</button>}
     {work&&<>
       {step.work_worker&&<small className="secondary">Work · {step.work_worker.model} · {step.work_worker.node_id}</small>}
@@ -535,7 +565,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
     {!readOnly&&step.job_id&&<PipelineTerminalApprovals status={status} requests={(status?.approvals??[]).filter(a=>a.project_id===scope.project_id&&a.task_id===step.job_id&&a.backend!=='mcp'&&!a.running)}/>}
    </>}
    {activeVersion&&!readOnly&&view==='cards'&&(!run.paused||run.running)&&<div className="generation-page-meta"><small className="secondary">Для ручной правки поставь пайплайн на паузу и дождись завершения активного этапа.</small>{!run.paused&&<button type="button" className="unload" disabled={pending} onClick={()=>void act({action:'decide',decision:{kind:'pause'}})}>Пауза для правки</button>}</div>}
-   {(step.kind==='generate'||step.kind==='terminal')&&step.job_id&&(receipt?<GenerationCard key={receipt.scope.job_id} receipt={receipt} status={status} readOnly={readOnly} embedded artifactActions={activeVersion&&!readOnly&&view==='cards'?(asset,kind)=><div className="generation-artifact-actions">
+   {(step.kind==='generate'||step.kind==='terminal')&&step.job_id&&(receipt?<GenerationCard models={models} key={receipt.scope.job_id} receipt={receipt} status={status} readOnly={readOnly} embedded artifactActions={activeVersion&&!readOnly&&view==='cards'?(asset,kind)=><div className="generation-artifact-actions">
     {kind==='image'&&<button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(receipt.scope.job_id,asset)}>Скачать оригинал</button>}
     {run.paused&&!run.running&&<label className="generation-field">Вернуть изменённый файл<input type="file" accept={'.'+artifactExtension(asset)} disabled={pending} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file&&window.confirm('Заменить этот артефакт новой версией того же формата? Оригинал сохранится; зависимые результаты станут неактуальны. Файлы проекта не изменятся.'))void act({step:step.id,version:activeVersion.index,image_id:asset.id},file,asset);}}/></label>}
    </div>:undefined}/>:<small className="secondary">Загрузка результата этапа…</small>)}
@@ -557,6 +587,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
        {!(view==='cards'&&activeVersion?.index===history.version&&receipt?.scope.job_id===historical.data.job_id)&&<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:historical.data.job_id}} assets={historical.data.assets}/>}
        {historical.data.external_edit&&<p className="secondary">Результат изменён владельцем во внешнем редакторе. Новая генерация не запускалась.</p>}
        {[...historical.data.assets,...(historical.data.files??[])].map(asset=><div key={asset.id} className="generation-fields">
+        <ModelPreview asset={asset} scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:historical.data!.job_id}} models={models}/>
         <strong>{artifactExtension(asset).toUpperCase()} · {(asset.byte_size/1048576).toFixed(2)} МиБ</strong>
         {!readOnly&&<><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(historical.data!.job_id,asset)}>Скачать оригинал</button>
         {step.kind==='generate'&&step.generation_versions?.find(v=>v.index===history.version)?.active&&(run.paused&&!run.running?<label className="generation-field">Вернуть изменённый файл<input type="file" accept={'.'+artifactExtension(asset)} disabled={pending} onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file&&window.confirm('Заменить этот артефакт новой версией того же формата? Оригинал сохранится; зависимые результаты станут неактуальны. Файлы проекта не изменятся.'))void act({step:step.id,version:history.version,image_id:asset.id},file,asset);}}/></label>:<small className="secondary">Поставь пайплайн на паузу и дождись завершения активного этапа для импорта.</small>)}</>}
@@ -631,7 +662,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
    {((step.ready||!!step.decision_attempt)&&!run.paused&&step.kind!=='generate'&&step.kind!=='terminal'||settledGate)&&(()=>{const candidates=<div className="generation-fields">
     {settledGate&&<small className="secondary">{step.kind==='select'?'Выбранный результат':'Одобренный результат'}</small>}
     <div className={view==='cards'?'generation-candidate-grid':'generation-fields'}>{step.candidates.filter(c=>!settledGate||step.images.includes(c.asset.id)).map(c=><div key={c.asset.id}>
-     {c.asset.mime_type!=='image/png'?<div className="generation-fields"><strong>{artifactExtension(c.asset).toUpperCase()} · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать оригинал</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>} 
+     {c.asset.mime_type!=='image/png'?<div className="generation-fields"><ModelPreview asset={c.asset} scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} models={models}/><strong>{artifactExtension(c.asset).toUpperCase()} · {(c.asset.byte_size/1048576).toFixed(2)} МиБ</strong><button type="button" className="unload" disabled={pending} onClick={()=>void downloadOriginal(c.job_id,c.asset)}>Скачать оригинал</button></div>:<WorkImages scope={{project_id:scope.project_id,chat_id:scope.chat_id,job_id:c.job_id}} assets={[c.asset]}/>}
      {step.kind==='select'&&!settledGate&&!readOnly&&manual&&<label><input type="checkbox" checked={selected.includes(c.asset.id)} disabled={pending||(!selected.includes(c.asset.id)&&selected.length>=step.max)} onChange={e=>setSelection(old=>({...old,[step.id]:e.target.checked?[...selected,c.asset.id]:selected.filter(id=>id!==c.asset.id)}))}/> Выбрать</label>}
     </div>)}</div>
     {!settledGate&&!readOnly&&manual&&step.kind==='select'&&<button type="button" disabled={pending||selected.length<step.min||selected.length>step.max} onClick={()=>void act({action:'decide',decision:{kind:'select',step:step.id,images:selected}})}>Подтвердить выбор ({selected.length})</button>}
@@ -640,7 +671,7 @@ export function PipelineCard({run,readOnly,receipts=[],status}:{run:Run;readOnly
   </section>;
  };
  const modules=pipelineModules(run.label,run.steps,run.modules);
-  if(view==='cards'&&!compact)return <div className="generation-pages"><PageNavigation steps={run.steps} index={pageIndex} onSelect={setPinnedPage} disabled={!!edit} onFollow={pinnedPage?()=>setPinnedPage(null):undefined}/><div className="generation-page-content">{pageIndex>=0&&renderStep(run.steps[pageIndex],pageIndex)}</div></div>;
+  if(view==='cards'&&!compact)return <div className="generation-pages">{pinnedPage&&<button type="button" className="unload" disabled={!!edit} onClick={()=>setPinnedPage(null)}>Вернуться к текущему этапу</button>}<div className="generation-page-content">{pageIndex>=0&&renderStep(run.steps[pageIndex],pageIndex)}</div></div>;
   if(view==='blueprint'&&!compact)return <BlueprintChain>{modules.map((module,i)=>{
    const done=module.steps.filter(s=>s.step.state==='succeeded').length;
    const active=module.steps.some(({step})=>step.ready||step.state==='running'||step.id===edit?.step);

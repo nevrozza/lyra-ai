@@ -12,18 +12,21 @@
   },
   "dependencies": {
     "@tanstack/react-query": "^5.90.0",
+    "markdown-it": "^14.1.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "zustand": "^5.0.8",
-    "markdown-it": "^14.1.0"
+    "three": "^0.187.0",
+    "zustand": "^5.0.8"
   },
   "devDependencies": {
+    "@silvia-odwyer/photon-node": "^0.3.4",
+    "@types/markdown-it": "^14.1.2",
     "@types/node": "^22.15.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "@types/three": "^0.187.0",
     "typescript": "^5.9.3",
-    "vite": "^7.2.0",
-    "@types/markdown-it": "^14.1.2"
+    "vite": "^7.2.0"
   },
   "engines": {
     "node": "^20.19.0 || >=22.12.0"
