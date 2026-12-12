@@ -119,6 +119,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-protocol composition_preserves_gates_namespaces_and_independent_retry
       - run: cargo +stable test --locked -p lyra-protocol live_composition_retains_original_versions_and_waits_for_current_result
       - run: cargo +stable test --locked -p lyra-client composed_library_and_live_append_preserve_receipts_without_extra_permissions
+      - run: cargo +stable test --locked -p lyra-client orchestrator_library_crud_checks_revisions_and_preserves_live_runs
       - run: cargo +stable test --locked -p lyra-protocol partial_reference_selection_can_be_saved_but_not_dispatched
       - run: node --experimental-strip-types --test tests/pipeline-reference-selection.test.mjs tests/quick-generation-plan.test.mjs
         working-directory: frontend
