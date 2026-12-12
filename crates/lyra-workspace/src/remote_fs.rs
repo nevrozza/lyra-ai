@@ -36,6 +36,9 @@ pub struct Root {
 }
 
 impl Root {
+    /// The canonical path captured with this pinned directory handle.
+    pub fn path(&self) -> &Path { &self.path }
+
     pub fn capture(path: &Path) -> io::Result<Self> {
         if path.canonicalize()?.as_path() != path {
             return Err(denied("Remote workspace root changed"));

@@ -139,7 +139,7 @@ fn execute_outputs(
     for output_spec in output_specs{
         if cancelled(){return Ok(Outcome::Cancelled);}
         if Instant::now()>=deadline{return Err(Failure::Deadline.message().into());}
-        let outputs=at(Failure::OutputInvalid,client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension))?;
+        let outputs=at(Failure::OutputInvalid,client.saved_outputs(&id,output_spec.node.as_deref(),&output_spec.history_key,&output_spec.extension,output_root))?;
         if outputs.is_empty(){return Err(Failure::OutputMissing.message().into());}
         if images.len()+outputs.len()>64{return Err("Too many generated artifacts".into());}
         for output in outputs {
