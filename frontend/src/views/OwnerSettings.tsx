@@ -149,10 +149,31 @@ export function LauncherSettings(){
 type ReferenceLimits={max_count:number;max_file_mib:number;max_total_mib:number};
 type ComfySettings={python:string|null;directory:string|null;generation_directory?:string|null;allow_paired_generation:boolean;allow_installed_node_graphs?:boolean;reference_limits:ReferenceLimits;output_limits:Omit<ReferenceLimits,'max_count'>};
 type ComfyView={settings:ComfySettings;settings_error:string|null;status:'stopped'|'starting'|'running'|'unavailable'|'recovery_required';error:string|null;log:string;devices?:{name:string;kind:string}[];inventory_cpu?:boolean};
+type ComfyLogTail={text:string;truncated:boolean;exists:boolean};
+function ComfyLog({path}:{path:string}){
+  const online=useConnection(state=>state.online);
+  const query=useQuery({queryKey:key('comfyui-log'),enabled:ownerPage()&&online,retry:false,gcTime:0,
+    refetchInterval:2000,queryFn:({signal})=>ownerRequest<ComfyLogTail>('/local/comfyui/log',undefined,signal)});
+  return <div className="react-editor-body">
+    <p className="secondary">Последние 64 КиБ вывода ComfyUI, запущенного Lyra. Обновляется, пока журнал открыт.</p>
+    <p className="secondary" style={{overflowWrap:'anywhere'}}>{path}</p>
+    <div className="model-actions"><button type="button" className="unload" disabled={!online||query.isFetching} onClick={()=>void query.refetch()}>Обновить журнал</button></div>
+    {!online&&<p className="secondary">Compute недоступен.</p>}
+    {online&&query.isPending&&<p className="secondary">Читаю журнал…</p>}
+    {query.isError&&<p className="settings-feedback" data-error="true">{query.error.message}</p>}
+    {query.data?.truncated&&<p className="secondary">Начало журнала не показано.</p>}
+    {query.data&&(!query.data.exists
+      ? <p className="secondary">Журнала пока нет.</p>
+      : query.data.text
+        ? <pre aria-label="Вывод ComfyUI" tabIndex={0} style={{margin:0,maxHeight:'24rem',overflow:'auto',whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{query.data.text}</pre>
+        : <p className="secondary">Журнал пока пуст.</p>)}
+  </div>;
+}
 export function ComfyUiSettings(){
   const query=useOwner<ComfyView>('comfyui','/local/comfyui',3000);
   const action=useOwnerMutation('comfyui');
   const [draft,setDraft]=useState<Partial<ComfySettings>>({});
+  const [logOpen,setLogOpen]=useState(false);
   if(!ownerPage())return null;
   const view=query.data;
   const current=view&&{...view.settings,...draft};
@@ -203,7 +224,10 @@ export function ComfyUiSettings(){
         </details>
         {view.settings_error&&<p className="settings-feedback" data-error="true">{view.settings_error}</p>}
         {view.error&&<p className="settings-feedback" data-error="true">{view.error}</p>}
-        <p className="secondary">Журнал: {view.log}</p>
+        <details className="strata-disclosure" onToggle={event=>setLogOpen(event.currentTarget.open)}>
+          <summary><span>Журнал ComfyUI</span><span className="disclosure-chevron" aria-hidden="true"/></summary>
+          {logOpen&&<ComfyLog path={view.log}/>}
+        </details>
         <GenerationWorkflows running={view.status==='running'}/>
         <p className="secondary">Входные файлы передаются в приватную временную папку Compute.</p>
       </>}

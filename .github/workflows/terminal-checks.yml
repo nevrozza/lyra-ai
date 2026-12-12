@@ -38,6 +38,7 @@ jobs:
         working-directory: frontend
       - run: node --experimental-strip-types --test tests/pi-image-regions.test.mjs
         working-directory: frontend
+      - run: cargo +stable test --locked -p lyra-agent comfyui_log_view
       - run: cargo +stable test --locked -p lyra-workspace terminal::tests
       - run: cargo +stable test --locked -p lyra-workspace terminal_environment::tests
       - run: cargo +stable test --locked -p lyra-client hub_compute_text_streams_over_exact_link_and_waits_for_cleanup
