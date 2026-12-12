@@ -175,7 +175,8 @@ impl Settings {
             let scratch=dir.path().join("scratch");
             fs::create_dir(&scratch).map_err(|e|e.to_string())?;
             command.arg("--temp-directory").arg(dir.path());
-            for key in ["TEMP","TMP","TMPDIR"]{command.env(key,&scratch);}
+            let scratch_for_child=child_scratch_path(&scratch);
+            for key in ["TEMP","TMP","TMPDIR"]{command.env(key,&scratch_for_child);}
             let cache=self.storage_subdir("cache")?.expect("configured storage");
             command.env("PYTHONPYCACHEPREFIX",cache.join("pycache"));
             // Honor explicit model cache locations; otherwise keep common
@@ -204,6 +205,34 @@ impl Settings {
             .arg(port.to_string()).arg("--disable-auto-launch").stdin(Stdio::null());
         Ok(command)
     }
+}
+
+// Pixi runs Windows activation scripts through cmd.exe, which rejects
+// extended-length drive paths in TEMP. Only use an ordinary spelling when
+// it resolves to the same existing scratch directory.
+fn child_scratch_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::{os::windows::ffi::OsStrExt, path::{Component, Prefix}};
+        let mut parts = path.components();
+        if let Some(Component::Prefix(prefix)) = parts.next() {
+            if let Prefix::VerbatimDisk(drive) = prefix.kind() {
+                if parts.next() == Some(Component::RootDir) {
+                    let mut ordinary = PathBuf::from(format!("{}:\\", char::from(drive)));
+                    for part in parts {
+                        let Component::Normal(name) = part else { return path.to_owned(); };
+                        ordinary.push(name);
+                    }
+                    if ordinary.as_os_str().encode_wide().count() < 240
+                        && ordinary.canonicalize().is_ok_and(|resolved| resolved == path)
+                    {
+                        return ordinary;
+                    }
+                }
+            }
+        }
+    }
+    path.to_owned()
 }
 
 // Materialize only release-embedded code in a fresh private directory. The
@@ -858,7 +887,12 @@ mod tests {
         let env:std::collections::BTreeMap<_,_>=command.as_std().get_envs().collect();
         let scratch=owned.path().join("scratch");
         for key in ["TEMP","TMP","TMPDIR"]{
-            assert_eq!(env.get(std::ffi::OsStr::new(key)).copied().flatten(),Some(scratch.as_os_str()));
+            let value=env.get(std::ffi::OsStr::new(key)).copied().flatten().unwrap();
+            assert_eq!(Path::new(value).canonicalize().unwrap(),scratch.canonicalize().unwrap());
+            #[cfg(windows)]
+            if scratch.as_os_str().to_string_lossy().starts_with(r"\\?\") && scratch.as_os_str().to_string_lossy().len()<240 {
+                assert!(!value.to_string_lossy().starts_with(r"\\?\"));
+            }
         }
         assert_eq!(command.as_std().get_current_dir(),Some(dir.path()));
         let path=owned.path().to_owned();drop(owned);assert!(!path.exists());
