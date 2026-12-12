@@ -1,6 +1,6 @@
 //! Owner-managed local ComfyUI process. No remote execution/configuration.
 //! Starting a server is not permission to submit generation jobs.
-use std::{fs, io, net::{Ipv4Addr, SocketAddr, TcpListener}, path::{Path, PathBuf}, process::Stdio,
+use std::{fs, io::{self, Read, Seek, SeekFrom}, net::{Ipv4Addr, SocketAddr, TcpListener}, path::{Path, PathBuf}, process::Stdio,
     sync::{Arc, Mutex}, time::{Duration, Instant}};
 use axum::{Json, Router, extract::State as ExtractState, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,52 @@ use crate::comfyui::ComfyUi;
 use super::App;
 
 const STARTUP_GRACE: Duration = Duration::from_secs(120);
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Serialize)]
+struct LogTail {
+    text: String,
+    truncated: bool,
+    exists: bool,
+}
+
+impl LogTail {
+    fn missing() -> Self {
+        Self { text: String::new(), truncated: false, exists: false }
+    }
+}
+
+// Read only the fixed managed log under a pinned owner-selected storage root.
+// This never starts ComfyUI, follows arbitrary supplied paths, or reads the whole log.
+fn read_log_tail(base: &Path) -> io::Result<LogTail> {
+    let result: io::Result<LogTail> = (|| {
+        let root = lyra_workspace::remote_fs::Root::capture(&base.canonicalize()?)?;
+        let (_, mut file) = root.open_read(Path::new("logs/comfyui.log"))?;
+        let end = file.metadata()?.len();
+        let start = end.saturating_sub(LOG_TAIL_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(end - start).read_to_end(&mut bytes)?;
+        root.check()?;
+        // Python can emit escapes or carriage returns with progress updates.
+        // Show plain text, skipping a partial first line when a newline exists.
+        let visible = if start > 0 {
+            bytes.iter().position(|&b| b == b'\n')
+                .filter(|&i| i + 1 < bytes.len())
+                .map_or(bytes.as_slice(), |i| &bytes[i + 1..])
+        } else {
+            bytes.as_slice()
+        };
+        let text = String::from_utf8_lossy(visible).replace("\r\n", "\n").replace('\r', "\n")
+            .chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        Ok(LogTail { text, truncated: start > 0, exists: true })
+    })();
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LogTail::missing()),
+        other => other,
+    }
+}
+
 const MIB:usize=1024*1024;
 #[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(default,deny_unknown_fields)]
@@ -292,6 +338,19 @@ impl Service {
         if let Ok(mut state) = self.state.lock() { state.running = None; }
     }
 
+    fn log_tail(&self) -> io::Result<LogTail> {
+        let settings = Settings::load(&self.settings)?;
+        if let Some(base) = &settings.generation_directory {
+            if !base.is_absolute() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected absolute generation storage"));
+            }
+            return read_log_tail(base);
+        }
+        let base = self.log.parent().and_then(Path::parent)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Expected Compute data directory"))?;
+        read_log_tail(base)
+    }
+
     fn view(&self) -> Result<View, String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         state.reap()?;
@@ -567,11 +626,20 @@ enum Change {
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new().route("/local/comfyui", get(read).post(change))
+    Router::new()
+        .route("/local/comfyui", get(read).post(change))
+        .route("/local/comfyui/log", get(read_log))
 }
 
 fn internal(error: impl std::fmt::Display) -> HttpError {
     (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+async fn read_log(ExtractState(app): ExtractState<Arc<App>>) -> Result<Json<LogTail>, HttpError> {
+    // The dashboard router is guarded by the existing loopback/Host checks.
+    tokio::task::spawn_blocking(move || app.comfyui_service.log_tail()).await
+        .map_err(internal)?.map(Json)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Не удалось прочитать журнал ComfyUI.".into()))
 }
 
 async fn read(ExtractState(app): ExtractState<Arc<App>>) -> Result<Json<View>, HttpError> {
@@ -626,6 +694,44 @@ async fn change(ExtractState(app): ExtractState<Arc<App>>, Json(change): Json<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comfyui_log_view_reads_only_bounded_tail_from_configured_storage() {
+        let data = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let service = Service::new(data.path());
+        assert!(!service.log_tail().unwrap().exists);
+        fs::create_dir(data.path().join("logs")).unwrap();
+        fs::write(&service.log, "default\r\nlog").unwrap();
+        assert_eq!(service.log_tail().unwrap().text, "default\nlog");
+        fs::create_dir(data.path().join("settings")).unwrap();
+        let settings = Settings { generation_directory: Some(custom.path().into()), ..Settings::default() };
+        fs::write(&service.settings, serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(!service.log_tail().unwrap().exists);
+        fs::create_dir(custom.path().join("logs")).unwrap();
+        let mut log = vec![b'x'; LOG_TAIL_BYTES as usize + 1];
+        log.extend_from_slice(b"\r\nfirst\rsecond\x1b third\n");
+        fs::write(custom.path().join("logs/comfyui.log"), log).unwrap();
+        let tail = service.log_tail().unwrap();
+        assert!(tail.exists && tail.truncated);
+        assert_eq!(tail.text, "first\nsecond third\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comfyui_log_view_rejects_replaced_file_and_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        let secret = outside.path().join("comfyui.log");
+        fs::write(&secret, "must not be read").unwrap();
+        fs::create_dir(&logs).unwrap();
+        std::os::unix::fs::symlink(&secret, logs.join("comfyui.log")).unwrap();
+        assert!(read_log_tail(root.path()).is_err());
+        fs::remove_dir_all(&logs).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &logs).unwrap();
+        assert!(read_log_tail(root.path()).is_err());
+    }
+
     #[test]
     fn reports_actual_comfyui_devices_without_assuming_cuda() {
         let cpu = reported_devices(&serde_json::json!({"devices":[{"type":"cpu","name":"cpu"}]}));

@@ -84,6 +84,7 @@ jobs:
       - run: cargo +stable test --locked -p lyra-client multi_root_paths_distinguish_replays_without_selection
       - run: cargo +stable test --locked -p lyra-client approval_wait_returns_without_settling_worker
       - run: cargo +stable test --locked -p lyra-client client_file_locks_hide_and_reject_mutating_tools
+      - run: cargo +stable test --locked -p lyra-agent comfyui_log_view
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - if: runner.os != 'Windows'
