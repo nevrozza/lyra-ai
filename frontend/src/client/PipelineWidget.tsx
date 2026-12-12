@@ -326,9 +326,9 @@ function portDescription(port:CompositionPort){
 function PipelineComposer({leftId,leftLabel,live,project,status,disabled,onSaved,onAppended,view='list'}:{leftId?:string;leftLabel:string;live?:Run;project:string;status?:Status;disabled:boolean;onSaved?:(row:TemplateRow)=>void;onAppended?:(run:Run)=>void;view?:PipelineView}){
  const [right,setRight]=useState(''),[from,setFrom]=useState(''),[to,setTo]=useState(''),[name,setName]=useState(''),[assign,setAssign]=useState<Record<string,string>>({});
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
- const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
- const leftPorts=useQuery({queryKey:[...libraryKey,'ports',leftId],queryFn:({signal})=>clientRequest<CompositionPorts>(libraryPath,{action:'ports',id:leftId},signal),enabled:!live&&!!leftId,retry:false});
- const rightPorts=useQuery({queryKey:[...libraryKey,'ports',right],queryFn:({signal})=>clientRequest<CompositionPorts>(libraryPath,{action:'ports',id:right},signal),enabled:!!right,retry:false});
+ const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),refetchInterval:3000,retry:false});
+ const leftPorts=useQuery({queryKey:[...libraryKey,'ports',leftId],queryFn:({signal})=>clientRequest<CompositionPorts>(libraryPath,{action:'ports',id:leftId},signal),enabled:!live&&!!leftId,refetchInterval:3000,retry:false});
+ const rightPorts=useQuery({queryKey:[...libraryKey,'ports',right],queryFn:({signal})=>clientRequest<CompositionPorts>(libraryPath,{action:'ports',id:right},signal),enabled:!!right,refetchInterval:3000,retry:false});
  const outputs=(live?live.composition_outputs?.filter(p=>live.steps.some(s=>s.id===p.step&&s.state==='succeeded')):leftPorts.data?.outputs)??[];
  const eligible=outputs.filter(p=>(rightPorts.data?.inputs??[]).some(input=>compatiblePorts(p,input)));
  const output=chooseUnique(eligible,from,p=>p.step);
@@ -668,8 +668,8 @@ export function PipelineDraft({project,chat,status,onClose,onQuick,disabled=fals
  const [loaded,setLoaded]=useState<{id:string;raw:string}|null>(null);
  const [composeOpen,setComposeOpen]=useState(false);
  const view=useUi(s=>s.pipelineView),setView=useUi(s=>s.setPipelineView);
- const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),retry:false});
- const selectedPreview=useQuery({queryKey:[...libraryKey,'blueprint',selected],queryFn:({signal})=>clientRequest<TemplateFile>(libraryPath,{action:'read',id:selected},signal),enabled:view==='blueprint'&&!!selected&&selected!==loaded?.id,retry:false});
+ const library=useQuery({queryKey:libraryKey,queryFn:({signal})=>clientRequest<TemplateRow[]>(libraryPath,{action:'list'},signal),refetchInterval:3000,retry:false});
+ const selectedPreview=useQuery({queryKey:[...libraryKey,'blueprint',selected],queryFn:({signal})=>clientRequest<TemplateFile>(libraryPath,{action:'read',id:selected},signal),enabled:view==='blueprint'&&!!selected&&selected!==loaded?.id,refetchInterval:3000,retry:false});
  const nodes=generationSources(status,project);
  let parsed:{plan:TemplatePlan;sources:Record<string,string>}|undefined;
  try{const value=JSON.parse(raw);if(typeof value?.plan?.label==='string'&&Array.isArray(value.plan.steps)&&value.sources&&typeof value.sources==='object'&&!Array.isArray(value.sources)&&Object.values(value.sources).every(v=>typeof v==='string')&&value.plan.steps.every((s:unknown)=>{
